@@ -38,12 +38,15 @@ import redis
 from core.channels import send
 from core.envelope import EnvelopeError, parse
 from core.keys import (
-    incarnation_key, interoffice_participants_key, prefix, receive_undeliverable_key, receive_unresolved_key,
-    retired_inbox_key, run_remove_key, run_windows_key, validate_segment,
+    delivery_lock_key, incarnation_key, ingress_stalled_key, interoffice_participants_key, prefix,
+    receive_undeliverable_key, receive_unresolved_key, retired_inbox_key, run_remove_key,
+    run_windows_key, validate_segment,
 )
 from core.logging import log_record, record_task_event
 from core.receipts import trace as trace_delivery
-from core.registry import is_member, members, port_type
+from core.registry import (
+    COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, TUI_PORT_TYPES, is_member, members, port_type,
+)
 from lib.attachment_schema import ATTACHMENT_MAX_BYTES, MIME_TYPE_REGEX
 from lib.board_interaction import (
     AUTHORITY_MAX_CHARS, NOTE_MAX_CHARS, NOTES_MAX, BoardError, authority_block, normalize_ticket,
@@ -126,6 +129,25 @@ def _operation_parser(
 # ---------------------------------------------------------------------------
 # send, send-file, broadcast, peers, profiles, status
 # ---------------------------------------------------------------------------
+
+
+def _validate_context_id(value: str, *, flag: str = "--context") -> str:
+    """Validate a ChatMemory context id against `ChatMemory`'s `c<id>` segment rule.
+
+    ChatMemory prefixes the chat id with 'c' in `chat-index.c<id>` and
+    `chat.c<id>.t<ts_ns>`, so all-digit ids (e.g. '42') and reserved agent
+    names (e.g. 'all') are legal, while dots, invalid segment chars, empty
+    strings, and ids longer than 62 chars (63 with 'c') are rejected.
+    """
+    try:
+        if not isinstance(value, str) or not value or "." in value:
+            raise KeyError(value)
+        validate_segment(f"c{value}")
+    except KeyError:
+        raise OfficeError(
+            f"{flag} {value!r} must be 1-62 lowercase alphanumeric/hyphen chars with no dots"
+        ) from None
+    return value
 
 
 def _message(
@@ -236,10 +258,9 @@ def _send_command(argv: list[str]) -> None:
         "--context",
         metavar="CONTEXT",
         help=(
-            "for a claude_sdk destination: the memory context this message belongs "
-            "to (see modules/claude_sdk/port.py) -- same context on a later send "
-            "recalls this one, a fresh context or none starts (or stays) memory-free. "
-            "Ignored by every other destination port_type."
+            "for a headless or claude_sdk destination: the memory context this message belongs "
+            "to -- same context on a later send recalls this one, a fresh context or none starts "
+            "(or stays) memory-free. Ignored by every other destination port_type."
         ),
     )
     parser.add_argument(
@@ -273,13 +294,7 @@ def _send_command(argv: list[str]) -> None:
             f"--reply-to {args.reply_to!r} is not a 32-character lowercase hex stream_id"
         )
     if args.context is not None:
-        try:
-            validate_segment(args.context)
-        except KeyError:
-            raise OfficeError(
-                f"--context {args.context!r} must be lowercase alphanumeric/hyphens, "
-                "1-63 chars, starting with a letter or digit, not all-digits"
-            )
+        _validate_context_id(args.context, flag="--context")
 
     r, pod, tenant, source = _context()
     if not is_member(r, pod=pod, tenant=tenant, agent=args.agent):
@@ -508,6 +523,11 @@ def _broadcast_command(argv: list[str]) -> None:
     sources.add_argument("--stdin", action="store_true", help="read message text from stdin")
     sources.add_argument("--file", type=Path, metavar="PATH", help="read message text from a file")
     parser.add_argument(
+        "--include-headless",
+        action="store_true",
+        help="also send to headless colleague agents (default: TUI/tmux peers only)",
+    )
+    parser.add_argument(
         "text",
         nargs="?",
         help="one quoted message argument; use -- before text that begins with a dash",
@@ -516,10 +536,11 @@ def _broadcast_command(argv: list[str]) -> None:
     text = _resolve_message_text(args, "broadcast")
 
     r, pod, tenant, source = _context()
+    allowed_types = TUI_PORT_TYPES | {"headless"} if args.include_headless else TUI_PORT_TYPES
     recipients = sorted(
         agent
         for agent in members(r, pod=pod, tenant=tenant)
-        if agent != source and port_type(r, pod=pod, tenant=tenant, agent=agent) == "tmux"
+        if agent != source and port_type(r, pod=pod, tenant=tenant, agent=agent) in allowed_types
     )
     for destination in recipients:
         print(_message(r, pod=pod, tenant=tenant, source=source, destination=destination, text=text))
@@ -527,12 +548,13 @@ def _broadcast_command(argv: list[str]) -> None:
 
 def _peers_command(argv: list[str]) -> None:
     parser = _operation_parser("peers", "List peer agents in this office.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="show framework, profile, and current task")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="show port, framework, profile, model, effort, and current task")
     parser.add_argument(
         "-i",
         "--interfaces",
         action="store_true",
-        help="also list api/control registry members, labeled apart from tmux colleagues",
+        help="also list api/control registry members, labeled apart from colleagues",
     )
     args = parser.parse_args(argv)
     r, pod, tenant, source = _context()
@@ -544,30 +566,45 @@ def _peers_command(argv: list[str]) -> None:
             f"office: warning: configured lead {lead!r} is not an enrolled agent",
             file=sys.stderr,
         )
-    peer_names = [
-        agent
+    peer_entries = [
+        (agent, pt)
         for agent in all_agents
-        if agent != source and port_type(r, pod=pod, tenant=tenant, agent=agent) == "tmux"
+        if agent != source
+        and (pt := port_type(r, pod=pod, tenant=tenant, agent=agent)) in COLLEAGUE_PORT_TYPES
     ]
-    formatted = [f"{agent} (lead)" if agent == lead else agent for agent in peer_names]
+    formatted = []
+    for agent, pt in peer_entries:
+        if pt in TUI_PORT_TYPES:
+            formatted.append(f"{agent} (lead)" if agent == lead else agent)
+        elif agent == lead:
+            formatted.append(f"{agent} (lead, {pt})")
+        else:
+            formatted.append(f"{agent} ({pt})")
 
     if not args.verbose and not args.interfaces:
         print(", ".join(formatted))
         return
 
     if args.verbose:
-        for agent, display_name in zip(peer_names, formatted):
+        for (agent, pt), display_name in zip(peer_entries, formatted):
             framework = _text(r.get(prefix(pod, tenant, agent=agent, resource="launch"))) or "unknown"
             profile = _text(r.get(prefix(pod, tenant, agent=agent, resource="profile")))
-            raw_ticket = next(
-                iter(r.lrange(prefix(pod, tenant, agent=agent, resource="tasks.doing"), 0, 0)),
-                None,
-            )
-            fields = [f"framework={framework}"]
+            model = _text(r.get(prefix(pod, tenant, agent=agent, resource="model")))
+            effort = _text(r.get(prefix(pod, tenant, agent=agent, resource="effort")))
+            fields = [f"port={pt}", f"framework={framework}"]
             if profile:
                 fields.append(f"profile={profile}")
-            if raw_ticket is not None:
-                fields.append(f"task={json.dumps(normalize_ticket(raw_ticket, state='doing')['title'])}")
+            if model:
+                fields.append(f"model={model}")
+            if effort:
+                fields.append(f"effort={effort}")
+            if pt in TUI_PORT_TYPES:
+                raw_ticket = next(
+                    iter(r.lrange(prefix(pod, tenant, agent=agent, resource="tasks.doing"), 0, 0)),
+                    None,
+                )
+                if raw_ticket is not None:
+                    fields.append(f"task={json.dumps(normalize_ticket(raw_ticket, state='doing')['title'])}")
             print(f"{display_name}: {', '.join(fields)}")
     else:
         print(", ".join(formatted))
@@ -578,7 +615,7 @@ def _peers_command(argv: list[str]) -> None:
             for agent in all_agents
             if agent != source and port_type(r, pod=pod, tenant=tenant, agent=agent) in ("api", "office")
         )
-        print(f"interfaces (api/office -- recognized, not tmux colleagues): {', '.join(labeled) or '(none)'}")
+        print(f"interfaces (api/office -- recognized, not colleagues): {', '.join(labeled) or '(none)'}")
         run_rows = _run_windows(r, pod=pod, tenant=tenant)
         if run_rows:
             print("run windows (non-addressable -- never a delivery target): "
@@ -586,25 +623,69 @@ def _peers_command(argv: list[str]) -> None:
 
 
 def _contexts_command(argv: list[str]) -> None:
-    parser = _operation_parser("contexts", "List a claude_sdk agent's live memory contexts.")
-    parser.add_argument("-a", "--agent", metavar="AGENT", required=True, help="claude_sdk destination agent")
-    args = parser.parse_args(argv)
+    if argv and argv[0] == "forget":
+        parser = _operation_parser(
+            "contexts forget",
+            "Forget one live memory context for a headless or claude_sdk agent.",
+        )
+        parser.add_argument(
+            "-a", "--agent", metavar="AGENT", required=True,
+            help="context-memory agent (headless or claude_sdk)",
+        )
+        parser.add_argument(
+            "context", metavar="CONTEXT",
+            help="memory context id to forget (1-62 chars)",
+        )
+        args = parser.parse_args(argv[1:])
+        forget_raw = args.context
+        forget_flag = "context"
+    else:
+        parser = _operation_parser(
+            "contexts",
+            "List or forget an agent's live memory contexts "
+            "(usage: `office contexts -a AGENT` or `office contexts forget -a AGENT CONTEXT`).",
+        )
+        parser.add_argument(
+            "-a", "--agent", metavar="AGENT", required=True,
+            help="context-memory agent (headless or claude_sdk)",
+        )
+        parser.add_argument(
+            "--forget", metavar="CONTEXT", default=None,
+            help="alias for `office contexts forget -a AGENT CONTEXT`",
+        )
+        args = parser.parse_args(argv)
+        forget_raw = args.forget
+        forget_flag = "--forget"
 
     if not args.agent:
         raise OfficeError("office contexts requires -a <agent>")
 
+    forget_context = (
+        _validate_context_id(forget_raw, flag=forget_flag) if forget_raw is not None else None
+    )
+
     r, pod, tenant, _source = _context()
     if not is_member(r, pod=pod, tenant=tenant, agent=args.agent):
         raise OfficeError(f"unknown agent {args.agent!r}")
-    if port_type(r, pod=pod, tenant=tenant, agent=args.agent) != "claude_sdk":
-        raise OfficeError(f"{args.agent!r} is not a claude_sdk agent -- it has no memory contexts")
+    agent_pt = port_type(r, pod=pod, tenant=tenant, agent=args.agent)
+    if agent_pt not in CONTEXT_MEMORY_PORT_TYPES:
+        supported = ", ".join(sorted(CONTEXT_MEMORY_PORT_TYPES))
+        raise OfficeError(
+            f"{args.agent!r} (port_type {agent_pt!r}) has no memory contexts "
+            f"(supported port types: {supported})"
+        )
 
-    # Direct Redis read, same as office status/peers -v already do for their
-    # own per-agent state -- not a round trip through the ListContexts
-    # envelope kind: this file already owns a Redis client and this agent's
-    # (pod, tenant, agent) identity, the exact shape lib/chat_memory.py's
-    # own docstring says any such caller can use directly.
+    # Direct Redis access, same as office status/peers -v already do for their
+    # own per-agent state -- not a round trip through an envelope.
     memory = ChatMemory(r, pod, tenant, args.agent, ttl_seconds_max=_CHAT_MEMORY_TTL_SECONDS)
+    if forget_context is not None:
+        removed = memory.forget(forget_context)
+        if removed:
+            print(f"{args.agent}: forgot context {forget_context} ({removed} keys removed)")
+        else:
+            print(f"{args.agent}: context {forget_context} had no live memory")
+        return
+
     contexts = memory.list_chat_ids()
     if not contexts:
         print(f"{args.agent}: no live memory contexts")
@@ -638,7 +719,50 @@ def _age(value, *, now: datetime) -> str | None:
     return f"{seconds // (24 * 60 * 60)}d"
 
 
-def _status_row(r, *, pod: str, tenant: str, agent: str, now: datetime) -> str:
+def _live_context_count(r, *, pod: str, tenant: str, agent: str) -> int | None:
+    try:
+        memory = ChatMemory(r, pod, tenant, agent, ttl_seconds_max=_CHAT_MEMORY_TTL_SECONDS)
+        return len(memory.list_chat_ids())
+    except Exception:
+        return None
+
+
+def _non_tui_status_row(
+    r, *, pod: str, tenant: str, agent: str, agent_port_type: str,
+) -> str:
+    if r.get(prefix(pod, tenant, agent=agent, resource="paused")):
+        state = "paused"
+    elif r.hget(ingress_stalled_key(pod, tenant), agent):
+        state = "stalled"
+    elif r.get(delivery_lock_key(pod, tenant, agent)):
+        state = "running"
+    else:
+        state = "ready"
+
+    details = [f"port={agent_port_type}"]
+    cli = _text(r.get(prefix(pod, tenant, agent=agent, resource="launch")))
+    if cli:
+        details.append(f"cli={cli}")
+    try:
+        ingress_depth = int(r.llen(prefix(pod, tenant, agent=agent, resource="ingress")) or 0)
+    except Exception:
+        ingress_depth = 0
+    if ingress_depth > 0:
+        details.append(f"queued:{ingress_depth}")
+    if agent_port_type in CONTEXT_MEMORY_PORT_TYPES:
+        ctx_count = _live_context_count(r, pod=pod, tenant=tenant, agent=agent)
+        if ctx_count is not None:
+            details.append(f"contexts={ctx_count}")
+    return f"  {agent:<12} {state:<10} {'  '.join(details)}"
+
+
+def _status_row(
+    r, *, pod: str, tenant: str, agent: str, now: datetime, agent_port_type: str = "tmux",
+) -> str:
+    if agent_port_type not in TUI_PORT_TYPES:
+        return _non_tui_status_row(
+            r, pod=pod, tenant=tenant, agent=agent, agent_port_type=agent_port_type,
+        )
     presence = r.hgetall(prefix(pod, tenant, agent=agent, resource="presence")) or {}
     decoded_presence = {_text(field): _text(value) for field, value in presence.items()}
 
@@ -686,23 +810,24 @@ def _status_row(r, *, pod: str, tenant: str, agent: str, now: datetime) -> str:
 
 def _status_command(argv: list[str]) -> None:
     parser = _operation_parser("status", "Show agent presence and open work.")
-    parser.add_argument("agent", nargs="?", help="one tmux agent (default: all)")
+    parser.add_argument("agent", nargs="?", help="one colleague agent (default: all)")
     args = parser.parse_args(argv)
     r, pod, tenant, _ = _context()
-    tmux_agents = sorted(
-        agent
+    colleagues = sorted(
+        (agent, pt)
         for agent in members(r, pod=pod, tenant=tenant)
-        if port_type(r, pod=pod, tenant=tenant, agent=agent) == "tmux"
+        if (pt := port_type(r, pod=pod, tenant=tenant, agent=agent)) in COLLEAGUE_PORT_TYPES
     )
+    colleague_map = dict(colleagues)
     if args.agent is not None:
-        if args.agent not in tmux_agents:
+        if args.agent not in colleague_map:
             if args.agent in dict(_run_windows(r, pod=pod, tenant=tenant)):
                 raise OfficeError(f"{args.agent!r} is a run window, not an agent; plain `office status` lists it")
-            raise OfficeError(f"unknown tmux agent {args.agent!r}")
-        tmux_agents = [args.agent]
+            raise OfficeError(f"unknown colleague agent {args.agent!r}")
+        colleagues = [(args.agent, colleague_map[args.agent])]
     now = datetime.now(timezone.utc)
-    for agent in tmux_agents:
-        print(_status_row(r, pod=pod, tenant=tenant, agent=agent, now=now))
+    for agent, pt in colleagues:
+        print(_status_row(r, pod=pod, tenant=tenant, agent=agent, now=now, agent_port_type=pt))
     if args.agent is None:
         for name, info in _run_windows(r, pod=pod, tenant=tenant):
             print(f"  {'run:' + name:<12} {_run_state_text(info):<10} "
@@ -884,10 +1009,18 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
     )
     parser.add_argument("agent", help="target agent")
     if command == "hire":
+        parser.add_argument(
+            "--port", default=None, choices=("tmux", "headless"),
+            help="port type for the new agent (default: tmux)",
+        )
+        parser.add_argument(
+            "--headless", action="store_true",
+            help="shorthand for --port headless",
+        )
         # ⚠ `choices` rather than a free string. An unknown value would be
         # accepted, stored, and fail inside the window at `h-agent <typo>` --
         # indistinguishable from a login prompt. A typo should fail here.
-        parser.add_argument("--cli", default="claude", choices=("claude", "codex", "agy"),
+        parser.add_argument("--cli", default="claude", choices=("claude", "codex", "agy", "grok"),
                             help="CLI to start (default: claude)")
         # ⚠ No client-side check against configured accounts here -- see the
         # `available_profiles()` note further down, near where that check
@@ -897,11 +1030,17 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
                                  "(default: the tenant's default account)")
         parser.add_argument("--provider", metavar="NAME",
                             help="provider used to start this agent")
+        parser.add_argument("--model", metavar="MODEL", default=None,
+                            help="model override for this agent (headless only)")
+        parser.add_argument("--effort", metavar="LEVEL", default=None,
+                            help="reasoning effort level for this agent (headless only)")
+        parser.add_argument("--cwd", metavar="PATH", default=None,
+                            help="working directory for this agent (headless only)")
         mode_group = parser.add_mutually_exclusive_group()
         mode_group.add_argument("--resume", action="store_true", default=None,
-                                help="resume prior session history (explicit opt-in)")
+                                help="resume prior session history (tmux only; explicit opt-in)")
         mode_group.add_argument("--fresh", action="store_true", default=None,
-                                help="start a clean session ignoring prior history (default)")
+                                help="start a clean session ignoring prior history (tmux only; default)")
         # ⚠ These are h-agent's own permission knobs (base image), not
         # h-mesh's. Omitted means h-agent decides; neither flag changes its
         # default behavior.
@@ -972,6 +1111,20 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
                  "all and exits 3, not 1 or 2: nothing was requested.",
         )
     args = parser.parse_args(argv)
+    if command == "hire":
+        if args.headless and args.port == "tmux":
+            parser.error("--headless cannot be combined with --port tmux")
+        hire_port = "headless" if args.headless else (args.port or "tmux")
+        if hire_port == "headless" and (args.resume or args.fresh):
+            flag = "--resume" if args.resume else "--fresh"
+            parser.error(f"{flag} is only supported for tmux hires, not --port headless")
+        if hire_port != "headless":
+            for flag_name, raw_val in (("--model", args.model), ("--effort", args.effort), ("--cwd", args.cwd)):
+                if raw_val is not None:
+                    parser.error(f"{flag_name} is only supported for --port headless hires, not {hire_port}")
+        for flag_name, raw_val in (("--model", args.model), ("--effort", args.effort), ("--cwd", args.cwd)):
+            if raw_val is not None and not raw_val.strip():
+                parser.error(f"{flag_name} cannot be empty")
     r, pod, tenant, source = _context()
     # ⚠ No client-side --profile validation here. `available_profiles()` (an
     # accounts-set read) has no h-mesh equivalent yet -- `--profile` still
@@ -979,17 +1132,26 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
     # wherever the far side eventually validates it instead of here.
     payload = {"agent": args.agent}
     if command == "hire":
+        if hire_port != "tmux":
+            payload["port_type"] = hire_port
         payload["cli"] = args.cli
         if args.profile:
             payload["profile"] = args.profile
         if args.provider:
             payload["provider"] = args.provider
-        # A hire envelope is consumed asynchronously, so it must never leave an
-        # interactive choice waiting in the new pane. h-agent's bare --resume
-        # can open a picker when this name has multiple prior sessions. Make a
-        # clean launch the deterministic default; restoring history remains an
-        # explicit, easy opt-in.
-        payload["resume"] = bool(args.resume)
+        if args.model is not None:
+            payload["model"] = args.model
+        if args.effort is not None:
+            payload["effort"] = args.effort
+        if args.cwd is not None:
+            payload["cwd"] = args.cwd
+        if hire_port == "tmux":
+            # A hire envelope is consumed asynchronously, so it must never leave an
+            # interactive choice waiting in the new pane. h-agent's bare --resume
+            # can open a picker when this name has multiple prior sessions. Make a
+            # clean launch the deterministic default; restoring history remains an
+            # explicit, easy opt-in.
+            payload["resume"] = bool(args.resume)
         if args.no_skip_permissions:
             payload["skip_permissions"] = False
         elif args.skip_permissions:
@@ -1510,7 +1672,11 @@ def _list_command(argv: list[str]) -> None:
     args = parser.parse_args(argv)
     r, pod, tenant, source = _context()
     if args.all:
-        agents = sorted(agent for agent in members(r, pod=pod, tenant=tenant) if port_type(r, pod=pod, tenant=tenant, agent=agent) == "tmux")
+        agents = sorted(
+            agent
+            for agent in members(r, pod=pod, tenant=tenant)
+            if port_type(r, pod=pod, tenant=tenant, agent=agent) in TUI_PORT_TYPES
+        )
     else:
         agents = [args.agent or source]
     now = datetime.now(timezone.utc)
@@ -2237,6 +2403,11 @@ def _add_command(argv: list[str]) -> None:
     for target in targets:
         if not is_member(r, pod=pod, tenant=tenant, agent=target):
             raise OfficeError(f"unknown destination agent {target!r}")
+        if port_type(r, pod=pod, tenant=tenant, agent=target) == "headless":
+            raise OfficeError(
+                f"cannot add a ticket to headless agent {target!r}: "
+                "headless agents have no task board (send a Message instead)"
+            )
     # Allocate the established 32-lowercase-hex identity locally (or reuse the
     # caller's canonical one). This state is ALLOCATED; send returning below
     # advances the envelope to ADMITTED, while only downstream custody can
@@ -2314,7 +2485,7 @@ def _clone_agents(r, *, pod: str, tenant: str, requested: str | None) -> list[st
     tmux_agents = {
         agent
         for agent in members(r, pod=pod, tenant=tenant)
-        if port_type(r, pod=pod, tenant=tenant, agent=agent) == "tmux"
+        if port_type(r, pod=pod, tenant=tenant, agent=agent) in TUI_PORT_TYPES
     }
     if requested is None:
         return sorted(tmux_agents)
@@ -3480,7 +3651,7 @@ _COMMAND_TABLE: tuple[tuple[tuple[str, ...], str, "callable"], ...] = (
     (("doc",), "store a document once and refer to it by hash", _doc_command),
     (("broadcast",), "send a message to every peer agent", _broadcast_command),
     (("peers",), "list peer agents", _peers_command),
-    (("contexts",), "list a claude_sdk agent's live memory contexts", _contexts_command),
+    (("contexts",), "list or forget an agent's live memory contexts", _contexts_command),
     (("status",), "show agent presence and open work", _status_command),
     (("hire",), "enrol a new agent", lambda argv: _lifecycle_command("hire", argv)),
     (("run",), "open a non-addressable shell or command window", _run_command),

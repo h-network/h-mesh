@@ -220,6 +220,31 @@ class ClaudeSdkPortTests(unittest.TestCase):
         dead = self.redis.lpop(prefix(POD, self.tenant, "bob", "dead"))
         self.assertIsNotNone(dead)
 
+    def test_numeric_and_62_char_contexts_deliver_and_persist_memory(self):
+        ctx62 = "a" * 62
+        for ctx in ("42", ctx62, "all"):
+            self.queue(payload={"text": f"hi {ctx}", "context": ctx})
+        with patch(
+            "modules.claude_sdk.port._run_query", side_effect=["reply-42", "reply-62", "reply-all"]
+        ) as mock_query:
+            deliver_claude_sdk(self.redis, pod=POD, tenant=self.tenant, agent="bob")
+
+        self.assertEqual(mock_query.call_count, 3)
+        self.assertIsNone(self.redis.lpop(prefix(POD, self.tenant, "bob", "dead")))
+        memory = ChatMemory(self.redis, POD, self.tenant, "bob", ttl_seconds_max=3600)
+        self.assertEqual(memory.list_chat_ids(), sorted(["42", ctx62, "all"]))
+
+    def test_63_char_dotted_and_non_string_contexts_dead_letter_without_calling_sdk(self):
+        bad_contexts = ("a" * 63, "a.b", "", 42)
+        for bad in bad_contexts:
+            self.queue(payload={"text": "hi", "context": bad})
+        with patch("modules.claude_sdk.port._run_query") as mock_query:
+            deliver_claude_sdk(self.redis, pod=POD, tenant=self.tenant, agent="bob")
+
+        mock_query.assert_not_called()
+        dead_items = self.redis.lrange(prefix(POD, self.tenant, "bob", "dead"), 0, -1)
+        self.assertEqual(len(dead_items), len(bad_contexts))
+
     def test_list_contexts_replies_with_the_agents_known_contexts(self):
         self.queue(payload={"text": "hi", "context": "bgp-65001"})
         with patch("modules.claude_sdk.port._run_query", return_value="ok"):

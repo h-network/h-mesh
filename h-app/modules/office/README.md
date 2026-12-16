@@ -22,11 +22,28 @@ or `lib`. `hire --profile` still exists and still reaches the payload, but
 without the client-side "unknown account" check the old system had, for the
 same reason. `hire --provider NAME` likewise passes an explicit provider to
 the lifecycle payload, where the existing StartAgent validation applies.
-`hire` starts a fresh CLI session by default, including when an agent name has
-local session history; use `hire --resume` to restore that history explicitly.
+`hire` accepts `--port {tmux,headless}` (default `tmux`, with `--headless` as
+shorthand for `--port headless`), `--cli {claude,codex,agy,grok}` (default
+`claude`), and headless-only `--model`, `--effort`, and `--cwd` (rejected on
+`tmux` hires because `tmux/reconciler.py` does not apply them). For `tmux`
+hires, `hire` starts a fresh CLI session by default, including when an agent
+name has local session history; use `hire --resume` to restore that history
+explicitly. `--resume` and `--fresh` are tmux-only and are rejected on
+`headless` hires.
 The first tmux hire becomes lead when the registry is empty; later hires
-preserve the incumbent. Registry membership and the lead selection are
-published atomically before tmuxhost creates panes and their guides.
+preserve the incumbent. Headless hires do not claim lead and do not create a
+tmux window. Registry membership and the lead selection are published
+atomically before tmuxhost creates panes and their guides.
+
+`office peers` lists every colleague agent (`core.registry.COLLEAGUE_PORT_TYPES`:
+`tmux`, `headless`, `openshell`, `claude_sdk`) other than the caller, labeling
+non-tmux colleagues with their port type (e.g. `research (headless)`). `-v`
+shows `port`, `framework`, and when set `profile`, `model`, `effort`, plus the
+active task for TUI colleagues. `-i` keeps `api` and `office` interfaces (and
+run windows) listed separately.
+
+`office broadcast` sends to TUI (`tmux`) peers by default; pass
+`--include-headless` to include `headless` colleagues as well.
 
 `office run NAME [--cwd PATH] [-- COMMAND ...]` opens a shell or raw command
 in the existing office tmux session, separately from `hire`. Omitting the
@@ -136,6 +153,8 @@ asynchronous envelope, includes that id in the payload, and prints it—not the
 transport stream id—after the envelope is admitted. This is the allocated
 identity the board will use if downstream creation succeeds, not proof that a
 ticket was created. Transport and custody logs establish later delivery states.
+`office add` refuses targets whose `port_type` is `headless` (headless agents
+have no task board; send a `Message` instead).
 
 One piece of work keeps one ticket id across boards. `office add -a A,B,...`
 allocates the id once and sends the same id to every listed board (all
@@ -276,17 +295,23 @@ same as if `--reply-to` had never been passed. See `lib/reply_correlation.py`
 and `modules/api/README.md` for the full mechanism.
 
 `office send -a AGENT --context CONTEXT TEXT` names the hot-tier memory
-context (`lib/chat_memory.py`, `modules/claude_sdk/port.py`) this message
-belongs to, for a `claude_sdk` destination: the same `CONTEXT` on a later
-send recalls this exchange, a different one (or omitting `--context`
-entirely) doesn't. `--context` is format-checked locally the same way
-`--reply-to` is (`core.keys.validate_segment`), and is simply ignored by any
-destination whose port_type isn't `claude_sdk` -- every existing opener
-already reads only the payload fields it recognizes and drops the rest.
-`office contexts -a AGENT` lists a `claude_sdk` agent's currently-live
-contexts, reading `lib/chat_memory.py`'s `ChatMemory` directly (same "own a
-Redis client, read state directly" shape `office status`/`office peers -v`
-already use, not a round trip through an envelope).
+context (`lib/chat_memory.py`) this message belongs to, for a
+context-memory destination (`core.registry.CONTEXT_MEMORY_PORT_TYPES`:
+`headless` or `claude_sdk`): the same `CONTEXT` on a later send recalls this
+exchange, a different one (or omitting `--context` entirely) doesn't.
+`--context` is format-checked locally (`bool(context) and "." not in context`
+plus `core.keys.validate_segment(f"c{context}")`, matching `ChatMemory`'s `c`
+prefix: 1–62 lowercase alphanumeric/hyphen chars, no dots, allowing all-digit
+ids like `42`), and is simply ignored by any destination whose `port_type` does
+not support memory contexts -- every existing opener already reads only the
+payload fields it recognizes and drops the rest.
+`office contexts -a AGENT` lists a `headless` or `claude_sdk` agent's
+currently-live contexts, reading `lib/chat_memory.py`'s `ChatMemory` directly
+(same "own a Redis client, read state directly" shape `office status`/`office
+peers -v` already use, not a round trip through an envelope). Run
+`office contexts forget -a AGENT CONTEXT` (or `office contexts -a AGENT
+--forget CONTEXT` as an alias) to delete all stored turns and dedup markers
+for `CONTEXT` via `ChatMemory.forget(context)`.
 
 `office doc` attaches a document once and refers to it by hash, so a
 versioned checklist or spec is not re-pasted into every message (and the
@@ -317,8 +342,14 @@ committed regression asserts the recipient opens the exact reported identity
 and body. This does not make a general promise about another CLI implementation
 or deployment.
 
-`office status` reports `working`, `idle`, or `unknown` from the watchdog's
-activity-derived presence record. A separate `blocked` hash means only that a
+`office status` lists all colleague agents (`core.registry.COLLEAGUE_PORT_TYPES`).
+For TUI (`tmux`) agents it reports `working`, `idle`, or `unknown` from the
+watchdog's activity-derived presence record. For non-tmux colleagues
+(`headless`, `openshell`, `claude_sdk`) it reports `paused` (when the `paused`
+marker is set), `stalled` (when the switch flagged `ingress.stalled`),
+`running` (when the delivery lock `delivering` is held), or `ready` (idle),
+together with `port`, `cli` (when set), `queued:N` (when ingress depth > 0),
+and live `contexts` count for `CONTEXT_MEMORY_PORT_TYPES`. A separate `blocked` hash means only that a
 past delivery could not be verified; it does not establish that the agent is
 currently unable to work, so status renders it as `delivery unverified`
 context—with its age, or an explicit unknown age—instead of replacing presence

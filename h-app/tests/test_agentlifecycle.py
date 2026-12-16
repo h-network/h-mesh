@@ -21,11 +21,13 @@ from lib.agentlifecycle.lifecycle import (
     ProvableActualFailure,
     ProvableLifecycleRejection,
     _IncompleteLifecycle,
+    _PUBLISH_HEADLESS_MEMBERSHIP_LUA,
     _PUBLISH_LEAD_MEMBERSHIP_LUA,
     _PUBLISH_MEMBERSHIP_LUA,
     _PUBLISH_WINDOW_CAUSE_LUA,
     _REMOVE_MEMBERSHIP_AND_OWN_LEAD_LUA,
     _PartialLifecycle,
+    pause_agent,
     resume_agent,
     start_agent,
     stop_agent,
@@ -515,7 +517,7 @@ def test_stop_agent_purges_instance_delivery_state_before_killing_window(
     assert r.method_calls == [
         call.eval(
             ANY,
-            21,
+            24,
             prefix(POD, TENANT, resource="registry"),
             prefix(POD, TENANT, resource="lead"),
             receive_processing_key(POD, TENANT, "worker-1"),
@@ -529,6 +531,9 @@ def test_stop_agent_purges_instance_delivery_state_before_killing_window(
             incarnation_key(POD, TENANT, "worker-1"),
             prefix(POD, TENANT, agent="worker-1", resource="inbox"),
             retired_inbox_key(POD, TENANT),
+            prefix(POD, TENANT, agent="worker-1", resource="model"),
+            prefix(POD, TENANT, agent="worker-1", resource="effort"),
+            prefix(POD, TENANT, agent="worker-1", resource="cwd"),
             "worker-1",
         ),
     ]
@@ -1030,3 +1035,166 @@ def test_logging_failure_does_not_replace_success(_mock_port_type, _mock_log_rec
         "",
         ANY,
     )
+
+
+def test_start_and_stop_headless_agent_atomically_sets_and_cleans_resources(real_redis):
+    tenant = f"headless-{uuid4().hex[:12]}"
+    agent = "research"
+    replace_window = MagicMock()
+    kill_window = MagicMock()
+    try:
+        result = start_agent(
+            real_redis,
+            pod=POD,
+            tenant=tenant,
+            envelope={
+                "correlation_id": "c" * 32,
+                "payload": {
+                    "agent": agent,
+                    "port_type": "headless",
+                    "cli": "grok",
+                    "profile": "work",
+                    "provider": "xai",
+                    "model": "grok-3",
+                    "effort": "high",
+                    "cwd": "/workdir/research",
+                    "skip_permissions": True,
+                    "claude_tools": "",
+                },
+            },
+            replace_window=replace_window,
+            available_profiles=lambda *_: None,
+        )
+        assert result is None
+        replace_window.assert_not_called()
+        assert real_redis.hget(prefix(POD, tenant, resource="registry"), agent) == b"headless"
+        assert real_redis.get(prefix(POD, tenant, resource="lead")) is None
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="window.cause")) is None
+        assert real_redis.get(incarnation_key(POD, tenant, agent)) is not None
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="launch")) == b"grok"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="profile")) == b"work"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="provider")) == b"xai"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="model")) == b"grok-3"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="effort")) == b"high"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="cwd")) == b"/workdir/research"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="skip-permissions")) == b"1"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="claude-tools")) == b""
+
+        stop_agent(
+            real_redis,
+            pod=POD,
+            tenant=tenant,
+            envelope={"payload": {"agent": agent}},
+            kill_window=kill_window,
+        )
+        kill_window.assert_not_called()
+        assert real_redis.hget(prefix(POD, tenant, resource="registry"), agent) is None
+        assert real_redis.get(incarnation_key(POD, tenant, agent)) is None
+        for resource in (
+            "launch", "profile", "provider", "model", "effort", "cwd",
+            "skip-permissions", "claude-tools",
+        ):
+            assert real_redis.get(prefix(POD, tenant, agent=agent, resource=resource)) is None
+    finally:
+        keys = real_redis.keys(prefix(POD, tenant) + ":*")
+        if keys:
+            real_redis.delete(*keys)
+
+
+def test_start_headless_wrongtype_registry_is_no_write(real_redis):
+    tenant = f"headless-wt-{uuid4().hex[:12]}"
+    agent = "research"
+    registry_key = prefix(POD, tenant, resource="registry")
+    real_redis.set(registry_key, "wrong-type")
+    try:
+        with pytest.raises(_IncompleteLifecycle):
+            start_agent(
+                real_redis,
+                pod=POD,
+                tenant=tenant,
+                envelope={
+                    "payload": {
+                        "agent": agent,
+                        "port_type": "headless",
+                        "cli": "claude",
+                        "model": "claude-sonnet-4-5",
+                    }
+                },
+                replace_window=MagicMock(),
+                available_profiles=lambda *_: None,
+            )
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="launch")) is None
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="model")) is None
+        assert real_redis.get(incarnation_key(POD, tenant, agent)) is None
+    finally:
+        keys = real_redis.keys(prefix(POD, tenant) + ":*")
+        if keys:
+            real_redis.delete(*keys)
+
+
+def test_start_headless_rejects_invalid_cli_and_resume_without_writes():
+    r = MagicMock()
+    with pytest.raises(ProvableLifecycleRejection, match="payload.cli for port_type 'headless'"):
+        start_agent(
+            r, pod=POD, tenant=TENANT,
+            envelope={"payload": {"agent": "research", "port_type": "headless", "cli": "bogus"}},
+            replace_window=MagicMock(), available_profiles=lambda *_: None,
+        )
+    with pytest.raises(ProvableLifecycleRejection, match="payload.resume does not apply"):
+        start_agent(
+            r, pod=POD, tenant=TENANT,
+            envelope={"payload": {"agent": "research", "port_type": "headless", "resume": True}},
+            replace_window=MagicMock(), available_profiles=lambda *_: None,
+        )
+    assert r.method_calls == []
+
+
+@pytest.mark.parametrize(
+    ("pt", "extra"),
+    [
+        ("tmux", {"model": "claude-sonnet-4-5"}),
+        ("tmux", {"effort": "high"}),
+        ("tmux", {"cwd": "/workdir/a"}),
+        ("api", {"model": "claude-sonnet-4-5"}),
+        ("api", {"effort": "high"}),
+        ("api", {"cwd": "/workdir/a"}),
+    ],
+    ids=["tmux-model", "tmux-effort", "tmux-cwd", "api-model", "api-effort", "api-cwd"],
+)
+def test_start_non_headless_rejects_model_effort_cwd_without_writes(pt, extra):
+    r = MagicMock()
+    with pytest.raises(ProvableLifecycleRejection, match="only apply to port_type 'headless'"):
+        start_agent(
+            r, pod=POD, tenant=TENANT,
+            envelope={"payload": {"agent": "worker", "port_type": pt, **extra}},
+            replace_window=MagicMock(), available_profiles=lambda *_: None,
+        )
+    assert r.method_calls == []
+
+
+@patch("lib.agentlifecycle.lifecycle.log_record")
+@patch("lib.agentlifecycle.lifecycle.port_type", return_value="headless")
+def test_pause_and_resume_headless_skip_tmux_window_callbacks(_mock_pt, _mock_log):
+    r = MagicMock()
+    r.llen.return_value = 0
+    interrupt = MagicMock()
+    resume_win = MagicMock()
+    kick = MagicMock()
+
+    pause_agent(
+        r, pod=POD, tenant=TENANT,
+        envelope={"payload": {"agent": "research"}},
+        interrupt_window=interrupt,
+    )
+    interrupt.assert_not_called()
+    r.set.assert_called_once_with(prefix(POD, TENANT, agent="research", resource="paused"), 1)
+
+    resume_agent(
+        r, pod=POD, tenant=TENANT,
+        envelope={"payload": {"agent": "research"}},
+        resume_window=resume_win,
+        kick_agent=kick,
+    )
+    resume_win.assert_not_called()
+    kick.assert_not_called()
+    r.delete.assert_called_once_with(prefix(POD, TENANT, agent="research", resource="paused"))

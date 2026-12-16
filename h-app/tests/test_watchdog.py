@@ -1924,6 +1924,38 @@ class WatchdogTests(unittest.TestCase):
 
         self.assertNotIn(_key("architect", "ingress"), r.lists)
 
+    def test_headless_agent_never_triggers_tmux_pane_alerts_but_tracks_unreplied(self):
+        r = FakeRedis(agents=("architect",))
+        registry = prefix(POD, TENANT, resource="registry")
+        r.hashes[registry]["research"] = "headless"
+        r.hashes[registry]["sandbox"] = "openshell"
+        _lead(r)
+        # Seed a stale doing ticket + blocked marker on the headless agent to prove
+        # pane/board checks stay strictly scoped to TUI_PORT_TYPES.
+        r.lists[_key("research", "tasks.doing")].append(json.dumps({
+            "id": "t1", "title": "Should be ignored",
+            "started_ts": "2026-08-09T12:00:00Z",
+        }))
+        r.hashes[_key("research", "blocked")] = {
+            "since": "2026-08-09T12:00:00Z", "stream_id": "a" * 32,
+        }
+        _unreplied_agent(r, agent="research", client="telegram")
+
+        self._set(service, "run_tmux", _quiet_windows())
+        self._set(service, "deliver_tmux", lambda *a, **kw: None)
+        watchdog = _watchdog(r)
+        self.assertEqual(watchdog._agents(), ["architect"])
+
+        watchdog.poll(now=NOW)
+
+        # No stalled/window_missing/blocked alerts on the alerts stream for headless/openshell.
+        self.assertEqual(r.streams.get(prefix(POD, TENANT, resource="alerts"), []), [])
+        # Unreplied client traffic to headless DOES still notify the lead.
+        texts = [parse(raw)["payload"]["text"] for raw in r.lists[_key("architect", "ingress")]]
+        self.assertEqual(texts, [
+            "[alert from watchdog] research has 1 unanswered message from telegram, oldest 1 min old"
+        ])
+
     # -- run_observers ----------------------------------------------------------
 
     def test_watchdog_observers_each_get_their_own_try(self):

@@ -19,7 +19,7 @@ from .keys import (
 )
 from .logging import emit, log_record
 from .policy import require_allowed
-from .registry import is_interoffice, port_type
+from .registry import COLLEAGUE_PORT_TYPES, TUI_PORT_TYPES, is_interoffice, port_type
 
 # Kinds a client can plausibly be owed a reply for. `Command`, `AddTicket` and
 # similar structured kinds are never sent by a client and would only ever
@@ -79,18 +79,19 @@ def _increment_unreplied(r, *, key: str, client: str, since: str) -> None:
 
 
 def _track_unreplied(r, *, pod: str, tenant: str, source: str, destination: str, kind: str) -> None:
-    """Open or clear a tmux agent's per-client unanswered-message count.
+    """Open or clear a colleague agent's per-client unanswered-message count.
 
     ⚠ Reads both port types itself, via two fresh registry HGETs — it does NOT
     reuse work `require_allowed` above already did. That call checks policy
     export/import *tags*, a separate hash, and never touches port_type. A
     client (`api` port_type,
-    e.g. `telegram`) sending to a tmux agent opens or extends a count; that
+    e.g. `telegram`) sending to a colleague (`COLLEAGUE_PORT_TYPES`: `tmux`,
+    `headless`, `openshell`, `claude_sdk`) opens or extends a count; that
     same agent sending anything back to the same client closes it outright.
     Inter-office participants (`core.registry.is_interoffice`) are `api` too
     but never open a count.
-    Peer traffic between two tmux agents never touches this key: ticket age
-    already covers that responsiveness question via the watchdog's
+    Peer traffic between two colleague agents never touches this key: ticket
+    age already covers that responsiveness question via the watchdog's
     doing/todo/hold family.
     """
     if destination == "all":
@@ -99,7 +100,7 @@ def _track_unreplied(r, *, pod: str, tenant: str, source: str, destination: str,
     destination_type = port_type(r, pod=pod, tenant=tenant, agent=destination)
     if (
         source_type == "api"
-        and destination_type == "tmux"
+        and destination_type in COLLEAGUE_PORT_TYPES
         and kind in _UNREPLIED_KINDS
         # An inter-office sender (relay / coop participant) is not a client
         # owed a reply: nothing could clear its entry and the watchdog would
@@ -109,7 +110,7 @@ def _track_unreplied(r, *, pod: str, tenant: str, source: str, destination: str,
         key = _unreplied_key(pod, tenant, destination)
         since = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         _increment_unreplied(r, key=key, client=source, since=since)
-    elif source_type == "tmux" and destination_type == "api":
+    elif source_type in COLLEAGUE_PORT_TYPES and destination_type == "api":
         r.hdel(_unreplied_key(pod, tenant, source), destination)
 
 
@@ -172,7 +173,7 @@ def _notify_dead_letter_sender(
     if not source or source == recipient:
         return
     try:
-        if port_type(r, pod=pod, tenant=tenant, agent=source) != "tmux":
+        if port_type(r, pod=pod, tenant=tenant, agent=source) not in TUI_PORT_TYPES:
             return
         stream_id = envelope.get("stream_id", "unknown")
         send(
