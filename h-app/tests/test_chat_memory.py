@@ -96,3 +96,97 @@ class ChatMemoryTests(unittest.TestCase):
 
         self.assertEqual(self.memory.list_chat_ids(), ["bob-context"])
         self.assertEqual(other.list_chat_ids(), ["alice-context"])
+
+    def _contents(self, memory, chat_id):
+        return [t["content"] for t in memory.read_turns(chat_id)]
+
+    def test_commit_exchange_writes_both_turns_user_then_assistant(self):
+        self.assertTrue(self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600))
+        turns = self.memory.read_turns("c1")
+        self.assertEqual([(t["role"], t["content"]) for t in turns], [("user", "q"), ("assistant", "a")])
+        scores = [s for _, s in self.redis.zrange(self.memory._index_key("c1"), 0, -1, withscores=True)]
+        self.assertEqual(len(scores), 2)
+        self.assertLess(scores[0], scores[1])
+
+    def test_commit_exchange_retry_with_same_stream_id_writes_nothing(self):
+        self.assertTrue(self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600))
+        self.assertFalse(self.memory.commit_exchange("c1", "q2", "a2", stream_id="s1", ttl_seconds=3600))
+        self.assertEqual(self._contents(self.memory, "c1"), ["q", "a"])
+
+    def test_commit_exchange_distinct_stream_ids_accumulate_in_order(self):
+        self.memory.commit_exchange("c1", "q1", "a1", stream_id="s1", ttl_seconds=3600)
+        self.memory.commit_exchange("c1", "q2", "a2", stream_id="s2", ttl_seconds=3600)
+        self.assertEqual(self._contents(self.memory, "c1"), ["q1", "a1", "q2", "a2"])
+
+    def test_commit_exchange_dedup_is_scoped_to_chat_and_agent(self):
+        other = ChatMemory(self.redis, POD, self.tenant, "alice", ttl_seconds_max=3600)
+        self.assertTrue(self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600))
+        self.assertTrue(self.memory.commit_exchange("c2", "q", "a", stream_id="s1", ttl_seconds=3600))
+        self.assertTrue(other.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600))
+        self.assertEqual(self._contents(other, "c1"), ["q", "a"])
+
+    def test_commit_exchange_digit_only_stream_id_is_key_safe(self):
+        self.assertTrue(self.memory.commit_exchange("c1", "q", "a", stream_id="12345", ttl_seconds=3600))
+        self.assertFalse(self.memory.commit_exchange("c1", "q", "a", stream_id="12345", ttl_seconds=3600))
+
+    def test_commit_exchange_applies_ttl_to_turns_index_and_dedup(self):
+        self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=120)
+        keys = self.redis.zrange(self.memory._index_key("c1"), 0, -1)
+        self.assertEqual(len(keys), 2)
+        for key in keys:
+            self.assertTrue(0 < self.redis.ttl(key) <= 120)
+        self.assertTrue(0 < self.redis.ttl(self.memory._dedup_key("c1", "s1")) <= 120)
+        self.assertTrue(0 < self.redis.ttl(self.memory._index_key("c1")) <= 3600)
+
+    def test_commit_exchange_hot_keep_count_trims_index(self):
+        for i in range(3):
+            self.memory.commit_exchange("c1", f"q{i}", f"a{i}", stream_id=f"s{i}", ttl_seconds=3600, hot_keep_count=3)
+        self.assertEqual(self._contents(self.memory, "c1"), ["a1", "q2", "a2"])
+
+    def test_commit_exchange_stores_text_verbatim(self):
+        text = '  {"x": "\u00e9"}\n<tag> \u2603  '
+        self.memory.commit_exchange("c1", text, text + "!", stream_id="s1", ttl_seconds=3600)
+        self.assertEqual(self._contents(self.memory, "c1"), [text, text + "!"])
+
+    def test_commit_exchange_validates_arguments_and_writes_nothing(self):
+        for kwargs in ({"stream_id": ""}, {"stream_id": "s", "ttl_seconds": 0}):
+            args = {"stream_id": "s", "ttl_seconds": 60, **kwargs}
+            with self.assertRaises(ValueError):
+                self.memory.commit_exchange("c1", "q", "a", **args)
+        self.assertEqual(self.memory.read_turns("c1"), [])
+        self.assertEqual(self.memory.list_chat_ids(), [])
+
+    def test_commit_exchange_coexists_with_write_turn(self):
+        self.memory.write_turn("c1", "user", "old", 3600)
+        self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600)
+        self.assertEqual(self._contents(self.memory, "c1"), ["old", "q", "a"])
+
+    def test_forget_removes_turns_index_and_dedup_keys(self):
+        self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600)
+        self.memory.commit_exchange("c1", "q", "a", stream_id="s2", ttl_seconds=3600)
+        self.memory.write_turn("c1", "user", "w", 3600)
+        turn_keys = self.redis.zrange(self.memory._index_key("c1"), 0, -1)
+        self.assertEqual(self.memory.forget("c1"), len(turn_keys) + 1 + 2)
+        self.assertEqual(self.memory.read_turns("c1"), [])
+        self.assertEqual(self.memory.list_chat_ids(), [])
+        self.assertEqual(self.redis.exists(*turn_keys), 0)
+        self.assertEqual(list(self.redis.scan_iter(match=f"*{self.tenant}*")), [])
+        # a forgotten stream_id can be committed again
+        self.assertTrue(self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600))
+
+    def test_forget_is_idempotent_on_unknown_chat_id(self):
+        self.assertEqual(self.memory.forget("never-seen"), 0)
+        self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600)
+        self.assertGreater(self.memory.forget("c1"), 0)
+        self.assertEqual(self.memory.forget("c1"), 0)
+
+    def test_forget_leaves_other_chats_and_agents_alone(self):
+        other = ChatMemory(self.redis, POD, self.tenant, "alice", ttl_seconds_max=3600)
+        for m in (self.memory, other):
+            m.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600)
+        self.memory.commit_exchange("c10", "q", "a", stream_id="s1", ttl_seconds=3600)
+        self.memory.forget("c1")
+        self.assertEqual(self._contents(other, "c1"), ["q", "a"])
+        self.assertEqual(self._contents(self.memory, "c10"), ["q", "a"])
+        self.assertFalse(self.memory.commit_exchange("c10", "x", "y", stream_id="s1", ttl_seconds=3600))
+        self.assertFalse(other.commit_exchange("c1", "x", "y", stream_id="s1", ttl_seconds=3600))
