@@ -263,14 +263,18 @@ def _deliver_message(
     # `context` is the caller's own memory-scoping id, entirely their
     # choice -- absent (key missing or explicitly null) means a genuine
     # one-off below, not a fallback to any implicit id of ours. Present but
-    # invalid is rejected the same way empty text is: validate_segment runs
-    # before any query() call, so this is still provably pre-call, a clean
-    # DeadLetter rather than an unresolved effect.
+    # invalid is rejected the same way empty text is: non-string, empty,
+    # dotted, or invalid `c<context>` segments (>62 chars or bad chars) are
+    # rejected before any query() call, so this is still provably pre-call,
+    # a clean DeadLetter rather than an unresolved effect.
     raw_context = payload.get("context") if isinstance(payload, dict) else None
     context = None
     if raw_context is not None:
         try:
-            context = validate_segment(raw_context)
+            if not isinstance(raw_context, str) or not raw_context or "." in raw_context:
+                raise KeyError(raw_context)
+            validate_segment(f"c{raw_context}")
+            context = raw_context
         except KeyError:
             raise DeadLetter(f"invalid context: {raw_context!r}")
 

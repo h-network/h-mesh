@@ -312,6 +312,7 @@ h-app/tests/test_chat_memory.py::ChatMemoryTests::test_list_chat_ids_returns_eve
 h-app/tests/test_chat_memory.py::ChatMemoryTests::test_scores_stay_strictly_ordered_with_frozen_time_across_writers
 h-app/tests/test_chat_memory.py::ChatMemoryTests::test_ttl_is_applied_to_the_turn_key
 h-app/tests/test_chat_memory.py::ChatMemoryTests::test_turns_read_back_oldest_first
+h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_63_char_dotted_and_non_string_contexts_dead_letter_without_calling_sdk
 h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_a_different_context_from_the_same_source_gets_no_shared_history
 h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_a_second_message_with_the_same_context_sees_the_first_as_history
 h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_configured_sdk_options_are_threaded_into_the_query_call
@@ -324,6 +325,7 @@ h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_malformed_sdk_opti
 h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_message_runs_one_query_and_replies
 h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_no_context_is_a_genuine_one_off_with_no_memory_touched
 h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_no_reply_sent_when_result_is_blank
+h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_numeric_and_62_char_contexts_deliver_and_persist_memory
 h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_profile_env_is_threaded_into_the_query_call
 h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_query_failure_lands_in_unresolved_not_dead
 h-app/tests/test_claude_sdk_port.py::ClaudeSdkPortTests::test_registers_cleanly_as_a_generic_port_type
