@@ -1327,14 +1327,19 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     def delete_agent_context(agent: str, context: str) -> dict[str, Any]:
         memory = _context_memory_agent(agent)
         try:
-            validated = validate_segment(context)
+            # ChatMemory prefixes the chat id with 'c' in `chat-index.c<id>`,
+            # allowing all-digit ids like '42' and reserved words like 'all',
+            # while disallowing dots, invalid segment chars, and >62 chars.
+            if not context or "." in context:
+                raise KeyError(context)
+            validate_segment(f"c{context}")
         except KeyError as exc:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="invalid context name",
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid context name (must be 1-62 lowercase alphanumeric/hyphen chars with no dots)",
             ) from exc
-        removed = memory.forget(validated)
-        return {"agent": agent, "context": validated, "removed": removed}
+        removed = memory.forget(context)
+        return {"agent": agent, "context": context, "removed": removed}
 
     @app.get("/board")
     def all_boards() -> dict[str, list[dict[str, Any]]]:

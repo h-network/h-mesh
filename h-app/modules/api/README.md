@@ -63,7 +63,8 @@ returning `{"agent": "...", "context": "...", "removed": <keys removed>}`
 (idempotent: `removed: 0` when nothing was stored). Uses the same auth and
 scope rules as `GET /agents/{agent}/contexts` (requires the office-wide
 `API_TOKEN`; cooperation tokens receive `403`, unknown or non-memory agents
-receive `404`, and malformed context segment names receive `422`).
+receive `404`, and malformed or over-length (>62 chars) context names receive
+`400`).
 
 ## Authentication: office-wide token and cooperation tokens
 

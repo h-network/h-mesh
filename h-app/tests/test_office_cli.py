@@ -630,32 +630,92 @@ def test_contexts_works_for_headless_agent(real_redis, monkeypatch, capsys):
             real_redis.delete(*keys)
 
 
-def test_contexts_forget_calls_memory_forget_and_validates_segment(monkeypatch, capsys):
+def test_contexts_forget_calls_memory_forget_and_validates_segment(real_redis, monkeypatch, capsys):
     from lib.chat_memory import ChatMemory
 
     _env(monkeypatch)
-    r = FakeRedis(registry={"research": "headless", "backend": "tmux"})
-    with (
-        patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")),
-        patch.object(ChatMemory, "forget", return_value=3, create=True) as mock_forget,
-    ):
-        office_main(["contexts", "-a", "research", "--forget", "bgp-65001"])
-    mock_forget.assert_called_once_with("bgp-65001")
-    out = capsys.readouterr().out
-    assert "forgot context bgp-65001 (3 keys removed)" in out
+    tenant = f"contexts-fg-{os.urandom(8).hex()}"
+    real_redis.hset(prefix(POD, tenant, resource="registry"), mapping={
+        "research": "headless",
+        "backend": "tmux",
+    })
+    memory = ChatMemory(real_redis, POD, tenant, "research", ttl_seconds_max=3600)
+    assert memory.commit_exchange(
+        "bgp-65001", "hi", "hello", stream_id="s1", ttl_seconds=3600,
+    ) is True
+    memory.write_turn("other-ctx", "user", "keep", 3600)
 
-    with (
-        patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")),
-        patch.object(ChatMemory, "forget", return_value=0, create=True) as mock_forget_empty,
-    ):
-        office_main(["contexts", "-a", "research", "--forget", "bgp-65001"])
-    mock_forget_empty.assert_called_once_with("bgp-65001")
-    assert "had no live memory" in capsys.readouterr().out
+    try:
+        with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):
+            office_main(["contexts", "-a", "research", "--forget", "bgp-65001"])
+        out = capsys.readouterr().out
+        assert "forgot context bgp-65001 (4 keys removed)" in out
+        assert memory.read_turns("bgp-65001") == []
+        assert memory.list_chat_ids() == ["other-ctx"]
+        # Dedup key was actually removed, so the same stream_id can commit fresh.
+        assert memory.commit_exchange(
+            "bgp-65001", "retry", "fresh", stream_id="s1", ttl_seconds=3600,
+        ) is True
+        memory.forget("bgp-65001")
 
-    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
-        with pytest.raises(SystemExit):
-            office_main(["contexts", "-a", "research", "--forget", "Bad_Ctx!"])
-    assert "--forget" in capsys.readouterr().err
+        with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):
+            office_main(["contexts", "-a", "research", "--forget", "bgp-65001"])
+        assert "had no live memory" in capsys.readouterr().out
+
+        with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):
+            with pytest.raises(SystemExit):
+                office_main(["contexts", "-a", "research", "--forget", "Bad_Ctx!"])
+        assert "--forget" in capsys.readouterr().err
+    finally:
+        keys = real_redis.keys(prefix(POD, tenant) + ":*")
+        if keys:
+            real_redis.delete(*keys)
+
+
+def test_contexts_forget_subcommand_and_63_char_boundary(real_redis, monkeypatch, capsys):
+    from lib.chat_memory import ChatMemory
+
+    _env(monkeypatch)
+    tenant = f"contexts-sub-{os.urandom(8).hex()}"
+    real_redis.hset(prefix(POD, tenant, resource="registry"), "research", "headless")
+    memory = ChatMemory(real_redis, POD, tenant, "research", ttl_seconds_max=3600)
+    ctx62 = "a" * 62
+    ctx63 = "a" * 63
+    memory.write_turn(ctx62, "user", "max-len", 3600)
+    memory.write_turn("42", "user", "numeric", 3600)
+
+    try:
+        with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):
+            office_main(["contexts", "forget", "-a", "research", ctx62])
+        assert f"forgot context {ctx62} (2 keys removed)" in capsys.readouterr().out
+        assert memory.read_turns(ctx62) == []
+
+        # All-digit context IDs (e.g. "42") are valid via ChatMemory's 'c' prefix.
+        with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):
+            office_main(["contexts", "forget", "-a", "research", "42"])
+        assert "forgot context 42 (2 keys removed)" in capsys.readouterr().out
+        assert memory.read_turns("42") == []
+        assert memory.list_chat_ids() == []
+
+        with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):
+            with pytest.raises(SystemExit):
+                office_main(["contexts", "forget", "-a", "research", ctx63])
+            with pytest.raises(SystemExit):
+                office_main(["contexts", "forget", "-a", "research", "bad.dot"])
+        assert "1-62" in capsys.readouterr().err
+
+        with (
+            patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")),
+            patch("modules.office.cli.send") as mock_send,
+        ):
+            with pytest.raises(SystemExit):
+                office_main(["send", "-a", "research", "--context", ctx63, "hello"])
+        mock_send.assert_not_called()
+        assert "1-62" in capsys.readouterr().err
+    finally:
+        keys = real_redis.keys(prefix(POD, tenant) + ":*")
+        if keys:
+            real_redis.delete(*keys)
 
 
 # ---------------------------------------------------------------------------
@@ -753,6 +813,23 @@ def test_hire_headless_rejects_conflicting_port_tmux(mock_send, monkeypatch, cap
             office_main(["hire", "research", "--port", "tmux", "--headless"])
     assert exc.value.code == office_cli._HIRE_USAGE_ERROR_EXIT
     assert "--headless cannot be combined with --port tmux" in capsys.readouterr().err
+    mock_send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "flag_args",
+    [["--model", "claude-sonnet-4-5"], ["--effort", "high"], ["--cwd", "/workdir/x"]],
+    ids=["model", "effort", "cwd"],
+)
+@patch("modules.office.cli.send")
+def test_hire_tmux_rejects_headless_only_flags(mock_send, monkeypatch, capsys, flag_args):
+    _env(monkeypatch)
+    r = FakeRedis()
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        with pytest.raises(SystemExit) as exc:
+            office_main(["hire", "worker-1", *flag_args])
+    assert exc.value.code == office_cli._HIRE_USAGE_ERROR_EXIT
+    assert "only supported for --port headless" in capsys.readouterr().err
     mock_send.assert_not_called()
 
 
@@ -2543,6 +2620,7 @@ def test_status_includes_non_tmux_colleagues_with_real_states(real_redis, monkey
         "api": "api",
     })
     real_redis.set(prefix(POD, tenant, "hl-ready", "launch"), "claude")
+    real_redis.rpush(prefix(POD, tenant, "hl-ready", "ingress"), "m1", "m2")
     real_redis.set(prefix(POD, tenant, "hl-run", "launch"), "grok")
     real_redis.set(delivery_lock_key(POD, tenant, "hl-run"), "tok")
     real_redis.hset(ingress_stalled_key(POD, tenant), "hl-stall", '{"depth":1}')
@@ -2558,7 +2636,7 @@ def test_status_includes_non_tmux_colleagues_with_real_states(real_redis, monkey
             office_main(["status"])
         out = capsys.readouterr().out
         assert "hl-ready     ready" in out
-        assert "port=headless  cli=claude  contexts=2" in out
+        assert "port=headless  cli=claude  queued:2  contexts=2" in out
         assert "hl-run       running" in out
         assert "port=headless  cli=grok  contexts=0" in out
         assert "hl-stall     stalled" in out

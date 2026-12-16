@@ -1149,6 +1149,29 @@ def test_start_headless_rejects_invalid_cli_and_resume_without_writes():
     assert r.method_calls == []
 
 
+@pytest.mark.parametrize(
+    ("pt", "extra"),
+    [
+        ("tmux", {"model": "claude-sonnet-4-5"}),
+        ("tmux", {"effort": "high"}),
+        ("tmux", {"cwd": "/workdir/a"}),
+        ("api", {"model": "claude-sonnet-4-5"}),
+        ("api", {"effort": "high"}),
+        ("api", {"cwd": "/workdir/a"}),
+    ],
+    ids=["tmux-model", "tmux-effort", "tmux-cwd", "api-model", "api-effort", "api-cwd"],
+)
+def test_start_non_headless_rejects_model_effort_cwd_without_writes(pt, extra):
+    r = MagicMock()
+    with pytest.raises(ProvableLifecycleRejection, match="only apply to port_type 'headless'"):
+        start_agent(
+            r, pod=POD, tenant=TENANT,
+            envelope={"payload": {"agent": "worker", "port_type": pt, **extra}},
+            replace_window=MagicMock(), available_profiles=lambda *_: None,
+        )
+    assert r.method_calls == []
+
+
 @patch("lib.agentlifecycle.lifecycle.log_record")
 @patch("lib.agentlifecycle.lifecycle.port_type", return_value="headless")
 def test_pause_and_resume_headless_skip_tmux_window_callbacks(_mock_pt, _mock_log):

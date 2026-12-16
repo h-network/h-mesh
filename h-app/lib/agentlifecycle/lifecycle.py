@@ -530,6 +530,12 @@ def start_agent(
     resume = payload.get("resume")
     skip_permissions = payload.get("skip_permissions")
     claude_tools = payload.get("claude_tools") if "claude_tools" in payload else None
+    if agent_port_type != "headless" and (
+        model is not None or effort is not None or cwd is not None
+    ):
+        raise ProvableLifecycleRejection(
+            "StartAgent payload.model/effort/cwd only apply to port_type 'headless'"
+        )
     if agent_port_type in ("tmux", "headless"):
         if agent_port_type == "headless":
             if not isinstance(cli, str) or cli not in _HEADLESS_CLIS:
@@ -753,30 +759,6 @@ def start_agent(
         _write_desired(
             committed, "claude_tools published", "claude_tools publish",
             lambda: r.set(tools_key, claude_tools),
-        )
-    if model is not None:
-        old_model = r.get(model_key) if existing_port_type == "tmux" else None
-        old_model = old_model.decode() if isinstance(old_model, bytes) else old_model
-        config_changed = config_changed or (existing_port_type == "tmux" and old_model != model)
-        _write_desired(
-            committed, "model published", "model publish",
-            lambda: r.set(model_key, model),
-        )
-    if effort is not None:
-        old_effort = r.get(effort_key) if existing_port_type == "tmux" else None
-        old_effort = old_effort.decode() if isinstance(old_effort, bytes) else old_effort
-        config_changed = config_changed or (existing_port_type == "tmux" and old_effort != effort)
-        _write_desired(
-            committed, "effort published", "effort publish",
-            lambda: r.set(effort_key, effort),
-        )
-    if cwd is not None:
-        old_cwd = r.get(cwd_key) if existing_port_type == "tmux" else None
-        old_cwd = old_cwd.decode() if isinstance(old_cwd, bytes) else old_cwd
-        config_changed = config_changed or (existing_port_type == "tmux" and old_cwd != cwd)
-        _write_desired(
-            committed, "cwd published", "cwd publish",
-            lambda: r.set(cwd_key, cwd),
         )
     if policy_supplied:
         _write_desired(

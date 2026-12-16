@@ -1337,15 +1337,30 @@ class AgentContextsRealRedisTests(unittest.TestCase):
         self.assertEqual(body, {"agent": "research", "contexts": ["sprint-1"]})
 
     def test_delete_context_forgets_and_enforces_scope(self):
-        from unittest.mock import patch
+        memory = ChatMemory(self.r, self.pod, self.tenant, "research", ttl_seconds_max=3600)
+        self.assertTrue(
+            memory.commit_exchange("sprint-1", "hello", "world", stream_id="s1", ttl_seconds=3600)
+        )
+        memory.write_turn("keep-me", "user", "stay", 3600)
 
-        with patch.object(ChatMemory, "forget", return_value=4, create=True) as mock_forget:
-            status, body = request(
-                self.app, "DELETE", "/agents/research/contexts/sprint-1", token="secret"
-            )
+        status, body = request(
+            self.app, "DELETE", "/agents/research/contexts/sprint-1", token="secret"
+        )
         self.assertEqual(status, 200)
         self.assertEqual(body, {"agent": "research", "context": "sprint-1", "removed": 4})
-        mock_forget.assert_called_once_with("sprint-1")
+        self.assertEqual(memory.read_turns("sprint-1"), [])
+        self.assertEqual(
+            request(self.app, "GET", "/agents/research/contexts", token="secret"),
+            (200, {"agent": "research", "contexts": ["keep-me"]}),
+        )
+        # Idempotent on an already-forgotten context, and dedup key was deleted.
+        self.assertEqual(
+            request(self.app, "DELETE", "/agents/research/contexts/sprint-1", token="secret"),
+            (200, {"agent": "research", "context": "sprint-1", "removed": 0}),
+        )
+        self.assertTrue(
+            memory.commit_exchange("sprint-1", "again", "fresh", stream_id="s1", ttl_seconds=3600)
+        )
 
         # Auth required
         status, _ = request(self.app, "DELETE", "/agents/research/contexts/sprint-1")
@@ -1353,8 +1368,19 @@ class AgentContextsRealRedisTests(unittest.TestCase):
         # Non-memory / unknown agents -> 404
         self.assertEqual(request(self.app, "DELETE", "/agents/alice/contexts/sprint-1", token="secret")[0], 404)
         self.assertEqual(request(self.app, "DELETE", "/agents/nobody/contexts/sprint-1", token="secret")[0], 404)
-        # Malformed context -> 422
-        self.assertEqual(request(self.app, "DELETE", "/agents/research/contexts/Bad_Ctx!", token="secret")[0], 422)
+        # Malformed, dotted, or over-length (>62 chars because ChatMemory prepends 'c') context -> 400
+        self.assertEqual(request(self.app, "DELETE", "/agents/research/contexts/Bad_Ctx!", token="secret")[0], 400)
+        self.assertEqual(request(self.app, "DELETE", "/agents/research/contexts/bad.dot", token="secret")[0], 400)
+        self.assertEqual(request(self.app, "DELETE", f"/agents/research/contexts/{'a' * 63}", token="secret")[0], 400)
+        # All-digit ('42') and 62-char contexts work end-to-end against real ChatMemory
+        for valid_ctx in ("42", "a" * 62):
+            memory.write_turn(valid_ctx, "user", "hi", 3600)
+            status_ok, body_ok = request(
+                self.app, "DELETE", f"/agents/research/contexts/{valid_ctx}", token="secret"
+            )
+            self.assertEqual(status_ok, 200)
+            self.assertEqual(body_ok, {"agent": "research", "context": valid_ctx, "removed": 2})
+            self.assertEqual(memory.read_turns(valid_ctx), [])
 
     def test_requires_auth(self):
         status, _ = request(self.app, "GET", "/agents/bob/contexts")

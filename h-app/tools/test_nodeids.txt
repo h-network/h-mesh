@@ -91,6 +91,12 @@ h-app/tests/test_agentlifecycle.py::test_start_agent_publishes_lead_with_members
 h-app/tests/test_agentlifecycle.py::test_start_and_stop_headless_agent_atomically_sets_and_cleans_resources
 h-app/tests/test_agentlifecycle.py::test_start_headless_rejects_invalid_cli_and_resume_without_writes
 h-app/tests/test_agentlifecycle.py::test_start_headless_wrongtype_registry_is_no_write
+h-app/tests/test_agentlifecycle.py::test_start_non_headless_rejects_model_effort_cwd_without_writes[api-cwd]
+h-app/tests/test_agentlifecycle.py::test_start_non_headless_rejects_model_effort_cwd_without_writes[api-effort]
+h-app/tests/test_agentlifecycle.py::test_start_non_headless_rejects_model_effort_cwd_without_writes[api-model]
+h-app/tests/test_agentlifecycle.py::test_start_non_headless_rejects_model_effort_cwd_without_writes[tmux-cwd]
+h-app/tests/test_agentlifecycle.py::test_start_non_headless_rejects_model_effort_cwd_without_writes[tmux-effort]
+h-app/tests/test_agentlifecycle.py::test_start_non_headless_rejects_model_effort_cwd_without_writes[tmux-model]
 h-app/tests/test_agentlifecycle.py::test_stop_agent_purges_instance_delivery_state_before_killing_window
 h-app/tests/test_agentlifecycle.py::test_stop_and_rehire_cannot_open_predecessor_processing_custody
 h-app/tests/test_agentlifecycle.py::test_stop_cleanup_cannot_erase_successor_delivery_identity
@@ -885,6 +891,7 @@ h-app/tests/test_office_cli.py::test_clone_to_all_dry_run_reports_without_writin
 h-app/tests/test_office_cli.py::test_clone_to_all_uses_host_workdir_fallback
 h-app/tests/test_office_cli.py::test_concurrent_takes_leave_exactly_one_doing_ticket
 h-app/tests/test_office_cli.py::test_contexts_forget_calls_memory_forget_and_validates_segment
+h-app/tests/test_office_cli.py::test_contexts_forget_subcommand_and_63_char_boundary
 h-app/tests/test_office_cli.py::test_contexts_lists_live_contexts
 h-app/tests/test_office_cli.py::test_contexts_rejects_non_claude_sdk_agent
 h-app/tests/test_office_cli.py::test_contexts_rejects_unknown_agent
@@ -909,6 +916,9 @@ h-app/tests/test_office_cli.py::test_hire_headless_and_shorthand_with_model_effo
 h-app/tests/test_office_cli.py::test_hire_headless_rejects_conflicting_port_tmux
 h-app/tests/test_office_cli.py::test_hire_headless_rejects_tmux_only_session_flags[--fresh]
 h-app/tests/test_office_cli.py::test_hire_headless_rejects_tmux_only_session_flags[--resume]
+h-app/tests/test_office_cli.py::test_hire_tmux_rejects_headless_only_flags[cwd]
+h-app/tests/test_office_cli.py::test_hire_tmux_rejects_headless_only_flags[effort]
+h-app/tests/test_office_cli.py::test_hire_tmux_rejects_headless_only_flags[model]
 h-app/tests/test_office_cli.py::test_hire_wait_accepts_zero_as_an_immediate_single_check
 h-app/tests/test_office_cli.py::test_hire_wait_bare_flag_defaults_to_five_seconds_not_thirty
 h-app/tests/test_office_cli.py::test_hire_wait_explicit_read_failure_is_reported_as_unknown_not_a_real_timeout

@@ -131,6 +131,25 @@ def _operation_parser(
 # ---------------------------------------------------------------------------
 
 
+def _validate_context_id(value: str, *, flag: str = "--context") -> str:
+    """Validate a ChatMemory context id against `ChatMemory`'s `c<id>` segment rule.
+
+    ChatMemory prefixes the chat id with 'c' in `chat-index.c<id>` and
+    `chat.c<id>.t<ts_ns>`, so all-digit ids (e.g. '42') and reserved agent
+    names (e.g. 'all') are legal, while dots, invalid segment chars, empty
+    strings, and ids longer than 62 chars (63 with 'c') are rejected.
+    """
+    try:
+        if not isinstance(value, str) or not value or "." in value:
+            raise KeyError(value)
+        validate_segment(f"c{value}")
+    except KeyError:
+        raise OfficeError(
+            f"{flag} {value!r} must be 1-62 lowercase alphanumeric/hyphen chars with no dots"
+        ) from None
+    return value
+
+
 def _message(
     r, *, pod: str, tenant: str, source: str, destination: str, text: str,
     in_reply_to: str | None = None, context: str | None = None,
@@ -275,13 +294,7 @@ def _send_command(argv: list[str]) -> None:
             f"--reply-to {args.reply_to!r} is not a 32-character lowercase hex stream_id"
         )
     if args.context is not None:
-        try:
-            validate_segment(args.context)
-        except KeyError:
-            raise OfficeError(
-                f"--context {args.context!r} must be lowercase alphanumeric/hyphens, "
-                "1-63 chars, starting with a letter or digit, not all-digits"
-            )
+        _validate_context_id(args.context, flag="--context")
 
     r, pod, tenant, source = _context()
     if not is_member(r, pod=pod, tenant=tenant, agent=args.agent):
@@ -610,29 +623,46 @@ def _peers_command(argv: list[str]) -> None:
 
 
 def _contexts_command(argv: list[str]) -> None:
-    parser = _operation_parser("contexts", "List or forget an agent's live memory contexts.")
-    parser.add_argument(
-        "-a", "--agent", metavar="AGENT", required=True,
-        help="context-memory agent (headless or claude_sdk)",
-    )
-    parser.add_argument(
-        "--forget", metavar="CONTEXT", default=None,
-        help="delete all stored turns and dedup markers for CONTEXT",
-    )
-    args = parser.parse_args(argv)
+    if argv and argv[0] == "forget":
+        parser = _operation_parser(
+            "contexts forget",
+            "Forget one live memory context for a headless or claude_sdk agent.",
+        )
+        parser.add_argument(
+            "-a", "--agent", metavar="AGENT", required=True,
+            help="context-memory agent (headless or claude_sdk)",
+        )
+        parser.add_argument(
+            "context", metavar="CONTEXT",
+            help="memory context id to forget (1-62 chars)",
+        )
+        args = parser.parse_args(argv[1:])
+        forget_raw = args.context
+        forget_flag = "context"
+    else:
+        parser = _operation_parser(
+            "contexts",
+            "List or forget an agent's live memory contexts "
+            "(usage: `office contexts -a AGENT` or `office contexts forget -a AGENT CONTEXT`).",
+        )
+        parser.add_argument(
+            "-a", "--agent", metavar="AGENT", required=True,
+            help="context-memory agent (headless or claude_sdk)",
+        )
+        parser.add_argument(
+            "--forget", metavar="CONTEXT", default=None,
+            help="alias for `office contexts forget -a AGENT CONTEXT`",
+        )
+        args = parser.parse_args(argv)
+        forget_raw = args.forget
+        forget_flag = "--forget"
 
     if not args.agent:
         raise OfficeError("office contexts requires -a <agent>")
 
-    forget_context = None
-    if args.forget is not None:
-        try:
-            forget_context = validate_segment(args.forget)
-        except KeyError:
-            raise OfficeError(
-                f"--forget {args.forget!r} must be lowercase alphanumeric/hyphens, "
-                "1-63 chars, starting with a letter or digit, not all-digits"
-            ) from None
+    forget_context = (
+        _validate_context_id(forget_raw, flag=forget_flag) if forget_raw is not None else None
+    )
 
     r, pod, tenant, _source = _context()
     if not is_member(r, pod=pod, tenant=tenant, agent=args.agent):
@@ -713,6 +743,12 @@ def _non_tui_status_row(
     cli = _text(r.get(prefix(pod, tenant, agent=agent, resource="launch")))
     if cli:
         details.append(f"cli={cli}")
+    try:
+        ingress_depth = int(r.llen(prefix(pod, tenant, agent=agent, resource="ingress")) or 0)
+    except Exception:
+        ingress_depth = 0
+    if ingress_depth > 0:
+        details.append(f"queued:{ingress_depth}")
     if agent_port_type in CONTEXT_MEMORY_PORT_TYPES:
         ctx_count = _live_context_count(r, pod=pod, tenant=tenant, agent=agent)
         if ctx_count is not None:
@@ -995,11 +1031,11 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
         parser.add_argument("--provider", metavar="NAME",
                             help="provider used to start this agent")
         parser.add_argument("--model", metavar="MODEL", default=None,
-                            help="model override for this agent")
+                            help="model override for this agent (headless only)")
         parser.add_argument("--effort", metavar="LEVEL", default=None,
-                            help="reasoning effort level for this agent")
+                            help="reasoning effort level for this agent (headless only)")
         parser.add_argument("--cwd", metavar="PATH", default=None,
-                            help="working directory for this agent")
+                            help="working directory for this agent (headless only)")
         mode_group = parser.add_mutually_exclusive_group()
         mode_group.add_argument("--resume", action="store_true", default=None,
                                 help="resume prior session history (tmux only; explicit opt-in)")
@@ -1082,6 +1118,10 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
         if hire_port == "headless" and (args.resume or args.fresh):
             flag = "--resume" if args.resume else "--fresh"
             parser.error(f"{flag} is only supported for tmux hires, not --port headless")
+        if hire_port != "headless":
+            for flag_name, raw_val in (("--model", args.model), ("--effort", args.effort), ("--cwd", args.cwd)):
+                if raw_val is not None:
+                    parser.error(f"{flag_name} is only supported for --port headless hires, not {hire_port}")
         for flag_name, raw_val in (("--model", args.model), ("--effort", args.effort), ("--cwd", args.cwd)):
             if raw_val is not None and not raw_val.strip():
                 parser.error(f"{flag_name} cannot be empty")
