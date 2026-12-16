@@ -226,13 +226,26 @@ class ChatMemoryTests(unittest.TestCase):
         keys = [self.memory._dedup_key("c1", "s1"), self.memory._index_key("c1"),
                 self.memory._turn_key("c1", 1), self.memory._turn_key("c1", 2)]
         args = ["u", "a", "1.0", "2.0", "60", "3600", "0", ""]
-        for index, bad in ((2, "x"), (4, "0"), (5, "nan-ish"), (7, "0")):
+        from lib.chat_memory import _COMMIT_EXCHANGE
+        bad_cases = [(2, "x"), (2, "nan"), (3, "inf"), (6, "-inf"), (4, "0"), (4, "1.5"),
+                     (4, str(10**30)), (5, "nan-ish"), (5, "1.5"), (5, str(10**30)),
+                     (7, "0"), (7, "1.5"), (7, str(10**30)), (7, "nan")]
+        for index, bad in bad_cases:
             bad_args = list(args)
             bad_args[index] = bad
-            from lib.chat_memory import _COMMIT_EXCHANGE
-            with self.assertRaises(redis.ResponseError):
+            with self.assertRaises(redis.ResponseError, msg=(index, bad)):
                 self.redis.eval(_COMMIT_EXCHANGE, 4, *keys, *bad_args)
-        self.assertEqual(self.redis.exists(*keys), 0)
+            self.assertEqual(self.redis.exists(*keys), 0, msg=(index, bad))
+        self.assertEqual(self.redis.eval(_COMMIT_EXCHANGE, 4, *keys, *args), 1)
+
+    def test_commit_exchange_rejects_non_integral_ttl_and_keep_count(self):
+        for kwargs in ({"ttl_seconds": 1.5}, {"ttl_seconds": True}, {"ttl_seconds": 10**30},
+                       {"ttl_seconds": 60, "hot_keep_count": 1.5},
+                       {"ttl_seconds": 60, "hot_keep_count": 10**30}):
+            with self.assertRaises(ValueError, msg=kwargs):
+                self.memory.commit_exchange("c1", "q", "a", stream_id="s1", **kwargs)
+        self.assertEqual(self.redis.exists(self.memory._dedup_key("c1", "s1")), 0)
+        self.assertTrue(self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=60))
 
     def test_dotted_ids_are_rejected_at_the_boundary(self):
         for chat_id, stream_id in (("a.sb", "s1"), ("c1", "s.1"), ("", "s1")):

@@ -277,6 +277,7 @@ h-app/tests/test_chat_memory.py::ChatMemoryTests::test_commit_exchange_dedup_is_
 h-app/tests/test_chat_memory.py::ChatMemoryTests::test_commit_exchange_digit_only_stream_id_is_key_safe
 h-app/tests/test_chat_memory.py::ChatMemoryTests::test_commit_exchange_distinct_stream_ids_accumulate_in_order
 h-app/tests/test_chat_memory.py::ChatMemoryTests::test_commit_exchange_hot_keep_count_trims_index
+h-app/tests/test_chat_memory.py::ChatMemoryTests::test_commit_exchange_rejects_non_integral_ttl_and_keep_count
 h-app/tests/test_chat_memory.py::ChatMemoryTests::test_commit_exchange_retry_with_same_stream_id_writes_nothing
 h-app/tests/test_chat_memory.py::ChatMemoryTests::test_commit_exchange_stores_text_verbatim
 h-app/tests/test_chat_memory.py::ChatMemoryTests::test_commit_exchange_validates_arguments_and_writes_nothing

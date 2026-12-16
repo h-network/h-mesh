@@ -38,6 +38,8 @@ from core.keys import prefix
 TTL_SECONDS_MAX = 86_400
 HOT_KEEP_COUNT = 20
 
+_INT_MAX = 2_147_483_647  # bound for TTLs / counts; the script enforces the same
+
 # Atomic two-turn commit, deduplicated by stream_id.
 # KEYS: dedup, index, user turn key, assistant turn key
 # ARGV: user payload, assistant payload, user ts_ns, assistant ts_ns,
@@ -49,14 +51,26 @@ _COMMIT_EXCHANGE = """
 -- chat memory exchange commit v1
 -- Preflight: every check that can fail runs before the first write, so a
 -- bad argument or a wrong-typed index leaves no marker and a retry works.
-local ttl = tonumber(ARGV[5])
-local index_ttl = tonumber(ARGV[6])
-if not (tonumber(ARGV[3]) and tonumber(ARGV[4]) and tonumber(ARGV[7])
-        and ttl and ttl >= 1 and index_ttl and index_ttl >= 1) then
-    return redis.error_reply('ERR invalid exchange arguments')
+local MAX_INT = 2147483647
+local function bounded_int(text)
+    local n = tonumber(text)
+    return n ~= nil and n == math.floor(n) and n >= 1 and n <= MAX_INT and n or nil
 end
-if ARGV[8] ~= '' and not (tonumber(ARGV[8]) and tonumber(ARGV[8]) >= 1) then
-    return redis.error_reply('ERR invalid hot_keep_count')
+local function finite(text)
+    local n = tonumber(text)
+    return n ~= nil and n == n and n > -math.huge and n < math.huge
+end
+local ttl = bounded_int(ARGV[5])
+local index_ttl = bounded_int(ARGV[6])
+local keep = nil
+if ARGV[8] ~= '' then
+    keep = bounded_int(ARGV[8])
+    if not keep then
+        return redis.error_reply('ERR invalid hot_keep_count')
+    end
+end
+if not (ttl and index_ttl and finite(ARGV[3]) and finite(ARGV[4]) and finite(ARGV[7])) then
+    return redis.error_reply('ERR invalid exchange arguments')
 end
 local index_type = redis.call('TYPE', KEYS[2])['ok']
 if index_type ~= 'zset' and index_type ~= 'none' then
@@ -71,8 +85,8 @@ redis.call('SET', KEYS[4], ARGV[2], 'EX', ttl)
 redis.call('ZADD', KEYS[2], tonumber(ARGV[3]), KEYS[3], tonumber(ARGV[4]), KEYS[4])
 redis.call('EXPIRE', KEYS[2], index_ttl)
 redis.call('ZREMRANGEBYSCORE', KEYS[2], 0, tonumber(ARGV[7]))
-if ARGV[8] ~= '' then
-    redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -(tonumber(ARGV[8]) + 1))
+if keep then
+    redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -(keep + 1))
 end
 return 1
 """
@@ -220,10 +234,11 @@ class ChatMemory:
         """
         _check_segment_id("chat_id", chat_id)
         _check_segment_id("stream_id", stream_id)
-        if ttl_seconds < 1:
-            raise ValueError("ttl_seconds must be >= 1")
-        if hot_keep_count is not None and hot_keep_count < 1:
-            raise ValueError("hot_keep_count must be >= 1 when given")
+        for name, value in (("ttl_seconds", ttl_seconds), ("hot_keep_count", hot_keep_count)):
+            if value is None and name == "hot_keep_count":
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _INT_MAX:
+                raise ValueError(f"{name} must be an integer in [1, {_INT_MAX}]")
         ts_ns = self._next_ts_ns()
         self._last_ts_ns = ts_ns + 1
         ts_seconds = ts_ns // 1_000_000_000
