@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 from uuid import uuid4
 
@@ -190,3 +191,70 @@ class ChatMemoryTests(unittest.TestCase):
         self.assertEqual(self._contents(self.memory, "c10"), ["q", "a"])
         self.assertFalse(self.memory.commit_exchange("c10", "x", "y", stream_id="s1", ttl_seconds=3600))
         self.assertFalse(other.commit_exchange("c1", "x", "y", stream_id="s1", ttl_seconds=3600))
+
+    def test_forget_removes_turn_keys_trimmed_out_of_the_index(self):
+        self.memory.commit_exchange("c1", "q1", "a1", stream_id="s1", ttl_seconds=3600, hot_keep_count=2)
+        self.memory.commit_exchange("c1", "q2", "a2", stream_id="s2", ttl_seconds=3600, hot_keep_count=2)
+        self.memory.write_turn("c1", "user", "w1", 3600, hot_keep_count=1)
+        self.memory.write_turn("c10", "user", "other", 3600)
+        pattern = self.memory._turn_key("c1", 0)[:-1] + "*"
+        self.assertGreater(len(list(self.redis.scan_iter(match=pattern))), len(self.redis.zrange(self.memory._index_key("c1"), 0, -1)))
+        self.memory.forget("c1")
+        self.assertEqual(list(self.redis.scan_iter(match=pattern)), [])
+        self.assertEqual(self._contents(self.memory, "c10"), ["other"])
+
+    def test_scores_stay_strictly_ordered_with_frozen_time_across_writers(self):
+        with mock.patch("lib.chat_memory.time.time_ns", return_value=1_800_000_000_000_000_000):
+            self.memory.commit_exchange("c1", "q1", "a1", stream_id="s1", ttl_seconds=3600)
+            self.memory.commit_exchange("c1", "q2", "a2", stream_id="s2", ttl_seconds=3600)
+            self.memory.write_turn("c1", "user", "w", 3600)
+        self.assertEqual(self._contents(self.memory, "c1"), ["q1", "a1", "q2", "a2", "w"])
+        scores = [s for _, s in self.redis.zrange(self.memory._index_key("c1"), 0, -1, withscores=True)]
+        self.assertEqual(scores, sorted(set(scores)))
+
+    def test_commit_exchange_wrong_type_index_leaves_no_marker_and_retry_works(self):
+        index_key = self.memory._index_key("c1")
+        self.redis.set(index_key, "not-a-zset")
+        with self.assertRaises(redis.ResponseError):
+            self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600)
+        self.assertEqual(self.redis.exists(self.memory._dedup_key("c1", "s1")), 0)
+        self.assertEqual(list(self.redis.scan_iter(match=self.memory._turn_key("c1", 0)[:-1] + "*")), [])
+        self.redis.delete(index_key)
+        self.assertTrue(self.memory.commit_exchange("c1", "q", "a", stream_id="s1", ttl_seconds=3600))
+
+    def test_commit_exchange_bad_script_arguments_write_nothing(self):
+        keys = [self.memory._dedup_key("c1", "s1"), self.memory._index_key("c1"),
+                self.memory._turn_key("c1", 1), self.memory._turn_key("c1", 2)]
+        args = ["u", "a", "1.0", "2.0", "60", "3600", "0", ""]
+        for index, bad in ((2, "x"), (4, "0"), (5, "nan-ish"), (7, "0")):
+            bad_args = list(args)
+            bad_args[index] = bad
+            from lib.chat_memory import _COMMIT_EXCHANGE
+            with self.assertRaises(redis.ResponseError):
+                self.redis.eval(_COMMIT_EXCHANGE, 4, *keys, *bad_args)
+        self.assertEqual(self.redis.exists(*keys), 0)
+
+    def test_dotted_ids_are_rejected_at_the_boundary(self):
+        for chat_id, stream_id in (("a.sb", "s1"), ("c1", "s.1"), ("", "s1")):
+            with self.assertRaises(ValueError):
+                self.memory.commit_exchange(chat_id, "q", "a", stream_id=stream_id, ttl_seconds=60)
+        for chat_id in ("a.sb", ""):
+            with self.assertRaises(ValueError):
+                self.memory.forget(chat_id)
+
+    def test_forget_does_not_match_a_longer_dotted_chat_ids_dedup_keys(self):
+        self.memory.commit_exchange("a", "q", "a", stream_id="s1", ttl_seconds=3600)
+        # a dedup key a dotted chat id could only have gotten by bypassing the library
+        foreign = self.memory._dedup_key("a", "") .replace(".s", ".sb.s", 1) + "x"
+        self.redis.set(foreign, "1", ex=3600)
+        self.memory.forget("a")
+        self.assertEqual(self.redis.exists(foreign), 1)
+
+    def test_forget_leaves_dotted_sibling_chat_ids_untouched(self):
+        self.memory.write_turn("a", "user", "mine", 3600)
+        self.memory.write_turn("a.t1", "user", "sibling", 3600)
+        self.memory.write_turn("a.sb", "user", "sibling2", 3600)
+        self.memory.forget("a")
+        self.assertEqual(self.memory.read_turns("a"), [])
+        self.assertEqual(self._contents(self.memory, "a.t1"), ["sibling"])
+        self.assertEqual(self._contents(self.memory, "a.sb"), ["sibling2"])

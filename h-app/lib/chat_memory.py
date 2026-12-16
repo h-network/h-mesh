@@ -47,21 +47,45 @@ HOT_KEEP_COUNT = 20
 # written). Payloads are opaque strings -- the script never inspects them.
 _COMMIT_EXCHANGE = """
 -- chat memory exchange commit v1
+-- Preflight: every check that can fail runs before the first write, so a
+-- bad argument or a wrong-typed index leaves no marker and a retry works.
+local ttl = tonumber(ARGV[5])
+local index_ttl = tonumber(ARGV[6])
+if not (tonumber(ARGV[3]) and tonumber(ARGV[4]) and tonumber(ARGV[7])
+        and ttl and ttl >= 1 and index_ttl and index_ttl >= 1) then
+    return redis.error_reply('ERR invalid exchange arguments')
+end
+if ARGV[8] ~= '' and not (tonumber(ARGV[8]) and tonumber(ARGV[8]) >= 1) then
+    return redis.error_reply('ERR invalid hot_keep_count')
+end
+local index_type = redis.call('TYPE', KEYS[2])['ok']
+if index_type ~= 'zset' and index_type ~= 'none' then
+    return redis.error_reply('WRONGTYPE index key is not a sorted set')
+end
 if redis.call('EXISTS', KEYS[1]) == 1 then
     return 0
 end
-local ttl = tonumber(ARGV[5])
 redis.call('SET', KEYS[1], '1', 'EX', ttl)
 redis.call('SET', KEYS[3], ARGV[1], 'EX', ttl)
 redis.call('SET', KEYS[4], ARGV[2], 'EX', ttl)
 redis.call('ZADD', KEYS[2], tonumber(ARGV[3]), KEYS[3], tonumber(ARGV[4]), KEYS[4])
-redis.call('EXPIRE', KEYS[2], tonumber(ARGV[6]))
+redis.call('EXPIRE', KEYS[2], index_ttl)
 redis.call('ZREMRANGEBYSCORE', KEYS[2], 0, tonumber(ARGV[7]))
 if ARGV[8] ~= '' then
     redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -(tonumber(ARGV[8]) + 1))
 end
 return 1
 """
+
+
+def _check_segment_id(name: str, value: str) -> None:
+    # chat_id / stream_id become dot-composed key segments: a "." inside one
+    # would let forget("a") glob-match the keys of chat "a.sb". commit_exchange
+    # and forget reject it at the boundary, so dedup keys are unambiguous.
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a non-empty string")
+    if "." in value:
+        raise ValueError(f"{name} must not contain '.'")
 
 
 class ChatMemory:
@@ -86,6 +110,7 @@ class ChatMemory:
         self._agent = agent
         self._ttl_max = ttl_seconds_max
         self._last_ts_ns = 0
+        self._last_score = 0.0
 
     @property
     def ttl_seconds_max(self) -> int:
@@ -110,6 +135,20 @@ class ChatMemory:
             ns = self._last_ts_ns + 1
         self._last_ts_ns = ns
         return ns
+
+    def _next_scores(self, ts_ns: int, count: int) -> list[float]:
+        # ZSET scores are doubles: near 1.8e18 ns, neighbouring ns values
+        # share a score. Each score is therefore forced strictly above the
+        # previous one this instance handed out (either writer), so
+        # oldest-first never depends on the member-name tie-break.
+        scores: list[float] = []
+        for offset in range(count):
+            score = float(ts_ns + offset)
+            if score <= self._last_score:
+                score = math.nextafter(self._last_score, math.inf)
+            self._last_score = score
+            scores.append(score)
+        return scores
 
     def write_turn(
         self,
@@ -147,7 +186,7 @@ class ChatMemory:
 
         pipe = self._client.pipeline(transaction=False)
         pipe.set(turn_key, payload, ex=ttl_seconds)
-        pipe.zadd(index_key, {turn_key: ts_ns})
+        pipe.zadd(index_key, {turn_key: self._next_scores(ts_ns, 1)[0]})
         pipe.expire(index_key, self._ttl_max)
         pipe.zremrangebyscore(index_key, 0, cutoff_ns)
         if hot_keep_count is not None:
@@ -176,10 +215,11 @@ class ChatMemory:
         pruning (as in write_turn) land together or not at all. The dedup
         marker lives for `ttl_seconds`. Texts are stored verbatim.
 
-        Raises ValueError for `ttl_seconds < 1` or an empty `stream_id`.
+        Raises ValueError for `ttl_seconds < 1`, or an empty or dotted
+        `chat_id` / `stream_id`.
         """
-        if not isinstance(stream_id, str) or not stream_id:
-            raise ValueError("stream_id must be a non-empty string")
+        _check_segment_id("chat_id", chat_id)
+        _check_segment_id("stream_id", stream_id)
         if ttl_seconds < 1:
             raise ValueError("ttl_seconds must be >= 1")
         if hot_keep_count is not None and hot_keep_count < 1:
@@ -187,12 +227,7 @@ class ChatMemory:
         ts_ns = self._next_ts_ns()
         self._last_ts_ns = ts_ns + 1
         ts_seconds = ts_ns // 1_000_000_000
-        # ZSET scores are doubles: near 1.8e18 ns, ts_ns and ts_ns + 1 are
-        # the same score. The assistant entry takes the next representable
-        # double so the pair is strictly ordered without relying on the
-        # member-name tie-break. (The turn keys still use ts_ns / ts_ns + 1.)
-        user_score = float(ts_ns)
-        assistant_score = math.nextafter(user_score, math.inf)
+        user_score, assistant_score = self._next_scores(ts_ns, 2)
 
         def payload(role: str, content: str) -> str:
             return json.dumps(
@@ -221,19 +256,33 @@ class ChatMemory:
     def forget(self, chat_id: str) -> int:
         """Delete everything stored for `chat_id`; return the keys removed.
 
-        Removes each turn key currently in the chat's index, the index key,
+        Removes every turn key of the chat (those in its index plus any trimmed
+        out of it but not yet expired), the index key,
         and every dedup key for the chat (found with SCAN, never KEYS).
         Idempotent: an unknown or already-forgotten chat_id removes nothing
-        and returns 0. Not atomic against a concurrent commit_exchange --
+        and returns 0. Deleting a dedup key means that `stream_id` can be
+        committed again (a retry after forget is a fresh exchange). Raises
+        ValueError for an empty or dotted `chat_id`. Not atomic against a concurrent commit_exchange --
         a commit racing it may survive or be partly removed.
         """
+        _check_segment_id("chat_id", chat_id)
         index_key = self._index_key(chat_id)
         keys = {k.decode() if isinstance(k, bytes) else k for k in self._client.zrange(index_key, 0, -1)}
         keys.add(index_key)
         dedup_prefix = self._dedup_key(chat_id, "")
         escaped = "".join("\\" + c if c in "*?[]\\" else c for c in dedup_prefix)
         for key in self._client.scan_iter(match=f"{escaped}*"):
-            keys.add(key.decode() if isinstance(key, bytes) else key)
+            key_str = key.decode() if isinstance(key, bytes) else key
+            if "." not in key_str[len(dedup_prefix):]:
+                keys.add(key_str)
+        # Turn keys trimmed out of the index (hot_keep_count / cutoff) are
+        # still live until their own TTL; find them by their exact prefix.
+        turn_prefix = self._turn_key(chat_id, 0)[:-1]
+        escaped = "".join("\\" + c if c in "*?[]\\" else c for c in turn_prefix)
+        for key in self._client.scan_iter(match=f"{escaped}*"):
+            key_str = key.decode() if isinstance(key, bytes) else key
+            if key_str[len(turn_prefix):].isdigit():
+                keys.add(key_str)
         return int(self._client.delete(*keys))
 
     def read_turns(self, chat_id: str) -> list[dict]:
