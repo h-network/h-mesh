@@ -13,7 +13,7 @@ from core.keys import prefix
 from core.logging import log_record, mirror
 from core.policy import require_allowed
 from core.queues import admit_ingress
-from core.registry import is_interoffice, is_member, members, port_type
+from core.registry import COLLEAGUE_PORT_TYPES, TUI_PORT_TYPES, is_interoffice, is_member, members, port_type
 from modules.tmux import deliver_tmux, run_tmux
 from modules.watchdog.activity import ActivityTailer
 from modules.watchdog.presence import PresenceSampler
@@ -188,7 +188,14 @@ class Watchdog:
         return sorted(
             agent
             for agent in members(self.r, pod=self.pod, tenant=self.tenant)
-            if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=agent) == "tmux"
+            if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=agent) in TUI_PORT_TYPES
+        )
+
+    def _colleagues(self) -> list[str]:
+        return sorted(
+            agent
+            for agent in members(self.r, pod=self.pod, tenant=self.tenant)
+            if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=agent) in COLLEAGUE_PORT_TYPES
         )
 
     def _window_activity(self) -> dict[str, int]:
@@ -612,7 +619,7 @@ class Watchdog:
         if not is_member(self.r, pod=self.pod, tenant=self.tenant, agent=lead):
             self._log_lead_alert("no_lead_unregistered", lead, envelope["stream_id"])
             return
-        if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=lead) != "tmux":
+        if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=lead) not in TUI_PORT_TYPES:
             self._log_lead_alert("no_lead_wrong_port_type", lead, envelope["stream_id"])
             return
         try:
@@ -1061,6 +1068,7 @@ class Watchdog:
     def poll(self, *, now: datetime | None = None) -> None:
         now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         agents = self._agents()
+        colleagues = self._colleagues()
         try:
             windows = self._window_activity()
         except Exception as exc:
@@ -1087,7 +1095,7 @@ class Watchdog:
         except Exception as exc:
             self._error("hold_duration", exc)
         try:
-            self._check_unreplied_duration(agents, now)
+            self._check_unreplied_duration(colleagues, now)
         except Exception as exc:
             self._error("unreplied_duration", exc)
         try:

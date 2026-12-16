@@ -19,15 +19,17 @@ from core.keys import (
 from core.dispatch import delivery_lock_key
 from core.logging import log_record
 from core.policy import tags_key
-from core.registry import port_type
+from core.registry import TUI_PORT_TYPES, port_type
 
 
-_STARTABLE_VABS = {"tmux", "api"}
+_STARTABLE_VABS = {"tmux", "api", "headless"}
+_HEADLESS_CLIS = frozenset({"claude", "codex", "agy", "grok"})
 _FIXED_PARTICIPANTS = {"api", "host"}
 _START_AGENT_KEYS = frozenset(
     {
-        "agent", "port_type", "cli", "profile", "provider", "export", "import", "resume",
-        "skip_permissions", "claude_tools", "hmac_secret", "kid", "revoke_kid",
+        "agent", "port_type", "cli", "profile", "provider", "model", "effort", "cwd",
+        "export", "import", "resume", "skip_permissions", "claude_tools",
+        "hmac_secret", "kid", "revoke_kid",
     }
 )
 _MIN_HMAC_SECRET_LEN = 16
@@ -89,6 +91,50 @@ _PUBLISH_MEMBERSHIP_LUA = """
 -- no fresh window cause) neither of those two Lua scripts covers.
 local already_member = redis.call('HEXISTS', KEYS[1], ARGV[1])
 local has_incarnation = redis.call('EXISTS', KEYS[2])
+if already_member == 0 or has_incarnation == 0 then
+    redis.call('SET', KEYS[2], ARGV[3])
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+return 1
+"""
+
+_PUBLISH_HEADLESS_MEMBERSHIP_LUA = """
+-- Atomic through preflight, not because EVAL rolls back (it does not).
+-- Registry is the only key whose command can fail with WRONGTYPE; HEXISTS
+-- validates it as a hash before any SET becomes the first mutation.
+-- Sets all headless launch/config resources, mints incarnation on new or
+-- legacy membership, and publishes the registry row in one atomic script.
+-- KEYS (fixed arity 10):
+--   1: registry, 2: incarnation, 3: launch, 4: profile, 5: provider,
+--   6: model, 7: effort, 8: cwd, 9: skip-permissions, 10: claude-tools
+-- ARGV (fixed arity 12):
+--   1: agent, 2: port_type, 3: fresh_incarnation, 4: cli, 5: profile,
+--   6: provider, 7: model, 8: effort, 9: cwd, 10: skip_permissions,
+--   11: claude_tools_present ('1'|'0'), 12: claude_tools
+local already_member = redis.call('HEXISTS', KEYS[1], ARGV[1])
+local has_incarnation = redis.call('EXISTS', KEYS[2])
+redis.call('SET', KEYS[3], ARGV[4])
+if ARGV[5] ~= '' then
+    redis.call('SET', KEYS[4], ARGV[5])
+end
+if ARGV[6] ~= '' then
+    redis.call('SET', KEYS[5], ARGV[6])
+end
+if ARGV[7] ~= '' then
+    redis.call('SET', KEYS[6], ARGV[7])
+end
+if ARGV[8] ~= '' then
+    redis.call('SET', KEYS[7], ARGV[8])
+end
+if ARGV[9] ~= '' then
+    redis.call('SET', KEYS[8], ARGV[9])
+end
+if ARGV[10] ~= '' then
+    redis.call('SET', KEYS[9], ARGV[10])
+end
+if ARGV[11] == '1' then
+    redis.call('SET', KEYS[10], ARGV[12])
+end
 if already_member == 0 or has_incarnation == 0 then
     redis.call('SET', KEYS[2], ARGV[3])
 end
@@ -242,6 +288,18 @@ redis.call('DEL', KEYS[16])
 -- restart) mints a fresh one only if it finds this key already absent --
 -- see _PUBLISH_MEMBERSHIP_LUA and its siblings.
 redis.call('DEL', KEYS[19])
+-- Headless/optional instance configuration resources appended after KEYS[21]
+-- so existing KEYS[1..21] indices stay fixed. Guarded for callers passing
+-- fewer keys directly.
+if KEYS[22] then
+    redis.call('DEL', KEYS[22])
+end
+if KEYS[23] then
+    redis.call('DEL', KEYS[23])
+end
+if KEYS[24] then
+    redis.call('DEL', KEYS[24])
+end
 return {#processing, #ingress, #opening, #retired_inbox}
 """
 
@@ -455,6 +513,9 @@ def start_agent(
     launch_key = prefix(pod, tenant, agent=agent, resource="launch")
     profile_key = prefix(pod, tenant, agent=agent, resource="profile")
     provider_key = prefix(pod, tenant, agent=agent, resource="provider")
+    model_key = prefix(pod, tenant, agent=agent, resource="model")
+    effort_key = prefix(pod, tenant, agent=agent, resource="effort")
+    cwd_key = prefix(pod, tenant, agent=agent, resource="cwd")
     resume_key = prefix(pod, tenant, agent=agent, resource="resume")
     skip_key = prefix(pod, tenant, agent=agent, resource="skip-permissions")
     tools_key = prefix(pod, tenant, agent=agent, resource="claude-tools")
@@ -463,11 +524,20 @@ def start_agent(
     cli = payload.get("cli", "claude")
     profile = payload.get("profile")
     provider = payload.get("provider")
+    model = payload.get("model")
+    effort = payload.get("effort")
+    cwd = payload.get("cwd")
     resume = payload.get("resume")
     skip_permissions = payload.get("skip_permissions")
     claude_tools = payload.get("claude_tools") if "claude_tools" in payload else None
-    if agent_port_type == "tmux":
-        if not isinstance(cli, str) or not cli:
+    if agent_port_type in ("tmux", "headless"):
+        if agent_port_type == "headless":
+            if not isinstance(cli, str) or cli not in _HEADLESS_CLIS:
+                raise ProvableLifecycleRejection(
+                    "StartAgent payload.cli for port_type 'headless' must be one of: "
+                    + ", ".join(sorted(_HEADLESS_CLIS))
+                )
+        elif not isinstance(cli, str) or not cli:
             raise ProvableLifecycleRejection("StartAgent payload.cli must be a non-empty string")
         if profile:
             try:
@@ -488,7 +558,39 @@ def start_agent(
                 raise ProvableLifecycleRejection(str(exc)) from exc
         elif provider not in (None, ""):
             raise ProvableLifecycleRejection("StartAgent payload.provider must be a segment string")
-        if resume is not None and not isinstance(resume, bool):
+        if model is not None:
+            if (
+                not isinstance(model, str)
+                or not model.strip()
+                or any(ord(c) < 32 or ord(c) == 127 for c in model)
+            ):
+                raise ProvableLifecycleRejection(
+                    "StartAgent payload.model must be a non-empty string without control characters"
+                )
+        if effort is not None:
+            if (
+                not isinstance(effort, str)
+                or not effort.strip()
+                or any(ord(c) < 32 or ord(c) == 127 for c in effort)
+            ):
+                raise ProvableLifecycleRejection(
+                    "StartAgent payload.effort must be a non-empty string without control characters"
+                )
+        if cwd is not None:
+            if (
+                not isinstance(cwd, str)
+                or not cwd.strip()
+                or any(c in cwd for c in ("\x00", "\n", "\r"))
+            ):
+                raise ProvableLifecycleRejection(
+                    "StartAgent payload.cwd must be a non-empty path string"
+                )
+        if agent_port_type == "headless":
+            if resume is not None:
+                raise ProvableLifecycleRejection(
+                    "StartAgent payload.resume does not apply to port_type 'headless'"
+                )
+        elif resume is not None and not isinstance(resume, bool):
             raise ProvableLifecycleRejection("StartAgent payload.resume must be a boolean")
         if skip_permissions is not None and not isinstance(skip_permissions, bool):
             raise ProvableLifecycleRejection(
@@ -537,6 +639,52 @@ def start_agent(
                 agent,
                 agent_port_type,
                 uuid4().hex,
+            ),
+        )
+        return
+
+    if agent_port_type == "headless":
+        if policy_supplied:
+            _write_desired(
+                committed, "policy reset", "policy reset", lambda: r.delete(policy_key)
+            )
+            for side, values in policy.items():
+                _write_desired(
+                    committed, f"{side} policy published", f"{side} policy publish",
+                    lambda side=side, values=values: r.hset(
+                        policy_key, side, serialized_policy[side]
+                    ),
+                )
+        skip_value = "" if skip_permissions is None else ("1" if skip_permissions else "0")
+        tools_present = "1" if "claude_tools" in payload else "0"
+        _write_desired(
+            committed, "headless config and registry row published",
+            "headless config and registry row publish",
+            lambda: r.eval(
+                _PUBLISH_HEADLESS_MEMBERSHIP_LUA,
+                10,
+                registry_key,
+                incarnation_key(pod, tenant, agent),
+                launch_key,
+                profile_key,
+                provider_key,
+                model_key,
+                effort_key,
+                cwd_key,
+                skip_key,
+                tools_key,
+                agent,
+                agent_port_type,
+                uuid4().hex,
+                cli,
+                profile or "",
+                provider or "",
+                model or "",
+                effort or "",
+                cwd or "",
+                skip_value,
+                tools_present,
+                claude_tools if tools_present == "1" else "",
             ),
         )
         return
@@ -605,6 +753,30 @@ def start_agent(
         _write_desired(
             committed, "claude_tools published", "claude_tools publish",
             lambda: r.set(tools_key, claude_tools),
+        )
+    if model is not None:
+        old_model = r.get(model_key) if existing_port_type == "tmux" else None
+        old_model = old_model.decode() if isinstance(old_model, bytes) else old_model
+        config_changed = config_changed or (existing_port_type == "tmux" and old_model != model)
+        _write_desired(
+            committed, "model published", "model publish",
+            lambda: r.set(model_key, model),
+        )
+    if effort is not None:
+        old_effort = r.get(effort_key) if existing_port_type == "tmux" else None
+        old_effort = old_effort.decode() if isinstance(old_effort, bytes) else old_effort
+        config_changed = config_changed or (existing_port_type == "tmux" and old_effort != effort)
+        _write_desired(
+            committed, "effort published", "effort publish",
+            lambda: r.set(effort_key, effort),
+        )
+    if cwd is not None:
+        old_cwd = r.get(cwd_key) if existing_port_type == "tmux" else None
+        old_cwd = old_cwd.decode() if isinstance(old_cwd, bytes) else old_cwd
+        config_changed = config_changed or (existing_port_type == "tmux" and old_cwd != cwd)
+        _write_desired(
+            committed, "cwd published", "cwd publish",
+            lambda: r.set(cwd_key, cwd),
         )
     if policy_supplied:
         _write_desired(
@@ -713,7 +885,7 @@ def stop_agent(
         committed, "registry row removed and owned lead cleared", "registry/lead removal",
         lambda: r.eval(
             _REMOVE_MEMBERSHIP_AND_OWN_LEAD_LUA,
-            21,
+            24,
             registry_key,
             prefix(pod, tenant, resource="lead"),
             receive_processing_key(pod, tenant, agent),
@@ -735,10 +907,13 @@ def stop_agent(
             incarnation_key(pod, tenant, agent),
             prefix(pod, tenant, agent=agent, resource="inbox"),
             retired_inbox_key(pod, tenant),
+            prefix(pod, tenant, agent=agent, resource="model"),
+            prefix(pod, tenant, agent=agent, resource="effort"),
+            prefix(pod, tenant, agent=agent, resource="cwd"),
             agent,
         ),
     )
-    if agent_port_type != "api":
+    if agent_port_type in TUI_PORT_TYPES:
         try:
             kill_window(agent)
         except Exception as exc:
@@ -756,15 +931,17 @@ def pause_agent(
 ) -> None:
     """Mark an agent paused, then interrupt its CLI without changing membership."""
     agent, _ = _target(envelope, _TARGET_ONLY_KEYS)
+    agent_port_type = port_type(r, pod=pod, tenant=tenant, agent=agent)
     committed: list[str] = []
     _write_desired(
         committed, "paused marker published", "paused marker publish",
         lambda: r.set(prefix(pod, tenant, agent=agent, resource="paused"), 1),
     )
-    try:
-        interrupt_window(agent)
-    except Exception as exc:
-        raise _actual_unknown(committed, "interrupting the window", exc) from exc
+    if agent_port_type in TUI_PORT_TYPES:
+        try:
+            interrupt_window(agent)
+        except Exception as exc:
+            raise _actual_unknown(committed, "interrupting the window", exc) from exc
 
 
 @_record_lifecycle("resume_agent")
@@ -779,17 +956,19 @@ def resume_agent(
 ) -> None:
     """Clear pause, resume the CLI, then kick once per queued ingress envelope."""
     agent, _ = _target(envelope, _TARGET_ONLY_KEYS)
+    agent_port_type = port_type(r, pod=pod, tenant=tenant, agent=agent)
     committed: list[str] = []
     _write_desired(
         committed, "paused marker removed", "paused marker removal",
         lambda: r.delete(prefix(pod, tenant, agent=agent, resource="paused")),
     )
     actual_acknowledged: list[str] = []
-    try:
-        resume_window(agent)
-        actual_acknowledged.append("window resumed")
-    except Exception as exc:
-        raise _actual_unknown(committed, "resuming the window", exc) from exc
+    if agent_port_type in TUI_PORT_TYPES:
+        try:
+            resume_window(agent)
+            actual_acknowledged.append("window resumed")
+        except Exception as exc:
+            raise _actual_unknown(committed, "resuming the window", exc) from exc
     try:
         depth = r.llen(prefix(pod, tenant, agent=agent, resource="ingress"))
     except Exception as exc:

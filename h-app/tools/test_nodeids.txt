@@ -84,9 +84,13 @@ h-app/tests/test_agentlifecycle.py::test_logging_failure_does_not_replace_partia
 h-app/tests/test_agentlifecycle.py::test_logging_failure_does_not_replace_proven_rejection
 h-app/tests/test_agentlifecycle.py::test_logging_failure_does_not_replace_success
 h-app/tests/test_agentlifecycle.py::test_logging_failure_does_not_replace_unknown_write_outcome
+h-app/tests/test_agentlifecycle.py::test_pause_and_resume_headless_skip_tmux_window_callbacks
 h-app/tests/test_agentlifecycle.py::test_rehired_name_cannot_inherit_predecessor_runtime_identity
 h-app/tests/test_agentlifecycle.py::test_start_agent_first_claim_and_later_preserve_report_success
 h-app/tests/test_agentlifecycle.py::test_start_agent_publishes_lead_with_membership_and_window_cause_atomically
+h-app/tests/test_agentlifecycle.py::test_start_and_stop_headless_agent_atomically_sets_and_cleans_resources
+h-app/tests/test_agentlifecycle.py::test_start_headless_rejects_invalid_cli_and_resume_without_writes
+h-app/tests/test_agentlifecycle.py::test_start_headless_wrongtype_registry_is_no_write
 h-app/tests/test_agentlifecycle.py::test_stop_agent_purges_instance_delivery_state_before_killing_window
 h-app/tests/test_agentlifecycle.py::test_stop_and_rehire_cannot_open_predecessor_processing_custody
 h-app/tests/test_agentlifecycle.py::test_stop_cleanup_cannot_erase_successor_delivery_identity
@@ -105,6 +109,8 @@ h-app/tests/test_agentlifecycle.py::test_successful_public_stop_clears_current_l
 h-app/tests/test_agentlifecycle.py::test_successor_cannot_read_predecessors_inbox_content
 h-app/tests/test_agentlifecycle.py::test_undeliverable_record_preserves_non_utf8_raw_exactly
 h-app/tests/test_api.py::AgentContextsRealRedisTests::test_claude_sdk_agent_with_no_contexts_yet
+h-app/tests/test_api.py::AgentContextsRealRedisTests::test_delete_context_forgets_and_enforces_scope
+h-app/tests/test_api.py::AgentContextsRealRedisTests::test_headless_agent_lists_live_contexts
 h-app/tests/test_api.py::AgentContextsRealRedisTests::test_lists_live_contexts_for_the_agent
 h-app/tests/test_api.py::AgentContextsRealRedisTests::test_non_claude_sdk_agent_is_404
 h-app/tests/test_api.py::AgentContextsRealRedisTests::test_requires_auth
@@ -243,6 +249,7 @@ h-app/tests/test_channels.py::ChannelTests::test_send_switch_receive_integration
 h-app/tests/test_channels.py::ChannelTests::test_send_threads_in_reply_to_onto_the_wire
 h-app/tests/test_channels.py::ChannelTests::test_send_without_in_reply_to_leaves_it_absent
 h-app/tests/test_channels.py::ChannelTests::test_unicast_missing_hget_value_dead_letters_without_kick
+h-app/tests/test_channels.py::ChannelTests::test_unreplied_api_to_headless_opens_and_reply_with_in_reply_to_clears
 h-app/tests/test_channels.py::ChannelTests::test_unreplied_coop_participant_never_opens_an_entry
 h-app/tests/test_channels.py::ChannelTests::test_unreplied_count_opens_increments_and_reply_clears
 h-app/tests/test_channels.py::ChannelTests::test_unreplied_legacy_coop_token_participant_never_opens_an_entry
@@ -827,6 +834,7 @@ h-app/tests/test_office_by_name.py::test_if_inet6_parser_reads_prefixes
 h-app/tests/test_office_by_name.py::test_local_subnets_always_include_loopback
 h-app/tests/test_office_cli.py::test_add_printed_id_is_created_and_takeable_on_assignees_board
 h-app/tests/test_office_cli.py::test_add_refuses_an_id_the_board_already_holds_and_unknown_targets
+h-app/tests/test_office_cli.py::test_add_refuses_headless_target
 h-app/tests/test_office_cli.py::test_add_rejects_unusable_authority_before_sending[blank]
 h-app/tests/test_office_cli.py::test_add_rejects_unusable_authority_before_sending[empty]
 h-app/tests/test_office_cli.py::test_add_rejects_unusable_authority_before_sending[too-long]
@@ -842,6 +850,7 @@ h-app/tests/test_office_cli.py::test_board_moves_preserve_doing_ticket_when_tran
 h-app/tests/test_office_cli.py::test_board_moves_preserve_doing_ticket_when_transition_fails_before_execution[command1]
 h-app/tests/test_office_cli.py::test_board_moves_preserve_doing_ticket_when_transition_fails_before_execution[command2]
 h-app/tests/test_office_cli.py::test_board_moves_preserve_doing_ticket_when_transition_fails_before_execution[command3]
+h-app/tests/test_office_cli.py::test_broadcast_excludes_headless_by_default_and_includes_with_flag
 h-app/tests/test_office_cli.py::test_broadcast_reads_stdin
 h-app/tests/test_office_cli.py::test_broadcast_resolves_tmux_peers_without_self
 h-app/tests/test_office_cli.py::test_broken_pipe_during_dispatch_exits_quietly
@@ -854,11 +863,13 @@ h-app/tests/test_office_cli.py::test_cancel_without_id_abandons_active_ticket_de
 h-app/tests/test_office_cli.py::test_clone_to_all_dry_run_reports_without_writing
 h-app/tests/test_office_cli.py::test_clone_to_all_uses_host_workdir_fallback
 h-app/tests/test_office_cli.py::test_concurrent_takes_leave_exactly_one_doing_ticket
+h-app/tests/test_office_cli.py::test_contexts_forget_calls_memory_forget_and_validates_segment
 h-app/tests/test_office_cli.py::test_contexts_lists_live_contexts
 h-app/tests/test_office_cli.py::test_contexts_rejects_non_claude_sdk_agent
 h-app/tests/test_office_cli.py::test_contexts_rejects_unknown_agent
 h-app/tests/test_office_cli.py::test_contexts_reports_none_for_a_fresh_agent
 h-app/tests/test_office_cli.py::test_contexts_requires_agent_flag
+h-app/tests/test_office_cli.py::test_contexts_works_for_headless_agent
 h-app/tests/test_office_cli.py::test_delete_miss_names_own_board_scope_and_preserves_assignees_ticket
 h-app/tests/test_office_cli.py::test_dispatch_table_has_no_duplicate_names_and_matches_derived_maps
 h-app/tests/test_office_cli.py::test_done_json_flag_prints_full_ticket
@@ -873,6 +884,10 @@ h-app/tests/test_office_cli.py::test_hire_carries_profile_provider_resume_permis
 h-app/tests/test_office_cli.py::test_hire_defaults_to_fresh_session
 h-app/tests/test_office_cli.py::test_hire_fresh_and_no_skip_permissions
 h-app/tests/test_office_cli.py::test_hire_has_no_export_import_flags
+h-app/tests/test_office_cli.py::test_hire_headless_and_shorthand_with_model_effort_cwd
+h-app/tests/test_office_cli.py::test_hire_headless_rejects_conflicting_port_tmux
+h-app/tests/test_office_cli.py::test_hire_headless_rejects_tmux_only_session_flags[--fresh]
+h-app/tests/test_office_cli.py::test_hire_headless_rejects_tmux_only_session_flags[--resume]
 h-app/tests/test_office_cli.py::test_hire_wait_accepts_zero_as_an_immediate_single_check
 h-app/tests/test_office_cli.py::test_hire_wait_bare_flag_defaults_to_five_seconds_not_thirty
 h-app/tests/test_office_cli.py::test_hire_wait_explicit_read_failure_is_reported_as_unknown_not_a_real_timeout
@@ -906,7 +921,9 @@ h-app/tests/test_office_cli.py::test_malformed_authority_in_a_payload_is_dropped
 h-app/tests/test_office_cli.py::test_malformed_board_entry_raises_office_error_not_board_error
 h-app/tests/test_office_cli.py::test_notices_for_a_multi_board_add_carry_the_canonical_id
 h-app/tests/test_office_cli.py::test_peers_interfaces_labels_api_and_office_separately
+h-app/tests/test_office_cli.py::test_peers_lists_all_colleagues_and_labels_non_tmux
 h-app/tests/test_office_cli.py::test_peers_prints_only_other_tmux_agents
+h-app/tests/test_office_cli.py::test_peers_verbose_includes_port_model_and_effort
 h-app/tests/test_office_cli.py::test_peers_verbose_reads_launch_profile_and_current_task
 h-app/tests/test_office_cli.py::test_peers_warns_when_configured_lead_is_not_enrolled
 h-app/tests/test_office_cli.py::test_plain_done_prompts_for_outcome_in_legacy_interactive_guides
@@ -942,6 +959,7 @@ h-app/tests/test_office_cli.py::test_show_all_skips_unreadable_entries_and_repor
 h-app/tests/test_office_cli.py::test_show_can_read_another_enrolled_agents_ticket
 h-app/tests/test_office_cli.py::test_show_prints_full_ticket_without_mutating_board
 h-app/tests/test_office_cli.py::test_status_does_not_report_active_empty_board_as_blocked_by_delivery_marker
+h-app/tests/test_office_cli.py::test_status_includes_non_tmux_colleagues_with_real_states
 h-app/tests/test_office_cli.py::test_status_keeps_delivery_marker_visible_when_its_age_is_malformed
 h-app/tests/test_office_cli.py::test_status_keeps_unknown_presence_unknown_with_delivery_marker
 h-app/tests/test_office_cli.py::test_status_reports_unknown_with_no_activity_feed
@@ -1973,6 +1991,7 @@ h-app/tests/test_watchdog.py::WatchdogTests::test_doing_duration_does_not_repeat
 h-app/tests/test_watchdog.py::WatchdogTests::test_doing_duration_does_nothing_without_a_configured_lead
 h-app/tests/test_watchdog.py::WatchdogTests::test_doing_duration_messages_the_lead_directly_not_the_alerts_stream
 h-app/tests/test_watchdog.py::WatchdogTests::test_doing_duration_re_alerts_at_the_next_threshold_crossing
+h-app/tests/test_watchdog.py::WatchdogTests::test_headless_agent_never_triggers_tmux_pane_alerts_but_tracks_unreplied
 h-app/tests/test_watchdog.py::WatchdogTests::test_hold_duration_carries_the_hold_reason_into_the_alert_text
 h-app/tests/test_watchdog.py::WatchdogTests::test_hold_duration_different_ticket_resets_and_re_alerts
 h-app/tests/test_watchdog.py::WatchdogTests::test_hold_duration_does_not_fire_before_sixty_minutes

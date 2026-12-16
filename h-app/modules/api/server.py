@@ -23,8 +23,8 @@ from starlette.concurrency import run_in_threadpool
 
 from core.channels import DeadLetter, send
 from core.envelope import EnvelopeError, resolve_destination
-from core.keys import ingress_stalled_key, prefix
-from core.registry import is_member, members, port_type
+from core.keys import ingress_stalled_key, prefix, validate_segment
+from core.registry import CONTEXT_MEMORY_PORT_TYPES, is_member, members, port_type
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib import audit as audit_store
@@ -372,8 +372,12 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
-            "desc": "List the hot-tier memory contexts a claude_sdk agent currently has live turns for (see the `context` field on a Message payload).",
+            "desc": "List the hot-tier memory contexts a headless or claude_sdk agent currently has live turns for (see the `context` field on a Message payload).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts',
+        },
+        "/agents/{agent}/contexts/{context}": {
+            "desc": "Forget one hot-tier memory context for a headless or claude_sdk agent, removing its turns, index, and dedup markers.",
+            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts/bgp-65001',
         },
         "/agents/{agent}/envelopes": {
             "desc": "Post an envelope of any kind to a specific agent or broadcast to 'all'. Accepts standard envelope shape, sugar `{\"text\": \"...\"}` for Message, and optional `\"as\"` for api client source identity.",
@@ -447,7 +451,11 @@ def _render_restdoc_html(app: FastAPI) -> str:
                 "curl": f'curl -X {method} -H "Authorization: Bearer $API_TOKEN" http://localhost:8080{path}',
             },
         )
-        badge_class = "badge-get" if method == "GET" else "badge-post"
+        badge_class = (
+            "badge-get" if method == "GET"
+            else "badge-delete" if method == "DELETE"
+            else "badge-post"
+        )
         routes_html.append(
             f"""
         <div class="route-card" id="route-{path.replace('/', '-').strip('-')}">
@@ -480,6 +488,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
       --code-bg: #090d16;
       --method-get: #16a34a;
       --method-post: #2563eb;
+      --method-delete: #dc2626;
       --warning-bg: #451a03;
       --warning-border: #b45309;
       --warning-text: #fde68a;
@@ -550,6 +559,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
     }}
     .badge-get {{ background: var(--method-get); }}
     .badge-post {{ background: var(--method-post); }}
+    .badge-delete {{ background: var(--method-delete); }}
     pre, code {{
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       background: var(--code-bg);
@@ -936,7 +946,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(settings.api_cors_origins),
-            allow_methods=["GET", "POST"],
+            allow_methods=["GET", "POST", "DELETE"],
             allow_headers=["Authorization", "Content-Type"],
         )
 
@@ -1292,21 +1302,39 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raise HTTPException(status_code=404, detail="unknown agent")
         return board_response(agent, [client.lrange(key, 0, -1) for key in keys])
 
+    def _context_memory_agent(agent: str) -> ChatMemory:
+        try:
+            prefix(settings.pod, settings.tenant, agent)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="invalid agent") from exc
+        if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
+            raise HTTPException(status_code=404, detail="unknown agent")
+        if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) not in CONTEXT_MEMORY_PORT_TYPES:
+            raise HTTPException(status_code=404, detail="agent has no memory contexts")
+        return ChatMemory(client, settings.pod, settings.tenant, agent, ttl_seconds_max=CHAT_MEMORY_TTL_SECONDS)
+
     @app.get("/agents/{agent}/contexts")
     def agent_contexts(agent: str) -> dict[str, Any]:
         # Same shape as get_messages's own two-step check (existence via
         # a KeyError-raising helper, then port_type) -- direct Redis read,
         # same as agent_board/agent_queues, not a round trip through a
         # ListContexts envelope: this door reads the same underlying
-        # lib/chat_memory.py store modules/claude_sdk/port.py's own
-        # ListContexts opener does, rather than duplicating the listing
-        # logic in two places.
-        if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
-            raise HTTPException(status_code=404, detail="unknown agent")
-        if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) != "claude_sdk":
-            raise HTTPException(status_code=404, detail="agent has no memory contexts")
-        memory = ChatMemory(client, settings.pod, settings.tenant, agent, ttl_seconds_max=CHAT_MEMORY_TTL_SECONDS)
+        # lib/chat_memory.py store directly.
+        memory = _context_memory_agent(agent)
         return {"agent": agent, "contexts": memory.list_chat_ids()}
+
+    @app.delete("/agents/{agent}/contexts/{context}")
+    def delete_agent_context(agent: str, context: str) -> dict[str, Any]:
+        memory = _context_memory_agent(agent)
+        try:
+            validated = validate_segment(context)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="invalid context name",
+            ) from exc
+        removed = memory.forget(validated)
+        return {"agent": agent, "context": validated, "removed": removed}
 
     @app.get("/board")
     def all_boards() -> dict[str, list[dict[str, Any]]]:

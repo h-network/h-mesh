@@ -211,6 +211,7 @@ class ApiTests(unittest.TestCase):
             ("GET", "/agents/{agent}/activity/stream"),
             ("GET", "/agents/{agent}/board"),
             ("GET", "/agents/{agent}/contexts"),
+            ("DELETE", "/agents/{agent}/contexts/{context}"),
             ("GET", "/board"),
             ("GET", "/alerts"),
             ("GET", "/alerts/stream"),
@@ -1001,6 +1002,7 @@ class CoopTokenApiTests(unittest.TestCase):
             self.assertEqual(request(self.app, "GET", path, token=self.token)[0], 403, path)
         self.assertEqual(request(self.app, "POST", "/agents/coop-a/messages", token=self.token, body={})[0], 405)
         self.assertEqual(request(self.app, "POST", "/agents/alice/board", token=self.token, body={})[0], 405)
+        self.assertEqual(request(self.app, "DELETE", "/agents/alice/contexts/ctx-1", token=self.token)[0], 403)
 
     def test_revoked_token_fails_immediately(self):
         self.assertEqual(self.post("alice", {"text": "hi"})[0], 202)
@@ -1292,11 +1294,17 @@ class AgentContextsRealRedisTests(unittest.TestCase):
         self.tenant = f"contexts-{os.urandom(4).hex()}"
         self.registry = prefix(self.pod, self.tenant, resource="registry")
         self.r.hset(self.registry, "bob", "claude_sdk")
+        self.r.hset(self.registry, "research", "headless")
         self.r.hset(self.registry, "alice", "tmux")
         self.app = create_app(
             settings=ApiSettings(pod=self.pod, tenant=self.tenant, api_token="secret"),
             redis_client=self.r,
         )
+
+    def tearDown(self):
+        keys = self.r.keys(prefix(self.pod, self.tenant) + ":*")
+        if keys:
+            self.r.delete(*keys)
 
     def test_unknown_agent_is_404(self):
         status, body = request(self.app, "GET", "/agents/nobody/contexts", token="secret")
@@ -1319,6 +1327,34 @@ class AgentContextsRealRedisTests(unittest.TestCase):
         status, body = request(self.app, "GET", "/agents/bob/contexts", token="secret")
         self.assertEqual(status, 200)
         self.assertEqual(body, {"agent": "bob", "contexts": ["bgp-65001", "ospf-area0"]})
+
+    def test_headless_agent_lists_live_contexts(self):
+        memory = ChatMemory(self.r, self.pod, self.tenant, "research", ttl_seconds_max=3600)
+        memory.write_turn("sprint-1", "user", "hello", 3600)
+
+        status, body = request(self.app, "GET", "/agents/research/contexts", token="secret")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"agent": "research", "contexts": ["sprint-1"]})
+
+    def test_delete_context_forgets_and_enforces_scope(self):
+        from unittest.mock import patch
+
+        with patch.object(ChatMemory, "forget", return_value=4, create=True) as mock_forget:
+            status, body = request(
+                self.app, "DELETE", "/agents/research/contexts/sprint-1", token="secret"
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"agent": "research", "context": "sprint-1", "removed": 4})
+        mock_forget.assert_called_once_with("sprint-1")
+
+        # Auth required
+        status, _ = request(self.app, "DELETE", "/agents/research/contexts/sprint-1")
+        self.assertEqual(status, 401)
+        # Non-memory / unknown agents -> 404
+        self.assertEqual(request(self.app, "DELETE", "/agents/alice/contexts/sprint-1", token="secret")[0], 404)
+        self.assertEqual(request(self.app, "DELETE", "/agents/nobody/contexts/sprint-1", token="secret")[0], 404)
+        # Malformed context -> 422
+        self.assertEqual(request(self.app, "DELETE", "/agents/research/contexts/Bad_Ctx!", token="secret")[0], 422)
 
     def test_requires_auth(self):
         status, _ = request(self.app, "GET", "/agents/bob/contexts")

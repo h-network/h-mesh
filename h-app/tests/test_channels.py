@@ -548,6 +548,37 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(json.loads(tokens["telegram"])["count"], 1)
         self.assertNotIn("home-architect", self._send_from("home-architect"))
 
+    def test_unreplied_api_to_headless_opens_and_reply_with_in_reply_to_clears(self):
+        from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, TUI_PORT_TYPES
+
+        self.assertEqual(COLLEAGUE_PORT_TYPES, frozenset({"tmux", "headless", "openshell", "claude_sdk"}))
+        self.assertEqual(TUI_PORT_TYPES, frozenset({"tmux"}))
+        self.assertEqual(CONTEXT_MEMORY_PORT_TYPES, frozenset({"headless", "claude_sdk"}))
+
+        self.register(telegram="api", research="headless", architect="tmux")
+        inbound_id = send(
+            self.redis, pod=POD, tenant=TENANT, source="telegram",
+            destination="research", payload={"text": "look this up"},
+        )
+        key = prefix(POD, TENANT, "research", "unreplied")
+        tracked = json.loads(self.redis.hget(key, "telegram"))
+        self.assertEqual(tracked["count"], 1)
+
+        # Peer colleague traffic never touches unreplied.
+        send(
+            self.redis, pod=POD, tenant=TENANT, source="architect",
+            destination="research", payload={"text": "peer note"},
+        )
+        self.assertEqual(list(self.redis.hashes.get(key, {})), ["telegram"])
+
+        # Reply from headless agent with in_reply_to clears unreplied cleanly.
+        send(
+            self.redis, pod=POD, tenant=TENANT, source="research",
+            destination="telegram", payload={"text": "answer"},
+            in_reply_to=inbound_id,
+        )
+        self.assertIsNone(self.redis.hget(key, "telegram"))
+
     def test_receive_dead_letters_opener_rejection(self):
         envelope_id = send(
             self.redis, pod=POD, tenant=TENANT, source="alice",
