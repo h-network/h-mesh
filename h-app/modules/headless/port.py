@@ -43,7 +43,7 @@ from lib.h_agent_contract import (
     build_json_stdin,
     parse_json_result,
 )
-from lib.paths import ensure_workdir_ownership, get_agent_workdir
+from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workdir
 from lib.profile_env import resolve_claude_profile_env
 from lib.reply_correlation import record_delivered
 
@@ -92,10 +92,24 @@ def _agent_provider(r, pod: str, tenant: str, agent: str) -> dict | None:
 
 
 def _build_env(
-    r, pod: str, tenant: str, agent: str, profile: str | None, provider: dict | None
+    r, pod: str, tenant: str, agent: str, profile: str | None, provider: dict | None,
+    venv_bin: str | None = None,
 ) -> dict[str, str]:
-    """Subprocess environment; this process's own ``os.environ`` is never touched."""
+    """Subprocess environment; this process's own ``os.environ`` is never touched.
+
+    The port is started by the switch/daemons from a minimal environment, so
+    the child's PATH is rebuilt (venv bin, user bin dirs, the caller's own
+    entries, system dirs) rather than inherited as-is: ``h-agent`` and
+    ``h-mesh-office`` must resolve without any shell startup file. POD/TENANT
+    and AGENT_NAME address the child's own office commands at this exact
+    agent, and OFFICE_TOOLS names the command it should use to reach the
+    office (an explicit non-empty caller value wins).
+    """
     env = dict(os.environ)
+    env["PATH"] = build_pane_path(venv_bin=venv_bin)
+    env["OFFICE_TOOLS"] = os.environ.get("OFFICE_TOOLS") or "h-mesh-office"
+    env["POD"] = pod
+    env["TENANT"] = tenant
     env["AGENT_NAME"] = agent
     env.update(resolve_claude_profile_env(profile))
     if provider:

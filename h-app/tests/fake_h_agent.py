@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 _SCRIPT = '''#!{python}
-import json, os, sys
+import json, os, subprocess, sys
 
 directory = os.path.dirname(os.path.abspath(__file__))
 stdin = sys.stdin.read()
@@ -27,14 +27,27 @@ if os.path.exists(calls):
         number += sum(1 for _ in handle)
 watched = ("AGENT_NAME", "AGENT_PROVIDER_URL", "AGENT_PROVIDER_TOKEN", "AGENT_PROVIDER_MODEL",
            "AGENT_PROVIDER_SMALL_MODEL", "AGENT_SKIP_PERMISSIONS", "AGENT_CLAUDE_TOOLS",
-           "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CODE_OAUTH_TOKEN")
+           "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CODE_OAUTH_TOKEN",
+           "PATH", "OFFICE_TOOLS", "POD", "TENANT")
+config_path = os.path.join(directory, "config.json")
+config = json.load(open(config_path)) if os.path.exists(config_path) else {{}}
+# Optional: run OFFICE_TOOLS (as the vendor CLI's shell tool would) with this
+# process's environment, recording how each invocation ended.
+office_results = []
+for args in config.get("office", []):
+    try:
+        proc = subprocess.run([os.environ.get("OFFICE_TOOLS", "h-mesh-office")] + args,
+                              capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        office_results.append({{"args": args, "returncode": proc.returncode,
+                                "stdout": proc.stdout[:300], "stderr": proc.stderr[:300]}})
+    except Exception as exc:
+        office_results.append({{"args": args, "error": type(exc).__name__}})
 with open(calls, "a") as handle:
     handle.write(json.dumps({{
         "argv": sys.argv[1:], "stdin": stdin, "cwd": os.getcwd(),
         "env": {{k: os.environ[k] for k in watched if k in os.environ}},
+        "office": office_results,
     }}) + "\\n")
-config_path = os.path.join(directory, "config.json")
-config = json.load(open(config_path)) if os.path.exists(config_path) else {{}}
 if "stdout" in config:
     sys.stdout.write(config["stdout"])
 else:

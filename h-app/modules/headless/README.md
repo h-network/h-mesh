@@ -46,6 +46,28 @@ and a string `response` commits the raw `(text, response)` with
 dead-letters the envelope. `--session` is never used. `ListContexts` replies
 with the agent's live contexts.
 
+## Child environment: PATH, OFFICE_TOOLS, POD/TENANT
+
+The port is started by the switch from a minimal environment, with no shell
+startup files, so it does not hand its own `PATH` on unchanged. The child's
+`PATH` is rebuilt with `lib.paths.build_pane_path()` (the same function tmux
+panes use): the venv `bin` first (`VIRTUAL_ENV`, else the interpreter's own
+directory), then `$PREFIX/bin`, `~/.local/bin` and `~/bin`, then the entries
+this process was started with, then the standard system directories, with
+duplicates removed. `h-agent` itself is resolved through this PATH too.
+
+The child also gets `AGENT_NAME` (the agent), `POD` and `TENANT` (this
+office), so any `h-mesh-office` command it runs addresses exactly this agent,
+and `OFFICE_TOOLS`: the caller's value when it is set and non-empty, else
+`h-mesh-office`. This process's own `os.environ` is never modified.
+
+Troubleshooting a child that cannot reach the office: first tell an absent
+installation from a missing `PATH` entry. `command -v h-mesh-office` run as
+the agent's user (or `ls <venv>/bin/h-mesh-office`) says whether it is
+installed at all; if it is, check that its directory is the venv `bin`, a user
+bin directory above, or on the port's own `PATH`. Check only those paths and
+names -- do not dump the whole environment, which holds credentials.
+
 ## Usage
 
 Any run that reports `usage` appends a raw record (usage, `usage_is_incomplete`,
