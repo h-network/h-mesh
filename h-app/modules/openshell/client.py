@@ -55,6 +55,30 @@ class OpenShellUnavailable(RuntimeError):
     """
 
 
+class OpenShellNotFound(OpenShellUnavailable):
+    """The requested OpenShell resource does not exist on the gateway."""
+
+
+def _is_not_found(exc: Exception) -> bool:
+    if isinstance(exc, grpc.Call) and exc.code() == grpc.StatusCode.NOT_FOUND:
+        return True
+    grpc_status = getattr(exc, "grpc_status", None)
+    if grpc_status == grpc.StatusCode.NOT_FOUND:
+        return True
+    code_attr = getattr(exc, "code", None)
+    if callable(code_attr):
+        try:
+            if code_attr() == grpc.StatusCode.NOT_FOUND:
+                return True
+        except Exception:
+            pass
+    elif code_attr == grpc.StatusCode.NOT_FOUND:
+        return True
+    if isinstance(exc, SandboxError) and "not found" in str(exc).lower():
+        return True
+    return False
+
+
 def _endpoint(explicit: str | None) -> str:
     endpoint = explicit or os.environ.get(OPENSHELL_GATEWAY_ENDPOINT_ENV)
     if not endpoint:
@@ -144,7 +168,7 @@ class OpenShellClient:
             ws_client.get(self.workspace)
             return
         except (grpc.RpcError, SandboxError) as exc:
-            if not (isinstance(exc, grpc.Call) and exc.code() == grpc.StatusCode.NOT_FOUND):
+            if not _is_not_found(exc):
                 raise OpenShellUnavailable(
                     f"ensure_workspace({self.workspace!r}) failed: {exc}"
                 ) from exc
@@ -159,6 +183,7 @@ class OpenShellClient:
         self,
         name: str,
         *,
+        image: str | None = None,
         providers: Sequence[str] = (),
         environment: Mapping[str, str] | None = None,
         labels: Mapping[str, str] | None = None,
@@ -207,6 +232,8 @@ class OpenShellClient:
                 "environment": dict(environment or {}),
                 "providers": list(providers),
             }
+            if image:
+                spec_kwargs["template"] = openshell_pb2.SandboxTemplate(image=image)
             policy = self._build_policy(
                 filesystem_read_only=filesystem_read_only,
                 filesystem_read_write=filesystem_read_write,
@@ -294,6 +321,8 @@ class OpenShellClient:
         try:
             return self._client.get(name, workspace=self.workspace)
         except (grpc.RpcError, SandboxError) as exc:
+            if _is_not_found(exc):
+                raise OpenShellNotFound(f"get_sandbox({name!r}) not found: {exc}") from exc
             raise OpenShellUnavailable(f"get_sandbox({name!r}) failed: {exc}") from exc
 
     def list_sandboxes(
@@ -305,9 +334,15 @@ class OpenShellClient:
     ) -> list[SandboxRef]:
         """List sandboxes in this client's workspace."""
         try:
-            return self._client.list(
-                workspace=self.workspace, limit=limit, offset=offset, label_selector=label_selector
-            )
+            try:
+                result = self._client.list(
+                    workspace=self.workspace, page_size=limit, label_selector=label_selector
+                )
+            except TypeError:
+                result = self._client.list(
+                    workspace=self.workspace, limit=limit, offset=offset, label_selector=label_selector
+                )
+            return list(result)
         except (grpc.RpcError, SandboxError) as exc:
             raise OpenShellUnavailable(f"list_sandboxes() failed: {exc}") from exc
 
