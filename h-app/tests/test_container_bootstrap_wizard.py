@@ -15,6 +15,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 from _tls_test_material import tls_host_uid
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -498,3 +500,116 @@ def test_wizard_openshell_mode_prompts_for_gateway_and_image_and_persists_them(t
     assert "OPENSHELL_SANDBOX_IMAGE=registry.example/sandbox:1" in text
     summary = (tmp_path / "SUMMARY.md").read_text()
     assert "gateway https://gw.example:8443, image registry.example/sandbox:1" in summary
+
+
+def _bootstrap(tmp_path, env_file, *args, extra_env=None):
+    env = _env(tmp_path)
+    env.update(extra_env or {})
+    return subprocess.run(
+        ["bash", str(BOOTSTRAP), "--pod", "testpod", "--tenant", "testtenant",
+         "--env-file", str(env_file), "--agents", "architect,worker", *args, "--non-interactive"],
+        env=env, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+    )
+
+
+@pytest.mark.parametrize("how", ["flag", "env", "uppercase"])
+def test_register_only_provider_non_interactive_binds_no_agent(tmp_path, how):
+    _fake_docker(tmp_path)
+    env_file = tmp_path / "office.env"
+    args = ["--provider-url", "http://10.0.0.5:8000/v1", "--provider-model", "m1"]
+    extra = {"PROVIDER_LOCAL_TOKEN": "reg-only-secret"}
+    if how == "env":
+        extra["AGENT_PROVIDERS"] = "none"
+    else:
+        args += ["--provider-agents", "NONE" if how == "uppercase" else "none"]
+    proc = _bootstrap(tmp_path, env_file, *args, extra_env=extra)
+    assert proc.returncode == 0, proc.stderr
+    text = _env_file_text(env_file)
+    assert "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in text
+    assert "PROVIDER_LOCAL_MODEL=m1" in text
+    assert "PROVIDER_LOCAL_TOKEN=reg-only-secret" in text
+    assert "AGENT_PROVIDERS=none" in text           # explicit, so a restart cannot revive old bindings
+    assert "agents: none; token: configured" in proc.stdout
+    assert "reg-only-secret" not in proc.stdout + proc.stderr
+
+
+def test_register_only_provider_survives_reruns_without_auto_binding_every_agent(tmp_path):
+    _fake_docker(tmp_path)
+    env_file = tmp_path / "office.env"
+    first = _bootstrap(tmp_path, env_file, "--provider-url", "http://10.0.0.5:8000",
+                       "--provider-model", "m1", "--provider-agents", "none")
+    assert first.returncode == 0, first.stderr
+    rerun = _bootstrap(tmp_path, env_file)               # no provider flags at all
+    assert rerun.returncode == 0, rerun.stderr
+    text = _env_file_text(env_file)
+    assert "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in text and "PROVIDER_LOCAL_MODEL=m1" in text
+    assert "AGENT_PROVIDERS=none" in text
+    # binding agents later is still explicit
+    bound = _bootstrap(tmp_path, env_file, "--provider-url", "http://10.0.0.5:8000",
+                       "--provider-model", "m1", "--provider-agents", "worker")
+    assert bound.returncode == 0, bound.stderr
+    assert "AGENT_PROVIDERS=worker=local" in _env_file_text(env_file)
+    # and going back to register-only clears the bindings but keeps the endpoint
+    unbound = _bootstrap(tmp_path, env_file, "--provider-url", "http://10.0.0.5:8000",
+                         "--provider-model", "m1", "--provider-agents", "none")
+    assert unbound.returncode == 0, unbound.stderr
+    text = _env_file_text(env_file)
+    assert "AGENT_PROVIDERS=none" in text and "AGENT_PROVIDERS=worker" not in text
+    assert "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in text
+
+
+def test_a_new_provider_without_an_agent_choice_still_binds_every_agent(tmp_path):
+    _fake_docker(tmp_path)
+    env_file = tmp_path / "office.env"
+    proc = _bootstrap(tmp_path, env_file, "--provider-url", "http://10.0.0.5:8000",
+                      "--provider-model", "m1")
+    assert proc.returncode == 0, proc.stderr
+    assert "AGENT_PROVIDERS=architect=local,worker=local" in _env_file_text(env_file)
+
+
+def test_register_only_provider_interactive_and_kept_on_rerun(tmp_path):
+    _fake_docker(tmp_path)
+    env_file = tmp_path / "office.env"
+    output, code = _run_wizard(
+        ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
+        env=_env(tmp_path),
+        answers=[
+            "architect,worker", "", "", "", "n", "", "",
+            "y", "http://10.0.0.5:8000", "m1", "none", "",
+            "n",
+        ],
+    )
+    assert code == 0, output
+    assert "'none' to only register it" in output
+    text = _env_file_text(env_file)
+    assert "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in text
+    assert "AGENT_PROVIDERS=none" in text
+
+    output_rerun, code_rerun = _run_wizard(
+        ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
+        env=_env(tmp_path),
+        answers=["", "", "", "", "", "", "", "", "n"],
+    )
+    assert code_rerun == 0, output_rerun
+    assert "Keep it? [Y/n]:" in output_rerun
+    rerun_text = _env_file_text(env_file)
+    assert "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in rerun_text
+    assert "AGENT_PROVIDERS=none" in rerun_text
+
+
+def test_bound_to_none_writes_an_explicit_clear_and_keeps_it_across_reruns(tmp_path):
+    _fake_docker(tmp_path)
+    env_file = tmp_path / "office.env"
+    bound = _bootstrap(tmp_path, env_file, "--provider-url", "http://10.0.0.5:8000",
+                       "--provider-model", "m1", "--provider-agents", "architect,worker")
+    assert bound.returncode == 0, bound.stderr
+    assert "AGENT_PROVIDERS=architect=local,worker=local" in _env_file_text(env_file)
+    cleared = _bootstrap(tmp_path, env_file, "--provider-url", "http://10.0.0.5:8000",
+                         "--provider-model", "m1", "--provider-agents", "none")
+    assert cleared.returncode == 0, cleared.stderr
+    for _ in range(2):                                    # and across restarts of the wizard
+        text = _env_file_text(env_file)
+        assert text.count("AGENT_PROVIDERS=") == 1 and "AGENT_PROVIDERS=none" in text
+        assert "=local" not in text
+        again = _bootstrap(tmp_path, env_file)
+        assert again.returncode == 0, again.stderr

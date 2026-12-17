@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -137,6 +138,11 @@ class OpenShellPortTests(unittest.TestCase):
         )
         self.no_ambient_creds.start()
         self.addCleanup(self.no_ambient_creds.stop)
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        state_env = patch.dict(os.environ, {"H_MESH_STATE_DIR": state.name})
+        state_env.start()
+        self.addCleanup(state_env.stop)
         self.redis = _TrimmingFakeRedis()
         registry = prefix(POD, TENANT, resource="registry")
         self.redis.hset(registry, "alice", "tmux")
@@ -512,6 +518,25 @@ class OpenShellPortTests(unittest.TestCase):
         self.assertEqual([parse(raw)["stream_id"] for raw in dead], [stream_id])
         self.client.get_sandbox.assert_not_called()
         self.client.exec_sandbox.assert_not_called()
+
+    def test_provider_add_and_rm_are_live_without_a_restart(self):
+        from lib import provider_config
+        self.redis.set(prefix(POD, TENANT, agent="bob", resource="provider"), "late-gpu")
+        with patch.dict(os.environ, {"PROVIDER_LATE_GPU_URL": "http://stale:8000"}):
+            provider_config.add_provider(TENANT, "late-gpu", "http://fresh:9000/", "new-model", token="t2")
+            self.queue()
+            deliver_openshell(self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client)
+            env = self.client.exec_sandbox.call_args.kwargs["env"]
+            self.assertEqual(env["AGENT_PROVIDER_URL"], "http://fresh:9000")
+            self.assertEqual(env["AGENT_PROVIDER_MODEL"], "new-model")
+            self.assertEqual(env["AGENT_PROVIDER_TOKEN"], "t2")
+            provider_config.remove_provider(TENANT, "late-gpu")
+            self.client.exec_sandbox.reset_mock()
+            stream_id = self.queue()
+            deliver_openshell(self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client)
+        self.client.exec_sandbox.assert_not_called()
+        dead = self.redis.lists[prefix(POD, TENANT, "bob", "dead")]
+        self.assertEqual([parse(raw)["stream_id"] for raw in dead], [stream_id])
 
     def test_empty_text_and_invalid_context_dead_letter_pre_exec(self):
         bad_payloads = [

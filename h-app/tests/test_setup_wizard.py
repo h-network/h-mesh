@@ -662,6 +662,27 @@ def test_wizard_round_trips_a_custom_provider_name_through_a_re_run(wizard_env, 
     )
 
 
+def test_wizard_blank_for_none_clears_previously_bound_agents(wizard_env, monkeypatch):
+    # bound -> none on the same tenant: the answer is the whole binding set,
+    # so a blank "Which agents use it?" must not keep what a previous run seeded.
+    ctx = wizard_env
+
+    def answers(agents):
+        return ["", "", "", "", "", "", "", "", "", "", "y", "", "http://127.0.0.1:1", "", "office-gpu", agents, ""]
+
+    for agents, expected in (("architect", "architect=office-gpu"), ("", None)):
+        output, code = _run_wizard(
+            cwd=str(REPO_ROOT), args=["--venv", sys.prefix, "--skip-install", "--skip-deps", "--no-daemons"],
+            env=ctx["env"], answers=answers(agents), timeout=30,
+        )
+        assert code == 0, output
+        monkeypatch.setenv("H_MESH_STATE_DIR", ctx["env"]["H_MESH_STATE_DIR"])
+        persisted = read_tenant_env(ctx["tenant"])
+        assert persisted.get("AGENT_PROVIDERS") == expected
+        assert persisted.get("PROVIDER_OFFICE_GPU_URL") == "http://127.0.0.1:1"
+    assert "currently bound: architect (the answer below replaces these)" in output   # the rerun said so
+
+
 _NO_DAEMONS_ARGS = ["--venv", sys.prefix, "--skip-install", "--skip-deps", "--no-daemons"]
 
 
