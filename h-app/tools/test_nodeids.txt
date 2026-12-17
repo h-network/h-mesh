@@ -2122,6 +2122,8 @@ h-app/tests/test_headless_port.py::ContractTests::test_parse_completed_result
 h-app/tests/test_headless_port.py::ContractTests::test_parse_failure_shapes_never_raise_and_are_not_ok
 h-app/tests/test_headless_port.py::ContractTests::test_parse_preserves_history_truncated_true
 h-app/tests/test_headless_port.py::ContractTests::test_unsupported_cli_is_rejected
+h-app/tests/test_headless_port.py::ContractTests::test_unhashable_or_unknown_status_fails_without_raising_and_keeps_usage
+h-app/tests/test_headless_port.py::ContractTests::test_oversized_integers_and_deep_nesting_fail_without_raising
 h-app/tests/test_headless_port.py::ProfileEnvTests::test_profiled_agent_gets_config_dirs
 h-app/tests/test_headless_port.py::ProfileEnvTests::test_token_absent_is_omitted_not_empty
 h-app/tests/test_headless_port.py::ProfileEnvTests::test_token_present_is_included

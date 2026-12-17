@@ -154,6 +154,21 @@ class ContractTests(unittest.TestCase):
             missing = {k: v for k, v in good.items() if k != key}
             self.assertFalse(parse_json_result(json.dumps(missing), 0).ok, key)
 
+    def test_unhashable_or_unknown_status_fails_without_raising_and_keeps_usage(self):
+        for status in ([], {}, [1], {"a": 1}, None, 5, "weird", True):
+            out = json.dumps({"status": status, "usage": {"input_tokens": 7}, "response": "x"})
+            result = parse_json_result(out, 0)
+            self.assertFalse(result.ok, status)
+            self.assertEqual(result.status, "failed", status)
+            self.assertEqual(result.usage, {"input_tokens": 7}, status)
+            self.assertEqual(result.error["code"], "invalid_result", status)
+
+    def test_oversized_integers_and_deep_nesting_fail_without_raising(self):
+        for out in ('{"duration_ms": ' + "9" * 5000 + "}", "[" * 100000):
+            result = parse_json_result(out, 0)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.error["code"], "invalid_output")
+
     def test_agent_name_is_parsed(self):
         out = json.dumps({"run_id": "r", "provider": "claude", "status": "completed",
                           "duration_ms": 1, "response": "x", "agent_name": "bob"})
@@ -358,7 +373,7 @@ class HeadlessPortTests(unittest.TestCase):
         base = {"run_id": "r", "provider": "claude", "status": "completed", "duration_ms": 1,
                 "response": "answer", "usage": {"input_tokens": 6}}
         variants = [{"error": {"code": "failed"}}, {"run_id": None}, {"provider": None},
-                    {"duration_ms": "1"}, {"provider": "codex"}]
+                    {"duration_ms": "1"}, {"provider": "codex"}, {"status": []}, {"status": {"a": 1}}]
         for change in variants:
             fake_h_agent.configure(self.bin, stdout=json.dumps({**base, **change}))
             self.queue(payload={"text": "x", "context": "ctx-a"})

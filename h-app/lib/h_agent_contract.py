@@ -208,20 +208,22 @@ def parse_json_result(
         return _failure(returncode, stderr, "empty_output", "h-agent produced no output")
     try:
         obj = json.loads(text)
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):  # JSONDecodeError, oversized ints
         return _failure(returncode, stderr, "invalid_output", "h-agent output is not valid JSON")
     if not isinstance(obj, dict):
         return _failure(returncode, stderr, "invalid_output", "h-agent output is not a JSON object")
-    status = obj.get("status")
-    status = status if isinstance(status, str) and status in _STATUSES else "failed"
+    raw_status = obj.get("status")
+    # Unhashable (list/dict) statuses must not reach a set membership test.
+    known_status = isinstance(raw_status, str) and raw_status in _STATUSES
+    status = raw_status if known_status else "failed"
     response = _opt(obj, "response", str)
     error = obj.get("error") if isinstance(obj.get("error"), dict) else None
-    if obj.get("status") == "completed":
+    if raw_status == "completed":
         problem = _completion_problem(obj, expected_provider)
         if problem is not None:
             status, response = "failed", None
             error = {"code": "invalid_result", "message": problem}
-    elif obj.get("status") not in _STATUSES:
+    elif not known_status:
         error = error or {"code": "invalid_result", "message": "missing or unknown status"}
     return HeadlessResult(
         returncode=returncode,
