@@ -12,7 +12,7 @@ RELAY_PARTICIPANT = "relay"
 # lifecycle, office CLI, API, and watchdog).
 COLLEAGUE_PORT_TYPES = frozenset({"tmux", "headless", "openshell"})
 TUI_PORT_TYPES = frozenset({"tmux"})
-CONTEXT_MEMORY_PORT_TYPES = frozenset({"headless"})
+CONTEXT_MEMORY_PORT_TYPES = frozenset({"headless", "openshell"})
 
 
 def members(r, *, pod: str, tenant: str) -> set[str]:

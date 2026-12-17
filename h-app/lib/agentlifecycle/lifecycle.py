@@ -22,7 +22,7 @@ from core.policy import tags_key
 from core.registry import TUI_PORT_TYPES, port_type
 
 
-_STARTABLE_VABS = {"tmux", "api", "headless"}
+_STARTABLE_VABS = {"tmux", "api", "headless", "openshell"}
 _HEADLESS_CLIS = frozenset({"claude", "codex", "agy", "grok"})
 _FIXED_PARTICIPANTS = {"api", "host"}
 _START_AGENT_KEYS = frozenset(
@@ -530,17 +530,21 @@ def start_agent(
     resume = payload.get("resume")
     skip_permissions = payload.get("skip_permissions")
     claude_tools = payload.get("claude_tools") if "claude_tools" in payload else None
-    if agent_port_type != "headless" and (
-        model is not None or effort is not None or cwd is not None
+    if cwd is not None and agent_port_type != "headless":
+        raise ProvableLifecycleRejection(
+            "StartAgent payload.cwd only applies to port_type 'headless'"
+        )
+    if agent_port_type not in ("headless", "openshell") and (
+        model is not None or effort is not None
     ):
         raise ProvableLifecycleRejection(
-            "StartAgent payload.model/effort/cwd only apply to port_type 'headless'"
+            "StartAgent payload.model/effort only apply to port_type 'headless' or 'openshell'"
         )
-    if agent_port_type in ("tmux", "headless"):
-        if agent_port_type == "headless":
+    if agent_port_type in ("tmux", "headless", "openshell"):
+        if agent_port_type in ("headless", "openshell"):
             if not isinstance(cli, str) or cli not in _HEADLESS_CLIS:
                 raise ProvableLifecycleRejection(
-                    "StartAgent payload.cli for port_type 'headless' must be one of: "
+                    f"StartAgent payload.cli for port_type {agent_port_type!r} must be one of: "
                     + ", ".join(sorted(_HEADLESS_CLIS))
                 )
         elif not isinstance(cli, str) or not cli:
@@ -591,10 +595,10 @@ def start_agent(
                 raise ProvableLifecycleRejection(
                     "StartAgent payload.cwd must be a non-empty path string"
                 )
-        if agent_port_type == "headless":
+        if agent_port_type in ("headless", "openshell"):
             if resume is not None:
                 raise ProvableLifecycleRejection(
-                    "StartAgent payload.resume does not apply to port_type 'headless'"
+                    f"StartAgent payload.resume does not apply to port_type {agent_port_type!r}"
                 )
         elif resume is not None and not isinstance(resume, bool):
             raise ProvableLifecycleRejection("StartAgent payload.resume must be a boolean")
@@ -649,7 +653,7 @@ def start_agent(
         )
         return
 
-    if agent_port_type == "headless":
+    if agent_port_type in ("headless", "openshell"):
         if policy_supplied:
             _write_desired(
                 committed, "policy reset", "policy reset", lambda: r.delete(policy_key)
@@ -664,8 +668,8 @@ def start_agent(
         skip_value = "" if skip_permissions is None else ("1" if skip_permissions else "0")
         tools_present = "1" if "claude_tools" in payload else "0"
         _write_desired(
-            committed, "headless config and registry row published",
-            "headless config and registry row publish",
+            committed, f"{agent_port_type} config and registry row published",
+            f"{agent_port_type} config and registry row publish",
             lambda: r.eval(
                 _PUBLISH_HEADLESS_MEMBERSHIP_LUA,
                 10,

@@ -31,6 +31,9 @@ _SERVICE_ROUTES: dict[str, _Route] = {
     "openshell-port": _Route(
         "run the OpenShell port", "modules.openshell.port", accepts_argv=True
     ),
+    "openshell-reconciler": _Route(
+        "run the OpenShell reconciler", "services.openshell_reconciler"
+    ),
     "session": _Route("run the session service", "services.session"),
     "start": _Route("start h-mesh daemons", "services.daemons", accepts_argv=True),
     "switch": _Route("run the message switch", "core.service"),

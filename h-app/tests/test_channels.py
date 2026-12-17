@@ -553,7 +553,7 @@ class ChannelTests(unittest.TestCase):
 
         self.assertEqual(COLLEAGUE_PORT_TYPES, frozenset({"tmux", "headless", "openshell"}))
         self.assertEqual(TUI_PORT_TYPES, frozenset({"tmux"}))
-        self.assertEqual(CONTEXT_MEMORY_PORT_TYPES, frozenset({"headless"}))
+        self.assertEqual(CONTEXT_MEMORY_PORT_TYPES, frozenset({"headless", "openshell"}))
 
         self.register(telegram="api", research="headless", architect="tmux")
         inbound_id = send(

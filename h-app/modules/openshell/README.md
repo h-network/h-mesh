@@ -1,9 +1,19 @@
 # OpenShell module
 
-This module provides the NVIDIA OpenShell SDK wrapper and delivery port for
-agents whose `port_type` is `openshell`. A delivery starts a fresh headless CLI
-process inside the agent's existing sandbox and waits for it to exit. Claude,
-Codex, and agy resume their most recent on-disk session to preserve continuity.
+This module provides the NVIDIA OpenShell SDK wrapper (`client.py`), sandbox
+reconciler (`reconciler.py`), and one-shot `h-agent run` delivery port
+(`port.py`) for agents whose `port_type` is `openshell`.
+
+Each delivery runs one headless `h-agent run` turn inside the agent's
+long-lived OpenShell sandbox via `ExecSandbox`:
+
+```sh
+h-agent run <cli> [--model M] [--effort E] [--input-format json] --json -
+```
+
+Supported CLIs are `claude`, `codex`, `agy`, and `grok`. Native `--session`
+is never passed, and `--model` is omitted whenever a local `provider` is
+configured so `AGENT_PROVIDER_MODEL` governs model selection.
 
 Run one delivery kick with `h-app` on `PYTHONPATH`:
 
@@ -12,35 +22,154 @@ python -m modules.openshell.port AGENT
 ```
 
 The runner reads `POD`, `TENANT`, and optionally `REDIS_URL`, then uses the
-shared delivery lock before consuming one ingress envelope. The runtime needs
-`openshell>=0.0.116,<1` and `redis`.
+shared delivery lock before consuming queued ingress envelopes. The runtime
+needs `openshell>=0.0.116,<1` and `redis`.
 
-## Gateway configuration
+## Sandbox base image requirements
 
-Set `OPENSHELL_GATEWAY_ENDPOINT`. Optional TLS and authentication variables
-are `OPENSHELL_GATEWAY_TLS_CA`, `OPENSHELL_GATEWAY_TLS_CERT`,
-`OPENSHELL_GATEWAY_TLS_KEY`, and `OPENSHELL_GATEWAY_BEARER_TOKEN`.
+`modules/openshell/port.py` invokes `h-agent run` inside the sandbox. The
+sandbox base image configured via `OPENSHELL_SANDBOX_IMAGE` MUST have:
 
-CLI credentials are profile-scoped. The default profile suffix is `DEFAULT`;
-hyphens in profile names become underscores and the suffix is uppercased.
+- `h-agent` installed on `PATH` (supporting `h-agent run <cli> --json -` and
+  `--input-format json`).
+- The vendor CLIs you intend to run (`claude`, `codex`, `agy`, and/or `grok`)
+  installed on `PATH`.
+- Standard POSIX shell utilities (`/bin/sh`, `mkdir`, `base64`, `chmod`, `mv`,
+  `rm`/`shred`) and a writable `/sandbox` home directory.
 
-- Claude reads `CLAUDE_OAUTH_TOKEN_SUFFIX`; the value is passed only as
-  `CLAUDE_CODE_OAUTH_TOKEN` for the one headless exec.
-- Codex reads `CODEX_AUTH_JSON_SUFFIX` and agy reads `AGY_AUTH_JSON_SUFFIX`.
-  Their credential file is written immediately before the CLI exec and wiped
-  from the sandbox in a `finally` block immediately afterward.
+## Environment configuration
 
-Attachments are validated with the shared schema, written under
-`/sandbox/attachments/STREAM_ID` through a temporary file and atomic rename,
-then announced to the CLI. Non-empty CLI output is sent back to the envelope's
-source as a correlated `Message`.
+### Gateway connection
 
-That reply also carries `in_reply_to` automatically, set directly from the
-envelope's own `stream_id` -- exact by construction, not opt-in like
-`office send --reply-to`, because there is no interactive agent here to
-cooperate or fail to: `_reply()` runs synchronously, in the same call that
-received the envelope, for Message, Command, and Attachment alike. Delivery
-is still recorded via `lib/reply_correlation.py`'s `record_delivered()`
-before the reply is sent, so `modules/api/port.py`'s `deliver_api` validates
-this path the same as tmux's opt-in one -- an automatic claim gets no less
-scrutiny than a manual one.
+- `OPENSHELL_GATEWAY_ENDPOINT` (required to connect and to enable the
+  `openshell_reconciler` daemon in `services/daemons.py`).
+- Optional mTLS and bearer authentication:
+  - `OPENSHELL_GATEWAY_TLS_CA`
+  - `OPENSHELL_GATEWAY_TLS_CERT`
+  - `OPENSHELL_GATEWAY_TLS_KEY`
+  - `OPENSHELL_GATEWAY_BEARER_TOKEN`
+
+### Sandbox reconciler (`services/openshell_reconciler.py`)
+
+`services/daemons.py` supervises `openshell_reconciler` ONLY when
+`OPENSHELL_GATEWAY_ENDPOINT` is non-empty, so offices that do not use OpenShell
+are completely unaffected.
+
+- `OPENSHELL_SANDBOX_IMAGE`: container image reference passed as
+  `SandboxTemplate(image=...)` when creating missing sandboxes. If unset, the
+  gateway uses its configured default template.
+- `OPENSHELL_SANDBOX_POLICY_JSON`: optional JSON object passed as policy kwargs
+  to `OpenShellClient.create_sandbox()` (`filesystem_read_only`,
+  `filesystem_read_write`, `include_workdir`, `run_as_user`, `run_as_group`,
+  `network_allow`).
+- `OPENSHELL_POLL_SECONDS`: reconcile interval in seconds (falls back to
+  `REGISTRY_POLL_SECONDS`, default `5`).
+
+### Default network policy guidance
+
+When `OPENSHELL_SANDBOX_POLICY_JSON` is omitted, `create_sandbox()` omits
+`SandboxSpec.policy` entirely so the sandbox inherits the base image's baked-in
+default policy.
+
+If you supply any filesystem or process override in
+`OPENSHELL_SANDBOX_POLICY_JSON`, OpenShell replaces the entire baked-in default
+policy -- including outbound network access -- and containers without an
+explicit `network_allow` rule exit immediately on creation. Always include
+explicit `network_allow` endpoints covering the model/vendor API hosts (or your
+local provider endpoint) whenever setting a custom policy, for example:
+
+```json
+{
+  "run_as_user": "sandbox",
+  "run_as_group": "sandbox",
+  "network_allow": {
+    "inference": [
+      {"host": "api.anthropic.com", "port": 443, "protocol": "https"}
+    ]
+  }
+}
+```
+
+### Reconciler ownership and lifecycle
+
+`OpenShellReconciler` converges sandboxes in `workspace_name(pod, tenant)` to
+the Redis registry (`core.registry.member_types`):
+
+- Ensures the workspace exists idempotently via `ensure_workspace()`.
+- Tags every sandbox it creates with ownership labels carrying the full names
+  (avoiding truncation ambiguity from the 19-character sandbox name limit):
+  - `h-mesh.managed-by=openshell-reconciler`
+  - `h-mesh.pod=<pod>`
+  - `h-mesh.tenant=<tenant>`
+  - `h-mesh.agent=<agent>`
+- Creates missing sandboxes for enrolled `port_type == "openshell"` agents
+  without persisting any credentials in the sandbox creation environment.
+- Starts stopped/suspended sandboxes for enrolled non-paused agents.
+- Deletes sandboxes ONLY when they carry this `(pod, tenant)`'s exact ownership
+  labels and their agent is no longer enrolled with `port_type == "openshell"`.
+  Sandboxes from other pods/tenants or without ownership labels are never
+  deleted.
+
+### Agent lifecycle (`StartAgent` / `StopAgent`)
+
+`lib/agentlifecycle/lifecycle.py` accepts `port_type="openshell"` with `cli`
+in `claude`, `codex`, `agy`, `grok`, plus `profile`, `provider`, `model`,
+`effort`, `skip_permissions`, and `claude_tools`. Tmux-only `resume` and
+host-local `cwd` are rejected pre-mutation. `StopAgent` atomically clears all
+Redis configuration resources without invoking tmux window callbacks, after
+which `openshell_reconciler` deletes the retired sandbox.
+
+## Per-exec credential isolation and environment
+
+Credentials are never placed in `create_sandbox(..., environment=...)`; they
+are scoped strictly to one `ExecSandbox` call:
+
+- Profile suffix rule: `(profile or "default").upper().replace("-", "_")`.
+- **Claude** (when no local `provider` is configured): reads
+  `CLAUDE_OAUTH_TOKEN_<SUFFIX>` and injects `CLAUDE_CODE_OAUTH_TOKEN` into the
+  single exec environment.
+- **Codex**, **agy**, and **grok** (when no local `provider` is configured):
+  read `CODEX_AUTH_JSON_<SUFFIX>`, `AGY_AUTH_JSON_<SUFFIX>`, or
+  `GROK_AUTH_JSON_<SUFFIX>`, write the credential file with `0600` permissions
+  immediately before exec (`/sandbox/.codex/auth.json`,
+  `/sandbox/.gemini/antigravity-cli/antigravity-oauth-token`, or
+  `/sandbox/.grok/auth.json`), and wipe it in a `finally` block afterward.
+- **Local provider**: when Redis `provider` is set, host environment variables
+  `PROVIDER_<UPPER>_URL` (required -- missing URL dead-letters pre-exec rather
+  than falling back to vendor billing), `PROVIDER_<UPPER>_TOKEN`,
+  `PROVIDER_<UPPER>_MODEL`, and `PROVIDER_<UPPER>_SMALL_MODEL` are forwarded as
+  `AGENT_PROVIDER_*`, vendor credentials are not injected, and `--model` is
+  omitted.
+- Every exec receives `AGENT_NAME=<agent>`, plus `AGENT_SKIP_PERMISSIONS` and
+  `AGENT_CLAUDE_TOOLS` when configured in Redis.
+
+## Conversation memory (`ChatMemory`), usage, and envelopes
+
+- **`Message` without `context`**: sends plain-text stdin to
+  `h-agent run <cli> --json -` with no memory read or write.
+- **`Message` with `context`**: validates `context` (`1..62` chars, no
+  dots, `validate_segment(f"c{context}")`) and `stream_id` pre-exec, reads
+  oldest-first turns from plain-Redis `ChatMemory`, formats strict complete
+  `(user, assistant)` pairs via `lib/h_agent_contract.py` (converting finite
+  numeric assistant `ts` to UTC `completed_at` and dropping unknown fields or
+  orphan turns), pipes `{"prompt": ..., "history": [...]}` with
+  `--input-format json --json -`, and commits raw `(text, response)` via
+  `ChatMemory.commit_exchange(..., stream_id=...)` ONLY on validated
+  `completed` success (`HeadlessResult.ok`). Failed, cancelled, malformed, or
+  contradictory runs preserve raw `usage` and dead-letter cleanly without
+  committing, recording delivery provenance, or sending a reply.
+- **`ListContexts`**: replies with `{"contexts": [...]}` from
+  `ChatMemory.list_chat_ids()`.
+- **`Command`**, **`Attachment`**, and **`AddTicket`**: `Command` sends raw
+  text without the `[message from ...]` prefix; `Attachment` writes atomically
+  under `/sandbox/attachments/<stream_id>/<filename>` before running `h-agent`;
+  `AddTicket` delegates to `lib.board_interaction.add_ticket`.
+- **Usage accounting**: whenever `h-agent run --json -` reports a `usage`
+  object (on completed, failed, or cancelled runs), the raw unmodified `usage`
+  payload with ISO-8601 UTC `ts` is prepended (newest first, `LPUSH` + `LTRIM`)
+  to `prefix(pod, tenant, agent=agent, resource="headless.usage")` capped at
+  500 entries, matching `modules/headless/port.py` and `office usage`.
+- **Reply correlation**: `record_delivered()` runs before sending the
+  correlated `Message` reply (`correlation_id` and `in_reply_to` both set to
+  the incoming `stream_id`), so `deliver_api` validates OpenShell replies with
+  the same provenance check as tmux.

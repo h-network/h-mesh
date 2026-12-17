@@ -258,7 +258,7 @@ def _send_command(argv: list[str]) -> None:
         "--context",
         metavar="CONTEXT",
         help=(
-            "for a headless destination: the memory context this message belongs "
+            "for a context-memory destination (headless or openshell): the memory context this message belongs "
             "to -- same context on a later send recalls this one, a fresh context or none starts "
             "(or stays) memory-free. Ignored by every other destination port_type."
         ),
@@ -626,11 +626,11 @@ def _contexts_command(argv: list[str]) -> None:
     if argv and argv[0] == "forget":
         parser = _operation_parser(
             "contexts forget",
-            "Forget one live memory context for a headless agent.",
+            "Forget one live memory context for a context-memory agent (headless or openshell).",
         )
         parser.add_argument(
             "-a", "--agent", metavar="AGENT", required=True,
-            help="context-memory agent (headless)",
+            help="context-memory agent (headless or openshell)",
         )
         parser.add_argument(
             "context", metavar="CONTEXT",
@@ -647,7 +647,7 @@ def _contexts_command(argv: list[str]) -> None:
         )
         parser.add_argument(
             "-a", "--agent", metavar="AGENT", required=True,
-            help="context-memory agent (headless)",
+            help="context-memory agent (headless or openshell)",
         )
         parser.add_argument(
             "--forget", metavar="CONTEXT", default=None,
@@ -1010,7 +1010,7 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
     parser.add_argument("agent", help="target agent")
     if command == "hire":
         parser.add_argument(
-            "--port", default=None, choices=("tmux", "headless"),
+            "--port", default=None, choices=("tmux", "headless", "openshell"),
             help="port type for the new agent (default: tmux)",
         )
         parser.add_argument(
@@ -1031,9 +1031,9 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
         parser.add_argument("--provider", metavar="NAME",
                             help="provider used to start this agent")
         parser.add_argument("--model", metavar="MODEL", default=None,
-                            help="model override for this agent (headless only)")
+                            help="model override for this agent (headless/openshell only)")
         parser.add_argument("--effort", metavar="LEVEL", default=None,
-                            help="reasoning effort level for this agent (headless only)")
+                            help="reasoning effort level for this agent (headless/openshell only)")
         parser.add_argument("--cwd", metavar="PATH", default=None,
                             help="working directory for this agent (headless only)")
         mode_group = parser.add_mutually_exclusive_group()
@@ -1112,16 +1112,20 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
         )
     args = parser.parse_args(argv)
     if command == "hire":
-        if args.headless and args.port == "tmux":
-            parser.error("--headless cannot be combined with --port tmux")
+        if args.headless and args.port and args.port != "headless":
+            parser.error(f"--headless cannot be combined with --port {args.port}")
         hire_port = "headless" if args.headless else (args.port or "tmux")
-        if hire_port == "headless" and (args.resume or args.fresh):
+        if hire_port != "tmux" and (args.resume or args.fresh):
             flag = "--resume" if args.resume else "--fresh"
-            parser.error(f"{flag} is only supported for tmux hires, not --port headless")
-        if hire_port != "headless":
-            for flag_name, raw_val in (("--model", args.model), ("--effort", args.effort), ("--cwd", args.cwd)):
+            parser.error(f"{flag} is only supported for tmux hires, not --port {hire_port}")
+        if args.cwd is not None and hire_port != "headless":
+            parser.error(f"--cwd is only supported for --port headless hires, not {hire_port}")
+        if hire_port not in ("headless", "openshell"):
+            for flag_name, raw_val in (("--model", args.model), ("--effort", args.effort)):
                 if raw_val is not None:
-                    parser.error(f"{flag_name} is only supported for --port headless hires, not {hire_port}")
+                    parser.error(
+                        f"{flag_name} is only supported for --port headless or --port openshell hires, not {hire_port}"
+                    )
         for flag_name, raw_val in (("--model", args.model), ("--effort", args.effort), ("--cwd", args.cwd)):
             if raw_val is not None and not raw_val.strip():
                 parser.error(f"{flag_name} cannot be empty")
@@ -2615,7 +2619,7 @@ def _headless_usage_rows(r, pod: str, tenant: str, agent_filter: str | None, sin
     for agent in agents:
         if agent_filter is not None and agent != agent_filter:
             continue
-        if port_type(r, pod=pod, tenant=tenant, agent=agent) != "headless":
+        if port_type(r, pod=pod, tenant=tenant, agent=agent) not in ("headless", "openshell"):
             continue
         for raw in r.lrange(prefix(pod, tenant, agent=agent, resource="headless.usage"), 0, -1):
             try:

@@ -89,6 +89,7 @@ OPTIONAL_DAEMON_MODULES = {
     "api": "services.api",
     "telegram_bot": "services.telegram_bot",
     "session": "services.session",
+    "openshell_reconciler": "services.openshell_reconciler",
 }
 
 # The full universe of daemons this install could ever have running, past or
@@ -105,6 +106,7 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
     A non-empty API_TOKEN explicitly enables the REST API independently of
     Telegram. A configured Telegram bot also enables the API it talks to;
     the bot and session daemon still require both Telegram settings.
+    A non-empty OPENSHELL_GATEWAY_ENDPOINT enables `openshell_reconciler`.
     """
     modules = dict(DAEMON_MODULES)
     telegram_enabled = bool(env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID"))
@@ -116,6 +118,8 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
         # is generated when Telegram is configured. An API-only opt-in does
         # not enable the bot's terminal-streaming companion.
         modules["session"] = OPTIONAL_DAEMON_MODULES["session"]
+    if (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip():
+        modules["openshell_reconciler"] = OPTIONAL_DAEMON_MODULES["openshell_reconciler"]
     return modules
 
 STOP_TIMEOUT_SECONDS = 10

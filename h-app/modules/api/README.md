@@ -50,14 +50,16 @@ missing handler). It is evidence, not a verdict on the agent, and clears when
 the queue drains. See `core/README.md`.
 
 `GET /agents/{agent}/contexts` lists the hot-tier memory contexts a
-context-memory agent (`core.registry.CONTEXT_MEMORY_PORT_TYPES`: `headless`) currently has live turns for -- `{"agent": "...", "contexts":
+context-memory agent (`core.registry.CONTEXT_MEMORY_PORT_TYPES`: `headless`,
+`openshell`) currently has live turns for -- `{"agent": "...", "contexts":
 [...]}`. 404 for an unknown agent or one whose `port_type` is not in
 `CONTEXT_MEMORY_PORT_TYPES` (no memory contexts to have). A direct
 `lib/chat_memory.py` read, not a round trip through an envelope -- it doesn't
 need the target agent's ingress to be drained first.
 
 `DELETE /agents/{agent}/contexts/{context}` forgets one memory context for a
-`headless` agent by calling `ChatMemory.forget(context)`,
+context-memory (`headless` or `openshell`) agent by calling
+`ChatMemory.forget(context)`,
 returning `{"agent": "...", "context": "...", "removed": <keys removed>}`
 (idempotent: `removed: 0` when nothing was stored). Uses the same auth and
 scope rules as `GET /agents/{agent}/contexts` (requires the office-wide

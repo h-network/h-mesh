@@ -1163,13 +1163,127 @@ def test_start_headless_rejects_invalid_cli_and_resume_without_writes():
 )
 def test_start_non_headless_rejects_model_effort_cwd_without_writes(pt, extra):
     r = MagicMock()
-    with pytest.raises(ProvableLifecycleRejection, match="only apply to port_type 'headless'"):
+    with pytest.raises(ProvableLifecycleRejection, match=r"only appl(?:y|ies) to port_type 'headless'"):
         start_agent(
             r, pod=POD, tenant=TENANT,
             envelope={"payload": {"agent": "worker", "port_type": pt, **extra}},
             replace_window=MagicMock(), available_profiles=lambda *_: None,
         )
     assert r.method_calls == []
+
+
+def test_start_and_stop_openshell_publishes_and_cleans_resources_atomically(real_redis):
+    tenant = f"openshell-{uuid4().hex[:12]}"
+    agent = "sandbox-worker"
+    replace_window = MagicMock()
+    kill_window = MagicMock()
+    try:
+        result = start_agent(
+            real_redis,
+            pod=POD,
+            tenant=tenant,
+            envelope={
+                "correlation_id": "d" * 32,
+                "payload": {
+                    "agent": agent,
+                    "port_type": "openshell",
+                    "cli": "grok",
+                    "profile": "work",
+                    "provider": "xai",
+                    "model": "grok-3",
+                    "effort": "high",
+                    "skip_permissions": False,
+                    "claude_tools": "",
+                },
+            },
+            replace_window=replace_window,
+            available_profiles=lambda *_: None,
+        )
+        assert result is None
+        replace_window.assert_not_called()
+        assert real_redis.hget(prefix(POD, tenant, resource="registry"), agent) == b"openshell"
+        assert real_redis.get(prefix(POD, tenant, resource="lead")) is None
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="window.cause")) is None
+        assert real_redis.get(incarnation_key(POD, tenant, agent)) is not None
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="launch")) == b"grok"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="profile")) == b"work"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="provider")) == b"xai"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="model")) == b"grok-3"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="effort")) == b"high"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="cwd")) is None
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="skip-permissions")) == b"0"
+        assert real_redis.get(prefix(POD, tenant, agent=agent, resource="claude-tools")) == b""
+
+        stop_agent(
+            real_redis,
+            pod=POD,
+            tenant=tenant,
+            envelope={"payload": {"agent": agent}},
+            kill_window=kill_window,
+        )
+        kill_window.assert_not_called()
+        assert real_redis.hget(prefix(POD, tenant, resource="registry"), agent) is None
+        assert real_redis.get(incarnation_key(POD, tenant, agent)) is None
+        for resource in (
+            "launch", "profile", "provider", "model", "effort", "cwd",
+            "skip-permissions", "claude-tools",
+        ):
+            assert real_redis.get(prefix(POD, tenant, agent=agent, resource=resource)) is None
+    finally:
+        keys = real_redis.keys(prefix(POD, tenant) + ":*")
+        if keys:
+            real_redis.delete(*keys)
+
+
+def test_start_openshell_rejects_invalid_cli_resume_and_cwd_without_writes():
+    r = MagicMock()
+    with pytest.raises(ProvableLifecycleRejection, match="payload.cli for port_type 'openshell'"):
+        start_agent(
+            r, pod=POD, tenant=TENANT,
+            envelope={"payload": {"agent": "sbx", "port_type": "openshell", "cli": "bogus"}},
+            replace_window=MagicMock(), available_profiles=lambda *_: None,
+        )
+    with pytest.raises(ProvableLifecycleRejection, match="payload.resume does not apply to port_type 'openshell'"):
+        start_agent(
+            r, pod=POD, tenant=TENANT,
+            envelope={"payload": {"agent": "sbx", "port_type": "openshell", "resume": True}},
+            replace_window=MagicMock(), available_profiles=lambda *_: None,
+        )
+    with pytest.raises(ProvableLifecycleRejection, match="payload.cwd only applies to port_type 'headless'"):
+        start_agent(
+            r, pod=POD, tenant=TENANT,
+            envelope={"payload": {"agent": "sbx", "port_type": "openshell", "cwd": "/workdir/sbx"}},
+            replace_window=MagicMock(), available_profiles=lambda *_: None,
+        )
+    assert r.method_calls == []
+
+
+@patch("lib.agentlifecycle.lifecycle.log_record")
+@patch("lib.agentlifecycle.lifecycle.port_type", return_value="openshell")
+def test_pause_and_resume_openshell_skip_tmux_window_callbacks(_mock_pt, _mock_log):
+    r = MagicMock()
+    r.llen.return_value = 0
+    interrupt = MagicMock()
+    resume_win = MagicMock()
+    kick = MagicMock()
+
+    pause_agent(
+        r, pod=POD, tenant=TENANT,
+        envelope={"payload": {"agent": "sbx"}},
+        interrupt_window=interrupt,
+    )
+    interrupt.assert_not_called()
+    r.set.assert_called_once_with(prefix(POD, TENANT, agent="sbx", resource="paused"), 1)
+
+    resume_agent(
+        r, pod=POD, tenant=TENANT,
+        envelope={"payload": {"agent": "sbx"}},
+        resume_window=resume_win,
+        kick_agent=kick,
+    )
+    resume_win.assert_not_called()
+    kick.assert_not_called()
+    r.delete.assert_called_once_with(prefix(POD, TENANT, agent="sbx", resource="paused"))
 
 
 @patch("lib.agentlifecycle.lifecycle.log_record")
