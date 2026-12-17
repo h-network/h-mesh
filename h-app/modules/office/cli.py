@@ -157,9 +157,9 @@ def _message(
     payload = {"text": text}
     if context is not None:
         # `context` rides in the payload, not as a separate send() argument
-        # -- it's an ordinary Message field modules/claude_sdk/port.py reads
+        # -- it's an ordinary Message field modules/headless/port.py reads
         # (see its own docstring), not wire-format/switch mechanics core.
-        # channels needs to know about. Meaningless to a non-claude_sdk
+        # channels needs to know about. Meaningless to a non-headless
         # destination, but harmless: every other port already ignores
         # payload keys it doesn't recognize.
         payload["context"] = context
@@ -258,7 +258,7 @@ def _send_command(argv: list[str]) -> None:
         "--context",
         metavar="CONTEXT",
         help=(
-            "for a headless or claude_sdk destination: the memory context this message belongs "
+            "for a headless destination: the memory context this message belongs "
             "to -- same context on a later send recalls this one, a fresh context or none starts "
             "(or stays) memory-free. Ignored by every other destination port_type."
         ),
@@ -626,11 +626,11 @@ def _contexts_command(argv: list[str]) -> None:
     if argv and argv[0] == "forget":
         parser = _operation_parser(
             "contexts forget",
-            "Forget one live memory context for a headless or claude_sdk agent.",
+            "Forget one live memory context for a headless agent.",
         )
         parser.add_argument(
             "-a", "--agent", metavar="AGENT", required=True,
-            help="context-memory agent (headless or claude_sdk)",
+            help="context-memory agent (headless)",
         )
         parser.add_argument(
             "context", metavar="CONTEXT",
@@ -647,7 +647,7 @@ def _contexts_command(argv: list[str]) -> None:
         )
         parser.add_argument(
             "-a", "--agent", metavar="AGENT", required=True,
-            help="context-memory agent (headless or claude_sdk)",
+            help="context-memory agent (headless)",
         )
         parser.add_argument(
             "--forget", metavar="CONTEXT", default=None,
@@ -2598,6 +2598,50 @@ def _format_token_count(n: int) -> str:
     return f"{val:.2f}M"
 
 
+def _headless_usage_rows(r, pod: str, tenant: str, agent_filter: str | None, since_dt) -> list[dict]:
+    """Native-counter rows for headless agents, from each one's raw run records.
+
+    modules/headless/port.py appends one record per `h-agent run` that
+    reported usage. Counters keep the vendor's own names and are only summed
+    per (agent, cli, model); nothing is translated, zero-filled or priced,
+    and a run that reported no usage adds no counters. `usage_is_incomplete`
+    is sticky: one incomplete run marks the whole row.
+    """
+    try:
+        agents = sorted(members(r, pod=pod, tenant=tenant))
+    except Exception:
+        return []
+    grouped: dict[tuple, dict] = {}
+    for agent in agents:
+        if agent_filter is not None and agent != agent_filter:
+            continue
+        if port_type(r, pod=pod, tenant=tenant, agent=agent) != "headless":
+            continue
+        for raw in r.lrange(prefix(pod, tenant, agent=agent, resource="headless.usage"), 0, -1):
+            try:
+                rec = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(rec, dict) or not isinstance(rec.get("usage"), dict):
+                continue
+            if since_dt is not None:
+                ts = _timestamp(rec.get("ts"))
+                if ts is not None and ts < since_dt:
+                    continue
+            key = (agent, rec.get("cli") or "unknown", rec.get("model"))
+            row = grouped.setdefault(
+                key, {"agent": key[0], "cli": key[1], "model": key[2], "runs": 0,
+                      "usage": {}, "usage_is_incomplete": False},
+            )
+            row["runs"] += 1
+            if rec.get("usage_is_incomplete") is True:
+                row["usage_is_incomplete"] = True
+            for name, value in rec["usage"].items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    row["usage"][name] = row["usage"].get(name, 0) + value
+    return [grouped[k] for k in sorted(grouped, key=lambda k: (k[0], k[1], k[2] or ""))]
+
+
 def _usage_command(argv: list[str]) -> None:
     parser = _operation_parser("usage", "Show token usage and estimated cost.")
     parser.add_argument("-a", "--agent", metavar="AGENT", help="filter by agent name")
@@ -2656,6 +2700,10 @@ def _usage_command(argv: list[str]) -> None:
     for ag in all_members:
         if args.agent is not None and ag != args.agent:
             continue
+        # Only tmux agents are unmeasurable: a headless agy agent reports
+        # native counters through modules/headless/port.py instead.
+        if port_type(r, pod=pod, tenant=tenant, agent=ag) not in TUI_PORT_TYPES:
+            continue
         launch_val = _text(r.get(prefix(pod, tenant, agent=ag, resource="launch")))
         if launch_val == "agy":
             agy_agents.add(ag)
@@ -2704,8 +2752,13 @@ def _usage_command(argv: list[str]) -> None:
             "collected": False,
         })
 
+    headless_rows = _headless_usage_rows(r, pod, tenant, args.agent, since_dt)
+
     if args.json:
-        print(json.dumps({"rows": rows, "total_usd": round(total_usd, 2)}, indent=2))
+        payload = {"rows": rows, "total_usd": round(total_usd, 2)}
+        if headless_rows:
+            payload["headless"] = headless_rows
+        print(json.dumps(payload, indent=2))
         return
 
     has_rate_limits = any("rate_limits" in r for r in rows)
@@ -2738,6 +2791,13 @@ def _usage_command(argv: list[str]) -> None:
     if rows:
         print(f"{'':>79}{'------':>10}")
         print(f"{'':>79}{total_usd:>10.2f}")
+    if headless_rows:
+        print()
+        print("headless (native counters as reported by h-agent; not priced)")
+        for row in headless_rows:
+            counters = " ".join(f"{name}={value}" for name, value in sorted(row["usage"].items())) or "-"
+            flag = " (incomplete)" if row["usage_is_incomplete"] else ""
+            print(f"{row['agent']:<10} {row['cli']:<8} {row['model'] or '-':<23} runs={row['runs']} {counters}{flag}")
 
 
 # ---------------------------------------------------------------------------

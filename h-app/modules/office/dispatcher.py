@@ -25,6 +25,9 @@ class _Route:
 
 _SERVICE_ROUTES: dict[str, _Route] = {
     "api": _Route("run the API service", "services.api"),
+    "headless-port": _Route(
+        "run the headless port", "modules.headless.port", accepts_argv=True
+    ),
     "openshell-port": _Route(
         "run the OpenShell port", "modules.openshell.port", accepts_argv=True
     ),

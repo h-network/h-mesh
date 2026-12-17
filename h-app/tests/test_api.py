@@ -920,7 +920,7 @@ class CoopTokenApiTests(unittest.TestCase):
 
     def setUp(self):
         self.redis = FakeRedis()
-        self.redis.registry.update({"coop-a": "api", "coop-b": "api", "host": "office", "bob": "claude_sdk"})
+        self.redis.registry.update({"coop-a": "api", "coop-b": "api", "host": "office", "bob": "headless"})
         self.app = create_app(
             settings=ApiSettings(pod="test", tenant="office", api_token="secret"),
             redis_client=self.redis,
@@ -945,7 +945,7 @@ class CoopTokenApiTests(unittest.TestCase):
         self.assertEqual(parse(self.egress("coop-a")[0])["l2"]["source"], "coop-a")
         self.assertEqual(self.egress("api"), [])
 
-    def test_explicit_message_kind_and_claude_sdk_destination(self):
+    def test_explicit_message_kind_and_headless_destination(self):
         self.assertEqual(self.post("bob", {"kind": "Message", "payload": {"text": "x"}})[0], 202)
 
     def test_published_api_does_not_require_signature_for_coop_principal(self):
@@ -1280,7 +1280,7 @@ class AgentContextsRealRedisTests(unittest.TestCase):
     """GET /agents/{agent}/contexts reads real ChatMemory index keys (ZSETs
     via SCAN) -- this file's own FakeRedis/FakePipeline (used by ApiTests
     above) only implements the narrow set of commands core.channels' own
-    Lua scripts need, same reason test_claude_sdk_port.py's port-level tests
+    Lua scripts need, same reason test_headless_port.py's port-level tests
     moved to real Redis."""
 
     def setUp(self):
@@ -1293,7 +1293,7 @@ class AgentContextsRealRedisTests(unittest.TestCase):
         self.pod = "test"
         self.tenant = f"contexts-{os.urandom(4).hex()}"
         self.registry = prefix(self.pod, self.tenant, resource="registry")
-        self.r.hset(self.registry, "bob", "claude_sdk")
+        self.r.hset(self.registry, "bob", "headless")
         self.r.hset(self.registry, "research", "headless")
         self.r.hset(self.registry, "alice", "tmux")
         self.app = create_app(
@@ -1310,11 +1310,11 @@ class AgentContextsRealRedisTests(unittest.TestCase):
         status, body = request(self.app, "GET", "/agents/nobody/contexts", token="secret")
         self.assertEqual(status, 404)
 
-    def test_non_claude_sdk_agent_is_404(self):
+    def test_non_headless_agent_is_404(self):
         status, body = request(self.app, "GET", "/agents/alice/contexts", token="secret")
         self.assertEqual(status, 404)
 
-    def test_claude_sdk_agent_with_no_contexts_yet(self):
+    def test_headless_agent_with_no_contexts_yet(self):
         status, body = request(self.app, "GET", "/agents/bob/contexts", token="secret")
         self.assertEqual(status, 200)
         self.assertEqual(body, {"agent": "bob", "contexts": []})

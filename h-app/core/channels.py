@@ -86,7 +86,7 @@ def _track_unreplied(r, *, pod: str, tenant: str, source: str, destination: str,
     export/import *tags*, a separate hash, and never touches port_type. A
     client (`api` port_type,
     e.g. `telegram`) sending to a colleague (`COLLEAGUE_PORT_TYPES`: `tmux`,
-    `headless`, `openshell`, `claude_sdk`) opens or extends a count; that
+    `headless`, `openshell`) opens or extends a count; that
     same agent sending anything back to the same client closes it outright.
     Inter-office participants (`core.registry.is_interoffice`) are `api` too
     but never open a count.

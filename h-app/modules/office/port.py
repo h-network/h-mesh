@@ -9,8 +9,9 @@ import redis
 
 from core.channels import DeadLetter, receive
 from core.dispatch import delivery_lock
-from core.keys import prefix
+from core.keys import prefix, validate_segment
 from core.logging import configure_logging
+from core.registry import COLLEAGUE_PORT_TYPES, port_type
 from lib.agentlifecycle.lifecycle import (
     ProvableLifecycleRejection, pause_agent, resume_agent, start_agent, stop_agent,
 )
@@ -23,8 +24,23 @@ def _ensure_tmux(command: str, result: tuple[int, str, str]) -> None:
         raise RuntimeError(f"{command} failed: {stderr}")
 
 
-def _kick(agent: str) -> None:
-    """Start one independent tmux-port delivery attempt for a resumed agent."""
+def _kick_port_type(r, pod: str, tenant: str, agent: str) -> str:
+    """The delivery port to kick for `agent`: its registered colleague type.
+
+    Falls back to tmux (the historical behavior) when the registry value is
+    missing, malformed or not a colleague port type.
+    """
+    try:
+        value = port_type(r, pod=pod, tenant=tenant, agent=agent)
+        if isinstance(value, str) and value in COLLEAGUE_PORT_TYPES:
+            return validate_segment(value)
+    except Exception:
+        pass
+    return "tmux"
+
+
+def _kick(agent: str, port_type_name: str = "tmux") -> None:
+    """Start one independent delivery attempt on `agent`'s own port module."""
     kwargs = {}
     custody_path = os.environ.get("H_MESH_LOG_FILE", "")
     fd_prefix = "/proc/self/fd/"
@@ -36,10 +52,10 @@ def _kick(agent: str) -> None:
             pass
         else:
             # The office port itself was kicked by the switch. Keep its
-            # custody-only pipe alive through this nested tmux-port kick so
+            # custody-only pipe alive through this nested port kick so
             # the child can write to the H_MESH_LOG_FILE it inherited.
             kwargs["pass_fds"] = (custody_fd,)
-    subprocess.Popen([sys.executable, "-m", "modules.tmux.port", agent], **kwargs)
+    subprocess.Popen([sys.executable, "-m", f"modules.{port_type_name}.port", agent], **kwargs)
 
 
 def _lifecycle_opener(operation, **kwargs):
@@ -119,7 +135,7 @@ def deliver_office(
             tenant=tenant,
             envelope=envelope,
             resume_window=resume,
-            kick_agent=_kick,
+            kick_agent=lambda target: _kick(target, _kick_port_type(r, pod, tenant, target)),
         ),
     }
 

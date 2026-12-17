@@ -551,9 +551,9 @@ class ChannelTests(unittest.TestCase):
     def test_unreplied_api_to_headless_opens_and_reply_with_in_reply_to_clears(self):
         from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, TUI_PORT_TYPES
 
-        self.assertEqual(COLLEAGUE_PORT_TYPES, frozenset({"tmux", "headless", "openshell", "claude_sdk"}))
+        self.assertEqual(COLLEAGUE_PORT_TYPES, frozenset({"tmux", "headless", "openshell"}))
         self.assertEqual(TUI_PORT_TYPES, frozenset({"tmux"}))
-        self.assertEqual(CONTEXT_MEMORY_PORT_TYPES, frozenset({"headless", "claude_sdk"}))
+        self.assertEqual(CONTEXT_MEMORY_PORT_TYPES, frozenset({"headless"}))
 
         self.register(telegram="api", research="headless", architect="tmux")
         inbound_id = send(
