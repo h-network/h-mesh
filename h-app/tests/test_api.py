@@ -1003,6 +1003,10 @@ class CoopTokenApiTests(unittest.TestCase):
         self.assertEqual(request(self.app, "POST", "/agents/coop-a/messages", token=self.token, body={})[0], 405)
         self.assertEqual(request(self.app, "POST", "/agents/alice/board", token=self.token, body={})[0], 405)
         self.assertEqual(request(self.app, "DELETE", "/agents/alice/contexts/ctx-1", token=self.token)[0], 403)
+        for path in ("/providers", "/messages", "/messages/stream", "/agents/bob/contexts/ctx-1"):
+            self.assertEqual(request(self.app, "GET", path, token=self.token)[0], 403, path)
+        self.assertEqual(request(self.app, "POST", "/agents", token=self.token, body={"name": "carol"})[0], 403)
+        self.assertEqual(request(self.app, "DELETE", "/agents/bob", token=self.token)[0], 403)
 
     def test_revoked_token_fails_immediately(self):
         self.assertEqual(self.post("alice", {"text": "hi"})[0], 202)
