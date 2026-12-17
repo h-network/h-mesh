@@ -15,7 +15,7 @@ if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
 from lib.git_identity import (
-    AGENT_GIT_EMAIL_DOMAIN,
+    AGENT_GIT_EMAIL,
     configure_repo_git_identity_if_unset,
     default_agent_git_identity,
     ensure_agent_git_system_config,
@@ -71,9 +71,9 @@ def _create_origin_repo(origin: Path, home: Path) -> None:
         home,
         {
             "GIT_AUTHOR_NAME": "Seed",
-            "GIT_AUTHOR_EMAIL": "seed@h-mesh.h-network.nl",
+            "GIT_AUTHOR_EMAIL": "seed@example.invalid",
             "GIT_COMMITTER_NAME": "Seed",
-            "GIT_COMMITTER_EMAIL": "seed@h-mesh.h-network.nl",
+            "GIT_COMMITTER_EMAIL": "seed@example.invalid",
         },
     )
     origin.mkdir(parents=True, exist_ok=True)
@@ -98,10 +98,10 @@ class _MiniRedis:
         return dict(self.registry)
 
 
-def test_default_agent_git_identity_validates_and_uses_h_mesh_domain():
-    assert AGENT_GIT_EMAIL_DOMAIN == "h-mesh.h-network.nl"
-    assert default_agent_git_identity("worker") == ("worker", "worker@h-mesh.h-network.nl")
-    assert default_agent_git_identity("mesh-office-2") == ("mesh-office-2", "mesh-office-2@h-mesh.h-network.nl")
+def test_default_agent_git_identity_validates_and_uses_h_network_noreply():
+    assert AGENT_GIT_EMAIL == "116771890+h-network@users.noreply.github.com"
+    assert default_agent_git_identity("worker") == ("worker", AGENT_GIT_EMAIL)
+    assert default_agent_git_identity("mesh-office-2") == ("mesh-office-2", AGENT_GIT_EMAIL)
     assert sandbox_git_config_path("bob") == "/sandbox/.h-mesh/git/bob.gitconfig"
 
     for bad in (
@@ -134,8 +134,8 @@ def test_clean_home_git_init_and_commit_uses_agent_fallback_identity(monkeypatch
     assert cfg_path.is_file()
 
     an, ae, cn, ce = _init_and_commit(tmp_path / "repo", env)
-    assert (an, ae, cn, ce) == ("worker", "worker@h-mesh.h-network.nl", "worker", "worker@h-mesh.h-network.nl")
-    assert "@users.noreply.github.com" not in ae
+    assert (an, ae, cn, ce) == ("worker", AGENT_GIT_EMAIL, "worker", AGENT_GIT_EMAIL)
+    assert not ae.startswith("worker@")
 
 
 def test_human_global_gitconfig_overrides_agent_fallback(monkeypatch, tmp_path):
@@ -215,7 +215,7 @@ def test_existing_git_config_system_is_included_and_overrides_fallback(monkeypat
     solo_text = Path(empty_env["GIT_CONFIG_SYSTEM"]).read_text(encoding="utf-8")
     assert "[include]" not in solo_text
     an2, ae2, _, _ = _init_and_commit(tmp_path / "repo2", empty_env)
-    assert (an2, ae2) == ("solo", "solo@h-mesh.h-network.nl")
+    assert (an2, ae2) == ("solo", AGENT_GIT_EMAIL)
 
 
 def test_reentry_and_cross_agent_nesting_prevent_self_include_loop(monkeypatch, tmp_path):
@@ -257,7 +257,7 @@ def test_reentry_and_cross_agent_nesting_prevent_self_include_loop(monkeypatch, 
     env3 = _clean_git_env(home, {"GIT_CONFIG_SYSTEM": str(bob_cfg)})
     env3.update(git_identity_env(TENANT, "carol", base_env=env3))
     an, ae, _, _ = _init_and_commit(tmp_path / "repo-carol", env3)
-    assert (an, ae) == ("carol", "carol@h-mesh.h-network.nl")
+    assert (an, ae) == ("carol", AGENT_GIT_EMAIL)
 
 
 def test_git_config_nosystem_opt_out_is_respected(monkeypatch, tmp_path):
@@ -304,7 +304,7 @@ def test_window_env_injects_git_config_system_and_respects_nosystem(monkeypatch,
 
     git_env = _clean_git_env(home, {"GIT_CONFIG_SYSTEM": str(expected)})
     an, ae, _, _ = _init_and_commit(tmp_path / "tmux-repo", git_env)
-    assert (an, ae) == ("worker", "worker@h-mesh.h-network.nl")
+    assert (an, ae) == ("worker", AGENT_GIT_EMAIL)
 
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     env_opt_out = window_env("worker", tenant=TENANT, cwd=str(tmp_path / "work"))
@@ -328,7 +328,7 @@ def test_headless_build_env_injects_git_config_system_without_mutating_os_enviro
 
     git_env = _clean_git_env(home, {"GIT_CONFIG_SYSTEM": built["GIT_CONFIG_SYSTEM"]})
     an, ae, _, _ = _init_and_commit(tmp_path / "headless-repo", git_env)
-    assert (an, ae) == ("bob", "bob@h-mesh.h-network.nl")
+    assert (an, ae) == ("bob", AGENT_GIT_EMAIL)
 
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "true")
     built_opt_out = headless_build_env(r, POD, TENANT, "bob", None, None)
@@ -363,11 +363,11 @@ def test_openshell_rendered_git_config_respects_real_git_precedence(tmp_path):
     home = tmp_path / "sandbox-home"
     home.mkdir()
 
-    # 1. Clean sandbox home -> bob@h-mesh.h-network.nl
+    # 1. Clean sandbox home -> AGENT_GIT_EMAIL
     env = _clean_git_env(home, {"GIT_CONFIG_SYSTEM": str(sbx_cfg)})
     repo1 = tmp_path / "repo1"
     an, ae, _, _ = _init_and_commit(repo1, env)
-    assert (an, ae) == ("bob", "bob@h-mesh.h-network.nl")
+    assert (an, ae) == ("bob", AGENT_GIT_EMAIL)
 
     # 2. Explicit repo .git/config wins
     subprocess.run(["git", "-C", str(repo1), "config", "user.name", "Local Override"], env=env, check=True)
@@ -417,7 +417,7 @@ def test_clone_to_all_seeds_repo_local_identity_on_clean_home_and_preserves_huma
     for agent in ("alice", "bob"):
         target = workdir_clean / agent / "demo"
         an, ae, _, _ = _init_and_commit(target, _clean_git_env(clean_home), f"{agent}.txt")
-        assert (an, ae) == (agent, f"{agent}@h-mesh.h-network.nl")
+        assert (an, ae) == (agent, AGENT_GIT_EMAIL)
 
     # Case 2: Explicit human ~/.gitconfig is preserved (no repo-local user.* written).
     human_home = tmp_path / "human-home"
@@ -458,9 +458,9 @@ def test_clone_to_all_seeds_repo_local_identity_on_clean_home_and_preserves_huma
 
 def test_generated_agents_md_warns_against_github_noreply_invention():
     expected = (
-        "- Never invent a `@users.noreply.github.com` git email "
+        "- Never invent an unverified `@users.noreply.github.com` git email "
         "(GitHub maps it to unrelated real accounts); "
-        "use the configured workspace identity or a `<name>@h-mesh.h-network.nl` address."
+        "use the configured workspace identity or `116771890+h-network@users.noreply.github.com`."
     )
     for agent, lead in (("worker", None), ("worker", "architect"), ("architect", "architect")):
         guide = generate_agents_md(agent, TENANT, lead=lead)
@@ -633,7 +633,7 @@ def test_failed_fallback_strips_inherited_managed_git_config_in_tmux_and_headles
     assert "-u" not in tmux_env_argv_b
     assert hl_env_b["GIT_CONFIG_SYSTEM"] == str(custom_base)
 
-    # Real git commit with restored headless env uses Org Base, never architect@h-mesh.h-network.nl.
+    # Real git commit with restored headless env uses Org Base, never AGENT_GIT_EMAIL.
     an, ae, _, _ = _init_and_commit(
         tmp_path / "repo-org",
         _clean_git_env(home, {"GIT_CONFIG_SYSTEM": hl_env_b["GIT_CONFIG_SYSTEM"]}),
@@ -661,6 +661,6 @@ def test_relative_state_dir_returns_absolute_git_config_system_for_child_cwds(mo
     monkeypatch.chdir(other_cwd)
     repo = other_cwd / "repo"
     an, ae, _, _ = _init_and_commit(repo, _clean_git_env(home, res))
-    assert (an, ae) == ("worker", "worker@h-mesh.h-network.nl")
+    assert (an, ae) == ("worker", AGENT_GIT_EMAIL)
 
 

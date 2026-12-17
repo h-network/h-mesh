@@ -106,7 +106,7 @@ the Redis registry (`core.registry.member_types`):
   without persisting any credentials in the sandbox creation environment, and
   seeds `/sandbox/.h-mesh/git/<agent>.gitconfig` inside each managed sandbox
   (atomic `0644` write, once per sandbox id) with a lowest-precedence fallback
-  Git identity (`<agent>` / `<agent>@h-mesh.h-network.nl` before
+  Git identity (`<agent>` / `116771890+h-network@users.noreply.github.com` before
   `[include] path = /etc/gitconfig`).
 - Starts stopped/suspended sandboxes for enrolled non-paused agents.
 - Deletes sandboxes ONLY when they carry this `(pod, tenant)`'s exact ownership

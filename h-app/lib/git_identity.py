@@ -1,13 +1,15 @@
-"""Safe, non-GitHub fallback Git identity for h-mesh agents.
+"""Safe fallback Git identity for h-mesh agents.
 
 Agents running in fresh containers without a configured Git identity have been
 observed inventing ``<agent>@users.noreply.github.com`` so ``git commit`` will
 succeed, which GitHub then attributes to unrelated real GitHub user accounts.
 
-This module supplies a lowest-precedence fallback identity under the
-``h-network``-owned ``h-mesh.h-network.nl`` subdomain
-(``<agent>@h-mesh.h-network.nl``), avoiding unrelated GitHub user accounts
-while making h-mesh agent commits clearly identifiable:
+This module supplies a lowest-precedence fallback identity with ``user.name``
+set to ``<agent>`` and ``user.email`` pinned to h-network's immutable
+numeric-ID GitHub noreply address
+(``116771890+h-network@users.noreply.github.com``), preventing accidental
+attribution to unrelated GitHub accounts while passing GitHub private-email
+push checks (``GH007``):
 
 * For local agent processes (tmux panes, headless ``h-agent run``), we write an
   atomic per-agent gitconfig under ``state_dir() / <tenant> / "git" /
@@ -22,7 +24,7 @@ while making h-mesh agent commits clearly identifiable:
 
   Every explicit human, system, or repository identity wins automatically,
   while an unconfigured workspace commits cleanly as ``<agent>`` /
-  ``<agent>@h-mesh.h-network.nl``.
+  ``116771890+h-network@users.noreply.github.com``.
 * For OpenShell sandboxes, ``render_agent_git_system_config`` and
   ``sandbox_git_config_path`` produce the exact same fallback config inside the
   sandbox at ``/sandbox/.h-mesh/git/<agent>.gitconfig``.
@@ -46,7 +48,7 @@ from typing import Mapping
 from core.config import state_dir
 from core.keys import validate_segment
 
-AGENT_GIT_EMAIL_DOMAIN = "h-mesh.h-network.nl"
+AGENT_GIT_EMAIL = "116771890+h-network@users.noreply.github.com"
 DEFAULT_SYSTEM_GIT_CONFIG = "/etc/gitconfig"
 SANDBOX_GIT_CONFIG_DIR = "/sandbox/.h-mesh/git"
 
@@ -63,9 +65,9 @@ def _validate_name(kind: str, value: str) -> str:
 
 
 def default_agent_git_identity(agent: str) -> tuple[str, str]:
-    """Validate ``agent`` and return ``(agent, f"{agent}@h-mesh.h-network.nl")``."""
+    """Validate ``agent`` and return ``(agent, AGENT_GIT_EMAIL)``."""
     valid_agent = _validate_name("agent", agent)
-    return valid_agent, f"{valid_agent}@{AGENT_GIT_EMAIL_DOMAIN}"
+    return valid_agent, AGENT_GIT_EMAIL
 
 
 def sandbox_git_config_path(agent: str) -> str:

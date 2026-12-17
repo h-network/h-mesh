@@ -538,7 +538,7 @@ class OpenShellReconcilerTests(unittest.TestCase):
         self.assertEqual(call["command"][-2:], ["/sandbox/.h-mesh/git", "/sandbox/.h-mesh/git/sbx-bob.gitconfig"])
         decoded = base64.b64decode(call["stdin"]).decode("utf-8")
         self.assertIn("name = sbx-bob", decoded)
-        self.assertIn("email = sbx-bob@h-mesh.h-network.nl", decoded)
+        self.assertIn("email = 116771890+h-network@users.noreply.github.com", decoded)
         self.assertIn("[include]\n\tpath = /etc/gitconfig", decoded)
         self.assertLess(decoded.index("[user]"), decoded.index("[include]"))
 

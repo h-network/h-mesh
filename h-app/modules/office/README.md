@@ -635,7 +635,7 @@ After cloning, when no explicit Git identity is already configured in
 `~/.gitconfig`, `/etc/gitconfig` (or non-h-mesh `GIT_CONFIG_SYSTEM`), or
 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` (with any h-mesh-managed `GIT_CONFIG_SYSTEM`
 stripped for the check), it seeds repo-local `user.name=<agent>` and
-`user.email=<agent>@h-mesh.h-network.nl` (`lib/git_identity.py`) so commits run
+`user.email=116771890+h-network@users.noreply.github.com` (`lib/git_identity.py`) so commits run
 outside `window_env` never fall back to guessing `@users.noreply.github.com`,
 while preserving any explicitly configured human `~/.gitconfig`.
 When invoked as `root` (for example via `sudo h-mesh-office clone-to-all` or
