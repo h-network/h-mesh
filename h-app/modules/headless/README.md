@@ -46,6 +46,33 @@ and a string `response` commits the raw `(text, response)` with
 dead-letters the envelope. `--session` is never used. `ListContexts` replies
 with the agent's live contexts.
 
+## Child environment: PATH, OFFICE_TOOLS, POD/TENANT
+
+The port is started by the switch from a minimal environment, with no shell
+startup files, so it does not hand its own `PATH` on unchanged. The child's
+`PATH` is rebuilt with `lib.paths.build_pane_path()` (the same function tmux
+panes use): the venv `bin` first (`VIRTUAL_ENV`, else the interpreter's own
+directory), then `$PREFIX/bin`, `~/.local/bin` and `~/bin`, then the entries
+this process was started with, then the standard system directories, with
+duplicates removed. This is the tmux panes' precedence: the h-mesh venv and user
+bin directories come before the caller's own `PATH` entries. `h-agent` itself is
+resolved through this PATH too.
+
+The child also gets `AGENT_NAME` (the agent), `POD` and `TENANT` (this
+office), so any `h-mesh-office` command it runs addresses exactly this agent,
+and `OFFICE_TOOLS`: the caller's value when it is set and not blank (whitespace
+only counts as blank), else `h-mesh-office`. This process's own `os.environ` is never modified.
+
+Troubleshooting a child that cannot reach the office: first tell an absent
+installation from a missing `PATH` entry. A failed `command -v h-mesh-office`
+alone cannot show absence (it only searches the shell's own `PATH`), so check
+the venv executable directly -- `ls -l <venv>/bin/h-mesh-office` -- and the
+user bin directories listed above. If the file exists, the problem is a
+missing `PATH` entry (its directory is not the venv `bin`, a user bin
+directory, or on the port's own `PATH`); if it does not, h-mesh is not
+installed in that venv. Check only those paths and names -- do not dump the
+whole environment, which holds credentials.
+
 ## Usage
 
 Any run that reports `usage` appends a raw record (usage, `usage_is_incomplete`,

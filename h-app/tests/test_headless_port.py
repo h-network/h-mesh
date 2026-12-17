@@ -18,6 +18,7 @@ if str(TESTS) not in sys.path:
 
 import fake_h_agent
 from core.channels import send
+from core.service import Switch
 from core.envelope import parse
 from core.keys import incarnation_key, prefix
 from core.registry import port_type
@@ -216,16 +217,34 @@ class HeadlessPortTests(unittest.TestCase):
             self.skipTest("real Redis server not available at REDIS_URL")
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.bin = Path(self.tmp.name) / "bin"
-        self.bin.mkdir()
+        # A nonstandard venv holds the fake h-agent and a real h-mesh-office
+        # shim; the inherited PATH is minimal and lacks both, so only the
+        # rebuilt child PATH can resolve them. HOME is a throwaway so a real
+        # ~/.local/bin/h-agent never shadows the fake.
+        self.venv = Path(self.tmp.name) / "venv"
+        self.bin = self.venv / "bin"
+        self.bin.mkdir(parents=True)
         fake_h_agent.install(self.bin)
+        office = self.bin / "h-mesh-office"
+        office.write_text(
+            f'#!/bin/sh\nPYTHONPATH="{H_APP}" exec "{sys.executable}" -m modules.office.cli "$@"\n'
+        )
+        office.chmod(0o755)
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
         self.workdir = Path(self.tmp.name) / "work"
+        self.inherited_path = "/usr/bin:/bin"
         env = patch.dict(os.environ, {
-            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "PATH": self.inherited_path,
+            "VIRTUAL_ENV": str(self.venv),
+            "HOME": str(self.home),
             "CLAUDE_OAUTH_TOKEN_DEFAULT": "",
+            "REDIS_URL": os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"),
         })
         env.start()
         self.addCleanup(env.stop)
+        for name in ("PREFIX", "OFFICE_TOOLS", "POD", "TENANT", "AGENT_NAME"):
+            os.environ.pop(name, None)
         self.tenant = f"headless-{uuid4().hex[:12]}"
         registry = prefix(POD, self.tenant, resource="registry")
         self.redis.hset(registry, "alice", "tmux")
@@ -521,9 +540,93 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual(permissive["env"]["AGENT_SKIP_PERMISSIONS"], "1")
         self.assertEqual(permissive["env"]["AGENT_CLAUDE_TOOLS"], "Read,Grep")
 
+    def test_child_path_is_rebuilt_from_a_minimal_inherited_path(self):
+        before = dict(os.environ)
+        with patch.dict(os.environ, {"PATH": f"/opt/caller-bin:{self.inherited_path}"}):
+            self.queue()
+            self.deliver()
+            inherited = os.environ["PATH"]
+        (call,) = self.calls()
+        entries = call["env"]["PATH"].split(":")
+        # the venv bin is first, user/system dirs follow, caller entries survive
+        self.assertEqual(entries[0], str(self.bin))
+        self.assertIn(str(self.home / ".local" / "bin"), entries)
+        self.assertIn("/opt/caller-bin", entries)
+        self.assertIn("/usr/bin", entries)
+        self.assertIn("/usr/local/bin", entries)
+        self.assertEqual(len(entries), len(set(entries)))
+        # this process's own environment is not touched
+        self.assertEqual(inherited, f"/opt/caller-bin:{self.inherited_path}")
+        self.assertEqual(dict(os.environ), before)
+
+    def test_office_tools_defaults_to_h_mesh_office_and_an_explicit_value_wins(self):
+        for value, expected in ((None, "h-mesh-office"), ("", "h-mesh-office"), ("  \t ", "h-mesh-office"),
+                                ("/custom/office-tools", "/custom/office-tools")):
+            with patch.dict(os.environ):
+                os.environ.pop("OFFICE_TOOLS", None)
+                if value is not None:
+                    os.environ["OFFICE_TOOLS"] = value
+                self.queue()
+                self.deliver()
+            self.assertEqual(self.calls()[-1]["env"]["OFFICE_TOOLS"], expected, value)
+
+    def test_child_gets_the_exact_agent_pod_and_tenant_without_changing_the_parent(self):
+        with patch.dict(os.environ, {"POD": "someone-elses-pod", "TENANT": "someone-elses-tenant",
+                                     "AGENT_NAME": "someone-else"}):
+            self.queue()
+            self.deliver()
+            self.assertEqual(os.environ["POD"], "someone-elses-pod")
+            self.assertEqual(os.environ["AGENT_NAME"], "someone-else")
+        (call,) = self.calls()
+        self.assertEqual((call["env"]["POD"], call["env"]["TENANT"], call["env"]["AGENT_NAME"]),
+                         (POD, self.tenant, "bob"))
+
+    def test_child_resolves_office_tools_help_without_a_tty_or_startup_files(self):
+        fake_h_agent.configure(self.bin, office=[["--help"]])
+        self.queue()
+        self.deliver()
+        (call,) = self.calls()
+        (result,) = call["office"]
+        self.assertEqual(result.get("returncode"), 0, result)
+        self.assertTrue(result["stdout"].strip() or result["stderr"].strip())
+
+    def test_headless_child_checks_in_with_a_peer_independently_of_the_reply(self):
+        # The fake h-agent runs the real office CLI through OFFICE_TOOLS (found
+        # only via the rebuilt PATH) against real Redis and a throwaway
+        # pod/tenant: a directed check-in to peer-a, separate from the
+        # automatic reply back to the original sender.
+        self.redis.hset(prefix(POD, self.tenant, resource="registry"), "peer-a", "tmux")
+        fake_h_agent.configure(self.bin, office=[["send", "-a", "peer-a", "checking in from bob"]])
+        stream_id = self.queue(payload={"text": "please check in with peer-a"})
+        self.deliver()
+
+        (call,) = self.calls()
+        (result,) = call["office"]
+        self.assertEqual(result.get("returncode"), 0, result)
+        # Route both messages with a tenant-scoped switch (no-op kick, bounded
+        # waits) and check each recipient's ingress separately.
+        switch = Switch(self.redis, pod=POD, tenant=self.tenant, poll_seconds=1,
+                        kick=lambda agent, port_type_name, envelope: None)
+        self.assertTrue(switch.step(timeout=1))
+        self.assertTrue(switch.step(timeout=1))
+        peer = [parse(raw) for raw in self.redis.lrange(prefix(POD, self.tenant, "peer-a", "ingress"), 0, -1)]
+        sender = [parse(raw) for raw in self.redis.lrange(prefix(POD, self.tenant, "alice", "ingress"), 0, -1)]
+        self.assertEqual(len(peer), 1)
+        self.assertEqual(len(sender), 1)
+        checkin, reply = peer[0], sender[0]
+        self.assertEqual(checkin["l2"]["source"], "bob")
+        self.assertIn("checking in from bob", json.dumps(checkin["payload"]))
+        self.assertEqual(reply["payload"], {"text": "reply-1"})
+        self.assertEqual(reply["in_reply_to"], stream_id)
+        self.assertNotEqual(checkin["stream_id"], reply["stream_id"])
+        self.assertNotIn("in_reply_to", checkin)
+
     def test_missing_h_agent_executable_dead_letters_cleanly(self):
         (self.bin / "h-agent").unlink()
-        with patch.dict(os.environ, {"PATH": str(self.bin)}):
+        # The rebuilt PATH includes the system bin dirs, where a real h-agent
+        # could be installed: pin the executable to a path that cannot exist.
+        missing = str(Path(self.tmp.name) / "nowhere" / "h-agent")
+        with patch("lib.h_agent_contract.DEFAULT_H_AGENT_BIN", missing):
             self.queue()
             self.deliver()
         self.assertEqual(self.dead(), 1)
