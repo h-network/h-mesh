@@ -84,11 +84,11 @@ def test_runtime_rm_hides_an_inherited_provider_immediately(monkeypatch):
     assert json.loads(pc.store_path(TENANT).read_text())["removed"] == []
 
 
-def test_rm_of_a_runtime_only_provider_leaves_no_tombstone():
+def test_rm_of_a_runtime_only_provider_still_tombstones_it():
     pc.add_provider(TENANT, "tmp", "http://h:1", "m")
     pc.remove_provider(TENANT, "tmp")
     assert pc.resolve_provider(TENANT, "tmp") is None
-    assert json.loads(pc.store_path(TENANT).read_text()) == {"providers": {}, "removed": []}
+    assert json.loads(pc.store_path(TENANT).read_text()) == {"providers": {}, "removed": ["tmp"]}
 
 
 def test_rm_of_an_unknown_provider_raises_and_writes_nothing():
@@ -139,7 +139,7 @@ def test_a_corrupt_store_fails_closed_instead_of_reading_as_empty(monkeypatch):
 
 
 def test_invalid_names_are_refused():
-    for bad in ("", "UP per", "-x", "x-", "a/b", "a" * 64):
+    for bad in ("", "UP per", "-x", "x-", "a/b", "a" * 64, "12345", "x y"):
         with pytest.raises(pc.ProviderConfigError):
             pc.validate_name(bad)
 
@@ -177,3 +177,92 @@ def test_the_clear_override_entrypoint_keeps_other_runtime_providers(monkeypatch
     assert pc.main(["clear-override", TENANT, "local"]) == 0
     assert pc.resolve_provider(TENANT, "local") is None
     assert pc.resolve_provider(TENANT, "keep")["url"] == "http://k:1"
+
+
+SECRET = "s3cr3t-pw"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("http://h:8000", "http://h:8000"),
+    (" https://gpu.example.com/ ", "https://gpu.example.com"),
+    ("http://10.0.0.5:8000/v1/", "http://10.0.0.5:8000"),
+    ("http://[::1]:8000", "http://[::1]:8000"),
+    ("http://h/prefix/v1", "http://h/prefix"),
+])
+def test_normalize_url_accepts_endpoints(raw, expected):
+    assert pc.normalize_url(raw) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    "", "   ", "/", "///", "/v1", "http://", "http:///v1", "ftp://h", "h:8000", "http://h:99999",
+    "http://h:abc", f"http://user:{SECRET}@h:8000", f"http://{SECRET}@h", f"http://h:8000?key={SECRET}",
+    f"http://h:8000/#{SECRET}", f"http://h x/{SECRET}", f"http://h\n{SECRET}", "http://-bad-.host/", "http://[::1",
+    "http://ho st", None, 5,
+])
+def test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it(raw):
+    with pytest.raises(pc.ProviderConfigError) as info:
+        pc.normalize_url(raw)
+    assert SECRET not in str(info.value)
+
+
+def test_add_provider_refuses_an_invalid_url_before_writing():
+    with pytest.raises(pc.ProviderConfigError):
+        pc.add_provider(TENANT, "p", "/", "m")
+    assert not pc.store_path(TENANT).exists()
+
+
+@pytest.mark.parametrize("value", ["/", "///", "http://", f"http://u:{SECRET}@h"])
+def test_an_inherited_url_that_does_not_normalize_to_an_endpoint_fails_closed(monkeypatch, value):
+    monkeypatch.setenv("PROVIDER_BAD_URL", value)
+    with pytest.raises(pc.ProviderConfigError) as info:
+        pc.resolve_provider(TENANT, "bad")        # never None-then-vendor, never an empty url
+    assert SECRET not in str(info.value)
+    (item,) = pc.list_providers(TENANT)
+    assert item["url"] == "(invalid)" and SECRET not in json.dumps(item)
+
+
+def test_a_blank_inherited_url_means_not_configured(monkeypatch):
+    monkeypatch.setenv("PROVIDER_BAD_URL", "  ")
+    assert pc.resolve_provider(TENANT, "bad") is None
+
+
+def test_a_hand_written_runtime_entry_that_normalizes_to_empty_fails_closed():
+    path = pc.store_path(TENANT)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"providers": {"bad": {"url": "/"}}, "removed": []}))
+    with pytest.raises(pc.ProviderConfigError):
+        pc.resolve_provider(TENANT, "bad")
+    path.write_text(json.dumps({"providers": {"bad": {"url": "http://h", "model": 5}}, "removed": []}))
+    with pytest.raises(pc.ProviderConfigError):
+        pc.resolve_provider(TENANT, "bad")
+
+
+def test_a_removal_made_in_a_clean_shell_still_hides_an_older_daemons_environment(monkeypatch):
+    # clean shell: no PROVIDER_* anywhere, so the caller sees no base provider
+    pc.add_provider(TENANT, "gpu", "http://runtime:1", "m")
+    pc.remove_provider(TENANT, "gpu")
+    assert json.loads(pc.store_path(TENANT).read_text())["removed"] == ["gpu"]
+    # the daemon started earlier and still carries the old variable
+    monkeypatch.setenv("PROVIDER_GPU_URL", "http://stale-daemon:1")
+    assert pc.resolve_provider(TENANT, "gpu") is None
+    assert pc.list_providers(TENANT) == []
+    # re-adding clears the tombstone again
+    pc.add_provider(TENANT, "gpu", "http://again:1", "m")
+    assert pc.resolve_provider(TENANT, "gpu")["url"] == "http://again:1"
+
+
+def test_names_agree_with_what_hire_provider_accepts():
+    from core.keys import RESERVED, prefix
+    candidates = ["gpu", "local", "gpu-2", "7", "0123", *sorted(RESERVED)]
+    for name in candidates:
+        try:
+            prefix("check", "check", agent=name, resource="provider")
+            hire_accepts = True
+        except KeyError:
+            hire_accepts = False
+        try:
+            pc.validate_name(name)
+            add_accepts = True
+        except pc.ProviderConfigError:
+            add_accepts = False
+        assert add_accepts == hire_accepts, name

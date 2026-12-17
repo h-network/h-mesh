@@ -2275,7 +2275,6 @@ h-app/tests/test_provider_config.py::test_environment_fallback_normalizes_the_na
 h-app/tests/test_provider_config.py::test_invalid_names_are_refused
 h-app/tests/test_provider_config.py::test_listing_merges_base_and_runtime_and_never_carries_a_token
 h-app/tests/test_provider_config.py::test_live_environment_wins_over_the_tenant_env_file
-h-app/tests/test_provider_config.py::test_rm_of_a_runtime_only_provider_leaves_no_tombstone
 h-app/tests/test_provider_config.py::test_rm_of_an_unknown_provider_raises_and_writes_nothing
 h-app/tests/test_provider_config.py::test_runtime_add_of_a_new_name_reports_it_did_not_exist
 h-app/tests/test_provider_config.py::test_runtime_add_wins_over_a_stale_environment_without_a_restart
@@ -2295,3 +2294,57 @@ h-app/tests/test_tmux_reconciler_providers.py::test_an_unreadable_provider_store
 h-app/tests/test_tmux_reconciler_providers.py::test_provider_rm_holds_a_new_launch_even_with_the_old_environment
 h-app/tests/test_tmux_reconciler_providers.py::test_the_agent_starts_automatically_after_provider_add
 h-app/tests/test_tmux_reconciler_providers.py::test_the_first_window_skips_a_missing_provider_for_the_next_ready_agent
+h-app/tests/test_container_bootstrap_wizard.py::test_bound_to_none_writes_an_explicit_clear_and_keeps_it_across_reruns
+h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[/]
+h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://]
+h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://h:8000/#pw-secret]
+h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://h:8000?key=pw-secret]
+h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://h:99999/pw-secret]
+h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://h:abc]
+h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://ho st/pw-secret]
+h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://pw-secret@h]
+h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://user:pw-secret@h:8000]
+h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[pw-secret]
+h-app/tests/test_office_providers.py::test_providers_never_prints_a_credential_bearing_inherited_url
+h-app/tests/test_provider_config.py::test_a_blank_inherited_url_means_not_configured
+h-app/tests/test_provider_config.py::test_a_hand_written_runtime_entry_that_normalizes_to_empty_fails_closed
+h-app/tests/test_provider_config.py::test_a_removal_made_in_a_clean_shell_still_hides_an_older_daemons_environment
+h-app/tests/test_provider_config.py::test_add_provider_refuses_an_invalid_url_before_writing
+h-app/tests/test_provider_config.py::test_an_inherited_url_that_does_not_normalize_to_an_endpoint_fails_closed[///]
+h-app/tests/test_provider_config.py::test_an_inherited_url_that_does_not_normalize_to_an_endpoint_fails_closed[/]
+h-app/tests/test_provider_config.py::test_an_inherited_url_that_does_not_normalize_to_an_endpoint_fails_closed[http://]
+h-app/tests/test_provider_config.py::test_an_inherited_url_that_does_not_normalize_to_an_endpoint_fails_closed[http://u:s3cr3t-pw@h]
+h-app/tests/test_provider_config.py::test_names_agree_with_what_hire_provider_accepts
+h-app/tests/test_provider_config.py::test_normalize_url_accepts_endpoints[ https://gpu.example.com/ -https://gpu.example.com]
+h-app/tests/test_provider_config.py::test_normalize_url_accepts_endpoints[http://10.0.0.5:8000/v1/-http://10.0.0.5:8000]
+h-app/tests/test_provider_config.py::test_normalize_url_accepts_endpoints[http://[::1]:8000-http://[::1]:8000]
+h-app/tests/test_provider_config.py::test_normalize_url_accepts_endpoints[http://h/prefix/v1-http://h/prefix]
+h-app/tests/test_provider_config.py::test_normalize_url_accepts_endpoints[http://h:8000-http://h:8000]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[   ]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[///]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[/]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[/v1]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[5]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[None]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[ftp://h]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[h:8000]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://-bad-.host/]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http:///v1]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://[::1]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://h x/s3cr3t-pw]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://h:8000/#s3cr3t-pw]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://h:8000?key=s3cr3t-pw]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://h:99999]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://h:abc]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://h\ns3cr3t-pw]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://ho st]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://s3cr3t-pw@h]
+h-app/tests/test_provider_config.py::test_normalize_url_refuses_everything_that_is_not_an_endpoint_without_echoing_it[http://user:s3cr3t-pw@h:8000]
+h-app/tests/test_provider_config.py::test_rm_of_a_runtime_only_provider_still_tombstones_it
+h-app/tests/test_setup_noninteractive_env.py::test_bound_to_none_clears_the_persisted_bindings_and_survives_a_restart
+h-app/tests/test_setup_noninteractive_env.py::test_setup_aborts_before_hiring_when_the_runtime_override_cannot_be_cleared
+h-app/tests/test_setup_wizard.py::test_wizard_blank_for_none_clears_previously_bound_agents
+h-app/tests/test_tmux_reconciler_providers.py::test_a_provider_whose_url_normalizes_to_empty_is_never_launched
+h-app/tests/test_tmux_reconciler_providers.py::test_backoff_exponent_is_capped_so_a_long_outage_never_overflows

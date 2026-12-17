@@ -164,3 +164,24 @@ def test_an_unreadable_provider_store_fails_closed(monkeypatch):
     h.rec.reconcile_once(h.r)
     assert "bob" not in h.windows
     assert "cannot be resolved" in h.errors("bob")[0]["reason"]
+
+
+def test_backoff_exponent_is_capped_so_a_long_outage_never_overflows(monkeypatch):
+    h = Harness(monkeypatch, ["alice", "bob"])
+    h.r.bind("bob", "provider", "gpu")
+    for failures in (17, 1024, 10**6, 10**9):
+        assert h.rec._backoff(failures) == 60.0
+    assert h.rec._backoff(1) == 5.0 and h.rec._backoff(0) == 5.0
+    h.rec._failure_counts["bob"] = 10**6          # missing for a very long time
+    h.rec.reconcile_once(h.r)                     # must not raise, and alice still starts
+    assert "alice" in h.windows and "bob" not in h.windows
+    assert h.rec._next_retry["bob"] > 0
+
+
+def test_a_provider_whose_url_normalizes_to_empty_is_never_launched(monkeypatch):
+    h = Harness(monkeypatch, ["bob"])
+    h.r.bind("bob", "provider", "gpu")
+    monkeypatch.setenv("PROVIDER_GPU_URL", "/")
+    h.rec.reconcile_once(h.r)
+    assert "bob" not in h.windows
+    assert "cannot be resolved" in h.errors("bob")[0]["reason"]

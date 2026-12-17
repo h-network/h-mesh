@@ -328,7 +328,7 @@ class TmuxReconciler:
                 if agent in roster_agents:
                     failures = self._failure_counts.get(agent, 0) + 1
                     self._failure_counts[agent] = failures
-                    backoff = min(60.0, self.poll_seconds * (2 ** (failures - 1)))
+                    backoff = self._backoff(failures)
                     self._next_retry[agent] = now + backoff
                     log_record(
                         "tmux_reconciler",
@@ -346,7 +346,7 @@ class TmuxReconciler:
                 if agent in roster_agents and agent not in self._spawned_agents:
                     failures = self._failure_counts.get(agent, 0) + 1
                     self._failure_counts[agent] = failures
-                    backoff = min(60.0, self.poll_seconds * (2 ** (failures - 1)))
+                    backoff = self._backoff(failures)
                     self._next_retry[agent] = now + backoff
                     log_record(
                         "tmux_reconciler",
@@ -357,11 +357,16 @@ class TmuxReconciler:
                         waited=backoff,
                     )
 
+    def _backoff(self, failures: int) -> float:
+        # Cap the exponent first: a counter that keeps growing (a provider
+        # missing for hours) would overflow float before min() ever applied.
+        return min(60.0, self.poll_seconds * (2 ** min(max(failures - 1, 0), 16)))
+
     def _provider_missing(self, agent: str, exc: Exception, now: float) -> None:
         """Hold an agent whose provider is not configured; never launch it."""
         failures = self._failure_counts.get(agent, 0) + 1
         self._failure_counts[agent] = failures
-        backoff = min(60.0, self.poll_seconds * (2 ** (failures - 1)))
+        backoff = self._backoff(failures)
         self._next_retry[agent] = now + backoff
         log_record(
             "tmux_reconciler", "error", destination=agent,

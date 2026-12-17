@@ -3574,13 +3574,11 @@ def _provider_text(value: str, what: str) -> str:
 
 
 def _provider_url(value: str) -> str:
-    url = _provider_text(value, "--url").rstrip("/")
-    if url.endswith("/v1"):
-        url = url[:-3].rstrip("/")
-    parsed = urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise OfficeError(f"invalid --url {value!r}: use http:// or https:// with a host")
-    return url
+    try:
+        return provider_config.normalize_url(value)
+    except provider_config.ProviderConfigError as exc:
+        # Never echo the input: a pasted URL may carry credentials.
+        raise OfficeError(f"invalid --url: {exc}") from None
 
 
 def _provider_add_command(argv: list[str]) -> None:

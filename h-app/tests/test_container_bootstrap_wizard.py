@@ -528,7 +528,7 @@ def test_register_only_provider_non_interactive_binds_no_agent(tmp_path, how):
     assert "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in text
     assert "PROVIDER_LOCAL_MODEL=m1" in text
     assert "PROVIDER_LOCAL_TOKEN=reg-only-secret" in text
-    assert "AGENT_PROVIDERS" not in text
+    assert "AGENT_PROVIDERS=none" in text           # explicit, so a restart cannot revive old bindings
     assert "agents: none; token: configured" in proc.stdout
     assert "reg-only-secret" not in proc.stdout + proc.stderr
 
@@ -543,7 +543,7 @@ def test_register_only_provider_survives_reruns_without_auto_binding_every_agent
     assert rerun.returncode == 0, rerun.stderr
     text = _env_file_text(env_file)
     assert "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in text and "PROVIDER_LOCAL_MODEL=m1" in text
-    assert "AGENT_PROVIDERS" not in text
+    assert "AGENT_PROVIDERS=none" in text
     # binding agents later is still explicit
     bound = _bootstrap(tmp_path, env_file, "--provider-url", "http://10.0.0.5:8000",
                        "--provider-model", "m1", "--provider-agents", "worker")
@@ -554,7 +554,8 @@ def test_register_only_provider_survives_reruns_without_auto_binding_every_agent
                          "--provider-model", "m1", "--provider-agents", "none")
     assert unbound.returncode == 0, unbound.stderr
     text = _env_file_text(env_file)
-    assert "AGENT_PROVIDERS" not in text and "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in text
+    assert "AGENT_PROVIDERS=none" in text and "AGENT_PROVIDERS=worker" not in text
+    assert "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in text
 
 
 def test_a_new_provider_without_an_agent_choice_still_binds_every_agent(tmp_path):
@@ -582,7 +583,7 @@ def test_register_only_provider_interactive_and_kept_on_rerun(tmp_path):
     assert "'none' to only register it" in output
     text = _env_file_text(env_file)
     assert "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in text
-    assert "AGENT_PROVIDERS" not in text
+    assert "AGENT_PROVIDERS=none" in text
 
     output_rerun, code_rerun = _run_wizard(
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
@@ -593,4 +594,22 @@ def test_register_only_provider_interactive_and_kept_on_rerun(tmp_path):
     assert "Keep it? [Y/n]:" in output_rerun
     rerun_text = _env_file_text(env_file)
     assert "PROVIDER_LOCAL_URL=http://10.0.0.5:8000" in rerun_text
-    assert "AGENT_PROVIDERS" not in rerun_text
+    assert "AGENT_PROVIDERS=none" in rerun_text
+
+
+def test_bound_to_none_writes_an_explicit_clear_and_keeps_it_across_reruns(tmp_path):
+    _fake_docker(tmp_path)
+    env_file = tmp_path / "office.env"
+    bound = _bootstrap(tmp_path, env_file, "--provider-url", "http://10.0.0.5:8000",
+                       "--provider-model", "m1", "--provider-agents", "architect,worker")
+    assert bound.returncode == 0, bound.stderr
+    assert "AGENT_PROVIDERS=architect=local,worker=local" in _env_file_text(env_file)
+    cleared = _bootstrap(tmp_path, env_file, "--provider-url", "http://10.0.0.5:8000",
+                         "--provider-model", "m1", "--provider-agents", "none")
+    assert cleared.returncode == 0, cleared.stderr
+    for _ in range(2):                                    # and across restarts of the wizard
+        text = _env_file_text(env_file)
+        assert text.count("AGENT_PROVIDERS=") == 1 and "AGENT_PROVIDERS=none" in text
+        assert "=local" not in text
+        again = _bootstrap(tmp_path, env_file)
+        assert again.returncode == 0, again.stderr

@@ -22,7 +22,13 @@ Local model providers are managed at runtime, with no restart:
 lists them (any agent; name, url, model, whether a token is set -- never its
 value), and `provider-rm NAME` removes one (lead only; it also hides a provider
 inherited from the daemon's `PROVIDER_*` environment or the tenant `env`
-file). URLs are `http(s)://host[:port]` with a trailing `/` or `/v1` stripped.
+file). URLs are `http(s)://host[:port]` with a trailing `/` or `/v1` stripped; one
+with credentials (`user:pass@`), a query or fragment, a bad port or host is
+refused without echoing it, and inherited URLs that fail the same check show as
+`(invalid)` in `providers` and make agents bound to them fail closed. NAME
+follows the same rule as `hire --provider` (no all-digit or reserved names).
+`provider-rm` always records the removal, so a daemon started earlier with
+`PROVIDER_<NAME>_URL` in its environment cannot bring the provider back.
 The token is read from a file or stdin, never from an argument, and is never
 printed or logged. Changes live in `<state dir>/<tenant>/providers.json`
 (mode 0600) and win over the environment; see `lib/provider_config.py`. An

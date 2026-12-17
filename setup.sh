@@ -536,6 +536,10 @@ PROFILE_MAP_EXISTING="$(ENV_TENANT_GET AGENT_PROFILES "")"
 validate_pair_map "$PROFILE_MAP_EXISTING" AGENT_PROFILES || exit 1
 for pair in ${PROFILE_MAP_EXISTING//,/ }; do mset PROF "${pair%%=*}" "${pair#*=}"; done
 PROVIDER_MAP_EXISTING="$(ENV_TENANT_GET AGENT_PROVIDERS "")"
+# AGENT_PROVIDERS=none is the explicit "bind no agent" a container's .env
+# carries (a bare omission would let the persisted tenant config's old
+# bindings come back on restart). It clears them; nothing is persisted for it.
+[ "$(printf '%s' "$PROVIDER_MAP_EXISTING" | tr '[:upper:]' '[:lower:]')" = "none" ] && PROVIDER_MAP_EXISTING=""
 validate_pair_map "$PROVIDER_MAP_EXISTING" AGENT_PROVIDERS || exit 1
 for pair in ${PROVIDER_MAP_EXISTING//,/ }; do mset EP "${pair%%=*}" "${pair#*=}"; done
 
@@ -799,7 +803,13 @@ if [ "$INTERACTIVE" -eq 1 ]; then
             fi
 
             read -rp "  Endpoint name [$EP_NAME]: " IN_EP_NAME; EP_NAME="$(slug "${IN_EP_NAME:-$EP_NAME}")"
+            CURRENT_EP_BINDINGS=""
+            for a in "${AGENTS[@]}"; do [ -n "$(mget EP "$a")" ] && CURRENT_EP_BINDINGS="$CURRENT_EP_BINDINGS $a"; done
+            [ -n "$CURRENT_EP_BINDINGS" ] && echo "  currently bound:$CURRENT_EP_BINDINGS (the answer below replaces these)"
             read -rp "  Which agents use it? (space-separated, blank for none): " EPS
+            # The answer is the whole binding set: blank clears what a previous
+            # run seeded, it does not keep it.
+            for a in "${AGENTS[@]}"; do mset EP "$a" ""; done
             for want in $EPS; do
                 for a in "${AGENTS[@]}"; do
                     [ "$a" = "$(slug "$want")" ] && mset EP "$a" "$EP_NAME"
@@ -967,10 +977,7 @@ if [ -n "$LOCAL_URL" ]; then
     persist_line "${PROVIDER_KEY_PREFIX}_MODEL" "$LOCAL_MODEL"
     persist_line "${PROVIDER_KEY_PREFIX}_TOKEN" "$LOCAL_TOKEN"
     persist_line "${PROVIDER_KEY_PREFIX}_KIND" "$LOCAL_KIND"
-    # What setup just wrote must not be shadowed by an older runtime
-    # provider-add/provider-rm of the same name; other runtime providers stay.
-    "$PYTHON" -m lib.provider_config clear-override "$TENANT" "$EP_NAME" \
-        || echo "warning: could not clear the runtime override for provider '$EP_NAME' (see lib/provider_config.py)" >&2
+    CLEAR_PROVIDER_OVERRIDE="$EP_NAME"
 fi
 [ -n "$TELEGRAM_BOT_TOKEN" ] && persist_line TELEGRAM_BOT_TOKEN "$TELEGRAM_BOT_TOKEN"
 [ -n "$TELEGRAM_CHAT_ID" ] && persist_line TELEGRAM_CHAT_ID "$TELEGRAM_CHAT_ID"
@@ -990,7 +997,15 @@ done
 if [ -n "$ENV_SOURCED_KEYS" ]; then
     echo "Persisting from live environment:${ENV_SOURCED_KEYS}"
 fi
-printf '%s\n' "${PERSIST_LINES[@]}" | "$PYTHON" -m services.tenant_config set "$TENANT"
+printf '%s\n' "${PERSIST_LINES[@]}" | "$PYTHON" -m services.tenant_config set "$TENANT" \
+    || { echo "error: could not persist the tenant config -- nothing was hired." >&2; exit 1; }
+# Only after the base config is safely written: drop an older runtime
+# provider-add/provider-rm of the same name so it cannot shadow what setup just
+# wrote. Other runtime providers stay. A failure here aborts before any hire.
+if [ -n "${CLEAR_PROVIDER_OVERRIDE:-}" ]; then
+    "$PYTHON" -m lib.provider_config clear-override "$TENANT" "$CLEAR_PROVIDER_OVERRIDE" \
+        || { echo "error: could not clear the runtime override for provider '$CLEAR_PROVIDER_OVERRIDE' (see lib/provider_config.py) -- nothing was hired." >&2; exit 1; }
+fi
 
 # Re-read what was just persisted -- the hire step below uses the
 # *_EXISTING variables regardless of whether this run went through the

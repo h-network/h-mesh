@@ -552,3 +552,43 @@ def test_setup_clears_only_the_stale_runtime_override_of_the_provider_it_wrote(n
     monkeypatch.delenv("PROVIDER_LOCAL_URL", raising=False)
     assert provider_config.resolve_provider(tenant, "local")["url"] == "http://10.0.0.5:8000"
     assert provider_config.resolve_provider(tenant, "extra")["url"] == "http://extra:1"
+
+
+def test_setup_aborts_before_hiring_when_the_runtime_override_cannot_be_cleared(noninteractive_env, monkeypatch):
+    from lib import provider_config
+    ctx = noninteractive_env
+    monkeypatch.setenv("H_MESH_STATE_DIR", ctx["env"]["H_MESH_STATE_DIR"])
+    store = provider_config.store_path(ctx["tenant"])
+    store.parent.mkdir(parents=True)
+    store.write_text("{corrupt")                     # clear-override must fail on this
+    output, code = _run_setup(ctx, {
+        "AGENTS": "alice",
+        "PROVIDER_LOCAL_URL": "http://10.0.0.5:8000", "PROVIDER_LOCAL_MODEL": "fresh",
+    })
+    assert code != 0
+    assert "could not clear the runtime override for provider 'local'" in output
+    assert "nothing was hired" in output
+    assert store.read_text() == "{corrupt"
+    # the base config was written first, so the failure never leaves the override cleared but the base missing
+    assert _read_persisted(ctx, monkeypatch).get("PROVIDER_LOCAL_URL") == "http://10.0.0.5:8000"
+
+
+def test_bound_to_none_clears_the_persisted_bindings_and_survives_a_restart(noninteractive_env, monkeypatch):
+    ctx = noninteractive_env
+    provider = {"AGENTS": "alice,bob", "PROVIDER_LOCAL_URL": "http://10.0.0.5:8000",
+                "PROVIDER_LOCAL_MODEL": "m"}
+    output, code = _run_setup(ctx, {**provider, "AGENT_PROVIDERS": "alice=local,bob=local"})
+    assert code == 0, output
+    assert _read_persisted(ctx, monkeypatch).get("AGENT_PROVIDERS") == "alice=local,bob=local"
+    # bootstrap.sh now writes AGENT_PROVIDERS=none into the container's .env
+    output, code = _run_setup(ctx, {**provider, "AGENT_PROVIDERS": "none"})
+    assert code == 0, output
+    persisted = _read_persisted(ctx, monkeypatch)
+    assert "AGENT_PROVIDERS" not in persisted and persisted["PROVIDER_LOCAL_URL"] == "http://10.0.0.5:8000"
+    # a restart re-runs setup with the same .env, and also with nothing at all
+    for extra in ({**provider, "AGENT_PROVIDERS": "NONE"}, {}):
+        output, code = _run_setup(ctx, extra)
+        assert code == 0, output
+        persisted = _read_persisted(ctx, monkeypatch)
+        assert "AGENT_PROVIDERS" not in persisted, extra
+        assert persisted["PROVIDER_LOCAL_URL"] == "http://10.0.0.5:8000"

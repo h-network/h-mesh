@@ -285,6 +285,9 @@ EXISTING_PROVIDER_URL="$(env_file_get PROVIDER_LOCAL_URL)"
 EXISTING_PROVIDER_MODEL="$(env_file_get PROVIDER_LOCAL_MODEL)"
 EXISTING_PROVIDER_TOKEN="$(env_file_get PROVIDER_LOCAL_TOKEN)"
 EXISTING_AGENT_PROVIDERS="$(env_file_get AGENT_PROVIDERS)"
+# 'none' is how a register-only provider is written down (see the upsert
+# below); as an existing value it means "no bindings", not an agent list.
+[ "$(printf '%s' "$EXISTING_AGENT_PROVIDERS" | tr '[:upper:]' '[:lower:]')" = "none" ] && EXISTING_AGENT_PROVIDERS=""
 EXISTING_TG_TOKEN="$(env_file_get TELEGRAM_BOT_TOKEN)"
 EXISTING_TG_CHAT="$(env_file_get TELEGRAM_CHAT_ID)"
 EXISTING_TG_VOICE="$(env_file_get TELEGRAM_VOICE)"
@@ -914,11 +917,9 @@ if [ "$NO_PROVIDER" -eq 1 ]; then
 elif [ "$WANT_PROVIDER_PERSIST" -eq 1 ]; then
     upsert_env_line PROVIDER_LOCAL_URL "$PROVIDER_LOCAL_URL" || exit 1
     upsert_env_line PROVIDER_LOCAL_MODEL "$PROVIDER_LOCAL_MODEL" || exit 1
-    if [ -n "$AGENT_PROVIDERS" ]; then
-        upsert_env_line AGENT_PROVIDERS "$AGENT_PROVIDERS" || exit 1
-    else
-        remove_env_line AGENT_PROVIDERS
-    fi
+    # Explicit, never omitted: the tenant state volume survives a restart and
+    # setup.sh would otherwise reload the previous bindings from it.
+    upsert_env_line AGENT_PROVIDERS "${AGENT_PROVIDERS:-none}" || exit 1
     [ -z "$PROVIDER_LOCAL_TOKEN" ] || upsert_env_line PROVIDER_LOCAL_TOKEN "$PROVIDER_LOCAL_TOKEN" || exit 1
 fi
 if [ "$WANT_TELEGRAM_PERSIST" -eq 1 ]; then

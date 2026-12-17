@@ -157,3 +157,27 @@ def test_commands_are_in_the_table_and_the_audit_log_has_no_token(monkeypatch):
     with patch("modules.office.cli.log_record") as log:
         run([*ADD, "--token-stdin"], monkeypatch, stdin=TOKEN)
     assert TOKEN not in json.dumps([c.kwargs for c in log.call_args_list])
+
+
+@pytest.mark.parametrize("url", [
+    "http://user:pw-secret@h:8000", "http://pw-secret@h", "http://h:8000?key=pw-secret",
+    "http://h:8000/#pw-secret", "http://h:99999/pw-secret", "http://h:abc", "http://ho st/pw-secret",
+    "/", "http://", "pw-secret",
+])
+def test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them(monkeypatch, capsys, url):
+    with patch("modules.office.cli.log_record") as log:
+        assert refused(["provider-add", "gpu", "--url", url, "--model", "m"], monkeypatch) == 1
+    out = capsys.readouterr()
+    assert "pw-secret" not in out.out + out.err
+    assert "invalid --url" in out.err
+    assert "pw-secret" not in json.dumps([c.kwargs for c in log.call_args_list], default=str)
+    assert pc.list_providers(TENANT) == []
+
+
+def test_providers_never_prints_a_credential_bearing_inherited_url(monkeypatch, capsys):
+    monkeypatch.setenv("PROVIDER_LEAKY_URL", "http://user:pw-secret@h:8000")
+    monkeypatch.setenv("PROVIDER_FINE_URL", "http://ok:1")
+    run(["providers"], monkeypatch)
+    out = capsys.readouterr()
+    assert "pw-secret" not in out.out + out.err
+    assert out.out.splitlines() == ["fine\thttp://ok:1\tmodel -\ttoken none", "leaky\t(invalid)\tmodel -\ttoken none"]
