@@ -1,3 +1,4 @@
+import base64
 import json
 import sys
 import unittest
@@ -6,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import grpc
+from openshell import ExecResult
 from openshell._proto import openshell_pb2
 
 H_APP = Path(__file__).resolve().parents[1]
@@ -486,6 +488,80 @@ class OpenShellReconcilerTests(unittest.TestCase):
         self.assertEqual(len(summary["errors"]), 3)
         self.assertIn(sandbox_name("ghost"), self.client.sandboxes)
         self.assertIn(sandbox_name("replaced"), self.client.sandboxes)
+
+    def test_reconciler_seeds_sandbox_git_identity_once_per_sandbox_id(self):
+        class _ExecFakeClient(_FakeOpenShellClient):
+            def __init__(self):
+                super().__init__()
+                self.exec_calls: list[dict] = []
+                self._seq = 0
+
+            def create_sandbox(self, name, *, image=None, labels=None, environment=None, **kwargs):
+                ref = super().create_sandbox(
+                    name, image=image, labels=labels, environment=environment, **kwargs
+                )
+                self._seq += 1
+                ref.id = f"id-{name}-{self._seq}"
+                return ref
+
+            def exec_sandbox(self, sandbox_id, command, *, stdin=b"", env=None):
+                self.exec_calls.append(
+                    {
+                        "sandbox_id": sandbox_id,
+                        "command": list(command),
+                        "stdin": stdin,
+                        "env": env,
+                    }
+                )
+                return ExecResult(0, "", "")
+
+        client = _ExecFakeClient()
+        self.redis.hset(self.registry, "sbx-bob", "openshell")
+        rec = OpenShellReconciler(pod=POD, tenant=TENANT, redis_url="redis://unused")
+
+        rec.reconcile_once(self.redis, client)
+        self.assertEqual(len(client.exec_calls), 1)
+        call = client.exec_calls[0]
+        self.assertEqual(call["sandbox_id"], "id-sbx-bob-1")
+        self.assertEqual(call["command"][-2:], ["/sandbox/.h-mesh/git", "/sandbox/.h-mesh/git/sbx-bob.gitconfig"])
+        decoded = base64.b64decode(call["stdin"]).decode("utf-8")
+        self.assertIn("name = sbx-bob", decoded)
+        self.assertIn("email = sbx-bob@h-mesh.invalid", decoded)
+        self.assertIn("[include]\n\tpath = /etc/gitconfig", decoded)
+        self.assertLess(decoded.index("[user]"), decoded.index("[include]"))
+
+        # Second pass on same sandbox id does not re-seed.
+        rec.reconcile_once(self.redis, client)
+        self.assertEqual(len(client.exec_calls), 1)
+
+        # Retire, delete, and re-hire -> new sandbox id gets seeded again.
+        self.redis.hdel(self.registry, "sbx-bob")
+        rec.reconcile_once(self.redis, client)
+        self.redis.hset(self.registry, "sbx-bob", "openshell")
+        rec.reconcile_once(self.redis, client)
+        self.assertEqual(len(client.exec_calls), 2)
+        self.assertEqual(client.exec_calls[1]["sandbox_id"], "id-sbx-bob-2")
+
+        # Stopped + paused sandbox is not exec'd until unpaused and started.
+        self.redis.hset(self.registry, "carol", "openshell")
+        self.redis.set(prefix(POD, TENANT, agent="carol", resource="paused"), 1)
+        client.sandboxes[sandbox_name("carol")] = SimpleNamespace(
+            id="id-carol-stopped",
+            name=sandbox_name("carol"),
+            labels=ownership_labels(POD, TENANT, "carol"),
+            status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_STOPPED),
+        )
+        rec.reconcile_once(self.redis, client)
+        self.assertEqual(len(client.exec_calls), 2)
+
+        self.redis.kv.pop(prefix(POD, TENANT, agent="carol", resource="paused"), None)
+        rec.reconcile_once(self.redis, client)
+        self.assertEqual(len(client.exec_calls), 3)
+        self.assertEqual(client.exec_calls[2]["sandbox_id"], "id-carol-stopped")
+        self.assertEqual(
+            client.exec_calls[2]["command"][-1],
+            "/sandbox/.h-mesh/git/carol.gitconfig",
+        )
 
 
 if __name__ == "__main__":

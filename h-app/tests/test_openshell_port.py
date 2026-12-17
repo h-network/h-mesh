@@ -204,7 +204,10 @@ class OpenShellPortTests(unittest.TestCase):
             "sbx-1",
             ["h-agent", "run", "claude", "--json", "-"],
             stdin=b"[message from alice] hello",
-            env={"AGENT_NAME": "bob"},
+            env={
+                "AGENT_NAME": "bob",
+                "GIT_CONFIG_SYSTEM": "/sandbox/.h-mesh/git/bob.gitconfig",
+            },
         )
         raw = self.redis.lpop(prefix(POD, TENANT, "bob", "egress"))
         reply = parse(raw)
@@ -422,7 +425,11 @@ class OpenShellPortTests(unittest.TestCase):
             "sbx-1",
             ["h-agent", "run", "claude", "--json", "-"],
             stdin=b"hi",
-            env={"AGENT_NAME": "bob", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat"},
+            env={
+                "AGENT_NAME": "bob",
+                "GIT_CONFIG_SYSTEM": "/sandbox/.h-mesh/git/bob.gitconfig",
+                "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat",
+            },
         )
 
     def test_model_effort_skip_permissions_and_claude_tools_wiring(self):
@@ -457,6 +464,7 @@ class OpenShellPortTests(unittest.TestCase):
             stdin=b"[message from alice] hello",
             env={
                 "AGENT_NAME": "bob",
+                "GIT_CONFIG_SYSTEM": "/sandbox/.h-mesh/git/bob.gitconfig",
                 "AGENT_SKIP_PERMISSIONS": "0",
                 "AGENT_CLAUDE_TOOLS": "",
             },
@@ -497,6 +505,7 @@ class OpenShellPortTests(unittest.TestCase):
             call.kwargs["env"],
             {
                 "AGENT_NAME": "bob",
+                "GIT_CONFIG_SYSTEM": "/sandbox/.h-mesh/git/bob.gitconfig",
                 "AGENT_PROVIDER_URL": "http://172.16.0.11:8000",
                 "AGENT_PROVIDER_TOKEN": "local-tok",
                 "AGENT_PROVIDER_MODEL": "qwen4-35b",

@@ -631,6 +631,13 @@ three), so a ticket description with code in it no longer needs shell quoting.
 
 `office clone-to-all <repo-url> [-a AGENT,...] [--dry-run]` clones a repository
 into each selected tmux agent's workspace (`<workdir_root>/<agent>/<repo>`).
+After cloning, when no explicit Git identity is already configured in
+`~/.gitconfig`, `/etc/gitconfig` (or non-h-mesh `GIT_CONFIG_SYSTEM`), or
+`GIT_AUTHOR_*`/`GIT_COMMITTER_*` (with any h-mesh-managed `GIT_CONFIG_SYSTEM`
+stripped for the check), it seeds repo-local `user.name=<agent>` and
+`user.email=<agent>@h-mesh.invalid` (`lib/git_identity.py`) so commits run
+outside `window_env` never fall back to guessing `@users.noreply.github.com`,
+while preserving any explicitly configured human `~/.gitconfig`.
 When invoked as `root` (for example via `sudo h-mesh-office clone-to-all` or
 `docker exec -u 0`), it hands ownership of the cloned tree and any newly
 created workspace parent back to the unprivileged workspace user

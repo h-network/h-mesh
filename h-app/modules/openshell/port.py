@@ -39,6 +39,7 @@ from lib.board_interaction import add_ticket
 from lib.chat_memory import HOT_KEEP_COUNT as CHAT_MEMORY_HOT_KEEP_COUNT
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
+from lib.git_identity import sandbox_git_config_path
 from lib.h_agent_contract import (
     HEADLESS_CLIS as SUPPORTED_CLIS,
     HeadlessResult,
@@ -306,7 +307,10 @@ def _build_exec_env(
     skip_permissions: bool | None,
     claude_tools: str | None,
 ) -> dict[str, str]:
-    env: dict[str, str] = {"AGENT_NAME": agent}
+    env: dict[str, str] = {
+        "AGENT_NAME": agent,
+        "GIT_CONFIG_SYSTEM": sandbox_git_config_path(agent),
+    }
     if provider_env:
         env.update(provider_env)
     if skip_permissions is not None:

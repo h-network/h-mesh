@@ -54,6 +54,7 @@ from lib.board_interaction import (
 )
 from lib.chat_memory import TTL_SECONDS_MAX as _CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
+from lib.git_identity import configure_repo_git_identity_if_unset
 from lib.paths import ensure_workdir_ownership, get_workdir_root
 from lib import doc_store, provider_config
 from lib.paths import get_workdir_root
@@ -2568,6 +2569,8 @@ def _clone_to_all_command(argv: list[str]) -> None:
         source = str(local_source) if local_source is not None else args.repo_url
         ok, detail = _git_clone(source, target, args.repo_url)
         if ok:
+            if (target / ".git").exists() and configure_repo_git_identity_if_unset(target, agent):
+                ensure_workdir_ownership(target)
             cloned += 1
             local_source = local_source or target
             print(f"{agent}: cloned")

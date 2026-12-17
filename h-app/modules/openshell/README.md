@@ -103,7 +103,11 @@ the Redis registry (`core.registry.member_types`):
   - `h-mesh.tenant=<tenant>`
   - `h-mesh.agent=<agent>`
 - Creates missing sandboxes for enrolled `port_type == "openshell"` agents
-  without persisting any credentials in the sandbox creation environment.
+  without persisting any credentials in the sandbox creation environment, and
+  seeds `/sandbox/.h-mesh/git/<agent>.gitconfig` inside each managed sandbox
+  (atomic `0644` write, once per sandbox id) with a lowest-precedence fallback
+  Git identity (`<agent>` / `<agent>@h-mesh.invalid` before
+  `[include] path = /etc/gitconfig`).
 - Starts stopped/suspended sandboxes for enrolled non-paused agents.
 - Deletes sandboxes ONLY when they carry this `(pod, tenant)`'s exact ownership
   labels and their agent is no longer enrolled with `port_type == "openshell"`.
@@ -140,8 +144,12 @@ are scoped strictly to one `ExecSandbox` call:
   dead-letters pre-exec rather than falling back to vendor billing --
   `_TOKEN`, `_MODEL`, and `_SMALL_MODEL`) and forwarded as `AGENT_PROVIDER_*`;
   vendor credentials are not injected, and `--model` is omitted.
-- Every exec receives `AGENT_NAME=<agent>`, plus `AGENT_SKIP_PERMISSIONS` and
-  `AGENT_CLAUDE_TOOLS` when configured in Redis.
+- Every exec receives `AGENT_NAME=<agent>` and
+  `GIT_CONFIG_SYSTEM=/sandbox/.h-mesh/git/<agent>.gitconfig` (lowest-precedence
+  fallback identity seeded by `openshell_reconciler`; `/etc/gitconfig`,
+  `/sandbox/.gitconfig`, repo `.git/config`, and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`
+  still override it), plus `AGENT_SKIP_PERMISSIONS` and `AGENT_CLAUDE_TOOLS`
+  when configured in Redis.
 
 ## Conversation memory (`ChatMemory`), usage, and envelopes
 

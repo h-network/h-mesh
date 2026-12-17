@@ -62,8 +62,13 @@ resolved through this PATH too.
 
 The child also gets `AGENT_NAME` (the agent), `POD` and `TENANT` (this
 office), so any `h-mesh-office` command it runs addresses exactly this agent,
-and `OFFICE_TOOLS`: the caller's value when it is set and not blank (whitespace
-only counts as blank), else `h-mesh-office`. This process's own `os.environ` is never modified.
+`OFFICE_TOOLS`: the caller's value when it is set and not blank (whitespace
+only counts as blank), else `h-mesh-office`, and `GIT_CONFIG_SYSTEM` from
+`lib/git_identity.py` (pointing to `<state_dir>/<tenant>/git/<agent>.gitconfig`
+unless `GIT_CONFIG_NOSYSTEM` is truthy), giving unconfigured workspaces a
+lowest-precedence `<agent>` / `<agent>@h-mesh.invalid` fallback without
+overriding `/etc/gitconfig`, `~/.gitconfig`, repo `.git/config`, or
+`GIT_AUTHOR_*`/`GIT_COMMITTER_*`. This process's own `os.environ` is never modified.
 
 Troubleshooting a child that cannot reach the office: first tell an absent
 installation from a missing `PATH` entry. A failed `command -v h-mesh-office`

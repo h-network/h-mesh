@@ -37,6 +37,7 @@ from core.logging import configure_logging, log_record
 from lib.chat_memory import HOT_KEEP_COUNT as CHAT_MEMORY_HOT_KEEP_COUNT
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
+from lib.git_identity import git_identity_env
 from lib.h_agent_contract import (
     HeadlessResult,
     build_headless_command,
@@ -126,6 +127,15 @@ def _build_env(
     tools = _agent_setting(r, pod, tenant, agent, "claude-tools")
     if tools is not None:
         env["AGENT_CLAUDE_TOOLS"] = tools
+    try:
+        env.update(git_identity_env(tenant, agent, base_env=env))
+    except OSError as exc:
+        log_record(
+            MODULE,
+            "git_identity_config_failed",
+            destination=agent,
+            reason=str(exc),
+        )
     return env
 
 

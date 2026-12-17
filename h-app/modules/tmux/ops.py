@@ -10,6 +10,7 @@ from typing import Set
 from core.config import state_path
 from core.keys import validate_segment
 from core.logging import log_record
+from lib.git_identity import git_identity_env
 from lib.paths import (
     build_pane_path, ensure_workdir_ownership, get_agent_workdir, get_workdir_root, resolve_venv_bin,
 )
@@ -252,6 +253,7 @@ Run `{cmd} --help` or `{cmd} <cmd> --help` for all commands and options.
 - Always reply through `{cmd} send`, not just terminal output (especially short confirmations). Once an exchange is down to pure closing acknowledgments ("thanks", "got it", "noted") with nothing new, let it end instead of looping.
 - Never dump credential values (`env | grep` prints secrets — check presence only).
 - Don't go silent on long-running work — background it or answer check-ins with status.
+- Never invent a `@users.noreply.github.com` git email (GitHub maps it to unrelated real accounts); use the configured workspace identity or a `<name>@h-mesh.invalid` address.
 """
 
 
@@ -422,6 +424,17 @@ def window_env(
     # `h-agent run` calls).
     profile_env = resolve_claude_profile_env(profile)
     env_vars.extend(f"{key}={value}" for key, value in profile_env.items())
+
+    try:
+        git_env = git_identity_env(tenant, agent_name, base_env=os.environ)
+    except OSError as exc:
+        log_record(
+            "tmux",
+            "warning",
+            reason=f"git identity config failed for {agent_name}: {exc}",
+        )
+        git_env = {}
+    env_vars.extend(f"{key}={value}" for key, value in git_env.items())
 
     # ⚠ Both are `h-agent`'s own knobs (base image, not h-mesh's), threaded
     # through per window rather than left tenant-wide. Absent is not the same
