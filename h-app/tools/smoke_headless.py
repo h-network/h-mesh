@@ -52,14 +52,22 @@ def main() -> None:
 
     cleanup()
     with tempfile.TemporaryDirectory() as tmp:
-        bin_dir = Path(tmp) / "bin"
-        bin_dir.mkdir()
+        # The port rebuilds the child's PATH (venv bin first, then ~/.local/bin),
+        # so the fake lives in a throwaway venv and HOME is a throwaway too:
+        # a real ~/.local/bin/h-agent must not shadow it.
+        bin_dir = Path(tmp) / "venv" / "bin"
+        bin_dir.mkdir(parents=True)
+        (Path(tmp) / "home").mkdir()
         fake_h_agent.install(bin_dir)
         try:
             r.hset(registry, mapping={sender: "tmux", agent: "headless"})
             r.set(prefix(pod, tenant, agent=agent, resource="cwd"), str(Path(tmp) / "work"))
 
-            with patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}):
+            with patch.dict(os.environ, {
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "VIRTUAL_ENV": str(bin_dir.parent),
+                "HOME": str(Path(tmp) / "home"),
+            }):
                 queue({"text": "first", "context": "ctx-a"})
                 deliver_headless(r, pod=pod, tenant=tenant, agent=agent)
                 queue({"text": "second", "context": "ctx-a"})
