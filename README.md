@@ -70,7 +70,19 @@ non-tmux agents), account setup if more than one credential is needed,
 optional vendor-model choice (a default and per-agent exceptions),
 optional local model provider config (endpoint URL and model id, verified
 with a real probe against the endpoint before it's accepted), and optional
-Telegram bot config (bot token, chat ID, spoken voice replies). Re-running
+Telegram bot config (bot token, chat ID, spoken voice replies), and an optional
+"expose the API / inter-office door beyond this host?" prompt (bind address,
+port, TLS certificate and key -- on a rerun a blank answer keeps the current
+ones and `none` removes TLS -- or an explicit plaintext consent). A blank
+answer to the prompt itself changes nothing: whatever exposure an earlier run
+saved stays as it was (not necessarily loopback). It writes, and exports to the
+daemons that same run starts, the `API_BIND`/`API_PORT`/`API_TLS_*`/
+`H_MESH_ALLOW_PLAINTEXT` settings the API already reads; declining plaintext
+withdraws an earlier consent. `H_MESH_ALLOW_PLAINTEXT` is not API-only: it also
+relaxes the TLS requirement for the session and relay doors. The summary table shows each agent's `AGENT / CLI / MODE /
+ACCOUNT` and an `API:` line next to the Telegram one, showing the values the
+daemons actually start with (a caller's own `API_BIND`/`API_PORT` are reported
+but never saved). Re-running
 it never silently wipes a prior answer -- blank at a prompt keeps whatever's
 already there.
 
@@ -95,7 +107,12 @@ adds more providers later with `h-mesh-office provider-add` (see below). Either
 way it also:
 
 - verifies/auto-installs system dependencies (`redis-server`, `python3-venv`,
-  and `h-agent` itself via its own installer) -- skip with `--skip-deps`
+  and `h-agent` itself via its own installer) -- skip with `--skip-deps`.
+  An `h-agent` already on `PATH` is checked: `h-agent --help` must exit 0 and
+  show the `h-agent run` usage and `grok`; an older one triggers the installer (upgrade) rather than being
+  skipped. If the installer exits nonzero after placing `h-agent`, or `h-agent`
+  still lacks `run`/`grok` afterwards, setup warns and continues (only a missing
+  `h-agent` is fatal)
 - installs h-mesh into a venv and persists that venv's `bin` dir on `PATH`
   (via `~/.bashrc` and `~/.profile`, so it's on `PATH` for every future
   shell/pane, not just the one running setup.sh)
@@ -314,7 +331,11 @@ repo, collide on that default, and one `docker compose up` silently
 recreates the other's live office (measured, not theorized). `bootstrap.sh`
 always resolves an office to `offices/<pod>/<tenant>/.env` and always passes
 `docker compose -p h-mesh-<pod>-<tenant>` explicitly, so multiple offices
-are isolated by construction. `offices/` is gitignored -- it holds live
+are isolated by construction. The container itself is named
+`h-mesh-<pod>-<tenant>` (e.g. `h-mesh-lab-ops`, not Compose's default
+`h-mesh-lab-ops-h-mesh-1`), so `docker exec h-mesh-lab-ops ...` works; set
+`H_MESH_CONTAINER_NAME` in the office `.env` to override it. The project name,
+service name (`h-mesh`) and volumes are unchanged. `offices/` is gitignored -- it holds live
 credentials (`CLAUDE_OAUTH_TOKEN_<PROFILE>`, `API_TOKEN`, etc.), the same as
 `container/.env` (kept as a single-office convenience default) always was.
 Without an office network, port publishing defaults to yes, with `API_PORT=8080` and
