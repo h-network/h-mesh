@@ -2337,7 +2337,7 @@ def test_clone_to_all_uses_host_workdir_fallback(monkeypatch, tmp_path):
 
     expected = tmp_path / "h-mesh" / "backend" / "repo"
     git_clone.assert_called_once_with(
-        "git@example.com:org/repo.git", expected, "git@example.com:org/repo.git"
+        "git@example.com:org/repo.git", expected, "git@example.com:org/repo.git", agent="backend"
     )
 
 

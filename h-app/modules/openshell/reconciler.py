@@ -35,6 +35,7 @@ from openshell._proto import openshell_pb2
 from core.keys import prefix
 from core.logging import log_record
 from core.registry import member_types
+from lib.git_identity import sandbox_git_identity_seed_command
 
 from .client import OpenShellClient, OpenShellNotFound, OpenShellUnavailable
 from .naming import sandbox_name, workspace_name
@@ -160,6 +161,7 @@ class OpenShellReconciler:
         else:
             self.policy = {}
         self._workspace_ensured = False
+        self._git_seeded: set[str] = set()
         self._stop_event = threading.Event()
 
     def request_stop(self) -> None:
@@ -167,6 +169,38 @@ class OpenShellReconciler:
 
     def _is_paused(self, r, agent: str) -> bool:
         return bool(r.get(prefix(self.pod, self.tenant, agent=agent, resource="paused")))
+
+    def _seed_git_identity(self, client: OpenShellClient, ref: object, agent: str) -> None:
+        """Write the non-GitHub fallback system gitconfig inside the sandbox once per sandbox id."""
+        sandbox_id = getattr(ref, "id", None)
+        if not isinstance(sandbox_id, str) or not sandbox_id:
+            return
+        if sandbox_id in self._git_seeded:
+            return
+        exec_fn = getattr(client, "exec_sandbox", None)
+        if not callable(exec_fn):
+            return
+        cmd, encoded = sandbox_git_identity_seed_command(agent)
+        try:
+            result = exec_fn(sandbox_id, cmd, stdin=encoded)
+        except OpenShellUnavailable as exc:
+            log_record(
+                "openshell_reconciler",
+                "sandbox_git_identity_failed",
+                destination=agent,
+                reason=str(exc),
+            )
+            return
+        if getattr(result, "exit_code", 1) != 0:
+            detail = getattr(result, "stderr", "") or getattr(result, "stdout", "")
+            log_record(
+                "openshell_reconciler",
+                "sandbox_git_identity_failed",
+                destination=agent,
+                reason=f"exit={getattr(result, 'exit_code', '?')} {detail}".strip(),
+            )
+            return
+        self._git_seeded.add(sandbox_id)
 
     def reconcile_once(self, r, client: OpenShellClient) -> dict[str, list[str]]:
         """Run one deterministic reconciliation pass and return an action summary."""
@@ -203,7 +237,7 @@ class OpenShellReconciler:
             except OpenShellNotFound:
                 labels = ownership_labels(self.pod, self.tenant, agent)
                 try:
-                    client.create_sandbox(
+                    created_ref = client.create_sandbox(
                         sbx_name,
                         image=self.image,
                         labels=labels,
@@ -227,6 +261,7 @@ class OpenShellReconciler:
                     )
                     summary["errors"].append(f"create {agent}: {exc}")
                 else:
+                    self._seed_git_identity(client, created_ref, agent)
                     log_record(
                         "openshell_reconciler",
                         "sandbox_created",
@@ -257,9 +292,11 @@ class OpenShellReconciler:
                 summary["errors"].append(f"ownership mismatch {agent}: {sbx_name}")
                 continue
 
-            if _is_stopped_sandbox(ref) and not self._is_paused(r, agent):
+            if _is_stopped_sandbox(ref):
+                if self._is_paused(r, agent):
+                    continue
                 try:
-                    client.start_sandbox(sbx_name)
+                    started_ref = client.start_sandbox(sbx_name)
                 except OpenShellUnavailable as exc:
                     log_record(
                         "openshell_reconciler",
@@ -268,6 +305,7 @@ class OpenShellReconciler:
                         reason=str(exc),
                     )
                     summary["errors"].append(f"start {agent}: {exc}")
+                    continue
                 else:
                     log_record(
                         "openshell_reconciler",
@@ -276,6 +314,9 @@ class OpenShellReconciler:
                         reason=sbx_name,
                     )
                     summary["started"].append(agent)
+                    self._seed_git_identity(client, started_ref or ref, agent)
+            else:
+                self._seed_git_identity(client, ref, agent)
 
         try:
             sandboxes = client.list_sandboxes()
@@ -375,6 +416,7 @@ class OpenShellReconciler:
                 )
                 summary["errors"].append(f"delete {owned_agent}: {exc}")
             else:
+                self._git_seeded.discard(current_id)
                 log_record(
                     "openshell_reconciler",
                     "sandbox_deleted",
