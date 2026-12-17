@@ -28,6 +28,7 @@ CORE_GUIDE_COMMANDS = (
     "hire",
     "let-go",
     "contexts",
+    "providers",
 )
 
 REMOVED_BLOAT = (
@@ -101,11 +102,18 @@ def test_guide_includes_essential_flags_and_help_pointer():
 
 
 def test_guide_core_commands_exist_in_office_cli_table():
-    table_primaries = {names[0] for names, _, _ in office_cli._COMMAND_TABLE}
+    table_by_name = {names[0]: desc for names, desc, _ in office_cli._COMMAND_TABLE}
     guide = _guide()
+    lead_guide = _guide(agent="architect", lead="architect")
     for name in CORE_GUIDE_COMMANDS:
-        assert name in table_primaries, f"{name!r} is no longer in _COMMAND_TABLE"
+        assert name in table_by_name, f"{name!r} is no longer in _COMMAND_TABLE"
         assert f"{CMD} {name}" in guide, f"{name!r} missing from guide"
+    for lead_cmd in ("provider-add", "provider-rm"):
+        assert lead_cmd in table_by_name, f"{lead_cmd!r} is missing from _COMMAND_TABLE"
+        assert "lead only" in table_by_name[lead_cmd].lower()
+        assert lead_cmd in lead_guide
+    assert "clone-to-all" in table_by_name
+    assert "lead only" not in table_by_name["clone-to-all"].lower()
 
 
 def test_guide_uses_custom_office_command_everywhere():
