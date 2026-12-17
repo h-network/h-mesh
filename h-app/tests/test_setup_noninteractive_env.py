@@ -473,3 +473,14 @@ def test_noninteractive_rejects_malformed_port_and_effort(noninteractive_env, mo
     from services.tenant_config import tenant_env_path
     monkeypatch.setenv("H_MESH_STATE_DIR", noninteractive_env["env"]["H_MESH_STATE_DIR"])
     assert not tenant_env_path(noninteractive_env["tenant"]).exists(), "nothing may be persisted on rejection"
+
+
+def test_noninteractive_refuses_a_provider_binding_without_an_endpoint(noninteractive_env, monkeypatch):
+    # Dropping the binding would hire the agent as if it had no provider
+    # override -- i.e. against the vendor. Refuse before writing anything.
+    output, code = _run_setup(noninteractive_env, {"AGENTS": "worker", "AGENT_PROVIDERS": "worker=local"})
+    assert code != 0, output
+    assert "AGENT_PROVIDERS" in output and "PROVIDER_LOCAL_URL" in output
+    from services.tenant_config import tenant_env_path
+    monkeypatch.setenv("H_MESH_STATE_DIR", noninteractive_env["env"]["H_MESH_STATE_DIR"])
+    assert not tenant_env_path(noninteractive_env["tenant"]).exists()

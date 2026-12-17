@@ -407,3 +407,17 @@ def test_roster_skips_already_registered_headless_and_openshell_agents(tmp_path)
     assert set(hires) == {"w3"}, hires
     for agent in ("w1", "w2"):
         assert any(f"• {agent}: already running" in l for l in res.stdout.splitlines()), res.stdout
+
+
+def test_roster_never_hires_a_provider_bound_agent_against_the_vendor(tmp_path):
+    # worker is bound to provider "local" but no PROVIDER_LOCAL_URL exists:
+    # setup must fail before any hire rather than hire it with a vendor
+    # --model and no --provider.
+    res, hires = _run_logged(tmp_path, ["worker"], {
+        "DEFAULT_PORT": "headless",
+        "DEFAULT_MODEL": "vendor-m",
+        "AGENT_PROVIDERS": "worker=local",
+    })
+    assert res.returncode != 0, res.stdout + res.stderr
+    assert "PROVIDER_LOCAL_URL" in res.stderr
+    assert hires == {}, hires

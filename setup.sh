@@ -635,6 +635,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         AGENTS=(architect)
         mset CLI architect "$DEF_CLI"
         mset PROF architect "$DEF_PROFILE"
+        mset MODEL architect "$DEF_MODEL"
         mset PORT architect "$DEF_PORT"
         mset EFFORT architect "$DEF_EFFORT"
     fi
@@ -701,7 +702,10 @@ if [ "$INTERACTIVE" -eq 1 ]; then
     for want in ${EXC//,/ }; do
         want="$(slug "$want")"
         printf '%s\n' "${AGENTS[@]}" | grep -qx "$want" || { echo "  (skipping '$want' -- not an agent)"; continue; }
-        read -rp "    $want -- CLI [$DEF_CLI]: " C; mset CLI "$want" "$(slug "${C:-$DEF_CLI}")"
+        # Blank keeps what the agent has now, so editing only mode/effort
+        # never resets an existing CLI or account override.
+        CURRENT_CLI="$(mget CLI "$want")"; CURRENT_CLI="${CURRENT_CLI:-$DEF_CLI}"
+        read -rp "    $want -- CLI [$CURRENT_CLI]: " C; mset CLI "$want" "$(slug "${C:-$CURRENT_CLI}")"
         CURRENT_PORT="$(mget PORT "$want")"; CURRENT_PORT="${CURRENT_PORT:-$DEF_PORT}"
         read -rp "    $want -- mode (tmux/headless/openshell) [$CURRENT_PORT]: " IN_AGENT_PORT
         IN_AGENT_PORT="$(slug "${IN_AGENT_PORT:-$CURRENT_PORT}")"
@@ -715,7 +719,8 @@ if [ "$INTERACTIVE" -eq 1 ]; then
             mset EFFORT "$want" "$CHOSEN_EFFORT"
         fi
         if [ "${#PROFILES[@]}" -gt 1 ]; then
-            read -rp "    $want -- account [$DEF_PROFILE]: " P; P="$(slug "${P:-$DEF_PROFILE}")"
+            CURRENT_PROFILE="$(mget PROF "$want")"; CURRENT_PROFILE="${CURRENT_PROFILE:-$DEF_PROFILE}"
+            read -rp "    $want -- account [$CURRENT_PROFILE]: " P; P="$(slug "${P:-$CURRENT_PROFILE}")"
             if printf '%s\n' "${PROFILES[@]}" | grep -qx "$P"; then mset PROF "$want" "$P"
             else echo "    (no account '$P' -- keeping $(mget PROF "$want"))"; fi
         fi
@@ -883,7 +888,8 @@ fi
 # lived in this run's exported env).
 CLI_MAP=(); MODEL_MAP=(); PORT_MAP=(); EFFORT_MAP=(); PROFILE_MAP=(); PROVIDER_MAP=()
 for a in "${AGENTS[@]}"; do
-    # An agent never given an explicit mode/effort simply follows the default.
+    # An agent never given an explicit model/mode/effort follows the default.
+    [ -n "$(mget MODEL "$a")" ] || mset MODEL "$a" "$DEF_MODEL"
     [ -n "$(mget PORT "$a")" ] || mset PORT "$a" "$DEF_PORT"
     [ -n "$(mget EFFORT "$a")" ] || mset EFFORT "$a" "$DEF_EFFORT"
     [ "$(mget PORT "$a")" != "$DEF_PORT" ] && PORT_MAP+=("${a}=$(mget PORT "$a")")
@@ -933,6 +939,14 @@ done
 [ "${#PORT_MAP[@]}"     -gt 0 ] && persist_line AGENT_PORTS "$(IFS=,; echo "${PORT_MAP[*]}")"
 [ "${#EFFORT_MAP[@]}"   -gt 0 ] && persist_line AGENT_EFFORTS "$(IFS=,; echo "${EFFORT_MAP[*]}")"
 [ "${#PROFILE_MAP[@]}"  -gt 0 ] && persist_line AGENT_PROFILES "$(IFS=,; echo "${PROFILE_MAP[*]}")"
+# ⚠ A provider binding with no endpoint must never be dropped quietly: the
+# agent would then be hired as if it had no provider override and run against
+# the vendor (a headless/openshell agent would even get a vendor --model).
+# Refuse before anything is written or hired.
+if [ "${#PROVIDER_MAP[@]}" -gt 0 ] && [ -z "$LOCAL_URL" ]; then
+    echo "error: AGENT_PROVIDERS binds agent(s) (${PROVIDER_MAP[*]}) to provider '$EP_NAME' but $(provider_key_prefix "$EP_NAME")_URL is not set -- refusing to continue rather than run them against the vendor." >&2
+    exit 1
+fi
 if [ "${#PROVIDER_MAP[@]}" -gt 0 ] && [ -n "$LOCAL_URL" ]; then
     persist_line AGENT_PROVIDERS "$(IFS=,; echo "${PROVIDER_MAP[*]}")"
     persist_line PROVIDER_NAME "$EP_NAME"
@@ -974,6 +988,11 @@ EFFORT_MAP_EXISTING="$(TENANT_ENV_GET AGENT_EFFORTS "")"
 DEFAULT_MODEL="$DEF_MODEL"
 AGENT_MODELS="$(TENANT_ENV_GET AGENT_MODELS "")"
 export DEFAULT_MODEL AGENT_MODELS
+# The same for the OpenShell settings the wizard may have edited: daemon
+# startup layers this process's exported env over the persisted config, so a
+# stale value exported by the caller would otherwise win over the answer.
+[ -z "$OPENSHELL_ENDPOINT" ] || export OPENSHELL_GATEWAY_ENDPOINT="$OPENSHELL_ENDPOINT"
+[ -z "$OPENSHELL_IMAGE" ] || export OPENSHELL_SANDBOX_IMAGE="$OPENSHELL_IMAGE"
 
 echo
 printf '  %-16s %-8s %-10s\n' AGENT CLI ACCOUNT
