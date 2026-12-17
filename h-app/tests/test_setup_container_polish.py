@@ -168,3 +168,23 @@ def test_a_missing_h_agent_that_cannot_be_installed_is_still_fatal(tmp_path):
     res = _setup(env)
     assert res.returncode != 0
     assert "h-agent installer failed twice" in res.stderr
+
+
+def test_prose_mentioning_run_is_not_the_run_subcommand(tmp_path):
+    prose = "usage: h-agent [claude|agy|codex|grok]\n  AGENT_MODEL  the model for this run\n"
+    env, counter, _ = _office(tmp_path, preinstalled_help=prose)
+    res = _setup(env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "h-agent present but lacks: run" in res.stdout
+    assert counter.read_text().count("x") == 1                 # so the installer was tried
+
+
+def test_a_failing_help_proves_nothing_even_if_it_prints_the_right_words(tmp_path):
+    env, counter, _ = _office(tmp_path)
+    broken = Path(env["PATH"]) / "h-agent"
+    broken.write_text(f"#!/bin/bash\ncat <<'EOF'\n{NEW_HELP}EOF\nexit 4\n")
+    broken.chmod(0o755)
+    res = _setup(env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "h-agent present but lacks: run, grok (h-agent --help exited 4)" in res.stdout
+    assert counter.exists()

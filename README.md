@@ -72,11 +72,17 @@ optional local model provider config (endpoint URL and model id, verified
 with a real probe against the endpoint before it's accepted), and optional
 Telegram bot config (bot token, chat ID, spoken voice replies), and an optional
 "expose the API / inter-office door beyond this host?" prompt (bind address,
-port, TLS certificate and key, or an explicit plaintext consent -- a blank
-answer changes nothing and the door stays on loopback; it writes the same
-`API_BIND`/`API_PORT`/`API_TLS_*`/`H_MESH_ALLOW_PLAINTEXT` settings the API
-already reads). The summary table shows each agent's `AGENT / CLI / MODE /
-ACCOUNT` and an `API:` line next to the Telegram one. Re-running
+port, TLS certificate and key -- on a rerun a blank answer keeps the current
+ones and `none` removes TLS -- or an explicit plaintext consent). A blank
+answer to the prompt itself changes nothing: whatever exposure an earlier run
+saved stays as it was (not necessarily loopback). It writes, and exports to the
+daemons that same run starts, the `API_BIND`/`API_PORT`/`API_TLS_*`/
+`H_MESH_ALLOW_PLAINTEXT` settings the API already reads; declining plaintext
+withdraws an earlier consent. `H_MESH_ALLOW_PLAINTEXT` is not API-only: it also
+relaxes the TLS requirement for the session and relay doors. The summary table shows each agent's `AGENT / CLI / MODE /
+ACCOUNT` and an `API:` line next to the Telegram one, showing the values the
+daemons actually start with (a caller's own `API_BIND`/`API_PORT` are reported
+but never saved). Re-running
 it never silently wipes a prior answer -- blank at a prompt keeps whatever's
 already there.
 
@@ -102,8 +108,8 @@ way it also:
 
 - verifies/auto-installs system dependencies (`redis-server`, `python3-venv`,
   and `h-agent` itself via its own installer) -- skip with `--skip-deps`.
-  An `h-agent` already on `PATH` is checked with `h-agent --help` for `run` and
-  `grok`; an older one triggers the installer (upgrade) rather than being
+  An `h-agent` already on `PATH` is checked: `h-agent --help` must exit 0 and
+  show the `h-agent run` usage and `grok`; an older one triggers the installer (upgrade) rather than being
   skipped. If the installer exits nonzero after placing `h-agent`, or `h-agent`
   still lacks `run`/`grok` afterwards, setup warns and continues (only a missing
   `h-agent` is fatal)

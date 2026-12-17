@@ -267,9 +267,17 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
     # (the headless/openshell ports) or `grok`. Probe its own --help, with no
     # tty and no external tools (the check must work on a minimal PATH).
     h_agent_missing_capabilities() {
-        local help missing=""
-        help="$(h-agent --help </dev/null 2>&1)" || true
-        [[ "$help" =~ (^|[^[:alnum:]_-])run([^[:alnum:]_-]|$) ]] || missing="run"
+        local help rc missing=""
+        help="$(h-agent --help </dev/null 2>&1)"; rc=$?
+        if [ "$rc" -ne 0 ]; then
+            # Usage text from a failing --help proves nothing about the binary.
+            printf 'run, grok (h-agent --help exited %s)' "$rc"
+            return 0
+        fi
+        # `run` is a subcommand: match its usage ("h-agent run ..." or "h-agent
+        # [... run ...]"), not the word anywhere (an option's prose may say "run").
+        [[ "$help" =~ (^|[[:space:]])h-agent[[:space:]]+run([^[:alnum:]_-]|$) \
+            || "$help" =~ h-agent[[:space:]]+\[[^]]*[[\|]run[]\|] ]] || missing="run"
         [[ "$help" =~ (^|[^[:alnum:]_-])grok([^[:alnum:]_-]|$) ]] || missing="${missing:+$missing, }grok"
         printf '%s' "$missing"
     }
@@ -456,6 +464,12 @@ ENV_TENANT_GET() {
     val="${!key:-}"
     if [ -n "$val" ]; then printf '%s' "$val"; else TENANT_ENV_GET "$key" "$def"; fi
 }
+
+# Settings the wizard explicitly cleared: unset here (so this run's daemons do not
+# inherit them) and withheld from the whole-config rewrite below, which would
+# otherwise fall back to the persisted value through ENV_TENANT_GET.
+API_CLEARED=" "
+clear_transport_setting() { API_CLEARED="$API_CLEARED$1 "; unset "$1"; }
 
 echo "Pod:          $POD"
 echo "Tenant:       $TENANT"
@@ -886,17 +900,23 @@ if [ "$INTERACTIVE" -eq 1 ]; then
     fi
 
     # Optional exposure of the API / inter-office door beyond this host. A blank
-    # answer changes nothing: the door stays on loopback (or on whatever bind and
-    # port an earlier run persisted), exactly as before this prompt existed.
-    # Reuses the existing API_BIND / API_PORT / API_TLS_CERT / API_TLS_KEY /
-    # H_MESH_ALLOW_PLAINTEXT names (modules/api/server.py enforces them at
-    # start-up), so nothing here is new configuration.
-    API_BIND_CFG="$(TENANT_ENV_GET API_BIND "")"
-    API_PORT_CFG="$(TENANT_ENV_GET API_PORT "")"
+    # answer changes nothing: whatever exposure an earlier run persisted (bind,
+    # port, TLS, plaintext consent) stays exactly as it was -- not necessarily
+    # loopback. Reuses the existing API_BIND / API_PORT / API_TLS_CERT /
+    # API_TLS_KEY / H_MESH_ALLOW_PLAINTEXT names (modules/api/server.py enforces
+    # them at start-up), so nothing here is new configuration. Every answer is
+    # also exported (and a cleared setting unset): the daemons this same run
+    # starts layer this process's environment over the persisted config, so an
+    # ambient API_BIND/API_PORT would otherwise silently win over the answer.
     read -rp "Expose the API / inter-office door beyond this host? [y/N]: " WANT_API_EXPOSE
     if check_bool "$WANT_API_EXPOSE" "n"; then
-        _def_bind="${API_BIND_CFG:-0.0.0.0}"
-        _def_api_port="${API_PORT_CFG:-8080}"
+        _cur_bind="$(ENV_TENANT_GET API_BIND "")"
+        _cur_port="$(ENV_TENANT_GET API_PORT "")"
+        _cur_cert="$(ENV_TENANT_GET API_TLS_CERT "")"
+        _cur_key="$(ENV_TENANT_GET API_TLS_KEY "")"
+        _cur_plain="$(ENV_TENANT_GET H_MESH_ALLOW_PLAINTEXT "")"
+        _def_bind="${_cur_bind:-0.0.0.0}"
+        _def_api_port="${_cur_port:-8080}"
         read -rp "  Bind address [$_def_bind]: " IN_API_BIND
         API_BIND_NEW="${IN_API_BIND:-$_def_bind}"
         read -rp "  Port [$_def_api_port]: " IN_API_PORT
@@ -905,21 +925,39 @@ if [ "$INTERACTIVE" -eq 1 ]; then
             echo "error: API port must be 1-65535 (got '$API_PORT_NEW')" >&2
             exit 2
         fi
-        read -rp "  TLS certificate file (blank for none)${API_TLS_CERT:+ [${API_TLS_CERT:-}]}: " IN_API_CERT
-        IN_API_CERT="${IN_API_CERT:-${API_TLS_CERT:-}}"
+        if [ -n "$_cur_cert" ]; then
+            read -rp "  TLS certificate file [$_cur_cert] (blank keeps it, 'none' removes TLS): " IN_API_CERT
+        else
+            read -rp "  TLS certificate file (blank for none): " IN_API_CERT
+        fi
+        case "$IN_API_CERT" in
+            "") IN_API_CERT="$_cur_cert" ;;
+            none|NONE|None) IN_API_CERT="" ;;
+        esac
         if [ -n "$IN_API_CERT" ]; then
-            read -rp "  TLS private key file${API_TLS_KEY:+ [${API_TLS_KEY:-}]}: " IN_API_KEY
-            IN_API_KEY="${IN_API_KEY:-${API_TLS_KEY:-}}"
+            if [ -n "$_cur_key" ] && [ "$IN_API_CERT" = "$_cur_cert" ]; then
+                read -rp "  TLS private key file [$_cur_key] (blank keeps it): " IN_API_KEY
+            else
+                read -rp "  TLS private key file: " IN_API_KEY
+            fi
+            [ -z "$IN_API_KEY" ] && [ "$IN_API_CERT" = "$_cur_cert" ] && IN_API_KEY="$_cur_key"
             if [ ! -r "$IN_API_CERT" ] || [ -z "$IN_API_KEY" ] || [ ! -r "$IN_API_KEY" ]; then
                 echo "error: the TLS certificate and key must both be readable files -- nothing saved" >&2
                 exit 2
             fi
-            API_TLS_CERT="$IN_API_CERT"; API_TLS_KEY="$IN_API_KEY"
+            export API_TLS_CERT="$IN_API_CERT" API_TLS_KEY="$IN_API_KEY"
+            [ "$_cur_plain" = "1" ] && echo "  note: H_MESH_ALLOW_PLAINTEXT=1 from an earlier run is still set; it also relaxes the TLS requirement for the session and relay doors." >&2
         else
-            read -rp "  No TLS: allow plaintext http on $API_BIND_NEW:$API_PORT_NEW? [y/N]: " WANT_API_PLAIN
-            if check_bool "$WANT_API_PLAIN" "n"; then
-                H_MESH_ALLOW_PLAINTEXT=1
+            # No TLS: an earlier certificate/key is dropped, not silently reused.
+            clear_transport_setting API_TLS_CERT
+            clear_transport_setting API_TLS_KEY
+            if [ "$_cur_plain" = "1" ]; then _plain_hint="Y/n"; _plain_def="y"; else _plain_hint="y/N"; _plain_def="n"; fi
+            read -rp "  No TLS: allow plaintext http on $API_BIND_NEW:$API_PORT_NEW? (H_MESH_ALLOW_PLAINTEXT also relaxes the session and relay doors) [$_plain_hint]: " WANT_API_PLAIN
+            if check_bool "$WANT_API_PLAIN" "$_plain_def"; then
+                export H_MESH_ALLOW_PLAINTEXT=1
             else
+                # An explicit decline withdraws consent given by an earlier run.
+                clear_transport_setting H_MESH_ALLOW_PLAINTEXT
                 case "$API_BIND_NEW" in
                     127.*|localhost|::1|"[::1]") : ;;
                     *)
@@ -929,6 +967,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
                 esac
             fi
         fi
+        export API_BIND="$API_BIND_NEW" API_PORT="$API_PORT_NEW"
     fi
 fi
 
@@ -1083,6 +1122,7 @@ API_PORT_OUT="${API_PORT_NEW:-$(TENANT_ENV_GET API_PORT "")}"
 # here, only carried across a whole-config rewrite (values are never printed).
 for transport_key in API_TLS_CERT API_TLS_KEY SESSION_TLS_CERT SESSION_TLS_KEY H_MESH_CA_CERT H_MESH_ALLOW_PLAINTEXT \
     OPENSHELL_GATEWAY_BEARER_TOKEN OPENSHELL_GATEWAY_TLS_CA OPENSHELL_GATEWAY_TLS_CERT OPENSHELL_GATEWAY_TLS_KEY; do
+    case "$API_CLEARED" in *" $transport_key "*) continue ;; esac
     transport_value="$(ENV_TENANT_GET "$transport_key")"
     [ -z "$transport_value" ] || persist_line "$transport_key" "$transport_value"
 done
@@ -1132,8 +1172,10 @@ else
     echo "  Telegram bot: not enabled"
 fi
 # API door status. Setup always starts the API; this says where it listens.
-_api_bind="${API_BIND_OUT:-127.0.0.1}"
-_api_port="${API_PORT_OUT:-8080}"
+# Effective values -- what the daemons started below actually see (this
+# process's environment over the persisted config over the defaults).
+_api_bind="$(ENV_TENANT_GET API_BIND 127.0.0.1)"
+_api_port="$(ENV_TENANT_GET API_PORT 8080)"
 _api_tls="$(ENV_TENANT_GET API_TLS_CERT "")"
 case "$_api_bind" in
     127.*|localhost|::1|"[::1]") _api_scope="loopback only" ;;

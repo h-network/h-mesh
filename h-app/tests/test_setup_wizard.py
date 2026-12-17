@@ -880,7 +880,7 @@ def test_wizard_summary_has_a_mode_column_and_an_api_line(wizard_env, monkeypatc
     assert header.split() == ["AGENT", "CLI", "MODE", "ACCOUNT"]
     row = next(l for l in output.splitlines() if l.split()[:1] == ["architect"] and "tmux" in l)
     assert row.split() == ["architect", "claude", "tmux", "default"]
-    assert "API: 127.0.0.1:8080 (loopback only)" in output
+    assert "API: 127.0.0.1:0 (loopback only)" in output      # the effective value: the ambient API_PORT=0
     persisted = _persisted(ctx, monkeypatch)
     assert "API_BIND" not in persisted and "API_PORT" not in persisted     # blank answer changes nothing
 
@@ -917,7 +917,7 @@ def test_wizard_exposure_without_tls_or_plaintext_consent_stays_on_loopback(wiza
     ctx = wizard_env
     output, code = _run_wizard(
         cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=list(DEFAULT_PATH_ANSWERS),
-        api_answers=["y", "0.0.0.0", "", "", ""],              # no TLS, plaintext declined
+        api_answers=["y", "0.0.0.0", "8080", "", ""],         # no TLS, plaintext declined
     )
     assert code == 0, output
     persisted = _persisted(ctx, monkeypatch)
@@ -943,3 +943,81 @@ def test_wizard_exposure_with_tls_needs_readable_cert_and_key(wizard_env, monkey
         api_answers=["y", "0.0.0.0", "8443", str(tmp_path / "missing.pem"), "x"],
     )
     assert code == 2 and "must both be readable files" in bad
+
+
+FAKE_DAEMONS = REPO_ROOT / "h-app" / "tests" / "fake_start_daemons"
+
+
+def _with_fake_daemons(ctx, tmp_path):
+    """env + args that run setup.sh's daemon step for real except start_daemons,
+    which records the environment it was given."""
+    out = tmp_path / "daemons.json"
+    env = dict(ctx["env"], FAKE_DAEMONS_OUT=str(out),
+               PYTHONPATH=f"{FAKE_DAEMONS}:{ctx['env']['PYTHONPATH']}")
+    args = ["--venv", sys.prefix, "--skip-install", "--skip-deps"]
+    return env, args, out
+
+
+def test_wizard_answers_win_over_an_ambient_bind_and_port_when_daemons_start(wizard_env, tmp_path):
+    import json
+    ctx = wizard_env                                   # ambient API_BIND=127.0.0.1, API_PORT=0
+    env, args, out = _with_fake_daemons(ctx, tmp_path)
+    output, code = _run_wizard(
+        cwd=str(REPO_ROOT), args=args, env=env, answers=list(DEFAULT_PATH_ANSWERS), timeout=120,
+        api_answers=["y", "0.0.0.0", "18080", "", "y"],
+    )
+    assert code == 0, output
+    assert json.loads(out.read_text()) == {
+        "API_BIND": "0.0.0.0", "API_PORT": "18080", "API_TLS_CERT": None, "API_TLS_KEY": None,
+        "H_MESH_ALLOW_PLAINTEXT": "1"}
+    assert "API: 0.0.0.0:18080 (exposed, PLAINTEXT)" in output
+
+
+def test_a_blank_answer_reports_and_starts_with_the_effective_ambient_values_without_persisting_them(
+        wizard_env, tmp_path, monkeypatch):
+    import json
+    ctx = wizard_env
+    env, args, out = _with_fake_daemons(ctx, tmp_path)
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=args, env=env,
+                               answers=list(DEFAULT_PATH_ANSWERS), timeout=120)
+    assert code == 0, output
+    started = json.loads(out.read_text())
+    assert started["API_BIND"] == "127.0.0.1" and started["API_PORT"] == "0"
+    assert "API: 127.0.0.1:0 (loopback only)" in output
+    persisted = _persisted(ctx, monkeypatch)
+    assert "API_BIND" not in persisted and "API_PORT" not in persisted
+
+
+def _expose(ctx, monkeypatch, api_answers):
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"],
+                               answers=list(DEFAULT_PATH_ANSWERS), api_answers=api_answers)
+    assert code == 0, output
+    return output, _persisted(ctx, monkeypatch)
+
+
+def test_a_tls_rerun_keeps_or_explicitly_removes_the_certificate(wizard_env, monkeypatch, tmp_path):
+    ctx = wizard_env
+    cert, key = tmp_path / "c.pem", tmp_path / "k.pem"
+    cert.write_text("c"); key.write_text("k")
+    _, persisted = _expose(ctx, monkeypatch, ["y", "0.0.0.0", "8443", str(cert), str(key)])
+    assert persisted["API_TLS_CERT"] == str(cert)
+    # blank cert and key answers keep what is there; the summary and the file agree
+    output, persisted = _expose(ctx, monkeypatch, ["y", "0.0.0.0", "8443", "", ""])
+    assert persisted["API_TLS_CERT"] == str(cert) and persisted["API_TLS_KEY"] == str(key)
+    assert f"[{cert}] (blank keeps it, 'none' removes TLS)" in output
+    assert "API: 0.0.0.0:8443 (exposed, TLS)" in output
+    # 'none' removes it, and the plaintext question that follows is not decorative
+    output, persisted = _expose(ctx, monkeypatch, ["y", "0.0.0.0", "8443", "none", "n"])
+    assert "API_TLS_CERT" not in persisted and "API_TLS_KEY" not in persisted
+    assert "keeping it on 127.0.0.1" in output
+    assert persisted["API_BIND"] == "127.0.0.1"
+
+
+def test_declining_plaintext_withdraws_an_earlier_consent_and_the_prompt_discloses_its_reach(wizard_env, monkeypatch):
+    ctx = wizard_env
+    _, persisted = _expose(ctx, monkeypatch, ["y", "0.0.0.0", "8080", "", "y"])
+    assert persisted["H_MESH_ALLOW_PLAINTEXT"] == "1"
+    output, persisted = _expose(ctx, monkeypatch, ["y", "0.0.0.0", "8080", "", "n"])
+    assert "H_MESH_ALLOW_PLAINTEXT" not in persisted
+    assert "also relaxes the session and relay doors" in output
+    assert "[Y/n]" in output                      # the rerun defaulted to the consent already given
