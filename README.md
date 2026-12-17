@@ -58,6 +58,8 @@ h-mesh-office contexts -a reviewer                     # list live contexts
 h-mesh-office let-go coder                             # retire colleague
 ```
 
+See the [h-mesh Wiki](https://github.com/h-network/h-mesh/wiki) for the step-by-step Quickstart, agent modes, local providers, and API walkthroughs.
+
 ## Architecture
 
 `h-mesh` borrows its layering from networking:
@@ -70,6 +72,7 @@ h-mesh-office let-go coder                             # retire colleague
 
 | Guide | What it covers |
 | --- | --- |
+| [h-mesh Wiki](https://github.com/h-network/h-mesh/wiki) | Step-by-step Quickstart, agent modes & memory, local model providers, containers, REST API/SSE, inter-office federation, and developer guide. |
 | [Setup & Host Installation](docs/setup.md) | `install.sh`, `setup.sh` wizard & non-interactive flags, vendor models, agent modes (`tmux` / `headless` / `openshell`), local providers, headless memory, and dev/test setup (`python -m tools.run_tests`). |
 | [Container Deployment](docs/container.md) | Docker Compose bootstrap, shared office networks, TLS staging, persistent volumes, and attaching to container tmux. |
 | [Upgrading & Daemons](docs/upgrading.md) | `h-mesh-upgrade`, `h-mesh-start`, container upgrades, and daemon lifecycle guarantees. |
