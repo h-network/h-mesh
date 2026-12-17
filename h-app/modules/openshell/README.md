@@ -134,12 +134,12 @@ are scoped strictly to one `ExecSandbox` call:
   immediately before exec (`/sandbox/.codex/auth.json`,
   `/sandbox/.gemini/antigravity-cli/antigravity-oauth-token`, or
   `/sandbox/.grok/auth.json`), and wipe it in a `finally` block afterward.
-- **Local provider**: when Redis `provider` is set, host environment variables
-  `PROVIDER_<UPPER>_URL` (required -- missing URL dead-letters pre-exec rather
-  than falling back to vendor billing), `PROVIDER_<UPPER>_TOKEN`,
-  `PROVIDER_<UPPER>_MODEL`, and `PROVIDER_<UPPER>_SMALL_MODEL` are forwarded as
-  `AGENT_PROVIDER_*`, vendor credentials are not injected, and `--model` is
-  omitted.
+- **Local provider**: when Redis `provider` is set, it is resolved by
+  `lib/provider_config.py` on every exec (runtime `provider-add` / `provider-rm`
+  are live; otherwise host `PROVIDER_<UPPER>_URL` -- required, a missing one
+  dead-letters pre-exec rather than falling back to vendor billing --
+  `_TOKEN`, `_MODEL`, and `_SMALL_MODEL`) and forwarded as `AGENT_PROVIDER_*`;
+  vendor credentials are not injected, and `--model` is omitted.
 - Every exec receives `AGENT_NAME=<agent>`, plus `AGENT_SKIP_PERMISSIONS` and
   `AGENT_CLAUDE_TOOLS` when configured in Redis.
 

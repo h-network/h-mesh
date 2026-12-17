@@ -510,3 +510,45 @@ def test_noninteractive_accepts_a_binding_to_the_named_provider(noninteractive_e
     persisted = _read_persisted(noninteractive_env, monkeypatch)
     assert persisted["AGENT_PROVIDERS"] == "worker=office-gpu"
     assert persisted["PROVIDER_OFFICE_GPU_URL"] == "http://10.0.0.5:8000"
+
+
+# ── Register-only local provider (#66) ──────────────────────────────────────
+
+def test_non_interactive_registers_a_provider_with_no_agent_bindings(noninteractive_env, monkeypatch):
+    ctx = noninteractive_env
+    output, code = _run_setup(ctx, {
+        "AGENTS": "alice,bob",
+        "PROVIDER_LOCAL_URL": "http://10.0.0.5:8000",
+        "PROVIDER_LOCAL_MODEL": "some-model",
+        "PROVIDER_LOCAL_TOKEN": "register-only-token",
+    })
+    assert code == 0, output
+    assert "register-only-token" not in output
+    persisted = _read_persisted(ctx, monkeypatch)
+    assert persisted.get("PROVIDER_NAME") == "local"
+    assert persisted.get("PROVIDER_LOCAL_URL") == "http://10.0.0.5:8000"
+    assert persisted.get("PROVIDER_LOCAL_MODEL") == "some-model"
+    assert persisted.get("PROVIDER_LOCAL_TOKEN") == "register-only-token"
+    assert "AGENT_PROVIDERS" not in persisted      # nobody is bound to it yet
+
+    # visible to `h-mesh-office providers` through the tenant config, no daemon env needed
+    from lib import provider_config
+    monkeypatch.delenv("PROVIDER_LOCAL_URL", raising=False)
+    assert [p["name"] for p in provider_config.list_providers(ctx["tenant"])] == ["local"]
+
+
+def test_setup_clears_only_the_stale_runtime_override_of_the_provider_it_wrote(noninteractive_env, monkeypatch):
+    from lib import provider_config
+    ctx = noninteractive_env
+    monkeypatch.setenv("H_MESH_STATE_DIR", ctx["env"]["H_MESH_STATE_DIR"])
+    tenant = ctx["tenant"]
+    provider_config.add_provider(tenant, "local", "http://stale-override:1", "stale")
+    provider_config.add_provider(tenant, "extra", "http://extra:1", "m")
+    output, code = _run_setup(ctx, {
+        "AGENTS": "alice",
+        "PROVIDER_LOCAL_URL": "http://10.0.0.5:8000", "PROVIDER_LOCAL_MODEL": "fresh",
+    })
+    assert code == 0, output
+    monkeypatch.delenv("PROVIDER_LOCAL_URL", raising=False)
+    assert provider_config.resolve_provider(tenant, "local")["url"] == "http://10.0.0.5:8000"
+    assert provider_config.resolve_provider(tenant, "extra")["url"] == "http://extra:1"

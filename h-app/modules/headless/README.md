@@ -23,10 +23,12 @@ drained through `core.channels.receive`. Hire with `office hire --headless`.
 `skip-permissions`, `claude-tools`.
 
 - `--model` is passed only when no provider is set; with a `provider`, the
-  tenant's `PROVIDER_<NAME>_URL/TOKEN/MODEL/SMALL_MODEL` are handed over as
-  `AGENT_PROVIDER_*` and the local model wins. A named provider without a
-  `PROVIDER_<NAME>_URL` dead-letters before spawning (it never silently falls
-  back to the vendor).
+  provider is resolved by `lib/provider_config.py` on every delivery (a runtime
+  `provider-add` wins over `PROVIDER_<NAME>_URL/TOKEN/MODEL/SMALL_MODEL` in the
+  environment or tenant `env`, a `provider-rm` hides them; no restart) and
+  handed over as `AGENT_PROVIDER_*`; the local model wins. A named provider
+  that resolves to nothing (or whose `providers.json` is unreadable)
+  dead-letters before spawning (it never silently falls back to the vendor).
 - The child environment is this process's environment plus `AGENT_NAME`, the
   profile's `CLAUDE_CONFIG_DIR`/`CODEX_HOME`/token (`lib/profile_env.py`),
   `AGENT_PROVIDER_*`, and `AGENT_SKIP_PERMISSIONS` / `AGENT_CLAUDE_TOOLS` only

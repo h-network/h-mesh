@@ -10,10 +10,20 @@ from core.keys import prefix
 from core.logging import log_record
 from core.registry import members, port_type
 from lib.paths import get_agent_workdir, get_workdir_root
+from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from . import ops as tmux_ops
 from . import run_windows
 from .ops import write_agent_guide, window_env
 
+
+
+class MissingProviderError(Exception):
+    """An agent is bound to a provider that is not configured.
+
+    Launching it anyway would run it against the vendor, billing and talking to
+    an API the operator meant it never to touch. It waits, in backoff, until
+    ``provider-add`` (or setup) configures the provider.
+    """
 
 
 class TmuxReconciler:
@@ -75,10 +85,14 @@ class TmuxReconciler:
     def get_agent_provider(self, r: redis.Redis, agent: str) -> dict | None:
         """The model provider this agent runs against, or None for the vendor's.
 
-        ⚠ The NAME lives per agent; the address lives in the tenant's
-        environment. A url in a Redis value would be an provider an agent could
-        read and change, and the roster is a MAC table — membership and port_type,
-        nothing else.
+        ⚠ The NAME lives per agent; the address lives outside Redis
+        (``lib.provider_config``). A url in a Redis value would be a provider an
+        agent could read and change, and the roster is a MAC table -- membership
+        and port_type, nothing else.
+
+        An agent with no provider name runs against the vendor. An agent whose
+        name resolves to nothing raises ``MissingProviderError``: it must never
+        fall through to the vendor.
         """
         key = prefix(self.pod, self.tenant, agent=agent, resource="provider")
         raw = r.get(key)
@@ -87,19 +101,16 @@ class TmuxReconciler:
         name = (raw.decode() if isinstance(raw, bytes) else raw).strip()
         if not name:
             return None
-        upper = name.upper().replace("-", "_")
-        url = os.environ.get(f"PROVIDER_{upper}_URL")
-        if not url:
-            log_record("tmux_reconciler", "error", destination=agent,
-                       reason=f"provider '{name}' has no PROVIDER_{upper}_URL")
-            return None
-        return {
-            "name": name,
-            "url": url,
-            "token": os.environ.get(f"PROVIDER_{upper}_TOKEN"),
-            "model": os.environ.get(f"PROVIDER_{upper}_MODEL"),
-            "small_model": os.environ.get(f"PROVIDER_{upper}_SMALL_MODEL"),
-        }
+        try:
+            provider = resolve_provider(self.tenant, name)
+        except ProviderConfigError as exc:
+            raise MissingProviderError(f"provider '{name}' cannot be resolved: {exc}") from None
+        if provider is None:
+            raise MissingProviderError(
+                f"provider '{name}' is not configured ({env_key(name)}_URL is unset or removed); "
+                f"the lead can add it with `h-mesh-office provider-add {name} --url URL --model MODEL`"
+            )
+        return provider
 
     def get_lead(self, r: redis.Redis) -> str | None:
         lead_key = prefix(self.pod, self.tenant, resource="lead")
@@ -346,6 +357,18 @@ class TmuxReconciler:
                         waited=backoff,
                     )
 
+    def _provider_missing(self, agent: str, exc: Exception, now: float) -> None:
+        """Hold an agent whose provider is not configured; never launch it."""
+        failures = self._failure_counts.get(agent, 0) + 1
+        self._failure_counts[agent] = failures
+        backoff = min(60.0, self.poll_seconds * (2 ** (failures - 1)))
+        self._next_retry[agent] = now + backoff
+        log_record(
+            "tmux_reconciler", "error", destination=agent,
+            reason=f"{exc}; not started, retry in {backoff:.0f}s (failure #{failures})",
+            count=failures, waited=backoff,
+        )
+
     def _migrate_guides(self, r: redis.Redis, agents: Set[str]) -> None:
         """Once per agent per process, except while claude's version blocks it.
 
@@ -399,10 +422,21 @@ class TmuxReconciler:
 
         # Prefer an agent not currently in backoff as the initial session window
         ready_roster = [a for a in sorted(list(roster_agents)) if now >= self._next_retry.get(a, 0)]
-        first_agent = ready_roster[0] if ready_roster else "__init__"
+        # The session's first window is a real launch, so it obeys the same
+        # provider rule as every other: an agent whose provider is missing is
+        # held in backoff and the next ready agent (or the placeholder) opens it.
+        first_agent = "__init__"
+        first_provider = None
+        for candidate in ready_roster:
+            try:
+                first_provider = self.get_agent_provider(r, candidate)
+            except MissingProviderError as exc:
+                self._provider_missing(candidate, exc, now)
+                continue
+            first_agent = candidate
+            break
         first_cli = self.get_agent_cli(r, first_agent) if first_agent != "__init__" else None
         first_profile = self.get_agent_profile(r, first_agent) if first_agent != "__init__" else None
-        first_provider = self.get_agent_provider(r, first_agent) if first_agent != "__init__" else None
         first_resume_raw = self.get_agent_resume(r, first_agent) if first_agent != "__init__" else None
         first_resume = True if first_resume_raw == "1" else (False if first_resume_raw == "0" else None)
         first_skip_permissions = (
@@ -434,7 +468,11 @@ class TmuxReconciler:
                     continue
                 cli = self.get_agent_cli(r, agent)
                 profile = self.get_agent_profile(r, agent)
-                provider = self.get_agent_provider(r, agent)
+                try:
+                    provider = self.get_agent_provider(r, agent)
+                except MissingProviderError as exc:
+                    self._provider_missing(agent, exc, now)
+                    continue
                 resume_raw = self.get_agent_resume(r, agent)
                 resume = True if resume_raw == "1" else (False if resume_raw == "0" else None)
                 skip_permissions = self.get_agent_skip_permissions(r, agent)

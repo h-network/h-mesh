@@ -44,6 +44,7 @@ from lib.h_agent_contract import (
     parse_json_result,
 )
 from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workdir
+from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.profile_env import resolve_claude_profile_env
 from lib.reply_correlation import record_delivered
 
@@ -69,26 +70,23 @@ def _agent_setting(r, pod: str, tenant: str, agent: str, resource: str) -> str |
 def _agent_provider(r, pod: str, tenant: str, agent: str) -> dict | None:
     """The agent's local model provider, or None for the vendor's.
 
-    The NAME lives per agent in Redis; the address lives in the tenant's
-    environment (``PROVIDER_<NAME>_URL`` ...), same split as
-    ``modules/tmux/reconciler.py``. A named provider with no URL is refused
-    before spawning, unlike the reconciler's fall-through: an agent that
-    believes it is local must never silently bill and talk to the vendor.
+    The NAME lives per agent in Redis; the address lives outside it, resolved
+    on every call by ``lib.provider_config`` so ``provider-add`` / ``provider-rm``
+    take effect without a restart. A named provider that resolves to nothing
+    is refused before spawning, unlike the reconciler's old fall-through: an
+    agent that believes it is local must never silently bill and talk to the
+    vendor.
     """
     name = (_agent_setting(r, pod, tenant, agent, "provider") or "").strip()
     if not name:
         return None
-    upper = name.upper().replace("-", "_")
-    url = os.environ.get(f"PROVIDER_{upper}_URL")
-    if not url:
-        raise DeadLetter(f"provider '{name}' has no PROVIDER_{upper}_URL")
-    return {
-        "name": name,
-        "url": url.rstrip("/"),
-        "token": os.environ.get(f"PROVIDER_{upper}_TOKEN"),
-        "model": os.environ.get(f"PROVIDER_{upper}_MODEL"),
-        "small_model": os.environ.get(f"PROVIDER_{upper}_SMALL_MODEL"),
-    }
+    try:
+        provider = resolve_provider(tenant, name)
+    except ProviderConfigError as exc:
+        raise DeadLetter(f"provider '{name}' cannot be resolved: {exc}") from None
+    if provider is None:
+        raise DeadLetter(f"provider '{name}' has no {env_key(name)}_URL")
+    return provider
 
 
 def _build_env(

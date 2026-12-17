@@ -956,14 +956,21 @@ if [ "${#PROVIDER_MAP[@]}" -gt 0 ] && [ -z "$LOCAL_URL" ]; then
     echo "error: AGENT_PROVIDERS binds agent(s) (${PROVIDER_MAP[*]}) to provider '$EP_NAME' but $(provider_key_prefix "$EP_NAME")_URL is not set -- refusing to continue rather than run them against the vendor." >&2
     exit 1
 fi
-if [ "${#PROVIDER_MAP[@]}" -gt 0 ] && [ -n "$LOCAL_URL" ]; then
-    persist_line AGENT_PROVIDERS "$(IFS=,; echo "${PROVIDER_MAP[*]}")"
+# A configured endpoint is persisted even when no agent is bound to it yet
+# (register-only): the lead can bind agents later, and `h-mesh-office
+# provider-add` adds more. AGENT_PROVIDERS is written only with real bindings.
+if [ -n "$LOCAL_URL" ]; then
+    [ "${#PROVIDER_MAP[@]}" -gt 0 ] && persist_line AGENT_PROVIDERS "$(IFS=,; echo "${PROVIDER_MAP[*]}")"
     persist_line PROVIDER_NAME "$EP_NAME"
     PROVIDER_KEY_PREFIX="$(provider_key_prefix "$EP_NAME")"
     persist_line "${PROVIDER_KEY_PREFIX}_URL" "$LOCAL_URL"
     persist_line "${PROVIDER_KEY_PREFIX}_MODEL" "$LOCAL_MODEL"
     persist_line "${PROVIDER_KEY_PREFIX}_TOKEN" "$LOCAL_TOKEN"
     persist_line "${PROVIDER_KEY_PREFIX}_KIND" "$LOCAL_KIND"
+    # What setup just wrote must not be shadowed by an older runtime
+    # provider-add/provider-rm of the same name; other runtime providers stay.
+    "$PYTHON" -m lib.provider_config clear-override "$TENANT" "$EP_NAME" \
+        || echo "warning: could not clear the runtime override for provider '$EP_NAME' (see lib/provider_config.py)" >&2
 fi
 [ -n "$TELEGRAM_BOT_TOKEN" ] && persist_line TELEGRAM_BOT_TOKEN "$TELEGRAM_BOT_TOKEN"
 [ -n "$TELEGRAM_CHAT_ID" ] && persist_line TELEGRAM_CHAT_ID "$TELEGRAM_CHAT_ID"

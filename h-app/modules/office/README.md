@@ -16,6 +16,20 @@ The installed commands are `h-mesh-office` (this CLI, `modules.office.cli:main`)
 and `h-mesh COMMAND` (`dispatcher.py`, which also routes the service entry
 points); `h-mesh-clone-to-all` is the standalone `clone-to-all`.
 
+Local model providers are managed at runtime, with no restart:
+`provider-add NAME --url URL --model MODEL [--small-model M]
+[--token-file PATH | --token-stdin]` adds or updates one (lead only), `providers`
+lists them (any agent; name, url, model, whether a token is set -- never its
+value), and `provider-rm NAME` removes one (lead only; it also hides a provider
+inherited from the daemon's `PROVIDER_*` environment or the tenant `env`
+file). URLs are `http(s)://host[:port]` with a trailing `/` or `/v1` stripped.
+The token is read from a file or stdin, never from an argument, and is never
+printed or logged. Changes live in `<state dir>/<tenant>/providers.json`
+(mode 0600) and win over the environment; see `lib/provider_config.py`. An
+agent bound to a provider that is not configured is not started (tmux) or
+dead-lettered (headless, openshell); it starts on its own once the provider
+exists.
+
 `profiles` is not a command yet: it needs an `available_profiles()`
 (configured-accounts) read that has no h-mesh equivalent anywhere in `core`
 or `lib`. `hire --profile` still exists and still reaches the payload, but
