@@ -1,3 +1,4 @@
+import { isColleaguePort } from "../api.js";
 import { clear, el, isContextMemoryPort } from "./dom.js";
 
 function statusClass(presence) {
@@ -55,10 +56,8 @@ export function renderSidebar(state, handlers) {
     meta.textContent = "Connect an office to begin";
   }
 
-  // Filter colleague agents (exclude internal api/office ports from chat roster)
-  const colleagues = state.agents.filter(
-    (a) => a.port_type !== "api" && a.port_type !== "office"
-  );
+  // Restrict colleague roster strictly to tmux, headless, and openshell ports
+  const colleagues = state.agents.filter((a) => isColleaguePort(a.port_type));
   countEl.textContent = String(colleagues.length);
 
   clear(listEl);

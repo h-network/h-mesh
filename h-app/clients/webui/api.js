@@ -131,6 +131,12 @@ export function parseSSEChunk(buffer, onEvent) {
   return remainder;
 }
 
+export const COLLEAGUE_PORT_TYPES = new Set(["tmux", "headless", "openshell"]);
+
+export function isColleaguePort(portType) {
+  return COLLEAGUE_PORT_TYPES.has(portType);
+}
+
 /**
  * Normalize an agent entry from GET /agents (supports both Wave 1A rich
  * objects and legacy string names).
@@ -275,10 +281,9 @@ export class OfficeClient {
 
     while (!signal?.aborted) {
       try {
+        // Use ?after=<cursor> rather than Last-Event-ID so cross-origin CORS
+        // requests stay within the backend's allowed headers (Authorization, Content-Type).
         const headers = this._headers({ Accept: "text/event-stream" });
-        if (cursor) {
-          headers["Last-Event-ID"] = cursor;
-        }
         const url = this._url(path, cursor ? { after: cursor } : null);
         const resp = await this._fetch(url, { method: "GET", headers, signal });
         if (!resp.ok) {
@@ -352,20 +357,20 @@ export class OfficeClient {
 
   async listAgents({ signal, withStatus = true } = {}) {
     const data = await this.request("/agents", { signal });
-    const sourceList =
-      Array.isArray(data.agent_details) && data.agent_details.length > 0
-        ? data.agent_details
-        : Array.isArray(data.agents)
-          ? data.agents
-          : [];
+    const sourceList = Array.isArray(data.agent_details)
+      ? data.agent_details
+      : Array.isArray(data.agents)
+        ? data.agents
+        : [];
     const agents = sourceList.map(normalizeAgent).filter(Boolean);
     if (!withStatus) return agents;
 
     // Wave 1A GET /agents returns static metadata in agent_details; enrich
-    // colleague agents with live presence and ingress queue depth via GET /agents/{agent}.
+    // colleague agents (and legacy string entries with unknown port_type) with
+    // live presence and ingress queue depth via GET /agents/{agent}.
     await Promise.allSettled(
       agents
-        .filter((a) => a.port_type !== "api" && a.port_type !== "office")
+        .filter((a) => isColleaguePort(a.port_type) || a.port_type === "unknown")
         .map(async (agent) => {
           const detail = await this.getAgent(agent.name, { signal });
           if (!detail || typeof detail !== "object") return;
@@ -427,9 +432,14 @@ export class OfficeClient {
     );
   }
 
-  sendMessage(agent, { text, context = null, as = "api" }, { signal } = {}) {
-    const body = { text, as };
-    if (context) body.context = context;
+  sendMessage(agent, { text, context = null, as = null }, { signal } = {}) {
+    // Omit `as` for default API identity (published offices require client HMAC
+    // signatures whenever `as` is explicitly declared), and always use the
+    // canonical Message envelope shape so stateless and context-addressed sends
+    // work identically on modules/api/server.py.
+    const payload = context ? { text, context } : { text };
+    const body = { kind: "Message", payload };
+    if (as) body.as = as;
     return this.request(`/agents/${encodeURIComponent(agent)}/envelopes`, {
       method: "POST",
       body,

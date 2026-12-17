@@ -1,3 +1,4 @@
+import { getScopedDraft } from "../session.js";
 import { clear, el, formatTimestamp, isContextMemoryPort, markdownEl } from "./dom.js";
 
 export function chatKey(agent, context) {
@@ -6,10 +7,11 @@ export function chatKey(agent, context) {
 
 export function renderChat(panel, state, handlers) {
   const prevInput = panel.querySelector("#chat-composer-input");
-  const draftValue = prevInput ? prevInput.value : state.draft || "";
+  const prevRenderedKey = panel.dataset.draftKey || "";
   const hadFocus = document.activeElement === prevInput;
 
   clear(panel);
+  delete panel.dataset.draftKey;
 
   if (state.connection !== "online") {
     panel.appendChild(
@@ -51,6 +53,10 @@ export function renderChat(panel, state, handlers) {
   const supportsContext = isContextMemoryPort(agent.port_type);
   const activeContext = supportsContext ? state.selectedContext : null;
   const key = chatKey(agent.name, activeContext);
+  const currentDraftScope = `${state.activeOfficeId || ""}::${key}`;
+  const draftValue = getScopedDraft(state.drafts, state.activeOfficeId, agent.name, activeContext);
+  panel.dataset.draftKey = currentDraftScope;
+
   const messages = state.chatMessages[key] || [];
   const pendingCount = state.pendingByKey[key] || 0;
 
@@ -154,14 +160,14 @@ export function renderChat(panel, state, handlers) {
   });
   textarea.value = draftValue;
   textarea.addEventListener("input", () => {
-    handlers.onDraftChange(textarea.value);
+    handlers.onDraftChange(agent.name, activeContext, textarea.value);
   });
 
   const submit = () => {
     const text = textarea.value.trim();
     if (!text) return;
     textarea.value = "";
-    handlers.onDraftChange("");
+    handlers.onDraftChange(agent.name, activeContext, "");
     handlers.onSendMessage(agent.name, text, activeContext);
   };
 
@@ -199,5 +205,7 @@ export function renderChat(panel, state, handlers) {
   panel.appendChild(composer);
 
   timeline.scrollTop = timeline.scrollHeight;
-  if (hadFocus) textarea.focus();
+  if (hadFocus && prevRenderedKey === currentDraftScope) {
+    textarea.focus();
+  }
 }

@@ -2113,6 +2113,7 @@ h-app/tests/test_webui_spa.py::test_server_blocks_path_traversal_hidden_files_an
 h-app/tests/test_webui_spa.py::test_server_proxies_api_requests_with_authorization_and_streams_sse
 h-app/tests/test_webui_spa.py::test_server_rejects_api_proxy_when_unconfigured
 h-app/tests/test_webui_spa.py::test_server_serves_static_assets_with_correct_mime_and_security_headers
+h-app/tests/test_webui_spa.py::test_session_coordinator_draft_isolation_and_lifecycle_guards
 h-app/tests/test_webui_spa.py::test_styles_css_uses_h_mesh_palette_and_balanced_braces
 h-app/tests/test_webui_spa.py::test_webui_static_assets_exist_and_html_is_csp_strict
 h-app/tests/test_write_agent_guide_text.py::test_agents_md_and_claude_md_still_match[none]

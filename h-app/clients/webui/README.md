@@ -63,7 +63,7 @@ switching offices.
 | Agent roster & lifecycle | `GET /agents`, `POST /agents`, `DELETE /agents/{agent}` |
 | Local model providers | `GET /providers` |
 | Context memory (`headless` / `openshell`) | `GET /agents/{agent}/contexts`, `GET /agents/{agent}/contexts/{context}`, `DELETE /agents/{agent}/contexts/{context}` |
-| Agent chat & live replies | `POST /agents/{agent}/envelopes` (`{text, context?, as: "api"}`), `GET /agents/api/messages`, `GET /agents/api/messages/stream` |
+| Agent chat & live replies | `POST /agents/{agent}/envelopes` (`{kind: "Message", payload: {text, context?}}`, omitting `as` for default API identity), `GET /agents/api/messages`, `GET /agents/api/messages/stream` |
 | Office-wide traffic feed | `GET /messages`, `GET /messages/stream` |
 | Task board | `GET /board` |
 | Watchdog alerts | `GET /alerts`, `GET /alerts/stream` |

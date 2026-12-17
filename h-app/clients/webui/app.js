@@ -1,17 +1,26 @@
 import {
   OfficeClient,
   getActiveOfficeId,
+  isColleaguePort,
   loadOffices,
   normalizeMessageEvent,
   saveOffices,
   setActiveOfficeId,
 } from "./api.js";
+import {
+  SessionCoordinator,
+  clearAgentDrafts,
+  clearContextDraft,
+  clearOfficeDrafts,
+  setScopedDraft,
+} from "./session.js";
 import { renderAlertsAndProviders } from "./ui/alerts.js";
 import { renderBoard } from "./ui/board.js";
 import { chatKey, renderChat } from "./ui/chat.js";
-import { isContextMemoryPort } from "./ui/dom.js";
+import { clear, isContextMemoryPort } from "./ui/dom.js";
 import { renderFeed } from "./ui/feed.js";
 import {
+  closeModal,
   openConfirmModal,
   openConnectOfficeModal,
   openHireAgentModal,
@@ -40,11 +49,11 @@ const state = {
   contextsByAgent: {},
   chatMessages: {},
   pendingByKey: {},
+  drafts: {}, // scoped by (officeId, agent, context)
 
   selectedAgent: null,
   selectedContext: null,
   loadingContext: false,
-  draft: "",
 
   feedFilterQuery: "",
   feedFilterAgent: "",
@@ -54,7 +63,7 @@ const state = {
   unreadAlerts: 0,
 };
 
-let streamAbort = null;
+const session = new SessionCoordinator();
 let pollTimer = null;
 const seenApiMessageIds = new Set();
 const seenFeedMessageIds = new Set();
@@ -83,6 +92,16 @@ function updateTabBadges() {
   if (alertsBadge) {
     alertsBadge.textContent = String(state.unreadAlerts);
     alertsBadge.classList.toggle("is-hidden", state.unreadAlerts === 0);
+  }
+}
+
+function clearWorkspacePanels() {
+  for (const id of ["panel-chat", "panel-feed", "panel-board", "panel-alerts"]) {
+    const panel = document.getElementById(id);
+    if (panel) {
+      clear(panel);
+      delete panel.dataset.draftKey;
+    }
   }
 }
 
@@ -122,15 +141,17 @@ function setActiveTab(tab) {
   renderAll();
 }
 
-function stopOfficeSession() {
-  if (streamAbort) {
-    streamAbort.abort();
-    streamAbort = null;
-  }
+function stopLiveStreams() {
+  session.end();
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+}
+
+function stopOfficeSession() {
+  stopLiveStreams();
+  closeModal();
   state.client = null;
   state.whoami = null;
   state.agents = [];
@@ -144,12 +165,23 @@ function stopOfficeSession() {
   state.selectedAgent = null;
   state.selectedContext = null;
   state.loadingContext = false;
+  state.feedFilterQuery = "";
+  state.feedFilterAgent = "";
+  state.boardFilterAgent = "";
   state.unreadFeed = 0;
   state.unreadAlerts = 0;
   seenApiMessageIds.clear();
   seenFeedMessageIds.clear();
   seenAlertIds.clear();
   sentCorrelationMap.clear();
+  clearWorkspacePanels();
+}
+
+function attachFrameCursor(frame) {
+  if (frame && frame.id && frame.data && typeof frame.data === "object" && !frame.data.cursor) {
+    return { ...frame.data, cursor: frame.id };
+  }
+  return frame ? frame.data : null;
 }
 
 function ingestApiReply(raw, isLive = false) {
@@ -174,7 +206,10 @@ function ingestApiReply(raw, isLive = false) {
   if (tracked) {
     const list = state.chatMessages[key];
     for (let i = list.length - 1; i >= 0; i -= 1) {
-      if (list[i].pending && (list[i].stream_id === msg.in_reply_to || list[i].correlation_id === msg.correlation_id)) {
+      if (
+        list[i].pending &&
+        (list[i].stream_id === msg.in_reply_to || list[i].correlation_id === msg.correlation_id)
+      ) {
         list[i].pending = false;
         break;
       }
@@ -226,7 +261,9 @@ function ingestFeedMessage(raw, isLive = false) {
 
 function ingestAlert(raw, isLive = false) {
   if (!raw || typeof raw !== "object") return;
-  const dedupKey = raw.cursor || `${raw.ts || ""}:${raw.agent || ""}:${raw.type || raw.event || ""}:${raw.message || raw.reason || ""}`;
+  const dedupKey =
+    raw.cursor ||
+    `${raw.ts || ""}:${raw.agent || ""}:${raw.type || raw.event || ""}:${raw.message || raw.reason || ""}`;
   if (seenAlertIds.has(dedupKey)) return;
   seenAlertIds.add(dedupKey);
 
@@ -242,31 +279,35 @@ function ingestAlert(raw, isLive = false) {
   }
 }
 
-async function refreshAgents(signal) {
-  if (!state.client) return;
-  const agents = await state.client.listAgents({ signal });
+async function refreshAgents(gen, signal) {
+  const client = state.client;
+  if (!client || !session.isCurrent(gen)) return;
+  const agents = await client.listAgents({ signal });
+  if (!session.isCurrent(gen)) return;
+
   state.agents = agents;
-  const colleagues = agents.filter((a) => a.port_type !== "api" && a.port_type !== "office");
+  const colleagues = agents.filter((a) => isColleaguePort(a.port_type));
   if (state.selectedAgent && !colleagues.some((a) => a.name === state.selectedAgent)) {
     state.selectedAgent = null;
     state.selectedContext = null;
   }
   if (!state.selectedAgent && colleagues.length > 0) {
-    await selectAgent(colleagues[0].name, { render: false });
+    await selectAgent(colleagues[0].name, { render: false, gen, signal });
   } else if (state.selectedAgent) {
     const active = colleagues.find((a) => a.name === state.selectedAgent);
     if (active && isContextMemoryPort(active.port_type)) {
-      await loadAgentContexts(active.name, { signal });
+      await loadAgentContexts(active.name, { gen, signal });
     }
   }
 }
 
-async function loadAgentContexts(agentName, { signal } = {}) {
-  if (!state.client) return;
+async function loadAgentContexts(agentName, { gen = session.generation, signal = session.signal } = {}) {
+  const client = state.client;
+  if (!client || !session.isCurrent(gen)) return;
   try {
-    const contexts = await state.client.listContexts(agentName, { signal });
+    const contexts = await client.listContexts(agentName, { signal });
+    if (!session.isCurrent(gen)) return;
     const existing = state.contextsByAgent[agentName] || [];
-    // Preserve any newly-created local context that has not yet been committed to Redis
     const merged = new Set(contexts);
     if (state.selectedAgent === agentName && state.selectedContext) {
       merged.add(state.selectedContext);
@@ -283,13 +324,14 @@ async function loadAgentContexts(agentName, { signal } = {}) {
 }
 
 async function loadContextHistory(agentName, contextName) {
-  if (!state.client || !contextName) return;
+  const { gen, signal } = session.snapshot();
+  const client = state.client;
+  if (!client || !contextName || !session.isCurrent(gen)) return;
   state.loadingContext = true;
   renderAll();
   try {
-    const turns = await state.client.getContextTurns(agentName, contextName, {
-      signal: streamAbort?.signal,
-    });
+    const turns = await client.getContextTurns(agentName, contextName, { signal });
+    if (!session.isCurrent(gen)) return;
     const key = chatKey(agentName, contextName);
     state.chatMessages[key] = turns.map((t) => ({
       role: t.role === "assistant" ? "assistant" : "user",
@@ -299,40 +341,49 @@ async function loadContextHistory(agentName, contextName) {
       context: contextName,
     }));
   } catch (err) {
-    // Context may be brand new (empty/404) — keep local timeline cleanly
+    if (!session.isCurrent(gen) || (err && err.name === "AbortError")) return;
     if (err && err.status !== 404) {
       showToast(`Could not load context #${contextName}: ${err.message}`, "error");
     }
   } finally {
-    state.loadingContext = false;
-    renderAll();
+    if (session.isCurrent(gen)) {
+      state.loadingContext = false;
+      renderAll();
+    }
   }
 }
 
-async function selectAgent(agentName, { render = true } = {}) {
+async function selectAgent(agentName, { render = true, gen = session.generation, signal = session.signal } = {}) {
+  if (!session.isCurrent(gen)) return;
   state.selectedAgent = agentName;
   state.selectedContext = null;
   const agent = state.agents.find((a) => a.name === agentName);
   if (agent && isContextMemoryPort(agent.port_type)) {
-    await loadAgentContexts(agentName, { signal: streamAbort?.signal });
+    await loadAgentContexts(agentName, { gen, signal });
+    if (!session.isCurrent(gen)) return;
   }
   closeMobileSidebar();
   if (render) renderAll();
 }
 
-async function refreshProviders(signal) {
-  if (!state.client) return;
+async function refreshProviders(gen, signal) {
+  const client = state.client;
+  if (!client || !session.isCurrent(gen)) return;
   try {
-    state.providers = await state.client.listProviders({ signal });
+    const providers = await client.listProviders({ signal });
+    if (!session.isCurrent(gen)) return;
+    state.providers = providers;
   } catch {
-    state.providers = [];
+    if (session.isCurrent(gen)) state.providers = [];
   }
 }
 
-async function refreshBoard(signal) {
-  if (!state.client) return;
+async function refreshBoard(gen, signal) {
+  const client = state.client;
+  if (!client || !session.isCurrent(gen)) return;
   try {
-    const data = await state.client.getBoard({ signal });
+    const data = await client.getBoard({ signal });
+    if (!session.isCurrent(gen)) return;
     state.boards = Array.isArray(data.agents) ? data.agents : [];
   } catch {
     // keep previous board
@@ -353,18 +404,17 @@ async function connectActiveOffice() {
   state.connectionError = "";
   renderAll();
 
-  const abort = new AbortController();
-  streamAbort = abort;
+  const { gen, signal } = session.begin();
   const client = new OfficeClient({ baseUrl: office.url, token: office.token });
   state.client = client;
 
   try {
-    const who = await client.whoami({ signal: abort.signal });
-    if (abort.signal.aborted) return;
+    const who = await client.whoami({ signal });
+    if (!session.isCurrent(gen)) return;
     state.whoami = who;
     state.connection = "online";
   } catch (err) {
-    if (abort.signal.aborted) return;
+    if (!session.isCurrent(gen) || (err && err.name === "AbortError")) return;
     state.connection = "error";
     state.connectionError = err.message || "Connection failed";
     showToast(`Failed to connect to ${office.name}: ${state.connectionError}`, "error");
@@ -374,15 +424,15 @@ async function connectActiveOffice() {
 
   // Initial snapshots in parallel
   const [apiSnap, feedSnap, alertSnap] = await Promise.allSettled([
-    client.getApiMessages({ limit: 100, signal: abort.signal }),
-    client.getOfficeMessages({ limit: 150, signal: abort.signal }),
-    client.getAlerts({ limit: 100, signal: abort.signal }),
-    refreshAgents(abort.signal),
-    refreshProviders(abort.signal),
-    refreshBoard(abort.signal),
+    client.getApiMessages({ limit: 100, signal }),
+    client.getOfficeMessages({ limit: 150, signal }),
+    client.getAlerts({ limit: 100, signal }),
+    refreshAgents(gen, signal),
+    refreshProviders(gen, signal),
+    refreshBoard(gen, signal),
   ]);
 
-  if (abort.signal.aborted) return;
+  if (!session.isCurrent(gen)) return;
 
   let apiCursor = null;
   if (apiSnap.status === "fulfilled" && apiSnap.value) {
@@ -404,40 +454,40 @@ async function connectActiveOffice() {
 
   renderAll();
 
-  // Start live Fetch+ReadableStream SSE subscriptions (Bearer header auth)
+  // Start live Fetch+ReadableStream SSE subscriptions (Bearer header auth + ?after=)
   client.streamApiMessages({
     after: apiCursor,
-    signal: abort.signal,
+    signal,
     onEvent: (frame) => {
-      if (frame.event === "error") return;
-      ingestApiReply(frame.data, true);
+      if (!session.isCurrent(gen) || frame.event === "error") return;
+      ingestApiReply(attachFrameCursor(frame), true);
     },
   });
 
   client.streamOfficeMessages({
     after: feedCursor,
-    signal: abort.signal,
+    signal,
     onEvent: (frame) => {
-      if (frame.event === "error") return;
-      ingestFeedMessage(frame.data, true);
+      if (!session.isCurrent(gen) || frame.event === "error") return;
+      ingestFeedMessage(attachFrameCursor(frame), true);
     },
   });
 
   client.streamAlerts({
     after: alertCursor,
-    signal: abort.signal,
+    signal,
     onEvent: (frame) => {
-      if (frame.event === "error") return;
-      ingestAlert(frame.data, true);
+      if (!session.isCurrent(gen) || frame.event === "error") return;
+      ingestAlert(attachFrameCursor(frame), true);
     },
   });
 
   // Periodic lightweight roster + board sync
   pollTimer = setInterval(async () => {
-    if (abort.signal.aborted || !state.client) return;
+    if (!session.isCurrent(gen) || !state.client) return;
     try {
-      await Promise.allSettled([refreshAgents(abort.signal), refreshBoard(abort.signal)]);
-      if (!abort.signal.aborted) renderAll();
+      await Promise.allSettled([refreshAgents(gen, signal), refreshBoard(gen, signal)]);
+      if (session.isCurrent(gen)) renderAll();
     } catch {
       // ignore transient poll failures
     }
@@ -463,6 +513,7 @@ function openOfficeModal() {
       connectActiveOffice();
     },
     onDelete: (id) => {
+      clearOfficeDrafts(state.drafts, id);
       state.offices = state.offices.filter((o) => o.id !== id);
       saveOffices(state.offices);
       if (state.activeOfficeId === id) {
@@ -487,16 +538,24 @@ const sidebarHandlers = {
     await selectAgent(agentName, { render: true });
   },
   onReleaseAgent: (agentName) => {
+    const officeId = state.activeOfficeId;
+    const { gen, signal } = session.snapshot();
+    const client = state.client;
+    if (!client || !session.isCurrent(gen)) return;
+
     openConfirmModal({
       title: `Release ${agentName}?`,
       message: `This will retire agent "${agentName}" from this office (DELETE /agents/${agentName}).`,
       confirmLabel: "Release Agent",
       danger: true,
       onConfirm: async () => {
-        await state.client.releaseAgent(agentName);
+        if (!session.isCurrent(gen)) return;
+        await client.releaseAgent(agentName, { signal });
+        if (!session.isCurrent(gen)) return;
+        clearAgentDrafts(state.drafts, officeId, agentName);
         showToast(`Released ${agentName}`, "success");
-        await refreshAgents(streamAbort?.signal);
-        renderAll();
+        await refreshAgents(gen, signal);
+        if (session.isCurrent(gen)) renderAll();
       },
     });
   },
@@ -512,9 +571,11 @@ const sidebarHandlers = {
     }
   },
   onNewContext: (agentName) => {
+    const { gen } = session.snapshot();
     openNewContextModal({
       agent: agentName,
       onCreate: (ctx) => {
+        if (!session.isCurrent(gen)) return;
         const list = state.contextsByAgent[agentName] || [];
         if (!list.includes(ctx)) {
           state.contextsByAgent[agentName] = [...list, ctx].sort();
@@ -527,15 +588,25 @@ const sidebarHandlers = {
     });
   },
   onForgetContext: (agentName, ctx) => {
+    const officeId = state.activeOfficeId;
+    const { gen, signal } = session.snapshot();
+    const client = state.client;
+    if (!client || !session.isCurrent(gen)) return;
+
     openConfirmModal({
       title: `Forget context #${ctx}?`,
       message: `Delete all stored memory turns for "${agentName}" in context "${ctx}"?`,
       confirmLabel: "Forget",
       danger: true,
       onConfirm: async () => {
-        await state.client.forgetContext(agentName, ctx);
+        if (!session.isCurrent(gen)) return;
+        await client.forgetContext(agentName, ctx, { signal });
+        if (!session.isCurrent(gen)) return;
         delete state.chatMessages[chatKey(agentName, ctx)];
-        state.contextsByAgent[agentName] = (state.contextsByAgent[agentName] || []).filter((c) => c !== ctx);
+        clearContextDraft(state.drafts, officeId, agentName, ctx);
+        state.contextsByAgent[agentName] = (state.contextsByAgent[agentName] || []).filter(
+          (c) => c !== ctx
+        );
         if (state.selectedAgent === agentName && state.selectedContext === ctx) {
           state.selectedContext = null;
         }
@@ -549,12 +620,15 @@ const sidebarHandlers = {
 const chatHandlers = {
   onOpenConnect: () => openOfficeModal(),
   onOpenHire: () => openHireFlow(),
-  onDraftChange: (val) => {
-    state.draft = val;
+  onDraftChange: (agentName, contextName, val) => {
+    setScopedDraft(state.drafts, state.activeOfficeId, agentName, contextName, val);
   },
   onReloadContext: (agentName, ctx) => loadContextHistory(agentName, ctx),
   onSendMessage: async (agentName, text, contextName) => {
-    if (!state.client) return;
+    const { gen, signal } = session.snapshot();
+    const client = state.client;
+    if (!client || !session.isCurrent(gen)) return;
+
     const key = chatKey(agentName, contextName);
     if (!state.chatMessages[key]) state.chatMessages[key] = [];
     const entry = {
@@ -571,26 +645,29 @@ const chatHandlers = {
     state.pendingByKey[key] = (state.pendingByKey[key] || 0) + 1;
     renderChat(document.getElementById("panel-chat"), state, chatHandlers);
 
-    try {
-      const resp = await state.client.sendMessage(agentName, {
-        text,
-        context: contextName,
-        as: "api",
-      });
-      entry.stream_id = resp.stream_id || null;
-      entry.correlation_id = resp.correlation_id || null;
-      if (resp.stream_id) {
-        sentCorrelationMap.set(resp.stream_id, { agent: agentName, context: contextName });
+    await session.run(
+      (sig) => client.sendMessage(agentName, { text, context: contextName }, { signal: sig }),
+      {
+        onSuccess: (resp) => {
+          entry.stream_id = resp.stream_id || null;
+          entry.correlation_id = resp.correlation_id || null;
+          if (resp.stream_id) {
+            sentCorrelationMap.set(resp.stream_id, { agent: agentName, context: contextName });
+          }
+          if (resp.correlation_id) {
+            sentCorrelationMap.set(resp.correlation_id, { agent: agentName, context: contextName });
+          }
+        },
+        onError: (err) => {
+          entry.pending = false;
+          if (state.pendingByKey[key] > 0) state.pendingByKey[key] -= 1;
+          showToast(`Send failed: ${err.message}`, "error");
+          if (state.activeTab === "chat") {
+            renderChat(document.getElementById("panel-chat"), state, chatHandlers);
+          }
+        },
       }
-      if (resp.correlation_id) {
-        sentCorrelationMap.set(resp.correlation_id, { agent: agentName, context: contextName });
-      }
-    } catch (err) {
-      entry.pending = false;
-      if (state.pendingByKey[key] > 0) state.pendingByKey[key] -= 1;
-      showToast(`Send failed: ${err.message}`, "error");
-      renderChat(document.getElementById("panel-chat"), state, chatHandlers);
-    }
+    );
   },
 };
 
@@ -608,30 +685,43 @@ const boardHandlers = {
     renderBoard(document.getElementById("panel-board"), state, boardHandlers);
   },
   onRefreshBoard: async () => {
-    await refreshBoard(streamAbort?.signal);
-    renderBoard(document.getElementById("panel-board"), state, boardHandlers);
+    const { gen, signal } = session.snapshot();
+    if (!session.isCurrent(gen)) return;
+    await refreshBoard(gen, signal);
+    if (session.isCurrent(gen) && state.activeTab === "board") {
+      renderBoard(document.getElementById("panel-board"), state, boardHandlers);
+    }
   },
 };
 
 const alertsHandlers = {
   onRefreshProviders: async () => {
-    await refreshProviders(streamAbort?.signal);
-    renderAlertsAndProviders(document.getElementById("panel-alerts"), state, alertsHandlers);
+    const { gen, signal } = session.snapshot();
+    if (!session.isCurrent(gen)) return;
+    await refreshProviders(gen, signal);
+    if (session.isCurrent(gen) && state.activeTab === "alerts") {
+      renderAlertsAndProviders(document.getElementById("panel-alerts"), state, alertsHandlers);
+    }
   },
 };
 
 function openHireFlow() {
-  if (!state.client || state.connection !== "online") {
+  const { gen, signal } = session.snapshot();
+  const client = state.client;
+  if (!client || state.connection !== "online" || !session.isCurrent(gen)) {
     openOfficeModal();
     return;
   }
   openHireAgentModal({
     providers: state.providers,
     onHire: async (payload) => {
-      await state.client.hireAgent(payload);
+      if (!session.isCurrent(gen)) return;
+      await client.hireAgent(payload, { signal });
+      if (!session.isCurrent(gen)) return;
       showToast(`Hired ${payload.name} (${payload.cli}/${payload.port_type})`, "success");
-      await refreshAgents(streamAbort?.signal);
-      await selectAgent(payload.name, { render: true });
+      await refreshAgents(gen, signal);
+      if (!session.isCurrent(gen)) return;
+      await selectAgent(payload.name, { render: true, gen, signal });
     },
   });
 }
@@ -651,9 +741,10 @@ function wireStaticControls() {
   document.getElementById("hire-agent-btn")?.addEventListener("click", openHireFlow);
 
   document.getElementById("refresh-roster-btn")?.addEventListener("click", async () => {
-    if (!state.client) return;
-    await refreshAgents(streamAbort?.signal);
-    renderAll();
+    const { gen, signal } = session.snapshot();
+    if (!state.client || !session.isCurrent(gen)) return;
+    await refreshAgents(gen, signal);
+    if (session.isCurrent(gen)) renderAll();
   });
 
   document.getElementById("sidebar-open-btn")?.addEventListener("click", () => {
@@ -664,6 +755,16 @@ function wireStaticControls() {
   for (const btn of document.querySelectorAll(".tab-btn")) {
     btn.addEventListener("click", () => setActiveTab(btn.dataset.tab));
   }
+
+  // Abort active SSE streams and timers on pagehide; restore on BFCache pageshow
+  window.addEventListener("pagehide", () => {
+    stopLiveStreams();
+  });
+  window.addEventListener("pageshow", (ev) => {
+    if (ev.persisted && state.activeOfficeId) {
+      connectActiveOffice();
+    }
+  });
 }
 
 function boot() {

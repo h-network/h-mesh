@@ -32,6 +32,7 @@ EXPECTED_FILES = (
     "styles.css",
     "api.js",
     "markdown.js",
+    "session.js",
     "app.js",
     "server.py",
     "ui/dom.js",
@@ -187,12 +188,13 @@ def test_api_contract_endpoints_and_bearer_auth_in_api_js():
         '"/alerts/stream"',
         "Authorization",
         "Bearer ",
-        "Last-Event-ID",
         "getReader",
         "agent_details",
         "raw.message",
+        "COLLEAGUE_PORT_TYPES",
     ):
         assert required_endpoint in api_text, f"missing {required_endpoint!r} in api.js"
+    assert '"Last-Event-ID"' not in api_text, "Last-Event-ID breaks backend CORS preflight; use ?after="
 
     node_bin = shutil.which("node")
     if node_bin:
@@ -202,6 +204,7 @@ def test_api_contract_endpoints_and_bearer_auth_in_api_js():
 import assert from "node:assert/strict";
 import {{
   OfficeClient,
+  isColleaguePort,
   normalizeAgent,
   normalizeBaseUrl,
   normalizeMessageEvent,
@@ -300,8 +303,34 @@ assert.equal(bob.cli, "claude");
 assert.equal(bob.provider, "local-gpu");
 assert.equal(bob.presence, "ready");
 assert.equal(bob.queued, 3);
+assert.equal(isColleaguePort("headless"), true);
+assert.equal(isColleaguePort("openshell"), true);
+assert.equal(isColleaguePort("tmux"), true);
+assert.equal(isColleaguePort("api"), false);
+assert.equal(isColleaguePort("office"), false);
+assert.equal(isColleaguePort("unknown"), false);
 
-// Verify streamSSE sends Authorization header and NEVER puts token in URL
+// Verify sendMessage omits `as` by default and uses Message envelope for context
+const sentBodies = [];
+const sendClient = new OfficeClient({{
+  baseUrl: "http://127.0.0.1:8080",
+  token: "tok-send",
+  fetchImpl: async (url, init) => {{
+    sentBodies.push({{ url, headers: init.headers, body: JSON.parse(init.body) }});
+    return {{ ok: true, status: 202, text: async () => JSON.stringify({{ stream_id: "s1" }}) }};
+  }},
+}});
+await sendClient.sendMessage("bob", {{ text: "stateless hi" }});
+await sendClient.sendMessage("bob", {{ text: "remember this", context: "ctx-42" }});
+assert.deepEqual(sentBodies[0].body, {{ kind: "Message", payload: {{ text: "stateless hi" }} }});
+assert.equal("as" in sentBodies[0].body, false);
+assert.deepEqual(sentBodies[1].body, {{
+  kind: "Message",
+  payload: {{ text: "remember this", context: "ctx-42" }},
+}});
+assert.equal("as" in sentBodies[1].body, false);
+
+// Verify streamSSE sends Authorization header + ?after= cursor and NO Last-Event-ID header
 const seenCalls = [];
 const fakeFetch = async (url, init) => {{
   seenCalls.push({{ url, headers: init.headers }});
@@ -323,8 +352,9 @@ await client.streamSSE("/messages/stream", {{
 }});
 assert.equal(seenCalls.length, 1);
 assert.ok(!seenCalls[0].url.includes("secret-tok"));
+assert.ok(seenCalls[0].url.endsWith("/messages/stream?after=1-0"));
 assert.equal(seenCalls[0].headers.Authorization, "Bearer secret-tok");
-assert.equal(seenCalls[0].headers["Last-Event-ID"], "1-0");
+assert.equal("Last-Event-ID" in seenCalls[0].headers, false);
 assert.equal(streamed.length, 1);
 assert.equal(streamed[0].data.text, "ok");
 """
@@ -389,6 +419,114 @@ assert.ok(boldOut.includes("<code>code &lt;b&gt;</code>"));
 """
         proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"markdown.js Node XSS test failed: {proc.stderr}"
+
+
+def test_session_coordinator_draft_isolation_and_lifecycle_guards():
+    app_text = (WEBUI_DIR / "app.js").read_text(encoding="utf-8")
+    chat_text = (WEBUI_DIR / "ui" / "chat.js").read_text(encoding="utf-8")
+    session_text = (WEBUI_DIR / "session.js").read_text(encoding="utf-8")
+
+    # ui/chat.js must read scoped drafts rather than reusing previous textarea DOM values
+    assert "getScopedDraft(" in chat_text
+    assert "prevInput.value" not in chat_text
+
+    # app.js must reset filters & panels on switch, pass signals, guard post-await, and wire pagehide/pageshow
+    for snippet in (
+        'state.feedFilterQuery = ""',
+        'state.feedFilterAgent = ""',
+        'state.boardFilterAgent = ""',
+        "clearWorkspacePanels()",
+        "closeModal()",
+        "client.hireAgent(payload, { signal })",
+        "client.releaseAgent(agentName, { signal })",
+        "client.forgetContext(agentName, ctx, { signal })",
+        "client.sendMessage(agentName, { text, context: contextName }, { signal: sig })",
+        "session.isCurrent(gen)",
+        '"pagehide"',
+        '"pageshow"',
+        "ev.persisted",
+    ):
+        assert snippet in app_text, f"missing lifecycle guard {snippet!r} in app.js"
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        session_b64 = base64.b64encode(session_text.encode("utf-8")).decode("ascii")
+        session_uri = f"data:text/javascript;base64,{session_b64}"
+        script = f"""
+import assert from "node:assert/strict";
+import {{
+  SessionCoordinator,
+  clearAgentDrafts,
+  clearContextDraft,
+  clearOfficeDrafts,
+  getScopedDraft,
+  setScopedDraft,
+}} from {json.dumps(session_uri)};
+
+// 1. Draft isolation across office, agent, and context
+const drafts = {{}};
+setScopedDraft(drafts, "office-a", "bob", null, "draft for A bob stateless");
+setScopedDraft(drafts, "office-a", "bob", "ctx-1", "draft for A bob ctx-1");
+setScopedDraft(drafts, "office-a", "alice", null, "draft for A alice");
+setScopedDraft(drafts, "office-b", "bob", null, "draft for B bob");
+
+assert.equal(getScopedDraft(drafts, "office-a", "bob", null), "draft for A bob stateless");
+assert.equal(getScopedDraft(drafts, "office-a", "bob", "ctx-1"), "draft for A bob ctx-1");
+assert.equal(getScopedDraft(drafts, "office-b", "bob", null), "draft for B bob");
+assert.equal(getScopedDraft(drafts, "office-b", "bob", "ctx-1"), "");
+
+clearContextDraft(drafts, "office-a", "bob", "ctx-1");
+assert.equal(getScopedDraft(drafts, "office-a", "bob", "ctx-1"), "");
+assert.equal(getScopedDraft(drafts, "office-a", "bob", null), "draft for A bob stateless");
+
+clearAgentDrafts(drafts, "office-a", "bob");
+assert.equal(getScopedDraft(drafts, "office-a", "bob", null), "");
+assert.equal(getScopedDraft(drafts, "office-a", "alice", null), "draft for A alice");
+
+clearOfficeDrafts(drafts, "office-a");
+assert.equal(getScopedDraft(drafts, "office-a", "alice", null), "");
+assert.equal(getScopedDraft(drafts, "office-b", "bob", null), "draft for B bob");
+
+// 2. Stale-office async cancellation and post-await generation guard
+const coord = new SessionCoordinator();
+const s1 = coord.begin();
+assert.equal(coord.isCurrent(s1.gen), true);
+assert.equal(s1.signal.aborted, false);
+
+let resolveSlow;
+let seenSignal = null;
+let mutatedByStale = false;
+const inFlight = coord.run(
+  (sig) => {{
+    seenSignal = sig;
+    return new Promise((resolve) => {{ resolveSlow = resolve; }});
+  }},
+  {{
+    onSuccess: () => {{ mutatedByStale = true; }},
+    onError: () => {{ mutatedByStale = true; }},
+  }}
+);
+
+// Switch to Office B before Office A's request completes
+const s2 = coord.begin();
+assert.equal(s1.signal.aborted, true);
+assert.equal(seenSignal.aborted, true);
+assert.equal(coord.isCurrent(s1.gen), false);
+assert.equal(coord.isCurrent(s2.gen), true);
+
+// Late resolution from Office A must NOT mutate Office B
+resolveSlow({{ agent: "bob" }});
+const outcome = await inFlight;
+assert.equal(outcome.stale, true);
+assert.equal(mutatedByStale, false);
+
+// pagehide -> end() aborts active session's SSE signal cleanly
+coord.end();
+assert.equal(s2.signal.aborted, true);
+assert.equal(coord.isCurrent(s2.gen), false);
+"""
+        proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"session.js Node lifecycle test failed: {proc.stderr}"
 
 
 def test_styles_css_uses_h_mesh_palette_and_balanced_braces():
