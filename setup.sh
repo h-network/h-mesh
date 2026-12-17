@@ -943,6 +943,15 @@ done
 # agent would then be hired as if it had no provider override and run against
 # the vendor (a headless/openshell agent would even get a vendor --model).
 # Refuse before anything is written or hired.
+# setup configures exactly one provider endpoint (EP_NAME); a binding naming
+# any other provider would be persisted without its endpoint and fail at
+# hire/delivery time, so it is refused here too.
+for pair in "${PROVIDER_MAP[@]}"; do
+    if [ "$(provider_key_prefix "${pair#*=}")" != "$(provider_key_prefix "$EP_NAME")" ]; then
+        echo "error: AGENT_PROVIDERS entry '$pair' names provider '${pair#*=}', but the only provider setup configures is '$EP_NAME' -- refusing to continue rather than hire an agent against an endpoint that does not exist." >&2
+        exit 1
+    fi
+done
 if [ "${#PROVIDER_MAP[@]}" -gt 0 ] && [ -z "$LOCAL_URL" ]; then
     echo "error: AGENT_PROVIDERS binds agent(s) (${PROVIDER_MAP[*]}) to provider '$EP_NAME' but $(provider_key_prefix "$EP_NAME")_URL is not set -- refusing to continue rather than run them against the vendor." >&2
     exit 1

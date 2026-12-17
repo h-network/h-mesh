@@ -484,3 +484,29 @@ def test_noninteractive_refuses_a_provider_binding_without_an_endpoint(nonintera
     from services.tenant_config import tenant_env_path
     monkeypatch.setenv("H_MESH_STATE_DIR", noninteractive_env["env"]["H_MESH_STATE_DIR"])
     assert not tenant_env_path(noninteractive_env["tenant"]).exists()
+
+
+def test_noninteractive_refuses_a_binding_to_a_provider_other_than_the_configured_one(noninteractive_env, monkeypatch):
+    # PROVIDER_LOCAL_URL exists, but the binding names office-gpu, whose
+    # endpoint was never configured: refuse rather than persist and hire it.
+    output, code = _run_setup(noninteractive_env, {
+        "AGENTS": "worker", "DEFAULT_PORT": "headless",
+        "AGENT_PROVIDERS": "worker=office-gpu",
+        "PROVIDER_LOCAL_URL": "http://10.0.0.5:8000",
+    })
+    assert code != 0, output
+    assert "worker=office-gpu" in output and "office-gpu" in output
+    from services.tenant_config import tenant_env_path
+    monkeypatch.setenv("H_MESH_STATE_DIR", noninteractive_env["env"]["H_MESH_STATE_DIR"])
+    assert not tenant_env_path(noninteractive_env["tenant"]).exists()
+
+
+def test_noninteractive_accepts_a_binding_to_the_named_provider(noninteractive_env, monkeypatch):
+    output, code = _run_setup(noninteractive_env, {
+        "AGENTS": "worker", "AGENT_PROVIDERS": "worker=office-gpu",
+        "PROVIDER_NAME": "office-gpu", "PROVIDER_OFFICE_GPU_URL": "http://10.0.0.5:8000",
+    })
+    assert code == 0, output
+    persisted = _read_persisted(noninteractive_env, monkeypatch)
+    assert persisted["AGENT_PROVIDERS"] == "worker=office-gpu"
+    assert persisted["PROVIDER_OFFICE_GPU_URL"] == "http://10.0.0.5:8000"
