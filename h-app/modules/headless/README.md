@@ -48,6 +48,29 @@ and a string `response` commits the raw `(text, response)` with
 dead-letters the envelope. `--session` is never used. `ListContexts` replies
 with the agent's live contexts.
 
+## Workspace guide (`AGENTS.md`)
+
+Before each run the port writes the headless guide
+(`generate_agents_md(port_type="headless")`, see `modules/tmux/README.md`) into
+the agent's working directory with `write_agent_guide`, using the office
+`lead` and the enrolled participants. It does not seed profile, trust or
+statusline files: a headless run has no TUI to seed, so delivery never rewrites
+the shared `~/.claude*.json`, codex or agy config.
+
+`cwd` is read from Redis once per delivery; the path and the managed-or-custom
+decision come from that one read. A default workspace is refreshed every time
+(a symlink, non-regular or unreadable `AGENTS.md`/`CLAUDE.md` is still left
+alone). A custom `--cwd` is the operator's project: `AGENTS.md` or `CLAUDE.md`
+is created, replaced or (duplicate `CLAUDE.md`) removed only when its full bytes
+were recorded as written by h-mesh for THAT file name, agent and directory
+(SHA-256s under `<state>/<tenant>/guides/<agent>.json`; the hash is recorded
+before the write and withdrawn if the write fails). An identical but unrecorded
+file, an edited, partial, other-agent or foreign file is kept. The decision is
+re-verified (type, identity, bytes) just before the replace or removal, and an
+edit made meanwhile wins. Files are created exclusively
+and replaced atomically, never through a symlink. A failure to write the guide
+is logged (`warning`) and never fails or dead-letters the delivery.
+
 ## Child environment: PATH, OFFICE_TOOLS, POD/TENANT
 
 The port is started by the switch from a minimal environment, with no shell

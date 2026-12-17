@@ -197,6 +197,25 @@ other outcome (foreign `CLAUDE.md`, settings override, ancestor `CLAUDE.md`, no
 `AGENTS.md`) is final for the process. An agent whose window is recreated goes
 back into the sweep, since its guide was just rewritten.
 
+**Headless variant.** `generate_agents_md(..., port_type="headless")` renders
+the guide for a headless agent (`modules/headless/port.py` seeds it, see its
+README): it explains that the final response is delivered to the sender
+automatically (so no duplicate `send`), notes per-agent context memory, and
+omits the `## Task board` section (`office add` refuses headless targets). The
+default `port_type="tmux"` output is byte-identical to before.
+`write_agent_guide(managed=False)` is for an operator-chosen `--cwd`: a file
+there is replaced (or a duplicate `CLAUDE.md` removed) only if its full bytes
+were recorded as written by h-mesh for that file name, agent and directory
+(hashes under `<state>/<tenant>/guides/`, recorded before and withdrawn after a
+failed write); an unrecorded identical, edited, partial or foreign file is never
+touched, and a file that changed since it was read (e.g. during the claude
+probe) is skipped.
+In every workspace a symlink (even dangling), non-regular or unreadable
+`AGENTS.md`/`CLAUDE.md` is left alone, absent files are created with
+`O_EXCL|O_NOFOLLOW`, and existing ones are replaced atomically. `port_type="headless"`
+skips profile, trust and statusline seeding. The default managed workspace is
+always refreshed.
+
 **What cannot be detected:** organisation/remote policy settings (not readable
 from files); settings added after the last check; a claude binary replaced
 under a running reconciler (the version is cached for 30 s); the agent

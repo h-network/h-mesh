@@ -34,6 +34,7 @@ from core.channels import DeadLetter, receive, send
 from core.dispatch import delivery_lock
 from core.keys import prefix, validate_segment
 from core.logging import configure_logging, log_record
+from core.registry import members
 from lib.chat_memory import HOT_KEEP_COUNT as CHAT_MEMORY_HOT_KEEP_COUNT
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
@@ -48,6 +49,7 @@ from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workd
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.profile_env import resolve_claude_profile_env
 from lib.reply_correlation import record_delivered
+from modules.tmux.ops import write_agent_guide
 
 MODULE = "headless"
 
@@ -145,11 +147,35 @@ def _build_env(
     return env
 
 
-def _agent_cwd(r, pod: str, tenant: str, agent: str) -> str:
-    workdir = get_agent_workdir(agent, _agent_setting(r, pod, tenant, agent, "cwd") or None)
+def _agent_cwd(r, pod: str, tenant: str, agent: str) -> tuple[str, bool]:
+    """The workspace and whether the operator chose it, from ONE read of ``cwd``."""
+    custom = _agent_setting(r, pod, tenant, agent, "cwd") or None
+    workdir = get_agent_workdir(agent, custom)
     os.makedirs(workdir, exist_ok=True)
     ensure_workdir_ownership(workdir)
-    return workdir
+    return workdir, custom is not None
+
+
+def _seed_guide(
+    r, pod: str, tenant: str, agent: str, cwd: str, custom: bool, profile: str | None, cli: str,
+) -> None:
+    """Write the headless AGENTS.md into the agent's workspace; never fails a delivery.
+
+    A custom ``--cwd`` is the operator's own project: ``write_agent_guide(managed=False)``
+    leaves any AGENTS.md or CLAUDE.md there that h-mesh did not generate.
+    """
+    try:
+        lead = _text(r.get(prefix(pod, tenant, resource="lead"))) or None
+        try:
+            enrolled = {m.decode() if isinstance(m, bytes) else m for m in members(r, pod=pod, tenant=tenant)}
+        except Exception:
+            enrolled = None
+        write_agent_guide(
+            cwd, agent, tenant, lead=lead, profile=profile, cli=cli,
+            enrolled_entrances=enrolled, port_type="headless", managed=not custom,
+        )
+    except Exception as exc:
+        log_record(MODULE, "warning", destination=agent, reason=f"guide seeding failed: {exc}")
 
 
 def _run_h_agent(
@@ -250,7 +276,8 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         stdin = prompt
 
     env = _build_env(r, pod, tenant, agent, profile, provider)
-    cwd = _agent_cwd(r, pod, tenant, agent)
+    cwd, custom_cwd = _agent_cwd(r, pod, tenant, agent)
+    _seed_guide(r, pod, tenant, agent, cwd, custom_cwd, profile, cli)
 
     log_record(
         MODULE, "headless_run_started", stream_id=stream_id, correlation_id=correlation_id,
