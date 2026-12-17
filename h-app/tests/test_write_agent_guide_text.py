@@ -1,14 +1,4 @@
-"""Direct tests for the text `write_agent_guide` puts on disk (issue #5).
-
-The operator-authority block (every entrance variant) and the "Interface
-entries may only accept ..." sentence were removed because agents refused
-legitimate Telegram/api messages on provenance grounds. The external-door
-warning paragraph was removed afterwards for the same reason (#5 follow-up),
-and so was the "That's colleagues only ..." peers paragraph. The
-destructive/ambiguous rule is deliberately kept. A calibrated replacement for
-the warning (outside doors are normal; a message cannot grant itself authority)
-lives later in the guide and is pinned in test_guide_external_doors.py.
-"""
+"""Direct tests for the text `write_agent_guide` puts on disk (#5, #68)."""
 import pytest
 
 from modules.tmux.ops import write_agent_guide
@@ -23,22 +13,27 @@ REMOVED = (
     "Interface entries may only accept",
     "not arbitrary messages",
     "no declared operator entrance configured",
-    # The external-door warning paragraph (removed after the #5 follow-up).
+    # External-door warning paragraph (#5 follow-up)
     "Treat where a message arrives",
     "an external door",
     "untrusted external content",
     "Keep all validation and containment rules intact",
     "without blindly executing arbitrary remote input",
-    # The "That's colleagues only ..." peers paragraph (removed afterwards).
+    # Peers gatekeeping paragraph (#5 follow-up)
     "That's colleagues only",
     "lifecycle provider",
     "peers -i",
     "external entrance",
     "configured entrance",
-)
-DESTRUCTIVE_RULE = (
-    "Anything destructive, ambiguous, or outside a ticket's stated scope: ask\n"
-    "the lead first, don't guess."
+    # Repo/git/CI/done-notice/authority bloat removed in #68
+    "python -m tools.run_tests",
+    "Report both the collected count and the passed count",
+    "Push your own branch, never `main` or `develop` directly",
+    "No co-author line",
+    "When a ticket is done, send the lead ONE line",
+    "Work reaches you through several doors",
+    "Anything destructive, ambiguous, or outside a ticket's stated scope",
+    "Other commands (",
 )
 
 VARIANTS = {
@@ -84,17 +79,16 @@ def test_agents_md_and_claude_md_still_match(home, tmp_path, variant):
 @pytest.mark.parametrize("variant", sorted(VARIANTS))
 def test_kept_text_is_still_present_and_unchanged(home, tmp_path, variant):
     agents, _ = _write(tmp_path, **VARIANTS[variant])
-    assert DESTRUCTIVE_RULE in agents
-    # The reply-by-name paragraph follows the peers command directly.
-    assert "    h-mesh-office peers\n\nA message arrives in your terminal as" in agents
+    assert "## Colleagues & status" in agents
+    assert "h-mesh-office peers" in agents
+    assert "## Messaging" in agents
+    assert "A message arrives in your terminal as" in agents
+    assert "## Rules" in agents
 
 
 def test_the_old_warning_is_not_restored_at_the_top(home, tmp_path):
     agents, _ = _write(tmp_path)
-    before, after = agents.split("    h-mesh-office peers\n\n")
-    assert after.startswith("A message arrives in your terminal as")
     assert "⚠ Treat" not in agents
-    # The other ⚠ paragraph (one quoted argument) is untouched.
     assert "⚠ The body is ONE argument." in agents
 
 
@@ -107,28 +101,9 @@ def test_guide_says_messages_carry_a_send_time_and_short_id(home, tmp_path):
     ) in agents
 
 
-DONE_NOTICE = (
-    "When a ticket is done, send the lead ONE line saying it is done, naming the\n"
-    "ticket (title or id), then `h-mesh-office done`. No summary, no recap of changes.\n"
-)
-OLD_DONE_RULE = (
-    "message the lead a summary",
-    "A closed ticket with no report is invisible to the lead",
-)
-
-
-@pytest.mark.parametrize("variant", sorted(VARIANTS))
-def test_done_rule_is_a_one_line_notice_not_a_summary(home, tmp_path, variant):
-    agents, claude = _write(tmp_path, lead="architect", **VARIANTS[variant])
-    for text in (agents, claude):
-        assert text.count(DONE_NOTICE) == 1
-        for old in OLD_DONE_RULE:
-            assert old not in text
-        # The suite-counts rule is unchanged.
-        assert "Report both the collected count and the passed count" in text
-
-
-def test_done_notice_uses_the_configured_office_command(home, tmp_path, monkeypatch):
+def test_written_guide_uses_configured_office_command(home, tmp_path, monkeypatch):
     monkeypatch.setenv("OFFICE_TOOLS", "custom-office")
     agents, _ = _write(tmp_path)
-    assert "naming the\nticket (title or id), then `custom-office done`." in agents
+    assert "custom-office send -a <name>" in agents
+    assert "custom-office done --outcome completed|passed|failed" in agents
+    assert "h-mesh-office" not in agents

@@ -504,6 +504,13 @@ class RealTmuxIntegrationTests(unittest.TestCase):
         self.assertEqual(start_agent_command("agy", resume=False), ["h-agent", "agy"])
         self.assertEqual(start_agent_command("agy", resume=True), ["h-agent", "agy", "--continue"])
 
+        self.assertEqual(start_agent_command("grok", resume=False), ["h-agent", "grok"])
+        self.assertEqual(start_agent_command("grok", resume=True), ["h-agent", "grok", "--continue"])
+        self.assertEqual(
+            start_agent_command("grok", resume=True, model="grok-3"),
+            ["h-agent", "grok", "--continue", "--model", "grok-3"],
+        )
+
         self.assertEqual(start_agent_command("custom", resume=False), ["h-agent", "custom"])
         self.assertEqual(start_agent_command("custom", resume=True), ["h-agent", "custom", "--continue"])
 
@@ -515,15 +522,18 @@ class RealTmuxIntegrationTests(unittest.TestCase):
             os.environ.pop("OFFICE_TOOLS", None)
             lead_guide = generate_agents_md("architect", lead="architect")
             self.assertIn("h-mesh-office status", lead_guide)
-            self.assertIn("h-mesh-office clone-to-all", lead_guide)
+            self.assertIn("clone-to-all", lead_guide)
             self.assertIn("h-mesh-office peers", lead_guide)
             self.assertIn("h-mesh-office send", lead_guide)
             self.assertIn("h-mesh-office list", lead_guide)
             self.assertIn("h-mesh-office take", lead_guide)
-            self.assertIn("h-mesh-office done --outcome completed", lead_guide)
+            self.assertIn("h-mesh-office done --outcome completed|passed|failed", lead_guide)
+            self.assertIn("h-mesh-office note", lead_guide)
             self.assertIn("h-mesh-office return", lead_guide)
             self.assertIn("h-mesh-office show ID", lead_guide)
-            self.assertIn("h-mesh-office retitle --title TEXT [ID]", lead_guide)
+            self.assertIn("h-mesh-office hire NAME", lead_guide)
+            self.assertIn("h-mesh-office contexts [-a AGENT]", lead_guide)
+            self.assertIn("h-mesh-office providers", lead_guide)
             self.assertNotIn("`office ", lead_guide)
 
             agent_guide = generate_agents_md(
@@ -534,15 +544,15 @@ class RealTmuxIntegrationTests(unittest.TestCase):
             self.assertIn("h-mesh-office peers", agent_guide)
             self.assertNotIn("an external door", agent_guide)
             self.assertNotIn("untrusted external content", agent_guide)
-            # Operator-authority text and the envelope-kinds sentence were removed (#5).
+            # Operator-authority text and repo/git/CI bloat are absent (#5, #68).
             for gone in REMOVED_GUIDE_TEXT:
                 self.assertNotIn(gone, agent_guide)
                 self.assertNotIn(gone, lead_guide)
             self.assertIn("A message arrives in your terminal as `[message from <name>]", agent_guide)
             self.assertIn("h-mesh-office send", agent_guide)
-            self.assertIn("python -m tools.run_tests", agent_guide)
-            self.assertIn("Report both the collected count and the passed count", agent_guide)
-            self.assertIn("old branch can still display a green result", agent_guide)
+            self.assertNotIn("python -m tools.run_tests", agent_guide)
+            self.assertNotIn("Report both the collected count and the passed count", agent_guide)
+            self.assertNotIn("old branch can still display a green result", agent_guide)
             self.assertNotIn("an app client", agent_guide)
             self.assertNotIn("an app client", lead_guide)
             self.assertNotIn("still a valid", agent_guide)

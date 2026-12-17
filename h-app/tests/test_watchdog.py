@@ -2446,6 +2446,37 @@ class WatchdogMainLoopTests(unittest.TestCase):
         self.assertNotIn("CREDENTIALS", polled)
         self.assertIn('"event":"alerting_disabled"', out)
 
+    def test_grok_tmux_agent_is_untailable_unmarked_and_skipped_by_tailer(self):
+        from modules.tmux.port import VERIFIABLE_CLIS, mark_delivery_pending
+        from modules.watchdog.activity import ActivityTailer
+        from modules.watchdog.presence import PresenceSampler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            r = FakeRedis()
+            r.hashes[prefix(POD, TENANT, resource="registry")] = {"grokbot": "tmux"}
+            r.values[_key("grokbot", "launch")] = "grok"
+
+            # Even if claude/codex files exist for the same agent name, grok must not tail them.
+            claude_dir = tmp_path / ".claude" / "projects" / "-workdir-grokbot"
+            claude_dir.mkdir(parents=True)
+            (claude_dir / "session.jsonl").write_text('{"type":"user","message":{"content":"hi"}}\n')
+
+            tailer = ActivityTailer(r, pod=POD, tenant=TENANT, home_root=tmp_path)
+            self.assertEqual(tailer._candidates("grokbot"), [])
+            tailer.poll(["grokbot"])
+            self.assertEqual(r.streams.get(_key("grokbot", "activity"), []), [])
+
+            sampler = PresenceSampler(r, pod=POD, tenant=TENANT)
+            self.assertFalse(sampler._tailable("grokbot"))
+            sampler.poll(["grokbot"], now=NOW)
+            self.assertEqual(r.hashes[_key("grokbot", "presence")]["state"], "unknown")
+
+            self.assertNotIn("grok", VERIFIABLE_CLIS)
+            mark_delivery_pending(r, POD, TENANT, "grokbot", "a" * 32)
+            self.assertEqual(r.streams.get(_key("grokbot", "pending.verify"), []), [])
+            self.assertEqual(r.streams.get(_key("grokbot", "delivery.markers"), []), [])
+
 
 if __name__ == "__main__":
     unittest.main()

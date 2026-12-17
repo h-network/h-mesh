@@ -384,6 +384,10 @@ class ActivityTailer:
         one lost the tie. Tailing every candidate has no such tie to lose.
         """
         cli = self._cli(agent)
+        if cli == "grok":
+            # Grok Build writes no verified on-disk session transcript format
+            # in h-agent/h-mesh; skip cleanly rather than guessing a path.
+            return []
         if cli == "agy":
             # ⚠ One shared, non-relocatable file for every agy agent on the
             # host (`watchdog/service.py`'s credential lookup carries the same

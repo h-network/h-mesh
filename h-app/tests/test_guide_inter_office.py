@@ -16,9 +16,9 @@ from modules.office.cli import main as office_main
 from modules.tmux.ops import generate_agents_md, inter_office_guide
 
 CMD = "h-mesh-office"
-START = "This directory is yours; work in it."
-END = "You have a task board."
-LEAD_HEADING = "Linking offices is yours alone (lead-only):"
+START = "to confirm it arrived intact."
+END = "## Task board"
+LEAD_HEADING = "Linking offices (lead-only):"
 
 
 def _guide(agent="worker", lead="architect"):
@@ -55,8 +55,6 @@ def test_every_agent_gets_the_send_office_form_and_offices(agent, lead):
     pytest.param("worker", None, id="no-lead"),
 ])
 def test_ordinary_agents_get_no_linking_syntax(agent, lead):
-    # They still see the lead-only commands as labelled rows of the generated
-    # command inventory (#4); what they do not get is the linking section.
     guide = _guide(agent, lead)
     assert LEAD_HEADING not in guide
     for syntax in ("coop-grant <participant>", "office-add <name> <url>", "--token-stdin",
@@ -76,8 +74,8 @@ def test_the_lead_gets_every_lead_only_command_the_table_marks():
 def test_the_lead_is_told_not_to_leak_the_token():
     section = _section(_guide("architect", "architect"))
     assert "prints a token ONCE" in section
-    assert "never an argument" in section
-    assert "Never put one in a message,\na file or a commit." in section
+    assert "--token-stdin" in section
+    assert "never put one in a message, file, or commit." in section
 
 
 def test_the_printed_send_form_is_accepted_by_the_real_parser():
@@ -109,7 +107,7 @@ def test_commands_named_for_ordinary_agents_exist():
 
 def test_section_sits_after_the_send_examples_and_before_the_board():
     guide = _guide()
-    assert guide.index('{CMD} send -a <name> --file PATH'.format(CMD=CMD)) < guide.index(START)
+    assert guide.index(f"{CMD} send -a <name> --file PATH") < guide.index(START)
     assert guide.index(START) < guide.index("Another office:") < guide.index(END)
     assert guide.count("Another office:") == 1
 
@@ -123,4 +121,4 @@ def test_the_custom_office_command_is_used_everywhere():
 def test_the_section_stays_short():
     ordinary = inter_office_guide(CMD, False).count("\n")
     lead = inter_office_guide(CMD, True).count("\n")
-    assert ordinary <= 12 and lead <= 26
+    assert ordinary <= 10 and lead <= 20

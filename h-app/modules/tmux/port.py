@@ -28,6 +28,10 @@ from .ops import list_windows, submit_text, OFFICE_TOOLS_CMD
 # `_agy_events`) — it records every submitted input, including a paste, so the
 # same "input after the marker" aliveness check that verifies claude/codex now
 # applies to agy too.
+#
+# `grok` stays out of VERIFIABLE_CLIS because Grok Build has no verified
+# on-disk session transcript format to tail; excluding it prevents tmux `grok`
+# deliveries from producing permanent false delivery-unverified / blocked states.
 VERIFIABLE_CLIS = frozenset({"claude", "codex", "agy"})
 
 
