@@ -756,9 +756,10 @@ function wireStaticControls() {
     btn.addEventListener("click", () => setActiveTab(btn.dataset.tab));
   }
 
-  // Abort active SSE streams and timers on pagehide; restore on BFCache pageshow
+  // Abort active SSE streams, timers, and open modal probes on pagehide; restore on BFCache pageshow
   window.addEventListener("pagehide", () => {
     stopLiveStreams();
+    closeModal();
   });
   window.addEventListener("pageshow", (ev) => {
     if (ev.persisted && state.activeOfficeId) {

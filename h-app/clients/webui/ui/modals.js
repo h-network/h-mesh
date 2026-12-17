@@ -1,10 +1,13 @@
 import { OfficeClient, normalizeBaseUrl } from "../api.js";
+import { SessionCoordinator } from "../session.js";
 import { clear, el, isValidAgentName, isValidContextId } from "./dom.js";
 
+const modalSession = new SessionCoordinator();
 let currentClose = null;
 let currentBackdrop = null;
 
 export function closeModal() {
+  modalSession.end();
   const root = document.getElementById("modal-root");
   if (!root) return;
   if (currentBackdrop) {
@@ -22,6 +25,7 @@ export function closeModal() {
 
 function openModal(title, bodyNodes, { allowDismiss = true } = {}) {
   closeModal();
+  const modal = modalSession.begin();
   const root = document.getElementById("modal-root");
   const card = el("div", { className: "modal-card", role: "dialog", "aria-modal": "true" }, [
     el("div", { className: "modal-head" }, [
@@ -55,6 +59,7 @@ function openModal(title, bodyNodes, { allowDismiss = true } = {}) {
 
   const firstInput = card.querySelector("input, select, textarea, button");
   if (firstInput) firstInput.focus();
+  return modal;
 }
 
 export function openConnectOfficeModal({ offices, activeOfficeId, onSave, onDelete, onSelect }) {
@@ -87,12 +92,14 @@ export function openConnectOfficeModal({ offices, activeOfficeId, onSave, onDele
     text: "Verify & Connect",
   });
 
+  let modal = null;
   const form = el(
     "form",
     {
       className: "form-grid",
       onSubmit: async (ev) => {
         ev.preventDefault();
+        if (!modal || !modalSession.isCurrent(modal.gen)) return;
         errorBox.classList.add("is-hidden");
         const name = nameInput.value.trim();
         let url;
@@ -113,10 +120,12 @@ export function openConnectOfficeModal({ offices, activeOfficeId, onSave, onDele
         submitBtn.textContent = "Verifying…";
         try {
           const probe = new OfficeClient({ baseUrl: url, token });
-          const who = await probe.whoami();
+          const who = await probe.whoami({ signal: modal.signal });
+          if (!modalSession.isCurrent(modal.gen)) return;
           closeModal();
           onSave({ name, url, token, whoami: who });
         } catch (err) {
+          if (!modalSession.isCurrent(modal.gen) || (err && err.name === "AbortError")) return;
           errorBox.textContent = `Verification failed: ${err.message}`;
           errorBox.classList.remove("is-hidden");
           submitBtn.disabled = false;
@@ -195,7 +204,7 @@ export function openConnectOfficeModal({ offices, activeOfficeId, onSave, onDele
     nodes.push(saved);
   }
 
-  openModal("Connect Office", nodes, { allowDismiss: offices.length > 0 });
+  modal = openModal("Connect Office", nodes, { allowDismiss: offices.length > 0 });
 }
 
 export function openHireAgentModal({ providers, onHire }) {
@@ -267,12 +276,14 @@ export function openHireAgentModal({ providers, onHire }) {
 
   const submitBtn = el("button", { type: "submit", className: "btn btn-primary", text: "Hire Agent" });
 
+  let modal = null;
   const form = el(
     "form",
     {
       className: "form-grid",
       onSubmit: async (ev) => {
         ev.preventDefault();
+        if (!modal || !modalSession.isCurrent(modal.gen)) return;
         errorBox.classList.add("is-hidden");
         const name = nameInput.value.trim();
         if (!isValidAgentName(name)) {
@@ -295,8 +306,10 @@ export function openHireAgentModal({ providers, onHire }) {
         submitBtn.textContent = "Hiring…";
         try {
           await onHire(payload);
+          if (!modalSession.isCurrent(modal.gen)) return;
           closeModal();
         } catch (err) {
+          if (!modalSession.isCurrent(modal.gen) || (err && err.name === "AbortError")) return;
           errorBox.textContent = err.message || "Failed to hire agent";
           errorBox.classList.remove("is-hidden");
           submitBtn.disabled = false;
@@ -333,7 +346,7 @@ export function openHireAgentModal({ providers, onHire }) {
     ]
   );
 
-  openModal("Hire Agent", [form]);
+  modal = openModal("Hire Agent", [form]);
 }
 
 export function openNewContextModal({ agent, onCreate }) {
@@ -382,17 +395,21 @@ export function openNewContextModal({ agent, onCreate }) {
 
 export function openConfirmModal({ title, message, confirmLabel = "Confirm", danger = false, onConfirm }) {
   const errorBox = el("div", { className: "form-error is-hidden" });
+  let modal = null;
   const confirmBtn = el("button", {
     type: "button",
     className: danger ? "btn btn-danger" : "btn btn-primary",
     text: confirmLabel,
     onClick: async () => {
+      if (!modal || !modalSession.isCurrent(modal.gen)) return;
       errorBox.classList.add("is-hidden");
       confirmBtn.disabled = true;
       try {
         await onConfirm();
+        if (!modalSession.isCurrent(modal.gen)) return;
         closeModal();
       } catch (err) {
+        if (!modalSession.isCurrent(modal.gen) || (err && err.name === "AbortError")) return;
         errorBox.textContent = err.message || "Operation failed";
         errorBox.classList.remove("is-hidden");
         confirmBtn.disabled = false;
@@ -400,7 +417,7 @@ export function openConfirmModal({ title, message, confirmLabel = "Confirm", dan
     },
   });
 
-  openModal(title, [
+  modal = openModal(title, [
     errorBox,
     el("p", { text: message }),
     el("div", { className: "modal-actions" }, [

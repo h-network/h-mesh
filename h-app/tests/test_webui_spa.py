@@ -443,11 +443,25 @@ assert.ok(boldOut.includes("<code>code &lt;b&gt;</code>"));
 def test_session_coordinator_draft_isolation_and_lifecycle_guards():
     app_text = (WEBUI_DIR / "app.js").read_text(encoding="utf-8")
     chat_text = (WEBUI_DIR / "ui" / "chat.js").read_text(encoding="utf-8")
+    modals_text = (WEBUI_DIR / "ui" / "modals.js").read_text(encoding="utf-8")
     session_text = (WEBUI_DIR / "session.js").read_text(encoding="utf-8")
+    api_text = (WEBUI_DIR / "api.js").read_text(encoding="utf-8")
 
     # ui/chat.js must read scoped drafts rather than reusing previous textarea DOM values
     assert "getScopedDraft(" in chat_text
     assert "prevInput.value" not in chat_text
+
+    # ui/modals.js must bind each modal to its own SessionCoordinator lifetime, pass modal.signal
+    # to probe.whoami, and guard every post-await save/close/UI update with modalSession.isCurrent
+    for snippet in (
+        "const modalSession = new SessionCoordinator()",
+        "modalSession.end()",
+        "const modal = modalSession.begin()",
+        "probe.whoami({ signal: modal.signal })",
+        "if (!modalSession.isCurrent(modal.gen)) return;",
+    ):
+        assert snippet in modals_text, f"missing modal lifetime guard {snippet!r} in ui/modals.js"
+    assert modals_text.count("if (!modalSession.isCurrent(modal.gen)) return;") >= 3
 
     # app.js must reset filters & panels on switch, pass signals, guard post-await, and wire pagehide/pageshow
     for snippet in (
@@ -466,13 +480,17 @@ def test_session_coordinator_draft_isolation_and_lifecycle_guards():
         "ev.persisted",
     ):
         assert snippet in app_text, f"missing lifecycle guard {snippet!r} in app.js"
+    assert "stopLiveStreams();\n    closeModal();" in app_text
 
     node_bin = shutil.which("node")
     if node_bin:
         session_b64 = base64.b64encode(session_text.encode("utf-8")).decode("ascii")
         session_uri = f"data:text/javascript;base64,{session_b64}"
+        api_b64 = base64.b64encode(api_text.encode("utf-8")).decode("ascii")
+        api_uri = f"data:text/javascript;base64,{api_b64}"
         script = f"""
 import assert from "node:assert/strict";
+import {{ OfficeClient }} from {json.dumps(api_uri)};
 import {{
   SessionCoordinator,
   clearAgentDrafts,
@@ -543,6 +561,86 @@ assert.equal(mutatedByStale, false);
 coord.end();
 assert.equal(s2.signal.aborted, true);
 assert.equal(coord.isCurrent(s2.gen), false);
+
+// 3. Deferred modal probe.whoami() aborted on Cancel/Use/replacement/pagehide:
+//    late resolution must NOT call onSave, close the replacement modal, or touch UI.
+const modalCoord = new SessionCoordinator();
+const m1 = modalCoord.begin();
+let resolveWhoami;
+let probeSignal = null;
+const probe = new OfficeClient({{
+  baseUrl: "http://127.0.0.1:8080",
+  token: "canceled-tok",
+  fetchImpl: (_url, init) => {{
+    probeSignal = init.signal;
+    return new Promise((resolve) => {{
+      resolveWhoami = () => resolve({{
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({{ office: "pod/canceled" }}),
+      }});
+    }});
+  }},
+}});
+let savedCanceled = false;
+let closedReplacement = false;
+const probeTask = (async () => {{
+  const who = await probe.whoami({{ signal: m1.signal }});
+  if (!modalCoord.isCurrent(m1.gen)) return;
+  closedReplacement = true;
+  savedCanceled = Boolean(who);
+}})();
+
+// User dismisses Connect Office (Cancel / Use saved office / replacement modal / pagehide)
+const m2 = modalCoord.begin();
+assert.equal(probeSignal.aborted, true);
+assert.equal(modalCoord.isCurrent(m1.gen), false);
+assert.equal(modalCoord.isCurrent(m2.gen), true);
+
+// Deferred whoami resolves late -> must be ignored completely
+resolveWhoami();
+await probeTask;
+assert.equal(savedCanceled, false);
+assert.equal(closedReplacement, false);
+assert.equal(modalCoord.isCurrent(m2.gen), true);
+
+// 4. Late hire / confirm settlement (both resolve and reject) must NOT close or mutate replacement modal
+let resolveHire;
+let rejectConfirm;
+let hireClosedReplacement = false;
+let confirmMutatedReplacement = false;
+
+const mHire = modalCoord.begin();
+const hireTask = (async () => {{
+  await new Promise((resolve) => {{ resolveHire = resolve; }});
+  if (!modalCoord.isCurrent(mHire.gen)) return;
+  hireClosedReplacement = true;
+}})();
+
+const mConfirm = modalCoord.begin();
+const confirmTask = (async () => {{
+  try {{
+    await new Promise((_, reject) => {{ rejectConfirm = reject; }});
+    if (!modalCoord.isCurrent(mConfirm.gen)) return;
+    confirmMutatedReplacement = true;
+  }} catch (err) {{
+    if (!modalCoord.isCurrent(mConfirm.gen) || (err && err.name === "AbortError")) return;
+    confirmMutatedReplacement = true;
+  }}
+}})();
+
+const mActive = modalCoord.begin();
+resolveHire();
+rejectConfirm(new Error("late failure"));
+await Promise.all([hireTask, confirmTask]);
+assert.equal(hireClosedReplacement, false);
+assert.equal(confirmMutatedReplacement, false);
+assert.equal(modalCoord.isCurrent(mActive.gen), true);
+
+// pagehide -> closeModal() ends active modal lifetime
+modalCoord.end();
+assert.equal(mActive.signal.aborted, true);
+assert.equal(modalCoord.isCurrent(mActive.gen), false);
 """
         proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"session.js Node lifecycle test failed: {proc.stderr}"
