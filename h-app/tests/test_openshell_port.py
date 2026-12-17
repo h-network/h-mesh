@@ -688,8 +688,26 @@ class OpenShellPortTests(unittest.TestCase):
                 )
             )
 
-        # No replies sent for any failed, cancelled, malformed, or contradictory run.
-        self.assertIsNone(self.redis.lpop(prefix(POD, TENANT, "bob", "egress")))
+        # Only core.channels dead-letter failure notices reach egress — never
+        # model output, partial cancelled drafts, or raw malformed stdout.
+        egress = []
+        while True:
+            raw = self.redis.lpop(prefix(POD, TENANT, "bob", "egress"))
+            if raw is None:
+                break
+            egress.append(parse(raw))
+        self.assertEqual(len(egress), len(bad_results))
+        for notice in egress:
+            text = notice["payload"]["text"]
+            self.assertTrue(text.startswith("Delivery to bob failed"), text)
+            for forbidden in (
+                "partial secret draft",
+                "raw non-json stdout",
+                "claimed ok",
+                "wrong vendor",
+                "nonzero completed",
+            ):
+                self.assertNotIn(forbidden, text)
         dead = self.redis.lists[prefix(POD, TENANT, "bob", "dead")]
         self.assertEqual([parse(raw)["stream_id"] for raw in dead], sids)
         # Raw usage from failed + contradictory runs is still preserved.
@@ -849,7 +867,18 @@ class OpenShellChatMemoryTests(unittest.TestCase):
         memory = ChatMemory(self.r, POD, self.tenant, "bob", ttl_seconds_max=86400)
         self.assertEqual(memory.read_turns("ctx-fail"), [])
         self.assertEqual(memory.list_chat_ids(), [])
-        self.assertIsNone(self.r.lpop(prefix(POD, self.tenant, "bob", "egress")))
+        egress = []
+        while True:
+            raw = self.r.lpop(prefix(POD, self.tenant, "bob", "egress"))
+            if raw is None:
+                break
+            egress.append(parse(raw))
+        self.assertEqual(len(egress), 4)
+        for notice in egress:
+            text = notice["payload"]["text"]
+            self.assertTrue(text.startswith("Delivery to bob failed"), text)
+            for forbidden in ("partial", "not valid json", "contradictory"):
+                self.assertNotIn(forbidden, text)
         usage_entries = [
             json.loads(raw)
             for raw in self.r.lrange(

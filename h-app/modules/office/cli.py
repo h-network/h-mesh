@@ -258,7 +258,7 @@ def _send_command(argv: list[str]) -> None:
         "--context",
         metavar="CONTEXT",
         help=(
-            "for a headless destination: the memory context this message belongs "
+            "for a context-memory destination (headless or openshell): the memory context this message belongs "
             "to -- same context on a later send recalls this one, a fresh context or none starts "
             "(or stays) memory-free. Ignored by every other destination port_type."
         ),
@@ -626,11 +626,11 @@ def _contexts_command(argv: list[str]) -> None:
     if argv and argv[0] == "forget":
         parser = _operation_parser(
             "contexts forget",
-            "Forget one live memory context for a headless agent.",
+            "Forget one live memory context for a context-memory agent (headless or openshell).",
         )
         parser.add_argument(
             "-a", "--agent", metavar="AGENT", required=True,
-            help="context-memory agent (headless)",
+            help="context-memory agent (headless or openshell)",
         )
         parser.add_argument(
             "context", metavar="CONTEXT",
@@ -647,7 +647,7 @@ def _contexts_command(argv: list[str]) -> None:
         )
         parser.add_argument(
             "-a", "--agent", metavar="AGENT", required=True,
-            help="context-memory agent (headless)",
+            help="context-memory agent (headless or openshell)",
         )
         parser.add_argument(
             "--forget", metavar="CONTEXT", default=None,

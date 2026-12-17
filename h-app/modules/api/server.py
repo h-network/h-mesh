@@ -372,11 +372,11 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
-            "desc": "List the hot-tier memory contexts a headless agent currently has live turns for (see the `context` field on a Message payload).",
+            "desc": "List the hot-tier memory contexts a context-memory agent (headless or openshell) currently has live turns for (see the `context` field on a Message payload).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts',
         },
         "/agents/{agent}/contexts/{context}": {
-            "desc": "Forget one hot-tier memory context for a headless agent, removing its turns, index, and dedup markers.",
+            "desc": "Forget one hot-tier memory context for a context-memory agent (headless or openshell), removing its turns, index, and dedup markers.",
             "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts/bgp-65001',
         },
         "/agents/{agent}/envelopes": {

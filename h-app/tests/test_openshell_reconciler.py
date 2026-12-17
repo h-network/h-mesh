@@ -396,6 +396,8 @@ class OpenShellReconcilerTests(unittest.TestCase):
     def test_refuses_to_start_stopped_sandbox_with_missing_or_mismatched_labels(self):
         self.redis.hset(self.registry, "bob", "openshell")
         self.redis.hset(self.registry, "carol", "openshell")
+        self.redis.hset(self.registry, "erin", "openshell")
+        self.redis.hset(self.registry, "frank", "openshell")
 
         # Same-named stopped sandbox with NO ownership labels
         self.client.sandboxes[sandbox_name("bob")] = SimpleNamespace(
@@ -411,12 +413,25 @@ class OpenShellReconcilerTests(unittest.TestCase):
             labels=ownership_labels(POD, "othertenant", "carol"),
             status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_STOPPED),
         )
+        # Correct ownership labels, but ref.name is None
+        self.client.sandboxes[sandbox_name("erin")] = SimpleNamespace(
+            id="id-erin-none-name",
+            name=None,
+            labels=ownership_labels(POD, TENANT, "erin"),
+            status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_STOPPED),
+        )
+        # Correct ownership labels, but .name attribute is absent altogether
+        self.client.sandboxes[sandbox_name("frank")] = SimpleNamespace(
+            id="id-frank-absent-name",
+            labels=ownership_labels(POD, TENANT, "frank"),
+            status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_STOPPED),
+        )
 
         rec = OpenShellReconciler(pod=POD, tenant=TENANT, redis_url="redis://unused")
         summary = rec.reconcile_once(self.redis, self.client)
         self.assertEqual(summary["started"], [])
         self.assertEqual(self.client.started, [])
-        self.assertEqual(len(summary["errors"]), 2)
+        self.assertEqual(len(summary["errors"]), 4)
 
     def test_delete_skips_missing_name_mismatched_name_and_replaced_refs(self):
         # 1. Listed sandbox carries ownership labels for retired agent "ghost"

@@ -247,7 +247,7 @@ class OpenShellReconciler:
 
             owned = _owned_agent_from_sandbox(ref, self.pod, self.tenant)
             ref_name = getattr(ref, "name", None)
-            if owned != agent or (ref_name is not None and ref_name != sbx_name):
+            if owned != agent or ref_name != sbx_name:
                 log_record(
                     "openshell_reconciler",
                     "sandbox_ownership_mismatch",
