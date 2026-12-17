@@ -205,8 +205,11 @@ omits the `## Task board` section (`office add` refuses headless targets). The
 default `port_type="tmux"` output is byte-identical to before.
 `write_agent_guide(managed=False)` is for an operator-chosen `--cwd`: a file
 there is replaced (or a duplicate `CLAUDE.md` removed) only if its full bytes
-are ones h-mesh wrote for that agent and directory (hashes recorded under
-`<state>/<tenant>/guides/`); an edited, partial or foreign file is never touched.
+were recorded as written by h-mesh for that file name, agent and directory
+(hashes under `<state>/<tenant>/guides/`, recorded before and withdrawn after a
+failed write); an unrecorded identical, edited, partial or foreign file is never
+touched, and a file that changed since it was read (e.g. during the claude
+probe) is skipped.
 In every workspace a symlink (even dangling), non-regular or unreadable
 `AGENTS.md`/`CLAUDE.md` is left alone, absent files are created with
 `O_EXCL|O_NOFOLLOW`, and existing ones are replaced atomically. `port_type="headless"`

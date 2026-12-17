@@ -136,6 +136,78 @@ class GuideSafeWriteTests(unittest.TestCase):
             self.write()
         self.assertEqual(outside.read_text(), "precious\n")
 
+    def test_unrecorded_copy_of_the_guide_as_claude_md_survives_a_single_mode_refresh(self):
+        self.write()  # single mode: AGENTS.md only, no CLAUDE.md is ever recorded
+        (self.cwd / "CLAUDE.md").write_text((self.cwd / "AGENTS.md").read_text())
+        self.write(lead="pm")
+        self.assertEqual((self.cwd / "AGENTS.md").read_text(), self.guide(lead="pm"))
+        self.assertEqual((self.cwd / "CLAUDE.md").read_text(), self.guide())
+
+    def test_unrecorded_copy_of_the_guide_as_claude_md_survives_a_dual_mode_refresh(self):
+        self.write()
+        (self.cwd / "CLAUDE.md").write_text((self.cwd / "AGENTS.md").read_text())
+        self.single = False
+        self.write(lead="pm")
+        self.assertEqual((self.cwd / "CLAUDE.md").read_text(), self.guide())
+
+    def test_a_recorded_claude_md_is_not_proof_for_agents_md(self):
+        self.single = False
+        self.write()
+        (self.cwd / "AGENTS.md").write_text("project rules\n")
+        (self.cwd / "CLAUDE.md").write_text(self.guide())  # recorded for CLAUDE.md, but...
+        self.write(lead="pm")
+        self.assertEqual((self.cwd / "AGENTS.md").read_text(), "project rules\n")
+        self.assertEqual((self.cwd / "CLAUDE.md").read_text(), self.guide())
+
+    def test_an_edit_made_during_the_claude_probe_is_not_lost_on_dual_write(self):
+        self.single = False
+        self.write()
+        claude = self.cwd / "CLAUDE.md"
+
+        def probe(*_):
+            claude.write_text("project rules\n")
+            return False, "test"
+
+        with patch.object(ops, "claude_reads_agents_md", side_effect=probe):
+            write_agent_guide(str(self.cwd), "bob", "office", lead="pm", port_type="headless", managed=False)
+        self.assertEqual(claude.read_text(), "project rules\n")
+
+    def test_an_edit_made_during_the_claude_probe_is_not_removed_in_single_mode(self):
+        self.single = False
+        self.write()
+        claude = self.cwd / "CLAUDE.md"
+
+        def probe(*_):
+            claude.write_text(self.guide() + "\nmy edit\n")
+            return True, "ok"
+
+        with patch.object(ops, "claude_reads_agents_md", side_effect=probe):
+            write_agent_guide(str(self.cwd), "bob", "office", lead="pm", port_type="headless", managed=False)
+        self.assertEqual(claude.read_text(), self.guide() + "\nmy edit\n")
+
+    def test_a_replaced_file_with_identical_bytes_is_not_the_approved_snapshot(self):
+        self.single = False
+        self.write()
+        claude = self.cwd / "CLAUDE.md"
+        same = claude.read_text()
+
+        def probe(*_):
+            claude.unlink()
+            claude.write_text(same)  # same bytes, new file
+            return False, "test"
+
+        with patch.object(ops, "claude_reads_agents_md", side_effect=probe):
+            write_agent_guide(str(self.cwd), "bob", "office", lead="pm", port_type="headless", managed=False)
+        self.assertEqual(claude.read_text(), same)
+
+    def test_a_failed_write_is_never_ownership_proof(self):
+        with patch.object(ops, "_write_guide_file", return_value=False):
+            self.write()
+        self.assertFalse((self.cwd / "AGENTS.md").exists())
+        (self.cwd / "AGENTS.md").write_text(self.guide())  # the operator's own, same bytes
+        self.write(lead="pm")
+        self.assertEqual((self.cwd / "AGENTS.md").read_text(), self.guide())
+
     def test_managed_workspace_still_refreshes_any_regular_guide(self):
         (self.cwd / "AGENTS.md").write_text("stale\n")
         self.write(managed=True)

@@ -1024,9 +1024,37 @@ def _inspect(path: str) -> tuple[str, bytes | None]:
         return "unsafe", None
 
 
-def _write_guide_file(path: str, content: str, *, exists: bool) -> bool:
-    """Create (exclusively) or atomically replace `path`; never write through a link."""
+def _ident(path: str) -> tuple | None:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _snapshot(path: str) -> tuple[str, bytes | None, tuple | None]:
+    """What a replace/removal decision is based on: state, bytes and file identity."""
+    ident = _ident(path)
+    state, data = _inspect(path)
+    return state, data, ident
+
+
+def _drifted(path: str, snap: tuple[str, bytes | None, tuple | None]) -> bool:
+    """True if `path` is no longer the exact file `snap` approved."""
+    state, data, ident = snap
+    again_state, again_data = _inspect(path)
+    return (again_state, again_data, _ident(path)) != (state, data, ident)
+
+
+def _write_guide_file(path: str, content: str, *, snap: tuple[str, bytes | None, tuple | None]) -> bool:
+    """Create (exclusively) or atomically replace `path`, only if it still is `snap`.
+
+    ⚠ The decision to replace was made on `snap`; anything that touched the file
+    since (an edit during the claude probe, a swapped link) is the operator's
+    and wins: the write is skipped, never merged over.
+    """
     data = content.encode("utf-8")
+    exists = snap[0] == "ok"
     try:
         if not exists:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
@@ -1039,6 +1067,10 @@ def _write_guide_file(path: str, content: str, *, exists: bool) -> bool:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
                 os.fchmod(handle.fileno(), mode)
+            if _drifted(path, snap):
+                _log("guide_kept", f"{path} changed while the guide was being prepared; left untouched")
+                os.unlink(tmp)
+                return False
             os.replace(tmp, path)
         except BaseException:
             try:
@@ -1050,6 +1082,18 @@ def _write_guide_file(path: str, content: str, *, exists: bool) -> bool:
     except OSError as exc:
         _log("error", f"could not write {path}: {exc}")
         return False
+
+
+def _remove_recorded(path: str, snap: tuple[str, bytes | None, tuple | None]) -> None:
+    """Remove a custom-directory duplicate whose bytes were recorded as h-mesh's own."""
+    if _drifted(path, snap):
+        _log("guide_kept", f"{path} changed while the guide was being prepared; left untouched")
+        return
+    try:
+        os.unlink(path)
+        _log("guide_claude_md_removed", f"removed generated duplicate {path}")
+    except OSError as exc:
+        _log("error", f"could not remove {path}: {exc}")
 
 
 def _digest(data: bytes) -> str:
@@ -1068,21 +1112,24 @@ def _recorded_digests(tenant: str, agent: str, cwd: str, name: str) -> set[str]:
         return set()
 
 
-def _record_digest(tenant: str, agent: str, cwd: str, name: str, digest: str) -> bool:
-    """Remember a hash BEFORE the file is written: a crash in between leaves the
-    old file unproven (kept), never a written file we cannot prove is ours."""
+def _update_record(tenant: str, agent: str, cwd: str, name: str, digest: str, *, add: bool) -> bool | None:
+    """Add or drop one recorded hash. Returns whether it changed, None on failure."""
     path = _guide_record_path(tenant, agent)
     try:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            files = data["files"]
+            files = json.loads(path.read_text(encoding="utf-8"))["files"]
             if not isinstance(files, dict):
                 raise TypeError
         except FileNotFoundError:
             files = {}
         key = f"{os.path.realpath(cwd)}::{name}"
-        known = [d for d in files.get(key, []) if isinstance(d, str) and d != digest]
-        files[key] = (known + [digest])[-20:]
+        before = [d for d in files.get(key, []) if isinstance(d, str)]
+        after = [d for d in before if d != digest]
+        if add:
+            after = (after + [digest])[-20:]
+        files[key] = after
+        if after == before:
+            return False
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix="guides.", suffix=".tmp", dir=path.parent)
         try:
@@ -1095,10 +1142,28 @@ def _record_digest(tenant: str, agent: str, cwd: str, name: str, digest: str) ->
             except OSError:
                 pass
             raise
-        return True
+        return digest not in before if add else True
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        _log("error", f"could not record guide ownership for {agent}: {exc}")
-        return False
+        _log("error", f"could not update guide ownership record for {agent}: {exc}")
+        return None
+
+
+def _guarded_write(
+    path: str, content: str, snap: tuple, *, managed: bool, tenant: str, agent: str, cwd: str, name: str,
+) -> bool:
+    """Write one guide file. In a custom directory its hash is recorded first (a
+    crash then leaves an unproven file, never a proven one that is not ours) and
+    withdrawn again if the write did not happen, so a failed write proves nothing."""
+    digest = _digest(content.encode("utf-8"))
+    added = False
+    if not managed:
+        added = _update_record(tenant, agent, cwd, name, digest, add=True)
+        if added is None:
+            return False
+    wrote = _write_guide_file(path, content, snap=snap)
+    if not wrote and added:
+        _update_record(tenant, agent, cwd, name, digest, add=False)
+    return wrote
 
 
 def write_agent_guide(
@@ -1137,45 +1202,51 @@ def write_agent_guide(
         # CLAUDE.md beside it is ours, even if the template has changed since.
         agents_path = os.path.join(cwd, "AGENTS.md")
         claude_md = os.path.join(cwd, "CLAUDE.md")
-        agents_state, previous_agents = _inspect(agents_path)
-        claude_state, previous_claude = _inspect(claude_md)
+        agents_snap = _snapshot(agents_path)
+        claude_snap = _snapshot(claude_md)
+        previous_agents = agents_snap[1]
         content_bytes = content.encode("utf-8")
 
-        def ours(name: str, state: str, data: bytes | None) -> bool:
-            """May `name` be replaced? Absent: yes. Unsafe: never. A managed
+        def ours(name: str, snap: tuple) -> bool:
+            """May this file be replaced? Absent: yes. Unsafe: never. A managed
             workspace is h-mesh's own. A custom --cwd is the operator's project:
-            only a file whose FULL bytes h-mesh wrote for this agent there."""
+            only a file whose FULL bytes were recorded as written by h-mesh for
+            THIS file name, agent and directory -- never an identical file nobody
+            recorded, and never another file's record."""
+            state, data, _ = snap
             if state == "absent":
                 return True
             if state != "ok" or data is None:
                 return False
-            if managed or data == content_bytes:
-                return True
-            return _digest(data) in _recorded_digests(tenant, agent_name, cwd, name)
+            return managed or _digest(data) in _recorded_digests(tenant, agent_name, cwd, name)
 
-        write_guide = ours("AGENTS.md", agents_state, previous_agents)
+        write_guide = ours("AGENTS.md", agents_snap)
         if not write_guide:
             _log("guide_kept", f"{agents_path} is not a guide h-mesh wrote for {agent_name} here; left untouched")
-        elif not managed and not _record_digest(tenant, agent_name, cwd, "AGENTS.md", _digest(content_bytes)):
-            write_guide = False
-        if write_guide:
-            write_guide = _write_guide_file(agents_path, content, exists=agents_state == "ok")
+        else:
+            write_guide = _guarded_write(
+                agents_path, content, agents_snap, managed=managed, tenant=tenant,
+                agent=agent_name, cwd=cwd, name="AGENTS.md",
+            )
         if write_guide:
             single, why = claude_reads_agents_md(cwd, profile)
             if single:
-                if claude_state == "ok":
-                    _remove_generated_claude_md(cwd, [previous_agents, content_bytes])
-            else:
-                claude_ok = ours("CLAUDE.md", claude_state, previous_claude) or (
-                    not managed and previous_claude is not None and previous_claude == previous_agents
-                )
-                if not claude_ok:
-                    _log("guide_kept", f"{claude_md} is not a guide h-mesh wrote for {agent_name} here; left untouched")
-                elif not managed and not _record_digest(tenant, agent_name, cwd, "CLAUDE.md", _digest(content_bytes)):
+                if claude_snap[0] != "ok":
                     pass
-                elif _write_guide_file(claude_md, content, exists=claude_state == "ok"):
-                    # ⚠ Unchanged dual-write: the fallback cannot be relied on here.
-                    _log("guide_dual_write", f"also wrote CLAUDE.md: {why}")
+                elif managed:
+                    _remove_generated_claude_md(cwd, [previous_agents, content_bytes])
+                elif ours("CLAUDE.md", claude_snap):
+                    _remove_recorded(claude_md, claude_snap)
+                else:
+                    _log("guide_kept", f"{claude_md} is not a guide h-mesh wrote for {agent_name} here; left untouched")
+            elif not ours("CLAUDE.md", claude_snap):
+                _log("guide_kept", f"{claude_md} is not a guide h-mesh wrote for {agent_name} here; left untouched")
+            elif _guarded_write(
+                claude_md, content, claude_snap, managed=managed, tenant=tenant,
+                agent=agent_name, cwd=cwd, name="CLAUDE.md",
+            ):
+                # ⚠ Unchanged dual-write: the fallback cannot be relied on here.
+                _log("guide_dual_write", f"also wrote CLAUDE.md: {why}")
 
         # A headless run is non-interactive: it has no trust picker, theme
         # picker or statusline to seed. Skipping also keeps a per-message

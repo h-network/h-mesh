@@ -61,11 +61,13 @@ the shared `~/.claude*.json`, codex or agy config.
 decision come from that one read. A default workspace is refreshed every time
 (a symlink, non-regular or unreadable `AGENTS.md`/`CLAUDE.md` is still left
 alone). A custom `--cwd` is the operator's project: `AGENTS.md` or `CLAUDE.md`
-is created or replaced only when its full bytes are ones h-mesh wrote for this
-agent in this directory (SHA-256s recorded under
-`<state>/<tenant>/guides/<agent>.json`, or equal to the guide about to be
-written). An edited, partial, other-agent or foreign file is kept, and a project
-`CLAUDE.md` is never replaced by the dual-write. Files are created exclusively
+is created, replaced or (duplicate `CLAUDE.md`) removed only when its full bytes
+were recorded as written by h-mesh for THAT file name, agent and directory
+(SHA-256s under `<state>/<tenant>/guides/<agent>.json`; the hash is recorded
+before the write and withdrawn if the write fails). An identical but unrecorded
+file, an edited, partial, other-agent or foreign file is kept. The decision is
+re-verified (type, identity, bytes) just before the replace or removal, and an
+edit made meanwhile wins. Files are created exclusively
 and replaced atomically, never through a symlink. A failure to write the guide
 is logged (`warning`) and never fails or dead-letters the delivery.
 
