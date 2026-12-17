@@ -102,6 +102,23 @@ def test_resume_opener_injects_tmux_resume_and_kick(mock_resume, mock_tmux, mock
     popen.assert_called_once_with([sys.executable, "-m", "modules.tmux.port", "bob"])
 
 
+@patch("modules.office.port.receive")
+@patch("modules.office.port.resume_agent")
+def test_resume_kick_targets_the_agents_own_port_module(mock_resume, mock_receive):
+    for registered, module in (("headless", "modules.headless.port"), ("tmux", "modules.tmux.port"),
+                               ("openshell", "modules.openshell.port"), (None, "modules.tmux.port"),
+                               ("api", "modules.tmux.port")):
+        r = MagicMock()
+        r.hget.return_value = registered
+        port.deliver_office(r, pod=POD, tenant=TENANT, agent="host", session_name="session")
+        mock_receive.call_args.kwargs["openers"]["ResumeAgent"](
+            {"kind": "ResumeAgent", "payload": {"agent": "bob"}}
+        )
+        with patch("modules.office.port.subprocess.Popen") as popen:
+            mock_resume.call_args.kwargs["kick_agent"]("bob")
+        popen.assert_called_once_with([sys.executable, "-m", module, "bob"])
+
+
 def test_nested_kick_preserves_switch_custody_pipe():
     read_fd, write_fd = os.pipe()
     try:

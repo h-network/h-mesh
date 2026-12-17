@@ -28,6 +28,7 @@ def test_office_command_delegates_with_original_argv(monkeypatch):
 @pytest.mark.parametrize(
     ("command", "module"),
     [
+        ("headless-port", "modules.headless.port"),
         ("openshell-port", "modules.openshell.port"),
         ("start", "services.daemons"),
         ("tmux-port", "modules.tmux.port"),

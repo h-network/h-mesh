@@ -10,7 +10,7 @@ settled `lib.agentlifecycle` API. Same domain, both sides, one module.
 | `cli.py` | the sending half -- argparse dispatch and every command that builds an envelope or reads/mutates Redis state the caller owns directly |
 | `dispatcher.py` | the unified `h-mesh COMMAND` routing layer; delegates to this CLI and the existing service entry points without replacing them |
 | `pricing.py` | model token pricing and cost calculation, used only by `usage` |
-| `port.py` | the receiving half -- one-envelope lifecycle dispatch plus its runnable kick entrypoint |
+| `port.py` | the receiving half -- one-envelope lifecycle dispatch plus its runnable kick entrypoint. `ResumeAgent` clears `paused` and then kicks one delivery per queued ingress envelope on the agent's own registered port module (`modules.<port_type>.port`: `tmux`, `headless` or `openshell`; tmux when the type is unknown) |
 
 The installed commands are `h-mesh-office` (this CLI, `modules.office.cli:main`)
 and `h-mesh COMMAND` (`dispatcher.py`, which also routes the service entry
@@ -36,7 +36,7 @@ tmux window. Registry membership and the lead selection are published
 atomically before tmuxhost creates panes and their guides.
 
 `office peers` lists every colleague agent (`core.registry.COLLEAGUE_PORT_TYPES`:
-`tmux`, `headless`, `openshell`, `claude_sdk`) other than the caller, labeling
+`tmux`, `headless`, `openshell`) other than the caller, labeling
 non-tmux colleagues with their port type (e.g. `research (headless)`). `-v`
 shows `port`, `framework`, and when set `profile`, `model`, `effort`, plus the
 active task for TUI colleagues. `-i` keeps `api` and `office` interfaces (and
@@ -219,7 +219,7 @@ deliberate complement to `hire --fresh` (which only ignores it) and to `let-go`
   if the file changed while it was being built, and fails with nothing removed
   after five tries. A line appended in the microseconds between the final check
   and the replace can still be lost; closing that needs agy's cooperation.
-- Not covered: `claude_sdk` agents' memory contexts (`lib/chat_memory.py`), a
+- Not covered: `headless` agents' memory contexts (`lib/chat_memory.py`), a
   different store and a separate concern.
 
 It prints how many sessions (claude, codex) or history lines (agy) it removed.
@@ -297,7 +297,7 @@ and `modules/api/README.md` for the full mechanism.
 `office send -a AGENT --context CONTEXT TEXT` names the hot-tier memory
 context (`lib/chat_memory.py`) this message belongs to, for a
 context-memory destination (`core.registry.CONTEXT_MEMORY_PORT_TYPES`:
-`headless` or `claude_sdk`): the same `CONTEXT` on a later send recalls this
+`headless`): the same `CONTEXT` on a later send recalls this
 exchange, a different one (or omitting `--context` entirely) doesn't.
 `--context` is format-checked locally (`bool(context) and "." not in context`
 plus `core.keys.validate_segment(f"c{context}")`, matching `ChatMemory`'s `c`
@@ -305,7 +305,7 @@ prefix: 1–62 lowercase alphanumeric/hyphen chars, no dots, allowing all-digit
 ids like `42`), and is simply ignored by any destination whose `port_type` does
 not support memory contexts -- every existing opener already reads only the
 payload fields it recognizes and drops the rest.
-`office contexts -a AGENT` lists a `headless` or `claude_sdk` agent's
+`office contexts -a AGENT` lists a `headless` agent's
 currently-live contexts, reading `lib/chat_memory.py`'s `ChatMemory` directly
 (same "own a Redis client, read state directly" shape `office status`/`office
 peers -v` already use, not a round trip through an envelope). Run
@@ -345,7 +345,7 @@ or deployment.
 `office status` lists all colleague agents (`core.registry.COLLEAGUE_PORT_TYPES`).
 For TUI (`tmux`) agents it reports `working`, `idle`, or `unknown` from the
 watchdog's activity-derived presence record. For non-tmux colleagues
-(`headless`, `openshell`, `claude_sdk`) it reports `paused` (when the `paused`
+(`headless`, `openshell`) it reports `paused` (when the `paused`
 marker is set), `stalled` (when the switch flagged `ingress.stalled`),
 `running` (when the delivery lock `delivering` is held), or `ready` (idle),
 together with `port`, `cli` (when set), `queued:N` (when ingress depth > 0),
@@ -379,6 +379,15 @@ means "usage cannot be measured", not "usage was zero". It adds nothing to the
 total, so the total understates real spend whenever an agy agent is running.
 Collecting agy usage would need a new data source in the watchdog; no
 collection code exists in `office`.
+
+Headless agents (`port_type` `headless`) report from a different source: each
+`h-agent run` that reports `usage` is appended, unmodified, to that agent's
+bounded `headless.usage` list by `modules/headless/port.py`. `office usage`
+adds a separate "headless" section (a `headless` array with `--json`) with one
+row per agent, CLI and model: the number of runs and the vendor's own counter
+names summed as reported, plus `usage_is_incomplete` if any run said so. These
+rows are never priced, never zero-filled and never part of the `total_usd`;
+`--agent` and `--since` apply to them too.
 
 ## Inter-office
 

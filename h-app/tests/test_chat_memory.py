@@ -72,7 +72,7 @@ class ChatMemoryTests(unittest.TestCase):
         # chat_id flows into a core.keys resource segment, which rejects
         # all-digit segments -- the "c"/"t" prefixes in _turn_key/_index_key
         # exist specifically so an all-digit chat_id or ts_ns doesn't hit
-        # that rejection. A caller-named context (modules/claude_sdk/port.py
+        # that rejection. A caller-named context (modules/headless/port.py
         # validates it with core.keys.validate_segment before it ever
         # reaches here, which already forbids all-digit) shouldn't produce
         # one in practice, but nothing in this class enforces that itself,

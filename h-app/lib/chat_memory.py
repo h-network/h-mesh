@@ -9,8 +9,8 @@ Deliberately a plain importable class, not a port: nothing here owns
 delivery, an envelope kind, or a `modules/` entry -- any module that already
 has a Redis client and knows its own (pod, tenant, agent) can use it
 directly, the same way `lib/reply_correlation.py` is used by several ports
-without being one itself. See lib/chat_cycle.py for the read-dispatch-write
-composite built on top of this.
+without being one itself. See modules/headless/port.py for the read-dispatch-commit
+flow built on top of this.
 
 Long-term/semantic memory -- what, if anything, happens to a turn once its
 TTL elapses -- is explicitly out of scope here. A turn's data key expires by
@@ -30,7 +30,7 @@ from core.keys import prefix
 # The shared hot-tier defaults every current caller uses -- fixed, not
 # operator-tunable per agent (yet), same "change-the-constant-not-the-
 # mechanism" posture lib/reply_correlation.py's DELIVERED_TTL_SECONDS
-# already has. Live here (not in modules/claude_sdk/port.py, the only
+# already has. Live here (not in modules/headless/port.py, the only
 # writer today) so a read-only caller -- modules/api/server.py's
 # /agents/{agent}/contexts, which never writes a turn and has no reason to
 # depend on a specific port module's constants -- can construct a
