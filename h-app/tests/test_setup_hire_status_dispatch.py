@@ -72,6 +72,7 @@ def _make_fake_venv_with_forced_hire_exits(tmpdir: str, exits: dict) -> str:
     wrapper_path = os.path.join(fake_bin, "python")
     cases = "\n".join(
         f"""    *"modules.office.cli hire {agent} "*)
+        printf '%s\\n' "$*" >> "${{H_MESH_TEST_HIRE_LOG:-/dev/null}}"
         echo "SIMULATED: forced hire exit {fake_exit} for {agent}" >&2
         exit {fake_exit}
         ;;"""
@@ -91,7 +92,7 @@ exec {sys.executable} "$@"
 
 
 def _run_setup_with_forced_hire_exits(
-    agents: list, exits: dict, *, extra_env: dict | None = None,
+    agents: list, exits: dict, *, extra_env: dict | None = None, registry: dict | None = None,
 ) -> subprocess.CompletedProcess:
     """Run setup.sh --non-interactive with roster `agents`, where `exits`
     forces a specific fake hire exit code for named agents (deterministic,
@@ -102,7 +103,9 @@ def _run_setup_with_forced_hire_exits(
     the returned CompletedProcess. `extra_env` layers on top of the
     scrubbed/isolated base env (e.g. a deliberately invalid DEFAULT_CLI, to
     exercise the REAL office hire CLI's own usage-error exit rather than a
-    forced one)."""
+    forced one). `registry` pre-seeds agent -> port_type rows (to prove an
+    already-registered agent is skipped). Set H_MESH_TEST_HIRE_LOG in
+    `extra_env` to capture each forced hire's argv, one line per call."""
     tmpdir = tempfile.mkdtemp(prefix="h_mesh_test_hire_status_dispatch_")
     home_dir = os.path.join(tmpdir, "home")
     os.makedirs(home_dir, exist_ok=True)
@@ -149,6 +152,11 @@ def _run_setup_with_forced_hire_exits(
         env.update(extra_env)
 
     try:
+        if registry:
+            from core.keys import prefix
+            redis.Redis.from_url(env["REDIS_URL"]).hset(
+                prefix(pod, tenant, resource="registry"), mapping=registry,
+            )
         return subprocess.run(
             [str(SETUP_SH), "--venv", fake_venv, "--skip-install", "--skip-deps", "--non-interactive"],
             env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
@@ -320,3 +328,82 @@ def test_setup_surfaces_a_corrupted_default_cli_instead_of_reporting_requested()
     assert "invalid choice" in res.stderr, (
         f"the real argparse rejection reason must reach the operator:\n{res.stderr}"
     )
+
+
+def _hire_lines(log_path: Path) -> dict:
+    """agent -> hire argv string, from the forced-hire wrapper's log."""
+    lines = {}
+    for line in log_path.read_text().splitlines():
+        _, _, rest = line.partition("modules.office.cli hire ")
+        agent, _, args = rest.partition(" ")
+        lines[agent] = " " + args + " "
+    return lines
+
+
+def _run_logged(tmp_path, agents, extra_env, registry=None):
+    _skip_unless_redis()
+    log = tmp_path / "hire.log"
+    log.write_text("")
+    res = _run_setup_with_forced_hire_exits(
+        agents, {a: 2 for a in agents},
+        extra_env={"H_MESH_TEST_HIRE_LOG": str(log), **extra_env}, registry=registry,
+    )
+    return res, _hire_lines(log)
+
+
+def test_roster_hire_passes_port_model_and_effort_only_for_headless_and_openshell(tmp_path):
+    res, hires = _run_logged(tmp_path, ["a1", "a2", "a3"], {
+        "DEFAULT_PORT": "tmux",
+        "AGENT_PORTS": "a2=headless,a3=openshell",
+        "DEFAULT_MODEL": "m-default",
+        "AGENT_MODELS": "a3=m-three",
+        "DEFAULT_EFFORT": "low",
+        "AGENT_EFFORTS": "a2=high",
+    })
+    assert res.returncode == 0, res.stdout + res.stderr
+    # a tmux hire never gets --port/--model/--effort (office hire rejects them)
+    for flag in ("--port", "--model", "--effort"):
+        assert flag not in hires["a1"], hires["a1"]
+    assert " --port headless " in hires["a2"]
+    assert " --model m-default " in hires["a2"] and " --effort high " in hires["a2"]
+    assert " --port openshell " in hires["a3"]
+    assert " --model m-three " in hires["a3"] and " --effort low " in hires["a3"]
+    assert "port=headless" in res.stdout and "port=openshell" in res.stdout
+    a1_line = next(l for l in res.stdout.splitlines() if "• a1" in l)
+    assert "port=" not in a1_line
+
+
+def test_roster_hire_default_port_headless_applies_to_every_agent_without_an_override(tmp_path):
+    res, hires = _run_logged(tmp_path, ["a1", "a2"], {
+        "DEFAULT_PORT": "headless", "AGENT_PORTS": "a2=tmux", "DEFAULT_EFFORT": "medium",
+    })
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert " --port headless " in hires["a1"] and " --effort medium " in hires["a1"]
+    assert "--model" not in hires["a1"]
+    for flag in ("--port", "--model", "--effort"):
+        assert flag not in hires["a2"], hires["a2"]
+
+
+def test_roster_hire_local_provider_beats_the_vendor_model(tmp_path):
+    res, hires = _run_logged(tmp_path, ["a1", "a2"], {
+        "DEFAULT_PORT": "headless",
+        "DEFAULT_MODEL": "vendor-m",
+        "AGENT_PROVIDERS": "a1=local",
+        "PROVIDER_LOCAL_URL": "http://127.0.0.1:1",
+        "PROVIDER_LOCAL_MODEL": "local-m",
+    })
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert " --provider local " in hires["a1"]
+    assert "--model" not in hires["a1"], "a local provider's model wins; no vendor --model"
+    assert " --model vendor-m " in hires["a2"] and "--provider" not in hires["a2"]
+
+
+def test_roster_skips_already_registered_headless_and_openshell_agents(tmp_path):
+    res, hires = _run_logged(
+        tmp_path, ["w1", "w2", "w3"], {"DEFAULT_PORT": "headless"},
+        registry={"w1": "headless", "w2": "openshell"},
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert set(hires) == {"w3"}, hires
+    for agent in ("w1", "w2"):
+        assert any(f"• {agent}: already running" in l for l in res.stdout.splitlines()), res.stdout

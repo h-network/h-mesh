@@ -47,6 +47,9 @@ POD="${POD:-}"
 TENANT="${TENANT:-}"
 AGENTS="${AGENTS:-}"
 DEFAULT_CLI="${DEFAULT_CLI:-}"
+DEFAULT_PORT="${DEFAULT_PORT:-}"
+OPENSHELL_GATEWAY_ENDPOINT="${OPENSHELL_GATEWAY_ENDPOINT:-}"
+OPENSHELL_SANDBOX_IMAGE="${OPENSHELL_SANDBOX_IMAGE:-}"
 H_MESH_OFFICE_NETWORK="${H_MESH_OFFICE_NETWORK:-${OFFICE_NETWORK:-}}"
 OFFICE_NETWORK_EXPLICIT=0
 [ -n "$H_MESH_OFFICE_NETWORK" ] && OFFICE_NETWORK_EXPLICIT=1
@@ -87,7 +90,10 @@ Options:
   --pod <name>            Pod name (default: \$POD, or existing office's value, or "default")
   --tenant <name>         Tenant name (default: \$TENANT, or existing office's value, or "default")
   --agents <a,b,c>        Comma-separated agent names (default: \$AGENTS, or existing value, or "architect")
-  --cli <claude|codex|agy> Default CLI (default: \$DEFAULT_CLI, or existing value, or "claude")
+  --cli <claude|codex|agy|grok> Default CLI (default: \$DEFAULT_CLI, or existing value, or "claude")
+  --port <tmux|headless|openshell> Default agent mode (default: \$DEFAULT_PORT, or existing value, or "tmux")
+  --openshell-gateway <url> OpenShell gateway endpoint (sets OPENSHELL_GATEWAY_ENDPOINT; prompted for only with --port openshell)
+  --openshell-image <image> OpenShell sandbox image (sets OPENSHELL_SANDBOX_IMAGE; prompted for only with --port openshell)
   --office-network <name> Create or join a labelled h-mesh office network (io.h-mesh.office-network=1)
                           with container DNS alias <pod>-<tenant> (default: \$H_MESH_OFFICE_NETWORK or existing value)
   --no-office-network     Detach from / do not join an office network
@@ -131,6 +137,9 @@ while [ $# -gt 0 ]; do
         --tenant) TENANT="$2"; shift 2 ;;
         --agents) AGENTS="$2"; shift 2 ;;
         --cli) DEFAULT_CLI="$2"; shift 2 ;;
+        --port) DEFAULT_PORT="$2"; shift 2 ;;
+        --openshell-gateway) OPENSHELL_GATEWAY_ENDPOINT="$2"; shift 2 ;;
+        --openshell-image) OPENSHELL_SANDBOX_IMAGE="$2"; shift 2 ;;
         --office-network) H_MESH_OFFICE_NETWORK="${2:-none}"; OFFICE_NETWORK_EXPLICIT=1; shift 2 ;;
         --no-office-network) H_MESH_OFFICE_NETWORK="none"; OFFICE_NETWORK_EXPLICIT=1; shift ;;
         --bind-ports) H_MESH_BIND_PORTS=1; BIND_PORTS_EXPLICIT=1; shift ;;
@@ -287,6 +296,9 @@ CA_CERT="${H_MESH_CA_CERT:-$(env_file_get H_MESH_CA_CERT)}"
 PLAINTEXT="${H_MESH_ALLOW_PLAINTEXT:-$(env_file_get H_MESH_ALLOW_PLAINTEXT)}"
 [ -z "$AGENTS" ] && AGENTS="$(env_file_get AGENTS)"
 [ -z "$DEFAULT_CLI" ] && DEFAULT_CLI="$(env_file_get DEFAULT_CLI)"
+[ -z "$DEFAULT_PORT" ] && DEFAULT_PORT="$(env_file_get DEFAULT_PORT)"
+[ -z "$OPENSHELL_GATEWAY_ENDPOINT" ] && OPENSHELL_GATEWAY_ENDPOINT="$(env_file_get OPENSHELL_GATEWAY_ENDPOINT)"
+[ -z "$OPENSHELL_SANDBOX_IMAGE" ] && OPENSHELL_SANDBOX_IMAGE="$(env_file_get OPENSHELL_SANDBOX_IMAGE)"
 [ -z "$API_PORT" ] && API_PORT="$(env_file_get API_PORT)"
 [ -z "$SESSION_PORT" ] && SESSION_PORT="$(env_file_get SESSION_PORT)"
 API_PORT="${API_PORT:-8080}"
@@ -295,17 +307,37 @@ SESSION_PORT="${SESSION_PORT:-8081}"
 [ -z "$DEFAULT_ACCOUNT" ] && DEFAULT_ACCOUNT="$(env_file_get DEFAULT_ACCOUNT)"
 AGENTS="${AGENTS:-architect}"
 DEFAULT_CLI="${DEFAULT_CLI:-claude}"
+DEFAULT_PORT="${DEFAULT_PORT:-tmux}"
 ACCOUNTS="${ACCOUNTS:-default}"
 
 if [ "$INTERACTIVE" -eq 1 ]; then
     read -rp "Agent names, comma-separated [$AGENTS]: " _in; AGENTS="${_in:-$AGENTS}"
-    read -rp "Default CLI (claude/codex/agy) [$DEFAULT_CLI]: " _in; DEFAULT_CLI="${_in:-$DEFAULT_CLI}"
+    read -rp "Default CLI (claude/codex/agy/grok) [$DEFAULT_CLI]: " _in; DEFAULT_CLI="${_in:-$DEFAULT_CLI}"
+    read -rp "Default agent mode (tmux/headless/openshell) [$DEFAULT_PORT]: " _in; DEFAULT_PORT="${_in:-$DEFAULT_PORT}"
+    # Only an openshell office is asked about its gateway.
+    if [ "$DEFAULT_PORT" = "openshell" ]; then
+        read -rp "OpenShell gateway endpoint${OPENSHELL_GATEWAY_ENDPOINT:+ [$OPENSHELL_GATEWAY_ENDPOINT]}: " _in
+        OPENSHELL_GATEWAY_ENDPOINT="${_in:-$OPENSHELL_GATEWAY_ENDPOINT}"
+        read -rp "OpenShell sandbox image${OPENSHELL_SANDBOX_IMAGE:+ [$OPENSHELL_SANDBOX_IMAGE]}: " _in
+        OPENSHELL_SANDBOX_IMAGE="${_in:-$OPENSHELL_SANDBOX_IMAGE}"
+    fi
 fi
 
 case "$DEFAULT_CLI" in
-    claude|codex|agy) ;;
-    *) echo "error: --cli must be claude, codex, or agy (got: $DEFAULT_CLI)" >&2; exit 1 ;;
+    claude|codex|agy|grok) ;;
+    *) echo "error: --cli must be claude, codex, agy, or grok (got: $DEFAULT_CLI)" >&2; exit 1 ;;
 esac
+case "$DEFAULT_PORT" in
+    tmux|headless|openshell) ;;
+    *) echo "error: --port must be tmux, headless, or openshell (got: $DEFAULT_PORT)" >&2; exit 1 ;;
+esac
+# Values land in a line-oriented env file and a Compose env_file: no
+# whitespace or newlines (the gateway is a URL, the image a reference).
+for _os_val in "$OPENSHELL_GATEWAY_ENDPOINT" "$OPENSHELL_SANDBOX_IMAGE"; do
+    case "$_os_val" in
+        *[[:space:]]*) echo "error: OpenShell gateway/image values must not contain whitespace" >&2; exit 1 ;;
+    esac
+done
 
 # ⚠ Upsert, not overwrite -- TELEGRAM_*/CLAUDE_OAUTH_TOKEN_*/API_TOKEN/etc.
 # an operator already added directly to the env file must survive a re-run
@@ -341,6 +373,9 @@ upsert_env_line POD "$POD" || exit 1
 upsert_env_line TENANT "$TENANT" || exit 1
 upsert_env_line AGENTS "$AGENTS" || exit 1
 upsert_env_line DEFAULT_CLI "$DEFAULT_CLI" || exit 1
+upsert_env_line DEFAULT_PORT "$DEFAULT_PORT" || exit 1
+[ -z "$OPENSHELL_GATEWAY_ENDPOINT" ] || upsert_env_line OPENSHELL_GATEWAY_ENDPOINT "$OPENSHELL_GATEWAY_ENDPOINT" || exit 1
+[ -z "$OPENSHELL_SANDBOX_IMAGE" ] || upsert_env_line OPENSHELL_SANDBOX_IMAGE "$OPENSHELL_SANDBOX_IMAGE" || exit 1
 
 # Bootstrap runs before the container has a tenant config. Persist the API
 # identity here, so Compose and every later recreate inherit the same one.
@@ -904,6 +939,16 @@ echo "  Pod:          $POD"
 echo "  Tenant:       $TENANT"
 echo "  Agents:       $AGENTS"
 echo "  Default CLI:  $DEFAULT_CLI"
+echo "  Default mode: $DEFAULT_PORT"
+SUMMARY_OPENSHELL="not configured"
+if [ -n "$OPENSHELL_GATEWAY_ENDPOINT" ] || [ -n "$OPENSHELL_SANDBOX_IMAGE" ]; then
+    # Presence only for the bearer token -- never its value.
+    SUMMARY_OS_TOKEN="$([ -n "$(env_file_get OPENSHELL_GATEWAY_BEARER_TOKEN)" ] && echo configured || echo "not set")"
+    SUMMARY_OPENSHELL="gateway ${OPENSHELL_GATEWAY_ENDPOINT:-not set}, image ${OPENSHELL_SANDBOX_IMAGE:-not set} (bearer token: $SUMMARY_OS_TOKEN)"
+fi
+if [ "$DEFAULT_PORT" = "openshell" ] || [ "$SUMMARY_OPENSHELL" != "not configured" ]; then
+    echo "  OpenShell:    $SUMMARY_OPENSHELL"
+fi
 if [ -n "$H_MESH_OFFICE_NETWORK" ]; then
     echo "  Office net:   $H_MESH_OFFICE_NETWORK (alias: $H_MESH_OFFICE_ALIAS)"
 else
@@ -1033,6 +1078,8 @@ cat > "$SUMMARY_FILE" <<EOF
 - **Tenant:** $TENANT
 - **Agents:** $AGENTS
 - **Default CLI:** $DEFAULT_CLI
+- **Default mode:** $DEFAULT_PORT
+- **OpenShell:** $SUMMARY_OPENSHELL
 - **Accounts:** $ACCOUNTS (default: $DEFAULT_ACCOUNT; OAuth tokens: $CONFIGURED_TOKENS/${#PROFILES[@]} configured)
 - **Local model provider:** $SUMMARY_LOCAL_PROVIDER
 - **Office network:** $SUMMARY_OFFICE_NETWORK

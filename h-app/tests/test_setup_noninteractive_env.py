@@ -65,7 +65,9 @@ def noninteractive_env():
         if (k.startswith("CLAUDE_OAUTH_TOKEN_") or k == "CLAUDE_CODE_OAUTH_TOKEN"
                 or k.startswith("TELEGRAM_") or k in ("API_TOKEN", "AGENTS", "DEFAULT_CLI",
                 "ACCOUNTS", "DEFAULT_ACCOUNT", "AGENT_CLIS", "DEFAULT_MODEL", "AGENT_MODELS", "AGENT_PROFILES", "AGENT_PROVIDERS",
-                "PROVIDER_LOCAL_URL", "PROVIDER_LOCAL_MODEL", "PROVIDER_LOCAL_KIND")):
+                "PROVIDER_LOCAL_URL", "PROVIDER_LOCAL_MODEL", "PROVIDER_LOCAL_KIND",
+                "DEFAULT_PORT", "AGENT_PORTS", "DEFAULT_EFFORT", "AGENT_EFFORTS",
+                "OPENSHELL_GATEWAY_ENDPOINT", "OPENSHELL_SANDBOX_IMAGE", "OPENSHELL_GATEWAY_BEARER_TOKEN")):
             del env[k]
 
     ctx = {"tmpdir": tmpdir, "home_dir": home_dir, "pod": pod, "tenant": tenant, "env": env}
@@ -382,3 +384,92 @@ def test_non_interactive_malformed_agent_providers_never_hires_the_agent_at_all(
                 os.kill(int(pidfile.read_text().strip()), 9)
             except (ValueError, OSError):
                 pass
+
+
+# ── grok / port / effort / OpenShell settings ───────────────────────────────
+
+
+def _run_setup_ok(ctx, monkeypatch, extra_env):
+    output, code = _run_setup(ctx, extra_env)
+    assert code == 0, output
+    return output, _read_persisted(ctx, monkeypatch)
+
+
+def test_noninteractive_persists_grok_port_effort_and_per_agent_maps(noninteractive_env, monkeypatch):
+    output, persisted = _run_setup_ok(noninteractive_env, monkeypatch, {
+        "AGENTS": "alice,bob",
+        "DEFAULT_CLI": "grok",
+        "DEFAULT_PORT": "headless",
+        "AGENT_PORTS": "bob=openshell",
+        "DEFAULT_EFFORT": "medium",
+        "AGENT_EFFORTS": "bob=high",
+    })
+    assert persisted["DEFAULT_CLI"] == "grok"
+    assert persisted["DEFAULT_PORT"] == "headless"
+    assert persisted["AGENT_PORTS"] == "bob=openshell"
+    assert persisted["DEFAULT_EFFORT"] == "medium"
+    assert persisted["AGENT_EFFORTS"] == "bob=high"
+
+
+def test_noninteractive_defaults_to_tmux_and_persists_no_effort_or_openshell(noninteractive_env, monkeypatch):
+    _, persisted = _run_setup_ok(noninteractive_env, monkeypatch, {"AGENTS": "alice"})
+    assert persisted["DEFAULT_PORT"] == "tmux"
+    for key in ("AGENT_PORTS", "DEFAULT_EFFORT", "AGENT_EFFORTS",
+                "OPENSHELL_GATEWAY_ENDPOINT", "OPENSHELL_SANDBOX_IMAGE"):
+        assert key not in persisted
+
+
+def test_noninteractive_port_and_effort_survive_a_rerun_without_env(noninteractive_env, monkeypatch):
+    _run_setup_ok(noninteractive_env, monkeypatch, {
+        "AGENTS": "alice", "DEFAULT_PORT": "headless", "DEFAULT_EFFORT": "low",
+        "AGENT_PORTS": "alice=openshell", "AGENT_EFFORTS": "alice=high",
+    })
+    _, persisted = _run_setup_ok(noninteractive_env, monkeypatch, {})
+    assert persisted["DEFAULT_PORT"] == "headless"
+    assert persisted["AGENT_PORTS"] == "alice=openshell"
+    assert persisted["DEFAULT_EFFORT"] == "low"
+    assert persisted["AGENT_EFFORTS"] == "alice=high"
+
+
+def test_noninteractive_persists_openshell_settings_and_never_prints_the_bearer_token(noninteractive_env, monkeypatch):
+    secret = "bearer-secret-value-123"
+    output, persisted = _run_setup_ok(noninteractive_env, monkeypatch, {
+        "AGENTS": "alice",
+        "DEFAULT_PORT": "openshell",
+        "OPENSHELL_GATEWAY_ENDPOINT": "https://gw.example:8443",
+        "OPENSHELL_SANDBOX_IMAGE": "registry.example/sandbox:1",
+        "OPENSHELL_GATEWAY_BEARER_TOKEN": secret,
+    })
+    assert persisted["OPENSHELL_GATEWAY_ENDPOINT"] == "https://gw.example:8443"
+    assert persisted["OPENSHELL_SANDBOX_IMAGE"] == "registry.example/sandbox:1"
+    assert secret not in output
+    # the whole-config rewrite keeps the credential for a later clean-shell run
+    assert persisted["OPENSHELL_GATEWAY_BEARER_TOKEN"] == secret
+    output2, persisted2 = _run_setup_ok(noninteractive_env, monkeypatch, {})
+    assert secret not in output2
+    assert persisted2["OPENSHELL_GATEWAY_BEARER_TOKEN"] == secret
+
+
+@pytest.mark.parametrize(
+    ("extra", "needle"),
+    [
+        ({"DEFAULT_PORT": "bogus"}, "must be one of: tmux, headless, openshell"),
+        ({"DEFAULT_PORT": "head less"}, "must be one of: tmux, headless, openshell"),
+        ({"AGENT_PORTS": "alice=bogus"}, "must be one of: tmux, headless, openshell"),
+        ({"AGENT_PORTS": "alice:headless"}, "AGENT_PORTS"),
+        ({"AGENT_PORTS": "alice="}, "AGENT_PORTS"),
+        ({"DEFAULT_EFFORT": "very high"}, "effort must not contain whitespace or commas"),
+        ({"DEFAULT_EFFORT": "high,low"}, "effort must not contain whitespace or commas"),
+        ({"AGENT_EFFORTS": "alice=very-high now"}, "AGENT_EFFORTS"),
+        ({"AGENT_EFFORTS": "alice:high"}, "AGENT_EFFORTS"),
+    ],
+    ids=["port-unknown", "port-space", "agent-port-unknown", "agent-port-separator",
+         "agent-port-empty", "effort-space", "effort-comma", "agent-effort-space", "agent-effort-separator"],
+)
+def test_noninteractive_rejects_malformed_port_and_effort(noninteractive_env, monkeypatch, extra, needle):
+    output, code = _run_setup(noninteractive_env, {"AGENTS": "alice", **extra})
+    assert code != 0, output
+    assert needle in output
+    from services.tenant_config import tenant_env_path
+    monkeypatch.setenv("H_MESH_STATE_DIR", noninteractive_env["env"]["H_MESH_STATE_DIR"])
+    assert not tenant_env_path(noninteractive_env["tenant"]).exists(), "nothing may be persisted on rejection"
