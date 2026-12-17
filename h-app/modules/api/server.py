@@ -1102,6 +1102,9 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                              ("effort", effort), ("cwd", cwd)):
             if value is not None:
                 payload[field] = value
+        if kind == "tmux":
+            # As `h-mesh-office hire` does: without it a rehired name resumes old session history.
+            payload["resume"] = False
         try:
             stream_id = send(
                 client, pod=settings.pod, tenant=settings.tenant, source="api", destination="host",

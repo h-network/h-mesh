@@ -80,7 +80,7 @@ All require the office-wide `API_TOKEN`; cooperation tokens receive `403`.
   stream_id}`. Body: `name` (required), `cli` (`claude`|`codex`|`agy`|`grok`,
   default `claude`), `port_type` (`headless`|`tmux`|`openshell`, default
   `headless`), and optional `provider`, `profile`, `model`, `effort`
-  (`low`|`medium`|`high`) and `cwd` (headless only). `model`/`effort` need
+  (`low`|`medium`|`high`) and `cwd` (headless only); a `tmux` hire always sends `resume: false`, like the CLI. `model`/`effort` need
   `headless` or `openshell`. A bad or unknown field, or a reserved name
   (`host`, `api`, `relay`, `all`, `switch`, `watchdog`, `office`), is `400`; an
   already-enrolled name is `409`. The host performs the start, so `202` means
