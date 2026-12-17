@@ -553,7 +553,7 @@ const sidebarHandlers = {
         await client.releaseAgent(agentName, { signal });
         if (!session.isCurrent(gen)) return;
         clearAgentDrafts(state.drafts, officeId, agentName);
-        showToast(`Released ${agentName}`, "success");
+        showToast(`Release queued for ${agentName}`, "success");
         await refreshAgents(gen, signal);
         if (session.isCurrent(gen)) renderAll();
       },
@@ -718,7 +718,7 @@ function openHireFlow() {
       if (!session.isCurrent(gen)) return;
       await client.hireAgent(payload, { signal });
       if (!session.isCurrent(gen)) return;
-      showToast(`Hired ${payload.name} (${payload.cli}/${payload.port_type})`, "success");
+      showToast(`Hire queued for ${payload.name} (${payload.cli}/${payload.port_type})`, "success");
       await refreshAgents(gen, signal);
       if (!session.isCurrent(gen)) return;
       await selectAgent(payload.name, { render: true, gen, signal });

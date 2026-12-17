@@ -242,6 +242,25 @@ assert.equal(normMsg.destination, "bob");
 assert.equal(normMsg.text, "yo");
 assert.equal(normMsg.context, "c1");
 
+// Wave 1A flat /messages entry (unwrapped by _read_stream_entries with cursor)
+const flatFeedMsg = normalizeMessageEvent({{
+  cursor: "6-0",
+  ts: "2026-12-17T08:54:00Z",
+  stream_id: "s6",
+  correlation_id: "c6",
+  in_reply_to: "s5",
+  source: "bob",
+  destination: "alice",
+  context: "sprint-1",
+  text: "flat feed works",
+}});
+assert.equal(flatFeedMsg.cursor, "6-0");
+assert.equal(flatFeedMsg.stream_id, "s6");
+assert.equal(flatFeedMsg.source, "bob");
+assert.equal(flatFeedMsg.destination, "alice");
+assert.equal(flatFeedMsg.context, "sprint-1");
+assert.equal(flatFeedMsg.text, "flat feed works");
+
 // Wave 1A /messages wrapper shape: {{cursor, message: {{...}}}}
 const feedMsg = normalizeMessageEvent({{
   cursor: "7-0",

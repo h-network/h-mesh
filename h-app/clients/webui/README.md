@@ -14,8 +14,10 @@ PYTHONPATH=h-app python3 -m clients.webui.server --bind 127.0.0.1 --port 8090
 
 Open `http://127.0.0.1:8090`, click **+ Office**, and point it at your
 `h-mesh-api` URL (e.g. `http://127.0.0.1:8080`) with your Bearer API token.
-Configure `API_CORS_ORIGINS=http://127.0.0.1:8090` on `h-mesh-api` when
-connecting cross-origin from a browser.
+When connecting cross-origin from a browser directly to `h-mesh-api`, set both
+`API_PUBLISHED=1` and `API_CORS_ORIGINS=http://127.0.0.1:8090` on `h-mesh-api`
+(CORS middleware is only attached when `API_PUBLISHED=1`), or use the
+same-origin `--api` reverse-proxy mode below.
 
 ### 2. Same-origin reverse-proxy mode (`--api`)
 
