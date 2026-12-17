@@ -2700,6 +2700,10 @@ def _usage_command(argv: list[str]) -> None:
     for ag in all_members:
         if args.agent is not None and ag != args.agent:
             continue
+        # Only tmux agents are unmeasurable: a headless agy agent reports
+        # native counters through modules/headless/port.py instead.
+        if port_type(r, pod=pod, tenant=tenant, agent=ag) not in TUI_PORT_TYPES:
+            continue
         launch_val = _text(r.get(prefix(pod, tenant, agent=ag, resource="launch")))
         if launch_val == "agy":
             agy_agents.add(ag)

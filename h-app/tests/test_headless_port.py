@@ -19,7 +19,7 @@ if str(TESTS) not in sys.path:
 import fake_h_agent
 from core.channels import send
 from core.envelope import parse
-from core.keys import prefix
+from core.keys import incarnation_key, prefix
 from core.registry import port_type
 from lib.chat_memory import ChatMemory
 from lib.h_agent_contract import (
@@ -28,6 +28,8 @@ from lib.h_agent_contract import (
     format_history_pairs,
     parse_json_result,
 )
+from lib.profile_env import resolve_claude_profile_env
+from modules.api.port import deliver_api
 from modules.headless.port import deliver_headless
 
 POD = "testpod"
@@ -105,6 +107,17 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual((result.response, result.model, result.usage), ("hi", "m", {"input_tokens": 1}))
         self.assertEqual(result.history_turns_included, 2)
+        self.assertIs(result.history_truncated, False)
+
+    def test_parse_preserves_history_truncated_true(self):
+        out = json.dumps({
+            "run_id": "r", "provider": "claude", "status": "completed", "response": "hi",
+            "duration_ms": 7, "history_turns_included": 2, "history_truncated": True,
+        })
+        result = parse_json_result(out, 0)
+        self.assertTrue(result.ok)
+        self.assertIs(result.history_truncated, True)
+        self.assertEqual(result.history_turns_included, 2)
 
     def test_parse_failure_shapes_never_raise_and_are_not_ok(self):
         for stdout, code in (("", 1), ("not json", 0), ("[1]", 0), ('{"status":"failed","error":{"code":"x"}}', 1),
@@ -113,6 +126,70 @@ class ContractTests(unittest.TestCase):
             result = parse_json_result(stdout, code, "err")
             self.assertFalse(result.ok, (stdout, code))
         self.assertEqual(parse_json_result('{"status":"failed","error":{"code":"x"}}', 1).error, {"code": "x"})
+
+
+    def test_malformed_or_contradictory_completions_fail_but_keep_accounting(self):
+        good = {"run_id": "r", "provider": "claude", "status": "completed", "duration_ms": 3,
+                "response": "hi", "usage": {"input_tokens": 4}, "usage_is_incomplete": True}
+        self.assertTrue(parse_json_result(json.dumps(good), 0, expected_provider="claude").ok)
+        bad_variants = [
+            {"error": {"code": "failed"}},
+            {"error": None},
+            {"run_id": None}, {"run_id": ""}, {"run_id": 5},
+            {"provider": None}, {"provider": 7}, {"provider": "codex"},
+            {"duration_ms": None}, {"duration_ms": "5"}, {"duration_ms": True}, {"duration_ms": -1},
+            {"response": None}, {"response": 3},
+            {"model": 5}, {"usage": "lots"}, {"usage_is_incomplete": "yes"}, {"agent_name": 1},
+        ]
+        for change in bad_variants:
+            result = parse_json_result(json.dumps({**good, **change}), 0, expected_provider="claude")
+            self.assertFalse(result.ok, change)
+            self.assertEqual(result.status, "failed", change)
+            self.assertIsNone(result.response, change)
+            self.assertEqual(result.error["code"] if result.error else None, "invalid_result", change)
+            if "usage" not in change:
+                self.assertEqual(result.usage, {"input_tokens": 4}, change)
+                self.assertIs(result.usage_is_incomplete, True if "usage_is_incomplete" not in change else None)
+        for key in ("run_id", "provider", "duration_ms", "response"):
+            missing = {k: v for k, v in good.items() if k != key}
+            self.assertFalse(parse_json_result(json.dumps(missing), 0).ok, key)
+
+    def test_agent_name_is_parsed(self):
+        out = json.dumps({"run_id": "r", "provider": "claude", "status": "completed",
+                          "duration_ms": 1, "response": "x", "agent_name": "bob"})
+        self.assertEqual(parse_json_result(out, 0).agent_name, "bob")
+
+
+class ProfileEnvTests(unittest.TestCase):
+    """lib/profile_env.py is shared by tmux and the headless port; these were
+    standalone coverage in the retired claude_sdk port tests."""
+
+    def setUp(self):
+        env = patch.dict(os.environ, {"CLAUDE_OAUTH_TOKEN_DEFAULT": "", "CLAUDE_OAUTH_TOKEN_WORK": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_unprofiled_agent_gets_no_config_dir_override(self):
+        self.assertEqual(resolve_claude_profile_env(None), {})
+
+    def test_profiled_agent_gets_config_dirs(self):
+        self.assertEqual(
+            resolve_claude_profile_env("work", home_dir="/home/test"),
+            {"CLAUDE_CONFIG_DIR": "/home/test/.claude-work", "CODEX_HOME": "/home/test/.codex-work"},
+        )
+
+    def test_token_absent_is_omitted_not_empty(self):
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", resolve_claude_profile_env("work", home_dir="/h"))
+
+    def test_token_present_is_included(self):
+        with patch.dict(os.environ, {"CLAUDE_OAUTH_TOKEN_WORK": "tok-work"}):
+            env = resolve_claude_profile_env("work", home_dir="/h")
+        self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "tok-work")
+
+    def test_unprofiled_agent_still_resolves_the_default_token(self):
+        with patch.dict(os.environ, {"CLAUDE_OAUTH_TOKEN_DEFAULT": "tok-default"}):
+            env = resolve_claude_profile_env(None, home_dir="/h")
+        self.assertEqual(env, {"CLAUDE_CODE_OAUTH_TOKEN": "tok-default"})
 
 
 class HeadlessPortTests(unittest.TestCase):
@@ -277,6 +354,22 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual(self.memory().read_turns("ctx-a"), [])
         self.assertEqual(self.dead(), 4)
 
+    def test_invalid_completions_commit_and_reply_nothing_but_record_usage(self):
+        base = {"run_id": "r", "provider": "claude", "status": "completed", "duration_ms": 1,
+                "response": "answer", "usage": {"input_tokens": 6}}
+        variants = [{"error": {"code": "failed"}}, {"run_id": None}, {"provider": None},
+                    {"duration_ms": "1"}, {"provider": "codex"}]
+        for change in variants:
+            fake_h_agent.configure(self.bin, stdout=json.dumps({**base, **change}))
+            self.queue(payload={"text": "x", "context": "ctx-a"})
+            self.deliver()
+            self.assertEqual(self.memory().read_turns("ctx-a"), [], change)
+            self.assert_only_failure_notice()
+        self.assertEqual(self.dead(), len(variants))
+        rows = self.usage_rows()
+        self.assertEqual(len(rows), len(variants))
+        self.assertTrue(all(row["usage"] == {"input_tokens": 6} for row in rows))
+
     def test_usage_is_recorded_unmodified_and_bounded(self):
         fake_h_agent.configure(self.bin, result={"usage": {"cached_input_tokens": 4, "weird": {"a": 1}}})
         with patch("modules.headless.port.USAGE_MAX_ENTRIES", 2):
@@ -302,6 +395,37 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual(reply["payload"], {"contexts": ["ctx-a"]})
         self.assertEqual(reply["in_reply_to"], stream_id)
         self.assertEqual(self.calls(), [])
+
+    def test_numeric_all_and_62_char_contexts_deliver_and_persist_memory(self):
+        ctx62 = "a" * 62
+        for ctx in ("42", ctx62, "all"):
+            self.queue(payload={"text": f"hi {ctx}", "context": ctx})
+        self.deliver()
+        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(self.dead(), 0)
+        self.assertEqual(self.memory().list_chat_ids(), sorted(["42", ctx62, "all"]))
+
+    def test_drains_multiple_queued_messages_independently(self):
+        self.queue(payload={"text": "first"})
+        self.queue(payload={"text": "second"})
+        self.deliver()
+        self.assertEqual([self.reply()["payload"]["text"], self.reply()["payload"]["text"]], ["reply-1", "reply-2"])
+
+    def test_replies_keep_in_reply_to_through_the_api_hop(self):
+        # api strips an in_reply_to whose delivery provenance was never
+        # recorded, so both reply kinds must record it before sending.
+        self.redis.set(incarnation_key(POD, self.tenant, "bob"), "1" * 32)
+        self.redis.hset(prefix(POD, self.tenant, resource="registry"), "alice", "api")
+        message_id = self.queue(payload={"text": "hi", "context": "ctx-a"})
+        contexts_id = self.queue(kind="ListContexts", payload={})
+        self.deliver()
+        for _ in range(2):
+            self.redis.rpush(prefix(POD, self.tenant, "alice", "ingress"),
+                             self.redis.lpop(prefix(POD, self.tenant, "bob", "egress")))
+        deliver_api(r=self.redis, pod=POD, tenant=self.tenant, agent="alice")
+        inbox = self.redis.xrange(prefix(POD, self.tenant, agent="alice", resource="inbox"))
+        kept = {json.loads(fields[b"envelope"])["in_reply_to"] for _, fields in inbox}
+        self.assertEqual(kept, {message_id, contexts_id})
 
     def test_invalid_contexts_dead_letter_before_spawning(self):
         bad = ["", "a.b", 5, "x" * 63, "Not_Valid!"]

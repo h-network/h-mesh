@@ -124,7 +124,9 @@ def _agent_cwd(r, pod: str, tenant: str, agent: str) -> str:
     return workdir
 
 
-def _run_h_agent(command: list[str], stdin: str, env: dict[str, str], cwd: str) -> HeadlessResult:
+def _run_h_agent(
+    command: list[str], stdin: str, env: dict[str, str], cwd: str, cli: str
+) -> HeadlessResult:
     """Spawn ``h-agent run``; the outcome is always a HeadlessResult."""
     try:
         proc = subprocess.run(
@@ -136,7 +138,7 @@ def _run_h_agent(command: list[str], stdin: str, env: dict[str, str], cwd: str) 
         raise DeadLetter(f"h-agent not found: {exc}") from exc
     except subprocess.TimeoutExpired:
         return parse_json_result("", 124, "timed out")
-    return parse_json_result(proc.stdout, proc.returncode, proc.stderr)
+    return parse_json_result(proc.stdout, proc.returncode, proc.stderr, expected_provider=cli)
 
 
 def _record_usage(r, pod: str, tenant: str, agent: str, cli: str, stream_id, result: HeadlessResult) -> None:
@@ -226,7 +228,7 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         MODULE, "headless_run_started", stream_id=stream_id, correlation_id=correlation_id,
         source=source, destination=agent, evidence=cli,
     )
-    result = _run_h_agent(command, stdin, env, cwd)
+    result = _run_h_agent(command, stdin, env, cwd, cli)
     _record_usage(r, pod, tenant, agent, cli, stream_id, result)
     log_record(
         MODULE, "headless_run_finished", stream_id=stream_id, correlation_id=correlation_id,
@@ -264,6 +266,10 @@ def _deliver_list_contexts(r, pod: str, tenant: str, agent: str, envelope: dict)
     source = envelope.get("l2", {}).get("source", "unknown")
     stream_id = envelope.get("stream_id")
     memory = ChatMemory(r, pod, tenant, agent, ttl_seconds_max=CHAT_MEMORY_TTL_SECONDS)
+    # Provenance for the reply's in_reply_to: without it the api port strips
+    # the correlation from a reply to an api client.
+    if stream_id:
+        record_delivered(r, pod=pod, tenant=tenant, agent=agent, stream_id=stream_id, source=source)
     send(
         r, pod=pod, tenant=tenant, source=agent, destination=source,
         payload={"contexts": memory.list_chat_ids()}, kind="Message",

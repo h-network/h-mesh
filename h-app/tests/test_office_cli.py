@@ -2500,6 +2500,42 @@ def test_usage_headless_respects_agent_and_since_filters_and_omits_when_absent(m
     assert "headless" not in json.loads(capsys.readouterr().out)
 
 
+def _mixed_agy_redis():
+    r = FakeRedis(registry={"architect": "tmux", "scout": "tmux", "bot": "headless", "idle": "headless"})
+    r.values[prefix(POD, TENANT, "scout", "launch")] = "agy"
+    r.values[prefix(POD, TENANT, "bot", "launch")] = "agy"
+    r.values[prefix(POD, TENANT, "idle", "launch")] = "agy"
+    r.lists[prefix(POD, TENANT, "bot", "headless.usage")].append(
+        _headless_usage_row(cli="agy", model="gemini-x", usage={"input_tokens": 7})
+    )
+    return r
+
+
+def test_usage_agy_placeholder_is_scoped_to_tmux_json(monkeypatch, capsys):
+    _env(monkeypatch)
+    r = _mixed_agy_redis()
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        office_main(["usage", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert [row["agent"] for row in payload["rows"]] == ["scout"]
+    assert payload["rows"][0]["collected"] is False
+    assert [(row["agent"], row["usage"]) for row in payload["headless"]] == [("bot", {"input_tokens": 7})]
+
+
+def test_usage_agy_placeholder_is_scoped_to_tmux_text(monkeypatch, capsys):
+    _env(monkeypatch)
+    r = _mixed_agy_redis()
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        office_main(["usage"])
+    out = capsys.readouterr().out
+    assert out.count("not collected") == 1
+    scout = next(l for l in out.splitlines() if l.startswith("scout"))
+    assert "not collected" in scout
+    bot = next(l for l in out.splitlines() if l.startswith("bot"))
+    assert "not collected" not in bot and "input_tokens=7" in bot
+    assert not any(l.startswith("idle") for l in out.splitlines())
+
+
 # ---------------------------------------------------------------------------
 # peers / status / broadcast
 # ---------------------------------------------------------------------------

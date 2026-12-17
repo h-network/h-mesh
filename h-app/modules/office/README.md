@@ -10,7 +10,7 @@ settled `lib.agentlifecycle` API. Same domain, both sides, one module.
 | `cli.py` | the sending half -- argparse dispatch and every command that builds an envelope or reads/mutates Redis state the caller owns directly |
 | `dispatcher.py` | the unified `h-mesh COMMAND` routing layer; delegates to this CLI and the existing service entry points without replacing them |
 | `pricing.py` | model token pricing and cost calculation, used only by `usage` |
-| `port.py` | the receiving half -- one-envelope lifecycle dispatch plus its runnable kick entrypoint |
+| `port.py` | the receiving half -- one-envelope lifecycle dispatch plus its runnable kick entrypoint. `ResumeAgent` clears `paused` and then kicks one delivery per queued ingress envelope on the agent's own registered port module (`modules.<port_type>.port`: `tmux`, `headless` or `openshell`; tmux when the type is unknown) |
 
 The installed commands are `h-mesh-office` (this CLI, `modules.office.cli:main`)
 and `h-mesh COMMAND` (`dispatcher.py`, which also routes the service entry

@@ -119,6 +119,7 @@ class HeadlessResult:
     run_id: str | None = None
     provider: str | None = None
     duration_ms: int | None = None
+    agent_name: str | None = None
     model: str | None = None
     requested_model: str | None = None
     vendor_session_id: str | None = None
@@ -142,18 +143,65 @@ def _failure(returncode: int, stderr: str, code: str, message: str) -> HeadlessR
     )
 
 
+_STATUSES = frozenset({"completed", "failed", "cancelled"})
+# optional terminal fields and the type each must have when present
+_OPTIONAL_TYPES = {
+    "agent_name": str, "model": str, "requested_model": str, "vendor_session_id": str,
+    "usage_is_incomplete": bool, "history_truncated": bool, "history_turns_included": int,
+}
+
+
+def _is_type(value: object, kind: type) -> bool:
+    return isinstance(value, kind) and (kind is bool or not isinstance(value, bool))
+
+
 def _opt(obj: dict, key: str, kind: type | tuple) -> object | None:
     value = obj.get(key)
-    if isinstance(value, bool) and kind is not bool:
-        return None
-    return value if isinstance(value, kind) else None
+    return value if isinstance(value, kind) and (kind is bool or not isinstance(value, bool)) else None
 
 
-def parse_json_result(stdout: str, returncode: int, stderr: str = "") -> HeadlessResult:
+def _completion_problem(obj: dict, expected_provider: str | None) -> str | None:
+    """Why a claimed completion is not trustworthy, or None.
+
+    Pinned runner.py always supplies run_id, provider and duration_ms on the
+    terminal object, and a completed run carries a string response and no
+    error. Anything else is treated as a failed run so nothing is committed
+    or replied.
+    """
+    if not isinstance(obj.get("response"), str):
+        return "completed result has no string response"
+    if "error" in obj:
+        return "completed result also carries an error"
+    run_id = obj.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        return "missing or invalid run_id"
+    provider = obj.get("provider")
+    if not isinstance(provider, str) or not provider:
+        return "missing or invalid provider"
+    if expected_provider is not None and provider != expected_provider:
+        return f"provider {provider!r} does not match the requested {expected_provider!r}"
+    duration = obj.get("duration_ms")
+    if not _is_type(duration, int) or duration < 0:
+        return "missing or invalid duration_ms"
+    for key, kind in _OPTIONAL_TYPES.items():
+        if key in obj and not _is_type(obj[key], kind):
+            return f"invalid {key}"
+    if obj.get("usage") is not None and not isinstance(obj["usage"], dict):
+        return "invalid usage"
+    return None
+
+
+def parse_json_result(
+    stdout: str, returncode: int, stderr: str = "", *, expected_provider: str | None = None
+) -> HeadlessResult:
     """Parse the single JSON object ``h-agent run --json`` prints.
 
     Empty or malformed stdout, or a non-object, is a failed result (never an
-    exception). A nonzero exit is never ``ok`` whatever the object says.
+    exception). A nonzero exit is never ``ok`` whatever the object says, and a
+    malformed or self-contradictory ``completed`` object (see
+    ``_completion_problem``) becomes a failed ``invalid_result`` with its
+    usage and other accounting preserved. ``expected_provider``, when given,
+    must equal the reported provider.
     """
     text = stdout.strip() if isinstance(stdout, str) else ""
     if not text:
@@ -164,14 +212,25 @@ def parse_json_result(stdout: str, returncode: int, stderr: str = "") -> Headles
         return _failure(returncode, stderr, "invalid_output", "h-agent output is not valid JSON")
     if not isinstance(obj, dict):
         return _failure(returncode, stderr, "invalid_output", "h-agent output is not a JSON object")
-    error = obj.get("error")
+    status = obj.get("status")
+    status = status if isinstance(status, str) and status in _STATUSES else "failed"
+    response = _opt(obj, "response", str)
+    error = obj.get("error") if isinstance(obj.get("error"), dict) else None
+    if obj.get("status") == "completed":
+        problem = _completion_problem(obj, expected_provider)
+        if problem is not None:
+            status, response = "failed", None
+            error = {"code": "invalid_result", "message": problem}
+    elif obj.get("status") not in _STATUSES:
+        error = error or {"code": "invalid_result", "message": "missing or unknown status"}
     return HeadlessResult(
         returncode=returncode,
-        status=_opt(obj, "status", str) or "failed",
-        response=_opt(obj, "response", str),
+        status=status,
+        response=response,
         run_id=_opt(obj, "run_id", str),
         provider=_opt(obj, "provider", str),
         duration_ms=_opt(obj, "duration_ms", int),
+        agent_name=_opt(obj, "agent_name", str),
         model=_opt(obj, "model", str),
         requested_model=_opt(obj, "requested_model", str),
         vendor_session_id=_opt(obj, "vendor_session_id", str),
@@ -179,6 +238,6 @@ def parse_json_result(stdout: str, returncode: int, stderr: str = "") -> Headles
         usage_is_incomplete=_opt(obj, "usage_is_incomplete", bool),
         history_turns_included=_opt(obj, "history_turns_included", int),
         history_truncated=_opt(obj, "history_truncated", bool),
-        error=error if isinstance(error, dict) else None,
+        error=error,
         stderr=stderr,
     )
