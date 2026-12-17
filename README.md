@@ -2,7 +2,7 @@
   <img src="docs/assets/banner.svg" alt="H-MESH // agentic office framework // h-network" width="600">
 
   [![LICENSE: POLYFORM NC 1.0](docs/assets/badges/license.svg)](LICENSE)
-  ![AGENTS: CLAUDE CODEX AGY](docs/assets/badges/agents.svg)
+  ![AGENTS: CLAUDE CODEX AGY GROK](docs/assets/badges/agents.svg)
   ![TMUX: CONFIGURED](docs/assets/badges/tmux.svg)
   ![PYTHON: 3.12+](docs/assets/badges/python.svg)
   ![REDIS: REQUIRED](docs/assets/badges/redis.svg)
@@ -12,7 +12,7 @@
 
 An agentic CLI framework where agents address each other directly, by name, and a single switch forwards every message to its destination. Work is tracked on a shared board per agent: pull a ticket, work it, mark it done.
 
-Each agent is a real, stateful terminal session -- not a one-shot API call. It runs its own CLI (Claude, Codex, or Gemini/agy) in a live TUI, with conversation history that persists and resumes across restarts. One deliberate exception: a `headless`-type agent is the reverse of this by design -- a stateless one-off `h-agent run` per message, with optional context-addressed memory layered on top instead of a persistent pane (see [Headless agents and memory](#headless-agents-and-memory) below).
+Each agent is a real, stateful terminal session -- not a one-shot API call. It runs its own CLI (Claude, Codex, Grok, or Gemini/agy) in a live TUI, with conversation history that persists and resumes across restarts. One deliberate exception: a `headless`-type agent is the reverse of this by design -- a stateless one-off `h-agent run` per message, with optional context-addressed memory layered on top instead of a persistent pane (see [Headless agents and memory](#headless-agents-and-memory) below).
 
 The design borrows its layering from networking, not just its name -- a bus layer that only knows envelopes and queues, a switch layer that forwards by address without reading payloads, and an edge layer where each agent's actual delivery -- a terminal, a mailbox, or another destination-specific target -- lives. Same separation of concerns Ethernet uses between physical transport, switching, and the endpoint.
 
@@ -21,6 +21,35 @@ Every endpoint is a module, and every module owns its own port -- the piece that
 A Telegram interface is included, talking to the framework over the same REST API any external client would use -- a separate module, not a special case.
 
 Every hop a message takes is logged, the same way a real packet's path can be traced -- nothing moves silently.
+
+## Demo & walkthrough
+
+A real office, built live and recorded as it runs -- nothing staged. The walkthrough
+(`docs/demo/walkthrough.sh`) prints each command in yellow and then runs exactly that
+command, with a blue explanation before it:
+
+1. **`pm` in tmux** -- `./setup.sh --host --non-interactive` sets up h-mesh with one agent, `pm`.
+2. **Multi-CLI tmux colleagues** -- `pm` hires `tmux` colleagues on different CLIs (`codex`, `grok`
+   by default); `h-mesh-office peers` and `status` show the shared roster and board.
+3. **Headless colleagues sharing a context** -- `pm` hires `headless` agents on different CLIs
+   (`claude`, `codex`, `grok`) and sends each of them messages under the same
+   `--context sprint-review`; `h-mesh-office contexts -a <agent>` shows the memory they share.
+4. **Release** -- `h-mesh-office let-go <agent>` retires every hired agent, and `peers` / `status`
+   show the office back to `pm`.
+
+```sh
+docs/demo/walkthrough.sh --dry-run   # banner, explanations and commands only; runs nothing
+docs/demo/walkthrough.sh             # the real thing, in its own pod/tenant (demo/showcase)
+docs/demo/record_demo.sh --check     # are asciinema, agg and ffmpeg installed?
+docs/demo/record_demo.sh             # asciinema -> agg -> ffmpeg
+```
+
+`docs/demo/record_demo.sh` records `docs/demo/poc.cast` with `asciinema`, renders
+`docs/assets/demo.gif` with `agg`, and encodes `docs/assets/demo.mp4` with `ffmpeg`; run it on a VM
+that can run `./setup.sh --host` and has the vendor CLIs logged in. Set `DEMO_PROVIDER` to a local
+provider to run the whole thing against it, and `DEMO_POD` / `DEMO_TENANT` / `DEMO_PAUSE` /
+`DEMO_PM_CLI` / `DEMO_TMUX_CLIS` / `DEMO_HEADLESS_CLIS` / `DEMO_CONTEXT` to change the cast (see
+`walkthrough.sh --help`).
 
 ## Quick install
 
