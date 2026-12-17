@@ -24,6 +24,12 @@ Every hop a message takes is logged, the same way a real packet's path can be tr
 
 ## Demo & walkthrough
 
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="h-mesh live multi-CLI tmux and headless office demo" width="820">
+  <br>
+  <sub>Live recording (<a href="docs/assets/demo.mp4">MP4</a> · <a href="docs/demo/poc.cast">asciinema cast</a>): <code>pm</code> hires interactive Codex &amp; Grok colleagues, checks them in across tmux windows, runs headless Claude &amp; Codex workers under one context name, and releases all four.</sub>
+</p>
+
 A real office, built live and recorded as it runs -- nothing staged. The walkthrough
 (`docs/demo/walkthrough.sh`) prints each command in yellow and then runs exactly that
 command, with a blue explanation before it:
