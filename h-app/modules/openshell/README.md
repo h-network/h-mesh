@@ -147,14 +147,17 @@ are scoped strictly to one `ExecSandbox` call:
 
 - **`Message` without `context`**: sends plain-text stdin to
   `h-agent run <cli> --json -` with no memory read or write.
-- **`Message` with `context`**: validates `context` pre-exec (`1..62` chars, no
-  dots, `validate_segment(f"c{context}")`), reads oldest-first turns from
-  plain-Redis `ChatMemory`, formats strict complete `(user, assistant)` pairs
-  (converting finite numeric assistant `ts` to UTC `completed_at` and dropping
-  unknown fields or orphan turns), pipes `{"prompt": ..., "history": [...]}`
-  with `--input-format json --json -`, and commits raw `(prompt, response)` via
-  `ChatMemory.commit_exchange(..., stream_id=...)` ONLY when `exit_code == 0`
-  and `status == "completed"`.
+- **`Message` with `context`**: validates `context` (`1..62` chars, no
+  dots, `validate_segment(f"c{context}")`) and `stream_id` pre-exec, reads
+  oldest-first turns from plain-Redis `ChatMemory`, formats strict complete
+  `(user, assistant)` pairs via `lib/h_agent_contract.py` (converting finite
+  numeric assistant `ts` to UTC `completed_at` and dropping unknown fields or
+  orphan turns), pipes `{"prompt": ..., "history": [...]}` with
+  `--input-format json --json -`, and commits raw `(text, response)` via
+  `ChatMemory.commit_exchange(..., stream_id=...)` ONLY on validated
+  `completed` success (`HeadlessResult.ok`). Failed, cancelled, malformed, or
+  contradictory runs preserve raw `usage` and dead-letter cleanly without
+  committing, recording delivery provenance, or sending a reply.
 - **`ListContexts`**: replies with `{"contexts": [...]}` from
   `ChatMemory.list_chat_ids()`.
 - **`Command`**, **`Attachment`**, and **`AddTicket`**: `Command` sends raw
@@ -163,8 +166,9 @@ are scoped strictly to one `ExecSandbox` call:
   `AddTicket` delegates to `lib.board_interaction.add_ticket`.
 - **Usage accounting**: whenever `h-agent run --json -` reports a `usage`
   object (on completed, failed, or cancelled runs), the raw unmodified `usage`
-  payload is appended to `prefix(pod, tenant, agent=agent, resource="headless.usage")`
-  capped at 500 entries.
+  payload with ISO-8601 UTC `ts` is prepended (newest first, `LPUSH` + `LTRIM`)
+  to `prefix(pod, tenant, agent=agent, resource="headless.usage")` capped at
+  500 entries, matching `modules/headless/port.py` and `office usage`.
 - **Reply correlation**: `record_delivered()` runs before sending the
   correlated `Message` reply (`correlation_id` and `in_reply_to` both set to
   the incoming `stream_id`), so `deliver_api` validates OpenShell replies with

@@ -393,6 +393,85 @@ class OpenShellReconcilerTests(unittest.TestCase):
             OPTIONAL_DAEMON_MODULES["openshell_reconciler"],
         )
 
+    def test_refuses_to_start_stopped_sandbox_with_missing_or_mismatched_labels(self):
+        self.redis.hset(self.registry, "bob", "openshell")
+        self.redis.hset(self.registry, "carol", "openshell")
+
+        # Same-named stopped sandbox with NO ownership labels
+        self.client.sandboxes[sandbox_name("bob")] = SimpleNamespace(
+            id="id-bob-unowned",
+            name=sandbox_name("bob"),
+            labels={},
+            status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_STOPPED),
+        )
+        # Same-named stopped sandbox owned by a different tenant
+        self.client.sandboxes[sandbox_name("carol")] = SimpleNamespace(
+            id="id-carol-foreign",
+            name=sandbox_name("carol"),
+            labels=ownership_labels(POD, "othertenant", "carol"),
+            status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_STOPPED),
+        )
+
+        rec = OpenShellReconciler(pod=POD, tenant=TENANT, redis_url="redis://unused")
+        summary = rec.reconcile_once(self.redis, self.client)
+        self.assertEqual(summary["started"], [])
+        self.assertEqual(self.client.started, [])
+        self.assertEqual(len(summary["errors"]), 2)
+
+    def test_delete_skips_missing_name_mismatched_name_and_replaced_refs(self):
+        # 1. Listed sandbox carries ownership labels for retired agent "ghost"
+        #    but lacks a real .name — must NOT fall back to derived name and
+        #    must NOT delete an existing same-named sandbox.
+        missing_name_entry = SimpleNamespace(
+            id="id-missing-name",
+            name="",
+            labels=ownership_labels(POD, TENANT, "ghost"),
+            status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_READY),
+        )
+        # 2. Listed sandbox claims retired agent "old" but its actual .name
+        #    does not match sandbox_name("old").
+        mismatched_name_entry = SimpleNamespace(
+            id="id-mismatch",
+            name="unrelated-sandbox",
+            labels=ownership_labels(POD, TENANT, "old"),
+            status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_READY),
+        )
+        # 3. Listed sandbox matches retired agent "replaced", but between
+        #    list_sandboxes() and get_sandbox() the live sandbox with that
+        #    name was replaced by a different id / different owner.
+        listed_stale = SimpleNamespace(
+            id="id-old-instance",
+            name=sandbox_name("replaced"),
+            labels=ownership_labels(POD, TENANT, "replaced"),
+            status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_READY),
+        )
+        live_replacement = SimpleNamespace(
+            id="id-new-instance",
+            name=sandbox_name("replaced"),
+            labels=ownership_labels(POD, "othertenant", "replaced"),
+            status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_READY),
+        )
+        self.client.sandboxes[sandbox_name("ghost")] = SimpleNamespace(
+            id="id-innocent-ghost",
+            name=sandbox_name("ghost"),
+            labels={},
+            status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_READY),
+        )
+        self.client.sandboxes[sandbox_name("replaced")] = live_replacement
+        self.client.list_sandboxes = lambda: [
+            missing_name_entry,
+            mismatched_name_entry,
+            listed_stale,
+        ]
+
+        rec = OpenShellReconciler(pod=POD, tenant=TENANT, redis_url="redis://unused")
+        summary = rec.reconcile_once(self.redis, self.client)
+        self.assertEqual(summary["deleted"], [])
+        self.assertEqual(self.client.deleted, [])
+        self.assertEqual(len(summary["errors"]), 3)
+        self.assertIn(sandbox_name("ghost"), self.client.sandboxes)
+        self.assertIn(sandbox_name("replaced"), self.client.sandboxes)
+
 
 if __name__ == "__main__":
     unittest.main()

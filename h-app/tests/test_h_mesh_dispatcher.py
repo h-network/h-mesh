@@ -50,6 +50,7 @@ def test_argv_service_delegates_remainder(monkeypatch, command, module):
     ("command", "module"),
     [
         ("api", "services.api"),
+        ("openshell-reconciler", "services.openshell_reconciler"),
         ("session", "services.session"),
         ("switch", "core.service"),
         ("tmux-reconciler", "services.tmux_reconciler"),

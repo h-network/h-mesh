@@ -22,18 +22,19 @@ or `lib`. `hire --profile` still exists and still reaches the payload, but
 without the client-side "unknown account" check the old system had, for the
 same reason. `hire --provider NAME` likewise passes an explicit provider to
 the lifecycle payload, where the existing StartAgent validation applies.
-`hire` accepts `--port {tmux,headless}` (default `tmux`, with `--headless` as
-shorthand for `--port headless`), `--cli {claude,codex,agy,grok}` (default
-`claude`), and headless-only `--model`, `--effort`, and `--cwd` (rejected on
-`tmux` hires because `tmux/reconciler.py` does not apply them). For `tmux`
-hires, `hire` starts a fresh CLI session by default, including when an agent
-name has local session history; use `hire --resume` to restore that history
-explicitly. `--resume` and `--fresh` are tmux-only and are rejected on
-`headless` hires.
+`hire` accepts `--port {tmux,headless,openshell}` (default `tmux`, with
+`--headless` as shorthand for `--port headless`), `--cli {claude,codex,agy,grok}`
+(default `claude`), `--model` and `--effort` (for `headless` and `openshell`
+hires; rejected on `tmux` hires because `tmux/reconciler.py` does not apply
+them), and headless-only `--cwd` (rejected on `tmux` and `openshell` hires).
+For `tmux` hires, `hire` starts a fresh CLI session by default, including when
+an agent name has local session history; use `hire --resume` to restore that
+history explicitly. `--resume` and `--fresh` are tmux-only and are rejected on
+`headless` and `openshell` hires.
 The first tmux hire becomes lead when the registry is empty; later hires
-preserve the incumbent. Headless hires do not claim lead and do not create a
-tmux window. Registry membership and the lead selection are published
-atomically before tmuxhost creates panes and their guides.
+preserve the incumbent. Headless and OpenShell hires do not claim lead and do
+not create a tmux window. Registry membership and the lead selection are
+published atomically before tmuxhost creates panes and their guides.
 
 `office peers` lists every colleague agent (`core.registry.COLLEAGUE_PORT_TYPES`:
 `tmux`, `headless`, `openshell`) other than the caller, labeling
@@ -297,7 +298,7 @@ and `modules/api/README.md` for the full mechanism.
 `office send -a AGENT --context CONTEXT TEXT` names the hot-tier memory
 context (`lib/chat_memory.py`) this message belongs to, for a
 context-memory destination (`core.registry.CONTEXT_MEMORY_PORT_TYPES`:
-`headless`): the same `CONTEXT` on a later send recalls this
+`headless`, `openshell`): the same `CONTEXT` on a later send recalls this
 exchange, a different one (or omitting `--context` entirely) doesn't.
 `--context` is format-checked locally (`bool(context) and "." not in context`
 plus `core.keys.validate_segment(f"c{context}")`, matching `ChatMemory`'s `c`
@@ -305,8 +306,8 @@ prefix: 1–62 lowercase alphanumeric/hyphen chars, no dots, allowing all-digit
 ids like `42`), and is simply ignored by any destination whose `port_type` does
 not support memory contexts -- every existing opener already reads only the
 payload fields it recognizes and drops the rest.
-`office contexts -a AGENT` lists a `headless` agent's
-currently-live contexts, reading `lib/chat_memory.py`'s `ChatMemory` directly
+`office contexts -a AGENT` lists a context-memory (`headless` or `openshell`)
+agent's currently-live contexts, reading `lib/chat_memory.py`'s `ChatMemory` directly
 (same "own a Redis client, read state directly" shape `office status`/`office
 peers -v` already use, not a round trip through an envelope). Run
 `office contexts forget -a AGENT CONTEXT` (or `office contexts -a AGENT
@@ -380,9 +381,10 @@ total, so the total understates real spend whenever an agy agent is running.
 Collecting agy usage would need a new data source in the watchdog; no
 collection code exists in `office`.
 
-Headless agents (`port_type` `headless`) report from a different source: each
-`h-agent run` that reports `usage` is appended, unmodified, to that agent's
-bounded `headless.usage` list by `modules/headless/port.py`. `office usage`
+Headless and OpenShell agents (`port_type` `headless` or `openshell`) report
+from a different source: each `h-agent run` that reports `usage` is recorded,
+unmodified, to that agent's bounded `headless.usage` list by
+`modules/headless/port.py` or `modules/openshell/port.py`. `office usage`
 adds a separate "headless" section (a `headless` array with `--json`) with one
 row per agent, CLI and model: the number of runs and the vendor's own counter
 names summed as reported, plus `usage_is_incomplete` if any run said so. These

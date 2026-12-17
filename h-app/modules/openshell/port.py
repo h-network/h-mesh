@@ -3,7 +3,8 @@
 OpenShell exec starts a fresh process and returns when it exits; unlike tmux,
 there is no persistent pane into which a message can be pasted. Each delivery
 executes `h-agent run <cli> ... --json -` inside the agent's sandbox (assuming
-`h-agent` is baked into the sandbox image).
+`h-agent` is baked into the sandbox image), sharing the pure contract helpers
+in `lib/h_agent_contract.py` with `modules/headless/port.py`.
 
 Conversation continuity is owned by h-mesh via plain-Redis `ChatMemory`
 (`lib/chat_memory.py`):
@@ -12,9 +13,9 @@ Conversation continuity is owned by h-mesh via plain-Redis `ChatMemory`
   read or write.
 - When `context` is provided, recent turns are read from `ChatMemory`,
   formatted as oldest-first complete `(user, assistant)` pairs, and piped via
-  `--input-format json --json -`. Raw `(prompt, response)` is committed via
-  `ChatMemory.commit_exchange(..., stream_id=...)` ONLY on `exit_code == 0`
-  and `status == "completed"`.
+  `--input-format json --json -`. Raw `(text, response)` is committed via
+  `ChatMemory.commit_exchange(..., stream_id=...)` ONLY on validated
+  `completed` success (`HeadlessResult.ok`).
 - Native `--session` is never passed.
 """
 
@@ -23,12 +24,9 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 import json
-import math
 import os
 import signal
 import sys
-import time
-from uuid import uuid4
 
 import redis
 
@@ -41,12 +39,20 @@ from lib.board_interaction import add_ticket
 from lib.chat_memory import HOT_KEEP_COUNT as CHAT_MEMORY_HOT_KEEP_COUNT
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
+from lib.h_agent_contract import (
+    HEADLESS_CLIS as SUPPORTED_CLIS,
+    HeadlessResult,
+    build_headless_command,
+    build_json_stdin,
+    parse_json_result,
+)
 from lib.reply_correlation import record_delivered
 
 from .client import OpenShellClient, OpenShellUnavailable
 from .naming import sandbox_name, workspace_name
 
-SUPPORTED_CLIS = frozenset({"claude", "codex", "agy", "grok"})
+MODULE = "openshell"
+USAGE_RESOURCE = "headless.usage"
 USAGE_MAX_ENTRIES = 500
 
 _CODEX_AUTH_PATH = "/sandbox/.codex/auth.json"
@@ -70,23 +76,16 @@ def build_h_agent_run_command(
     model: str | None = None,
     effort: str | None = None,
     input_format: str | None = None,
+    provider: object | None = None,
 ) -> list[str]:
-    """Build the `h-agent run` argv for one OpenShell ExecSandbox turn.
-
-    Never passes `--session`. Callers must omit `model` when a local
-    `provider` is configured so `AGENT_PROVIDER_MODEL` governs model selection.
-    """
-    if cli not in SUPPORTED_CLIS:
-        raise ValueError(f"unsupported openshell cli: {cli!r}")
-    command = ["h-agent", "run", cli]
-    if model:
-        command.extend(["--model", model])
-    if effort:
-        command.extend(["--effort", effort])
-    if input_format:
-        command.extend(["--input-format", input_format])
-    command.extend(["--json", "-"])
-    return command
+    """Build the `h-agent run` argv for one OpenShell ExecSandbox turn."""
+    return build_headless_command(
+        cli,
+        input_json=(input_format == "json"),
+        model=model,
+        effort=effort,
+        provider=provider,
+    )
 
 
 def _read_resource(r, pod: str, tenant: str, agent: str, resource: str) -> str | None:
@@ -138,7 +137,7 @@ def _agent_skip_permissions(r, pod: str, tenant: str, agent: str) -> bool | None
 
 
 def _agent_claude_tools(r, pod: str, tenant: str, agent: str) -> str | None:
-    # Presence, not truthiness: "" (unrestricted tools) is distinct from absent.
+    # Presence, not truthiness: "" (published, unrestricted) differs from absent.
     return _read_resource(r, pod, tenant, agent, "claude-tools")
 
 
@@ -168,9 +167,9 @@ def _resolve_provider_env(provider_name: str | None) -> dict[str, str] | None:
     model = os.environ.get(f"PROVIDER_{upper}_MODEL")
     if model:
         env["AGENT_PROVIDER_MODEL"] = model
-    small_model = os.environ.get(f"PROVIDER_{upper}_SMALL_MODEL")
-    if small_model:
-        env["AGENT_PROVIDER_SMALL_MODEL"] = small_model
+        small_model = os.environ.get(f"PROVIDER_{upper}_SMALL_MODEL")
+        if small_model:
+            env["AGENT_PROVIDER_SMALL_MODEL"] = small_model
     return env
 
 
@@ -191,57 +190,21 @@ def _validate_context_id(raw_context: object) -> str | None:
         raise DeadLetter(f"invalid context: {raw_context!r}") from None
 
 
-def _format_completed_at(ts: object) -> str | None:
-    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
-        return None
-    if not math.isfinite(ts):
-        return None
-    try:
-        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    except (OSError, OverflowError, ValueError):
-        return None
+def _validate_memory_stream_id(stream_id: object) -> str:
+    """Require a valid deterministic stream_id before executing a context turn.
 
-
-def _format_h_agent_history(turns: list[dict]) -> list[dict[str, str]]:
-    """Format ChatMemory turns as strict complete (user, assistant) pairs.
-
-    Strips unknown fields (such as raw `ts`), converts valid numeric `ts` on
-    assistant turns to UTC `completed_at` (`YYYY-MM-DDTHH:MM:SSZ`), and
-    defensively drops orphan/unpaired turns so `h-agent run --input-format json`
-    never rejects external history.
+    Never mint a random fallback dedup ID: retries of the same message would
+    otherwise duplicate turns in ChatMemory.
     """
-    history: list[dict[str, str]] = []
-    pending_user: dict[str, str] | None = None
-    for turn in turns:
-        if not isinstance(turn, dict):
-            continue
-        role = turn.get("role")
-        content = turn.get("content")
-        if not isinstance(content, str):
-            continue
-        if role == "user":
-            pending_user = {"role": "user", "content": content}
-        elif role == "assistant":
-            if pending_user is None:
-                continue
-            assistant_turn: dict[str, str] = {"role": "assistant", "content": content}
-            completed_at = _format_completed_at(turn.get("ts"))
-            if completed_at is not None:
-                assistant_turn["completed_at"] = completed_at
-            history.append(pending_user)
-            history.append(assistant_turn)
-            pending_user = None
-    return history
-
-
-def _parse_h_agent_json(stdout: str) -> dict | None:
-    if not stdout or not stdout.strip():
-        return None
     try:
-        data = json.loads(stdout)
-    except (ValueError, TypeError):
-        return None
-    return data if isinstance(data, dict) else None
+        if not isinstance(stream_id, str) or not stream_id or "." in stream_id:
+            raise KeyError(stream_id)
+        validate_segment(f"s{stream_id}")
+        return stream_id
+    except KeyError:
+        raise DeadLetter(
+            f"remembered message has invalid or missing stream_id: {stream_id!r}"
+        ) from None
 
 
 def _record_usage(
@@ -251,43 +214,51 @@ def _record_usage(
     agent: str,
     *,
     cli: str,
-    parsed: dict | None,
     stream_id: str | None,
-    exit_code: int,
+    result: HeadlessResult,
 ) -> None:
-    """Append raw unmodified `usage` to the agent's bounded `headless.usage` list."""
-    if not isinstance(parsed, dict) or parsed.get("usage") is None:
+    """Prepend raw unmodified `usage` to the agent's bounded `headless.usage` list.
+
+    Newest first (LPUSH + LTRIM 0..499) with UTC ISO-8601 `ts`, matching
+    `modules/headless/port.py` and `office usage --since`.
+    """
+    if result.usage is None:
         return
-    entry: dict[str, object] = {
-        "ts": time.time(),
+    row = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "agent": agent,
         "cli": cli,
-        "exit_code": exit_code,
-        "usage": parsed["usage"],
+        "stream_id": stream_id,
+        "run_id": result.run_id,
+        "provider": result.provider,
+        "model": result.model,
+        "requested_model": result.requested_model,
+        "duration_ms": result.duration_ms,
+        "status": result.status,
+        "usage": result.usage,
+        "usage_is_incomplete": result.usage_is_incomplete,
     }
-    if parsed.get("run_id") is not None:
-        entry["run_id"] = parsed["run_id"]
-    if parsed.get("status") is not None:
-        entry["status"] = parsed["status"]
-    if parsed.get("model") is not None:
-        entry["model"] = parsed["model"]
-    if parsed.get("vendor_session_id") is not None:
-        entry["vendor_session_id"] = parsed["vendor_session_id"]
-    if "usage_is_incomplete" in parsed:
-        entry["usage_is_incomplete"] = parsed["usage_is_incomplete"]
-    if stream_id:
-        entry["stream_id"] = stream_id
-    key = prefix(pod, tenant, agent=agent, resource="headless.usage")
+    raw_row = json.dumps(row, separators=(",", ":"))
+    key = prefix(pod, tenant, agent=agent, resource=USAGE_RESOURCE)
     try:
-        r.rpush(key, json.dumps(entry, separators=(",", ":")))
-        if hasattr(r, "ltrim"):
-            r.ltrim(key, -USAGE_MAX_ENTRIES, -1)
+        if hasattr(r, "pipeline"):
+            pipe = r.pipeline(transaction=True)
+            pipe.lpush(key, raw_row)
+            pipe.ltrim(key, 0, USAGE_MAX_ENTRIES - 1)
+            pipe.execute()
+        elif hasattr(r, "lpush"):
+            r.lpush(key, raw_row)
+            if hasattr(r, "ltrim"):
+                r.ltrim(key, 0, USAGE_MAX_ENTRIES - 1)
+        else:
+            r.rpush(key, raw_row)
     except Exception as exc:
         log_record(
-            "openshell",
-            "usage_record_failed",
+            MODULE,
+            "openshell_usage_record_failed",
             destination=agent,
             stream_id=stream_id,
-            reason=str(exc),
+            reason=type(exc).__name__,
         )
 
 
@@ -372,13 +343,13 @@ def _exec_headless(
     creation environment.
     """
     provider_env = _resolve_provider_env(provider_name)
-    effective_model = None if provider_env is not None else model
     try:
         command = build_h_agent_run_command(
             cli,
-            model=effective_model,
+            model=model,
             effort=effort,
             input_format=input_format,
+            provider=provider_env,
         )
     except ValueError as exc:
         raise DeadLetter(str(exc)) from exc
@@ -410,34 +381,6 @@ def _exec_headless(
         return client.exec_sandbox(ref.id, command, stdin=stdin, env=env)
     finally:
         _wipe_credential_file(client, ref.id, path)
-
-
-def _extract_reply_text(result, parsed: dict | None) -> str:
-    if parsed is not None:
-        status = parsed.get("status")
-        response = parsed.get("response")
-        if result.exit_code == 0 and status == "completed":
-            return response if isinstance(response, str) else ""
-        error = parsed.get("error")
-        if isinstance(error, dict):
-            code = error.get("code")
-            message = error.get("message")
-            if code and message:
-                return f"[{code}] {message}"
-            if message:
-                return str(message)
-            if code:
-                return f"[{code}]"
-        if status == "cancelled":
-            return "h-agent run cancelled"
-        if isinstance(response, str) and response.strip():
-            return response
-        if result.stderr and result.stderr.strip():
-            return result.stderr
-        return f"h-agent run {status or 'failed'} (exit {result.exit_code})"
-    if result.exit_code == 0:
-        return result.stdout
-    return result.stdout + result.stderr
 
 
 def _reply(
@@ -473,7 +416,7 @@ def _reply(
         payload={"text": text},
         kind="Message",
         correlation_id=stream_id,
-        module="openshell",
+        module=MODULE,
         in_reply_to=stream_id,
     )
 
@@ -487,45 +430,57 @@ def _finish_delivery(
     envelope: dict,
     *,
     cli: str,
-    result,
+    exec_result,
     context: str | None = None,
-    prompt: str | None = None,
+    raw_text: str | None = None,
     memory: ChatMemory | None = None,
 ) -> None:
-    parsed = _parse_h_agent_json(result.stdout)
     stream_id = envelope.get("stream_id")
+    correlation_id = envelope.get("correlation_id")
+    parsed = parse_json_result(
+        exec_result.stdout,
+        exec_result.exit_code,
+        exec_result.stderr,
+        expected_provider=cli,
+    )
     _record_usage(
         r,
         pod,
         tenant,
         agent,
         cli=cli,
-        parsed=parsed,
         stream_id=stream_id,
-        exit_code=result.exit_code,
+        result=parsed,
     )
-    if (
-        context is not None
-        and memory is not None
-        and prompt is not None
-        and parsed is not None
-        and result.exit_code == 0
-        and parsed.get("status") == "completed"
-        and isinstance(parsed.get("response"), str)
-    ):
-        commit_stream_id = (
-            stream_id if isinstance(stream_id, str) and stream_id and "." not in stream_id else uuid4().hex
+    log_record(
+        MODULE,
+        "openshell_run_finished",
+        stream_id=stream_id,
+        correlation_id=correlation_id,
+        source=destination,
+        destination=agent,
+        evidence=parsed.status,
+        reason=f"exit={parsed.returncode} run_id={parsed.run_id}"
+        + (f" error={parsed.error.get('code')}" if parsed.error else ""),
+    )
+    if not parsed.ok:
+        code = (parsed.error or {}).get("code", "run_failed")
+        raise DeadLetter(
+            f"h-agent run did not complete: status={parsed.status} "
+            f"exit={parsed.returncode} code={code}"
         )
+
+    if context is not None and memory is not None and raw_text is not None:
         memory.commit_exchange(
             context,
-            prompt,
-            parsed["response"],
-            stream_id=commit_stream_id,
+            raw_text,
+            parsed.response,
+            stream_id=stream_id,
             ttl_seconds=CHAT_MEMORY_TTL_SECONDS,
             hot_keep_count=CHAT_MEMORY_HOT_KEEP_COUNT,
         )
-    reply_text = _extract_reply_text(result, parsed)
-    _reply(r, pod, tenant, agent, destination, envelope, reply_text)
+
+    _reply(r, pod, tenant, agent, destination, envelope, parsed.response)
 
 
 def _deliver_text(
@@ -550,6 +505,8 @@ def _deliver_text(
     if is_message:
         raw_context = payload.get("context") if isinstance(payload, dict) else None
         context = _validate_context_id(raw_context)
+        if context is not None:
+            _validate_memory_stream_id(envelope.get("stream_id"))
 
     prompt = f"[message from {source}] {text}" if is_message else text
     memory: ChatMemory | None = None
@@ -559,14 +516,19 @@ def _deliver_text(
         memory = ChatMemory(
             r, pod, tenant, agent, ttl_seconds_max=CHAT_MEMORY_TTL_SECONDS
         )
-        history = _format_h_agent_history(memory.read_turns(context))
-        stdin_text = json.dumps(
-            {"prompt": prompt, "history": history},
-            separators=(",", ":"),
-        )
+        stdin_text = build_json_stdin(prompt, memory.read_turns(context))
         input_format = "json"
 
-    result = _exec_headless(
+    log_record(
+        MODULE,
+        "openshell_run_started",
+        stream_id=envelope.get("stream_id"),
+        correlation_id=envelope.get("correlation_id"),
+        source=source,
+        destination=agent,
+        evidence=config["cli"],
+    )
+    exec_result = _exec_headless(
         client,
         sbx_name,
         config["cli"],
@@ -588,9 +550,9 @@ def _deliver_text(
         source,
         envelope,
         cli=config["cli"],
-        result=result,
+        exec_result=exec_result,
         context=context,
-        prompt=prompt,
+        raw_text=text,
         memory=memory,
     )
 
@@ -651,7 +613,7 @@ def _deliver_attachment(
     )
     if validated.caption:
         notice += f"\n[attachment caption] {validated.caption}"
-    result = _exec_headless(
+    exec_result = _exec_headless(
         client,
         sbx_name,
         config["cli"],
@@ -672,7 +634,7 @@ def _deliver_attachment(
         source,
         envelope,
         cli=config["cli"],
-        result=result,
+        exec_result=exec_result,
     )
 
 
@@ -699,7 +661,7 @@ def _deliver_list_contexts(
         payload={"contexts": contexts},
         kind="Message",
         correlation_id=stream_id,
-        module="openshell",
+        module=MODULE,
         in_reply_to=stream_id,
     )
 
@@ -758,7 +720,7 @@ def deliver_openshell(
             openers=openers,
             timeout=timeout,
             blocking=blocking,
-            module="openshell",
+            module=MODULE,
         )
     finally:
         if owns_client:

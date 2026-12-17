@@ -2787,3 +2787,79 @@ def test_add_refuses_headless_target(mock_send, monkeypatch, capsys):
     assert exc.value.code == 1
     assert "headless" in capsys.readouterr().err
     mock_send.assert_not_called()
+
+
+@patch("modules.office.cli.send")
+def test_hire_openshell_payload_and_flag_guards(mock_send, monkeypatch, capsys):
+    _env(monkeypatch)
+    r = FakeRedis()
+    mock_send.return_value = "stream-os-1"
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        office_main([
+            "hire", "sandbox-1", "--port", "openshell", "--cli", "grok",
+            "--model", "grok-3", "--effort", "high",
+        ])
+    payload = mock_send.call_args.kwargs["payload"]
+    assert payload == {
+        "agent": "sandbox-1",
+        "port_type": "openshell",
+        "cli": "grok",
+        "model": "grok-3",
+        "effort": "high",
+    }
+    assert "resume" not in payload
+    assert "cwd" not in payload
+
+    mock_send.reset_mock()
+    for bad_args in (
+        ["hire", "sandbox-1", "--port", "openshell", "--resume"],
+        ["hire", "sandbox-1", "--port", "openshell", "--fresh"],
+        ["hire", "sandbox-1", "--port", "openshell", "--cwd", "/workdir/x"],
+        ["hire", "sandbox-1", "--port", "openshell", "--headless"],
+    ):
+        with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+            with pytest.raises(SystemExit) as exc:
+                office_main(bad_args)
+        assert exc.value.code == office_cli._HIRE_USAGE_ERROR_EXIT
+    mock_send.assert_not_called()
+
+
+def test_usage_includes_openshell_native_counters(monkeypatch, capsys):
+    _env(monkeypatch)
+    r = FakeRedis(registry={"architect": "tmux", "sbx": "openshell"})
+    r.lists[prefix(POD, TENANT, "sbx", "headless.usage")].append(
+        _headless_usage_row(
+            agent="sbx",
+            cli="claude",
+            model="claude-sonnet-4-5",
+            usage={"input_tokens": 21, "output_tokens": 9},
+        )
+    )
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        office_main(["usage", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["headless"] == [{
+        "agent": "sbx",
+        "cli": "claude",
+        "model": "claude-sonnet-4-5",
+        "runs": 1,
+        "usage": {"input_tokens": 21, "output_tokens": 9},
+        "usage_is_incomplete": False,
+    }]
+
+
+def test_contexts_works_for_openshell_agent(real_redis, monkeypatch, capsys):
+    from lib.chat_memory import ChatMemory
+
+    tenant = f"contexts-os-{os.urandom(8).hex()}"
+    real_redis.hset(prefix(POD, tenant, resource="registry"), "sbx", "openshell")
+    memory = ChatMemory(real_redis, POD, tenant, "sbx", ttl_seconds_max=3600)
+    memory.commit_exchange("42", "hi", "hello", stream_id="s-os-1", ttl_seconds=3600)
+    try:
+        with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):
+            office_main(["contexts", "-a", "sbx"])
+        assert "42" in capsys.readouterr().out
+    finally:
+        keys = real_redis.keys(prefix(POD, tenant) + ":*")
+        if keys:
+            real_redis.delete(*keys)

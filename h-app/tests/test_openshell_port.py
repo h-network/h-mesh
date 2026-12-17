@@ -18,17 +18,19 @@ TESTS = Path(__file__).resolve().parent
 if str(TESTS) not in sys.path:
     sys.path.insert(0, str(TESTS))
 
-from core.channels import send
+from core.channels import DeadLetter, send
 from core.envelope import parse
 from core.keys import incarnation_key, prefix
 from lib.chat_memory import ChatMemory
+from lib.h_agent_contract import format_history_pairs
+from lib.reply_correlation import was_delivered
 from modules.openshell.client import OpenShellUnavailable
 from modules.openshell.naming import sandbox_name, short_name, workspace_name
 from modules.openshell.port import (
     SUPPORTED_CLIS,
     USAGE_MAX_ENTRIES,
+    _deliver_text,
     _exec_headless,
-    _format_h_agent_history,
     build_h_agent_run_command,
     deliver_openshell,
 )
@@ -44,6 +46,8 @@ def _json_result(
     status: str = "completed",
     exit_code: int = 0,
     run_id: str = "run-1",
+    provider: str = "claude",
+    duration_ms: int = 12,
     usage: dict | None = None,
     usage_is_incomplete: bool | None = None,
     error: dict | None = None,
@@ -52,6 +56,8 @@ def _json_result(
 ) -> ExecResult:
     payload: dict[str, object] = {
         "run_id": run_id,
+        "provider": provider,
+        "duration_ms": duration_ms,
         "status": status,
         "response": response,
     }
@@ -66,8 +72,37 @@ def _json_result(
     return ExecResult(exit_code, json.dumps(payload), stderr)
 
 
-class _TrimmingFakeRedis(FakeRedis):
+class _FakePipeline:
+    def __init__(self, r):
+        self._r = r
+        self._ops = []
+
+    def lpush(self, key, *values):
+        self._ops.append(("lpush", key, values))
+        return self
+
     def ltrim(self, key, start, stop):
+        self._ops.append(("ltrim", key, (start, stop)))
+        return self
+
+    def execute(self):
+        results = []
+        for op, key, args in self._ops:
+            if op == "lpush":
+                results.append(self._r.lpush(key, *args))
+            elif op == "ltrim":
+                results.append(self._r.ltrim(key, *args))
+        self._ops.clear()
+        return results
+
+
+class _TrimmingFakeRedis(FakeRedis):
+    def lpush(self, key, *values):
+        for val in values:
+            self.lists[key].appendleft(val)
+        return len(self.lists[key])
+
+    def lrange(self, key, start, stop):
         items = list(self.lists[key])
         n = len(items)
         if start < 0:
@@ -75,12 +110,17 @@ class _TrimmingFakeRedis(FakeRedis):
         if stop < 0:
             stop = n + stop
         if start > stop or start >= n or stop < 0:
-            trimmed = []
-        else:
-            trimmed = items[start : stop + 1]
+            return []
+        return items[start : stop + 1]
+
+    def ltrim(self, key, start, stop):
+        trimmed = self.lrange(key, start, stop)
         self.lists[key].clear()
         self.lists[key].extend(trimmed)
         return True
+
+    def pipeline(self, transaction=True):
+        return _FakePipeline(self)
 
 
 class OpenShellPortTests(unittest.TestCase):
@@ -132,12 +172,12 @@ class OpenShellPortTests(unittest.TestCase):
                 "h-agent",
                 "run",
                 "codex",
+                "--input-format",
+                "json",
                 "--model",
                 "gpt-5",
                 "--effort",
                 "high",
-                "--input-format",
-                "json",
                 "--json",
                 "-",
             ],
@@ -170,8 +210,6 @@ class OpenShellPortTests(unittest.TestCase):
         self.assertEqual(reply["in_reply_to"], stream_id)
 
     def test_reply_correlation_records_delivery_for_validation(self):
-        from lib.reply_correlation import was_delivered
-
         self.redis.set(incarnation_key(POD, TENANT, "bob"), "test-incarnation")
         stream_id = self.queue()
         self.assertFalse(
@@ -325,7 +363,7 @@ class OpenShellPortTests(unittest.TestCase):
         # Grok writes /sandbox/.grok/auth.json and wipes in finally.
         self.client.exec_sandbox.side_effect = [
             ExecResult(0, "", ""),
-            _json_result("grok ok"),
+            _json_result("grok ok", provider="grok"),
             ExecResult(0, "", ""),
         ]
         with patch.dict(
@@ -346,7 +384,7 @@ class OpenShellPortTests(unittest.TestCase):
         self.client.exec_sandbox.reset_mock()
         self.client.exec_sandbox.side_effect = [
             ExecResult(0, "", ""),
-            _json_result("agy ok"),
+            _json_result("agy ok", provider="agy"),
             ExecResult(0, "", ""),
         ]
         with patch.dict(
@@ -493,6 +531,37 @@ class OpenShellPortTests(unittest.TestCase):
         self.client.get_sandbox.assert_not_called()
         self.client.exec_sandbox.assert_not_called()
 
+    def test_invalid_or_missing_stream_id_with_context_dead_letters_pre_exec(self):
+        config = {
+            "cli": "claude",
+            "profile": None,
+            "provider": None,
+            "model": None,
+            "effort": None,
+            "skip_permissions": None,
+            "claude_tools": None,
+        }
+        for bad_sid in (None, "", "has.dot", "Bad_Id!"):
+            envelope = {
+                "stream_id": bad_sid,
+                "l2": {"source": "alice", "destination": "bob"},
+                "payload": {"text": "remember me", "context": "ctx-1"},
+            }
+            with self.assertRaises(DeadLetter):
+                _deliver_text(
+                    self.redis,
+                    POD,
+                    TENANT,
+                    "bob",
+                    envelope,
+                    self.client,
+                    "bob",
+                    config,
+                    is_message=True,
+                )
+        self.client.get_sandbox.assert_not_called()
+        self.client.exec_sandbox.assert_not_called()
+
     def test_format_h_agent_history_strips_unknown_fields_and_drops_orphans(self):
         turns = [
             {"role": "assistant", "content": "leading orphan", "ts": 1700000000},
@@ -503,7 +572,7 @@ class OpenShellPortTests(unittest.TestCase):
             {"role": "assistant", "content": "a2", "ts": float("nan")},
             {"role": "user", "content": "trailing orphan"},
         ]
-        formatted = _format_h_agent_history(turns)
+        formatted = format_history_pairs(turns)
         self.assertEqual(
             formatted,
             [
@@ -521,7 +590,7 @@ class OpenShellPortTests(unittest.TestCase):
     def test_usage_recorded_raw_on_completed_and_failed_capped_at_500(self):
         usage_key = prefix(POD, TENANT, agent="bob", resource="headless.usage")
         for i in range(USAGE_MAX_ENTRIES + 5):
-            self.redis.rpush(usage_key, json.dumps({"seq": i}))
+            self.redis.lpush(usage_key, json.dumps({"seq": i}))
 
         self.client.exec_sandbox.return_value = _json_result(
             "ok",
@@ -550,46 +619,89 @@ class OpenShellPortTests(unittest.TestCase):
 
         entries = list(self.redis.lists[usage_key])
         self.assertEqual(len(entries), USAGE_MAX_ENTRIES)
-        last_two = [json.loads(raw) for raw in entries[-2:]]
-        self.assertEqual(last_two[0]["run_id"], "run-ok")
-        self.assertEqual(last_two[0]["stream_id"], sid_ok)
+        # Newest first (LPUSH + LTRIM 0..499), ISO-8601 UTC ts matching #56.
+        newest_two = [json.loads(raw) for raw in entries[:2]]
+        self.assertEqual(newest_two[0]["run_id"], "run-fail")
+        self.assertEqual(newest_two[0]["stream_id"], sid_fail)
+        self.assertEqual(newest_two[0]["agent"], "bob")
+        self.assertEqual(newest_two[0]["status"], "failed")
+        self.assertTrue(newest_two[0]["usage_is_incomplete"])
+        self.assertEqual(newest_two[0]["usage"], {"vendor_prompt_tokens": 99})
+        self.assertRegex(newest_two[0]["ts"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+        self.assertEqual(newest_two[1]["run_id"], "run-ok")
+        self.assertEqual(newest_two[1]["stream_id"], sid_ok)
         self.assertEqual(
-            last_two[0]["usage"],
+            newest_two[1]["usage"],
             {"input_tokens": 11, "cached_input_tokens": 3, "output_tokens": 7},
         )
-        self.assertEqual(last_two[1]["run_id"], "run-fail")
-        self.assertEqual(last_two[1]["stream_id"], sid_fail)
-        self.assertEqual(last_two[1]["status"], "failed")
-        self.assertTrue(last_two[1]["usage_is_incomplete"])
-        self.assertEqual(last_two[1]["usage"], {"vendor_prompt_tokens": 99})
+        self.assertRegex(newest_two[1]["ts"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
     def test_failed_and_cancelled_outcomes_reply_without_leaking_partial_cancelled_text(
         self,
     ):
-        self.client.exec_sandbox.return_value = _json_result(
-            "",
-            status="failed",
-            exit_code=1,
-            error={"code": "auth_failed", "message": "expired token"},
-        )
-        self.queue("Message", {"text": "try 1"})
-        deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
-        )
-        r1 = parse(self.redis.lpop(prefix(POD, TENANT, "bob", "egress")))
-        self.assertEqual(r1["payload"], {"text": "[auth_failed] expired token"})
+        self.redis.set(incarnation_key(POD, TENANT, "bob"), "inc-1")
+        bad_results = [
+            # Failed run
+            _json_result(
+                "",
+                status="failed",
+                exit_code=1,
+                error={"code": "auth_failed", "message": "expired token"},
+                usage={"input_tokens": 2},
+            ),
+            # Cancelled run carrying partial draft
+            _json_result("partial secret draft", status="cancelled", exit_code=130),
+            # Malformed stdout (must NOT echo raw stdout!)
+            ExecResult(0, "raw non-json stdout", ""),
+            # Contradictory completion carrying an error field
+            _json_result(
+                "claimed ok",
+                status="completed",
+                exit_code=0,
+                error={"code": "contradiction", "message": "failed"},
+                usage={"input_tokens": 3},
+            ),
+            # Missing required typed fields (run_id / duration_ms)
+            ExecResult(0, json.dumps({"status": "completed", "response": "ok"}), ""),
+            # Mismatched provider
+            _json_result("wrong vendor", provider="codex", exit_code=0),
+            # Non-zero exit even if stdout claims completed
+            _json_result("nonzero completed", status="completed", exit_code=1),
+        ]
+        sids = []
+        for idx, res in enumerate(bad_results):
+            self.client.exec_sandbox.return_value = res
+            sid = self.queue("Message", {"text": f"try {idx}"})
+            sids.append(sid)
+            deliver_openshell(
+                self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            )
+            self.assertFalse(
+                was_delivered(
+                    self.redis,
+                    pod=POD,
+                    tenant=TENANT,
+                    agent="bob",
+                    stream_id=sid,
+                    source="alice",
+                )
+            )
 
-        self.client.exec_sandbox.return_value = _json_result(
-            "partial secret draft",
-            status="cancelled",
-            exit_code=130,
-        )
-        self.queue("Message", {"text": "try 2"})
-        deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
-        )
-        r2 = parse(self.redis.lpop(prefix(POD, TENANT, "bob", "egress")))
-        self.assertEqual(r2["payload"], {"text": "h-agent run cancelled"})
+        # No replies sent for any failed, cancelled, malformed, or contradictory run.
+        self.assertIsNone(self.redis.lpop(prefix(POD, TENANT, "bob", "egress")))
+        dead = self.redis.lists[prefix(POD, TENANT, "bob", "dead")]
+        self.assertEqual([parse(raw)["stream_id"] for raw in dead], sids)
+        # Raw usage from failed + contradictory runs is still preserved.
+        usage_rows = [
+            json.loads(raw)
+            for raw in self.redis.lrange(
+                prefix(POD, TENANT, agent="bob", resource="headless.usage"), 0, -1
+            )
+        ]
+        self.assertEqual(len(usage_rows), 2)
+        self.assertEqual(usage_rows[0]["usage"], {"input_tokens": 3})
+        self.assertEqual(usage_rows[1]["usage"], {"input_tokens": 2})
 
     @patch("modules.openshell.port.deliver_openshell")
     @patch("modules.openshell.port.delivery_lock")
@@ -620,6 +732,7 @@ class OpenShellChatMemoryTests(unittest.TestCase):
         self.tenant = f"os-mem-{uuid4().hex[:12]}"
         self.r.hset(prefix(POD, self.tenant, resource="registry"), "alice", "tmux")
         self.r.hset(prefix(POD, self.tenant, resource="registry"), "bob", "openshell")
+        self.r.set(incarnation_key(POD, self.tenant, "bob"), "inc-mem")
         self.client = MagicMock()
         self.client.get_sandbox.return_value = SimpleNamespace(id="sbx-mem")
         self.addCleanup(self._cleanup_redis)
@@ -673,9 +786,11 @@ class OpenShellChatMemoryTests(unittest.TestCase):
             second_req = json.loads(second_call.kwargs["stdin"].decode("utf-8"))
             self.assertEqual(second_req["prompt"], "[message from alice] turn two")
             self.assertEqual(len(second_req["history"]), 2)
+            # Stored history carries raw text (sender prefix stays in current prompt only,
+            # matching modules/headless/port.py).
             self.assertEqual(
                 second_req["history"][0],
-                {"role": "user", "content": "[message from alice] turn one"},
+                {"role": "user", "content": "turn one"},
             )
             self.assertEqual(second_req["history"][1]["role"], "assistant")
             self.assertEqual(second_req["history"][1]["content"], "first answer")
@@ -688,9 +803,9 @@ class OpenShellChatMemoryTests(unittest.TestCase):
             memory = ChatMemory(self.r, POD, self.tenant, "bob", ttl_seconds_max=86400)
             turns = memory.read_turns(ctx)
             self.assertEqual(len(turns), 4)
-            self.assertEqual(turns[0]["content"], "[message from alice] turn one")
+            self.assertEqual(turns[0]["content"], "turn one")
             self.assertEqual(turns[1]["content"], "first answer")
-            self.assertEqual(turns[2]["content"], "[message from alice] turn two")
+            self.assertEqual(turns[2]["content"], "turn two")
             self.assertEqual(turns[3]["content"], "second answer")
 
     def test_message_without_context_uses_plain_stdin_and_touches_no_memory(self):
@@ -717,8 +832,15 @@ class OpenShellChatMemoryTests(unittest.TestCase):
             ),
             _json_result("partial", status="cancelled", exit_code=130),
             ExecResult(0, "not valid json", ""),
+            _json_result(
+                "contradictory",
+                status="completed",
+                exit_code=0,
+                error={"code": "err", "message": "contradiction"},
+                usage={"input_tokens": 8},
+            ),
         ]
-        for text in ("one", "two", "three"):
+        for text in ("one", "two", "three", "four"):
             self._queue("Message", {"text": text, "context": "ctx-fail"})
             deliver_openshell(
                 self.r, pod=POD, tenant=self.tenant, agent="bob", client=self.client
@@ -727,10 +849,16 @@ class OpenShellChatMemoryTests(unittest.TestCase):
         memory = ChatMemory(self.r, POD, self.tenant, "bob", ttl_seconds_max=86400)
         self.assertEqual(memory.read_turns("ctx-fail"), [])
         self.assertEqual(memory.list_chat_ids(), [])
-        usage_entries = self.r.lrange(
-            prefix(POD, self.tenant, agent="bob", resource="headless.usage"), 0, -1
-        )
-        self.assertEqual(len(usage_entries), 1)
+        self.assertIsNone(self.r.lpop(prefix(POD, self.tenant, "bob", "egress")))
+        usage_entries = [
+            json.loads(raw)
+            for raw in self.r.lrange(
+                prefix(POD, self.tenant, agent="bob", resource="headless.usage"), 0, -1
+            )
+        ]
+        self.assertEqual(len(usage_entries), 2)
+        self.assertEqual(usage_entries[0]["usage"], {"input_tokens": 8})
+        self.assertEqual(usage_entries[1]["usage"], {"input_tokens": 5})
 
     def test_list_contexts_returns_live_chat_memory_contexts(self):
         memory = ChatMemory(self.r, POD, self.tenant, "bob", ttl_seconds_max=86400)
@@ -746,6 +874,16 @@ class OpenShellChatMemoryTests(unittest.TestCase):
             self.r, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
 
+        self.assertTrue(
+            was_delivered(
+                self.r,
+                pod=POD,
+                tenant=self.tenant,
+                agent="bob",
+                stream_id=stream_id,
+                source="alice",
+            )
+        )
         raw = self.r.lpop(prefix(POD, self.tenant, "bob", "egress"))
         reply = parse(raw)
         self.assertEqual(reply["correlation_id"], stream_id)

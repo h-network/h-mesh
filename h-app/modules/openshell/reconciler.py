@@ -245,6 +245,18 @@ class OpenShellReconciler:
                 summary["errors"].append(f"get {agent}: {exc}")
                 continue
 
+            owned = _owned_agent_from_sandbox(ref, self.pod, self.tenant)
+            ref_name = getattr(ref, "name", None)
+            if owned != agent or (ref_name is not None and ref_name != sbx_name):
+                log_record(
+                    "openshell_reconciler",
+                    "sandbox_ownership_mismatch",
+                    destination=agent,
+                    reason=f"existing sandbox {sbx_name!r} failed ownership/name check",
+                )
+                summary["errors"].append(f"ownership mismatch {agent}: {sbx_name}")
+                continue
+
             if _is_stopped_sandbox(ref) and not self._is_paused(r, agent):
                 try:
                     client.start_sandbox(sbx_name)
@@ -289,9 +301,71 @@ class OpenShellReconciler:
             owned_agent = _owned_agent_from_sandbox(sbx, self.pod, self.tenant)
             if owned_agent is None or owned_agent in desired_set:
                 continue
-            sbx_to_delete = getattr(sbx, "name", None) or sandbox_name(owned_agent)
+            expected_name = sandbox_name(owned_agent)
+            sbx_name = getattr(sbx, "name", None)
+            if not isinstance(sbx_name, str) or not sbx_name.strip():
+                log_record(
+                    "openshell_reconciler",
+                    "sandbox_delete_skipped_missing_name",
+                    destination=owned_agent,
+                    reason="listed sandbox entry missing name",
+                )
+                summary["errors"].append(f"delete {owned_agent}: missing sandbox name")
+                continue
+            if sbx_name != expected_name:
+                log_record(
+                    "openshell_reconciler",
+                    "sandbox_delete_skipped_name_mismatch",
+                    destination=owned_agent,
+                    reason=f"listed name {sbx_name!r} != expected {expected_name!r}",
+                )
+                summary["errors"].append(
+                    f"delete {owned_agent}: name mismatch {sbx_name!r} != {expected_name!r}"
+                )
+                continue
+            listed_id = getattr(sbx, "id", None)
+            if not isinstance(listed_id, str) or not listed_id:
+                log_record(
+                    "openshell_reconciler",
+                    "sandbox_delete_skipped_missing_id",
+                    destination=owned_agent,
+                    reason=f"listed sandbox {sbx_name!r} missing id",
+                )
+                summary["errors"].append(f"delete {owned_agent}: missing sandbox id")
+                continue
             try:
-                client.delete_sandbox(sbx_to_delete)
+                current = client.get_sandbox(sbx_name)
+            except OpenShellNotFound:
+                continue
+            except OpenShellUnavailable as exc:
+                log_record(
+                    "openshell_reconciler",
+                    "sandbox_delete_recheck_failed",
+                    destination=owned_agent,
+                    reason=str(exc),
+                )
+                summary["errors"].append(f"recheck {owned_agent}: {exc}")
+                continue
+            current_name = getattr(current, "name", None)
+            current_id = getattr(current, "id", None)
+            current_owner = _owned_agent_from_sandbox(current, self.pod, self.tenant)
+            if (
+                current_name != sbx_name
+                or current_id != listed_id
+                or current_owner != owned_agent
+            ):
+                log_record(
+                    "openshell_reconciler",
+                    "sandbox_delete_skipped_replaced",
+                    destination=owned_agent,
+                    reason=f"sandbox {sbx_name!r} changed before delete",
+                )
+                summary["errors"].append(
+                    f"delete {owned_agent}: sandbox {sbx_name!r} replaced or mismatched before delete"
+                )
+                continue
+            try:
+                client.delete_sandbox(sbx_name)
             except OpenShellUnavailable as exc:
                 log_record(
                     "openshell_reconciler",
@@ -305,7 +379,7 @@ class OpenShellReconciler:
                     "openshell_reconciler",
                     "sandbox_deleted",
                     destination=owned_agent,
-                    reason=sbx_to_delete,
+                    reason=sbx_name,
                 )
                 summary["deleted"].append(owned_agent)
 
