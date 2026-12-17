@@ -486,6 +486,15 @@ clear_transport_setting() { API_CLEARED="$API_CLEARED$1 "; unset "$1"; }
 # core.config.state_dir() does, from this working directory) and in Redis (any key of
 # the pod/tenant, the registry above all). Failing to find out is a refusal too.
 if [ "$REQUIRE_FRESH_OFFICE" -eq 1 ]; then
+    # The check imports redis, which a brand-new venv does not have until h-mesh is
+    # installed -- so install first (once; step 2 below then skips it). Installing
+    # touches the venv only: no tenant config, registry or daemon yet.
+    if [ "$SKIP_INSTALL" -eq 0 ]; then
+        echo "Installing h-mesh in editable mode (needed to check the office is fresh)..."
+        "$PYTHON" -m pip install -e . || exit 1
+        H_MESH_INSTALLED=1
+        echo
+    fi
     POD="$POD" TENANT="$TENANT" REDIS_URL="$REDIS_URL" "$PYTHON" -c '
 import os, re, sys
 sys.path.insert(0, "h-app")
@@ -1229,8 +1238,8 @@ esac
 echo "  API: ${_api_bind}:${_api_port} (${_api_scope})"
 echo
 
-# 2. Install h-mesh package
-if [ "$SKIP_INSTALL" -eq 0 ]; then
+# 2. Install h-mesh package (already done above when --require-fresh-office needed it)
+if [ "$SKIP_INSTALL" -eq 0 ] && [ "${H_MESH_INSTALLED:-0}" -ne 1 ]; then
     echo "Installing h-mesh in editable mode..."
     "$PYTHON" -m pip install -e . || exit 1
     echo

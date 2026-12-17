@@ -489,3 +489,58 @@ def test_every_command_runs_with_stdin_from_dev_null_so_daemons_cannot_hold_the_
     seen = log.read_text().splitlines()
     assert seen[0] == "setup.sh /dev/null"
     assert len(seen) > 20 and all(line.endswith(" /dev/null") for line in seen), seen
+
+
+def _redis_less_python(tmp_path):
+    """A fresh venv that cannot import redis, behind a shim whose `pip install -e .` 'installs' it.
+
+    Stands in for a clean VM's brand-new .venv without needing the network: the shim records the
+    install and links the test interpreter's site-packages (which has redis) into the venv.
+    """
+    import sys
+    import redis as real_redis
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True, capture_output=True)
+    py = venv / "bin" / "python"
+    assert subprocess.run([str(py), "-c", "import redis"], capture_output=True).returncode != 0
+    site = next((venv / "lib").glob("python*/site-packages"))
+    log = tmp_path / "pip.log"
+    shim = tmp_path / "python-shim"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "pip" ] && [ "$3" = "install" ]; then\n'
+        f'  echo "pip $*" >> "{log}"\n'
+        f'  echo "{Path(real_redis.__file__).parent.parent}" > "{site}/linked.pth"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'exec "{py}" "$@"\n')
+    shim.chmod(0o755)
+    return shim, log
+
+
+def test_a_fresh_venv_is_provisioned_before_the_freshness_check_needs_redis(fresh_office, tmp_path):
+    ctx = fresh_office
+    shim, log = _redis_less_python(tmp_path)
+    env = dict(ctx["env"], PYTHON=str(shim))
+    proc = subprocess.run(
+        [str(REPO_ROOT / "setup.sh"), "--host", "--non-interactive", "--skip-deps", "--no-daemons", "--no-venv",
+         "--require-fresh-office", "--pod", ctx["pod"], "--tenant", ctx["tenant"]],
+        env=env, capture_output=True, text=True, timeout=120, cwd=str(REPO_ROOT), stdin=subprocess.DEVNULL)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ModuleNotFoundError" not in proc.stdout + proc.stderr
+    assert log.read_text().count("pip install -e .") == 1                       # once: no second install later
+    assert proc.stdout.index("needed to check the office is fresh") < proc.stdout.index("Seeding registry")
+    assert ctx["r"].exists(ctx["prefix"](ctx["pod"], ctx["tenant"], resource="registry"))
+
+
+def test_skip_install_stays_skipped_and_a_missing_redis_module_is_a_refusal_not_a_crash(fresh_office, tmp_path):
+    ctx = fresh_office
+    shim, log = _redis_less_python(tmp_path)
+    env = dict(ctx["env"], PYTHON=str(shim))
+    proc = subprocess.run(
+        [str(REPO_ROOT / "setup.sh"), "--host", "--non-interactive", "--skip-install", "--skip-deps", "--no-daemons",
+         "--no-venv", "--require-fresh-office", "--pod", ctx["pod"], "--tenant", ctx["tenant"]],
+        env=env, capture_output=True, text=True, timeout=120, cwd=str(REPO_ROOT), stdin=subprocess.DEVNULL)
+    assert proc.returncode == 1 and "cannot establish" in proc.stderr
+    assert not log.exists()                                                     # --skip-install was honoured
+    assert not (ctx["state"] / ctx["tenant"]).exists() and _snapshot(ctx) == []
