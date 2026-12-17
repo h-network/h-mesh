@@ -253,7 +253,7 @@ Run `{cmd} --help` or `{cmd} <cmd> --help` for all commands and options.
 - Always reply through `{cmd} send`, not just terminal output (especially short confirmations). Once an exchange is down to pure closing acknowledgments ("thanks", "got it", "noted") with nothing new, let it end instead of looping.
 - Never dump credential values (`env | grep` prints secrets — check presence only).
 - Don't go silent on long-running work — background it or answer check-ins with status.
-- Never invent a `@users.noreply.github.com` git email (GitHub maps it to unrelated real accounts); use the configured workspace identity or a `<name>@h-mesh.invalid` address.
+- Never invent an unverified `@users.noreply.github.com` git email (GitHub maps it to unrelated real accounts); use the configured workspace identity or `116771890+h-network@users.noreply.github.com`.
 """
 
 

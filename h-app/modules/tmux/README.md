@@ -236,7 +236,7 @@ copy-pasteable flags and zero repo-specific instructions:
   without looping on closing acknowledgments, never dump credential values,
   don't go silent on long-running work, and never invent a
   `@users.noreply.github.com` git email (use the configured workspace identity
-  or `<name>@h-mesh.invalid`). Repo/git/CI workflow rules, hardcoded
+  or `116771890+h-network@users.noreply.github.com`). Repo/git/CI workflow rules, hardcoded
   done-notice prose, and multi-door trust/authority essays are deliberately
   absent from the generic template.
 
@@ -245,7 +245,7 @@ copy-pasteable flags and zero repo-specific instructions:
 `window_env` injects `GIT_CONFIG_SYSTEM` via `lib/git_identity.py` pointing at
 `<state_dir>/<tenant>/git/<agent>.gitconfig` (unless `GIT_CONFIG_NOSYSTEM` is
 truthy). The generated file declares `[user]` (`name = <agent>`,
-`email = <agent>@h-mesh.invalid`) BEFORE `[include] path = <caller GIT_CONFIG_SYSTEM or /etc/gitconfig>`,
+`email = 116771890+h-network@users.noreply.github.com`) BEFORE `[include] path = <caller GIT_CONFIG_SYSTEM or /etc/gitconfig>`,
 so `/etc/gitconfig`, human `~/.gitconfig`, repo `.git/config`, `git -c`, and
 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` all override it automatically, while fresh
 containers commit cleanly without tempting agents to invent
