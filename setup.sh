@@ -20,12 +20,14 @@
 #
 # Without a terminal (or with --non-interactive), every wizard setting is
 # instead read from a live env var of the same name if set (AGENTS,
-# DEFAULT_CLI, DEFAULT_MODEL, ACCOUNTS, AGENT_CLIS/AGENT_MODELS/AGENT_PROFILES/AGENT_PROVIDERS,
+# DEFAULT_CLI, DEFAULT_MODEL, DEFAULT_PORT, DEFAULT_EFFORT, ACCOUNTS,
+# AGENT_CLIS/AGENT_MODELS/AGENT_PORTS/AGENT_EFFORTS/AGENT_PROFILES/AGENT_PROVIDERS,
+# OPENSHELL_GATEWAY_ENDPOINT, OPENSHELL_SANDBOX_IMAGE,
 # CLAUDE_OAUTH_TOKEN_<PROFILE>, PROVIDER_LOCAL_*, TELEGRAM_*, API_TOKEN),
 # falling back to whatever's already persisted -- then persisted right back,
 # same as an interactive answer would be. See ENV_TENANT_GET below.
 #
-# AGENT_CLIS/AGENT_MODELS/AGENT_PROFILES/AGENT_PROVIDERS are comma-separated lists
+# AGENT_CLIS/AGENT_MODELS/AGENT_PORTS/AGENT_EFFORTS/AGENT_PROFILES/AGENT_PROVIDERS are comma-separated lists
 # of agent=value pairs, e.g. AGENT_CLIS=worker1=codex,worker2=agy -- ONE '='
 # per pair, agent name on the left. A malformed entry (wrong separator, a
 # missing value) is refused with a hard error rather than silently treated
@@ -142,12 +144,21 @@ reference project's setup.sh does. Piped or scripted (not a terminal), or
 with --non-interactive, it never prompts -- flags, environment, and any
 already-persisted tenant config are all it uses.
 
+DEFAULT_CLI is claude, codex, agy or grok (office hire validates it).
 DEFAULT_MODEL selects an optional vendor model; AGENT_MODELS overrides it
 per agent. Unconfigured means the CLI's own default. Local provider models
 take precedence. Vendor IDs are free text, not probed or chosen from an enum.
 
+DEFAULT_PORT (tmux, headless or openshell; default tmux) is how agents are
+hired; AGENT_PORTS overrides it per agent. DEFAULT_EFFORT / AGENT_EFFORTS
+set an optional reasoning effort the same way. Model and effort apply only
+to headless and openshell agents (a model is not passed for an agent on a
+local provider); tmux hires never get them. OPENSHELL_GATEWAY_ENDPOINT and
+OPENSHELL_SANDBOX_IMAGE are saved when set (and prompted for only when some
+agent uses openshell); OPENSHELL_GATEWAY_BEARER_TOKEN is kept, never shown.
+
 Non-interactive env vars for per-agent exceptions (AGENT_CLIS, AGENT_MODELS,
-AGENT_PROFILES, AGENT_PROVIDERS) are each a comma-separated list of
+AGENT_PORTS, AGENT_EFFORTS, AGENT_PROFILES, AGENT_PROVIDERS) are each a comma-separated list of
 agent=value pairs -- e.g. AGENT_CLIS=worker1=codex,worker2=agy. A
 malformed entry (wrong separator, missing value) is refused with an
 error, not silently ignored -- this matters most for AGENT_PROVIDERS,
@@ -420,6 +431,10 @@ IFS=',' read -r -a AGENTS <<< "$AGENTS_CSV_EXISTING"
 
 DEF_CLI="$(ENV_TENANT_GET DEFAULT_CLI claude)"
 DEF_MODEL="$(ENV_TENANT_GET DEFAULT_MODEL "")"
+DEF_PORT="$(ENV_TENANT_GET DEFAULT_PORT tmux)"
+DEF_EFFORT="$(ENV_TENANT_GET DEFAULT_EFFORT "")"
+OPENSHELL_ENDPOINT="$(ENV_TENANT_GET OPENSHELL_GATEWAY_ENDPOINT "")"
+OPENSHELL_IMAGE="$(ENV_TENANT_GET OPENSHELL_SANDBOX_IMAGE "")"
 ACCOUNTS_CSV_EXISTING="$(ENV_TENANT_GET ACCOUNTS default)"
 IFS=',' read -r -a PROFILES <<< "$ACCOUNTS_CSV_EXISTING"
 DEF_PROFILE="$(ENV_TENANT_GET DEFAULT_ACCOUNT "${PROFILES[0]:-default}")"
@@ -472,6 +487,7 @@ validate_pair_map() {
 # time.
 for a in "${AGENTS[@]}"; do
     mset CLI "$a" "$DEF_CLI"; mset PROF "$a" "$DEF_PROFILE"; mset MODEL "$a" "$DEF_MODEL"
+    mset PORT "$a" "$DEF_PORT"; mset EFFORT "$a" "$DEF_EFFORT"
 done
 CLI_MAP_EXISTING="$(ENV_TENANT_GET AGENT_CLIS "")"
 validate_pair_map "$CLI_MAP_EXISTING" AGENT_CLIS || exit 1
@@ -489,6 +505,32 @@ validate_pair_map "$MODEL_MAP_EXISTING" AGENT_MODELS || exit 1
 for pair in ${MODEL_MAP_EXISTING//,/ }; do
     validate_model_id "${pair#*=}" || exit 1
     mset MODEL "${pair%%=*}" "${pair#*=}"
+done
+validate_effort_id() {
+    # Same delimiter rules as a model ID: free text, no whitespace or commas.
+    case "$1" in
+        *[[:space:],]*) echo "error: effort must not contain whitespace or commas" >&2; return 1 ;;
+    esac
+}
+validate_port_id() {
+    case "$1" in
+        tmux|headless|openshell) ;;
+        *) echo "error: agent mode '$1' must be one of: tmux, headless, openshell" >&2; return 1 ;;
+    esac
+}
+validate_port_id "$DEF_PORT" || exit 1
+validate_effort_id "$DEF_EFFORT" || exit 1
+PORT_MAP_EXISTING="$(ENV_TENANT_GET AGENT_PORTS "")"
+validate_pair_map "$PORT_MAP_EXISTING" AGENT_PORTS || exit 1
+for pair in ${PORT_MAP_EXISTING//,/ }; do
+    validate_port_id "${pair#*=}" || exit 1
+    mset PORT "${pair%%=*}" "${pair#*=}"
+done
+EFFORT_MAP_EXISTING="$(ENV_TENANT_GET AGENT_EFFORTS "")"
+validate_pair_map "$EFFORT_MAP_EXISTING" AGENT_EFFORTS || exit 1
+for pair in ${EFFORT_MAP_EXISTING//,/ }; do
+    validate_effort_id "${pair#*=}" || exit 1
+    mset EFFORT "${pair%%=*}" "${pair#*=}"
 done
 PROFILE_MAP_EXISTING="$(ENV_TENANT_GET AGENT_PROFILES "")"
 validate_pair_map "$PROFILE_MAP_EXISTING" AGENT_PROFILES || exit 1
@@ -586,11 +628,16 @@ if [ "$INTERACTIVE" -eq 1 ]; then
             [ -n "$(mget CLI "$a")" ] || mset CLI "$a" "$DEF_CLI"
             [ -n "$(mget PROF "$a")" ] || mset PROF "$a" "$DEF_PROFILE"
             [ -n "$(mget MODEL "$a")" ] || mset MODEL "$a" "$DEF_MODEL"
+            [ -n "$(mget PORT "$a")" ] || mset PORT "$a" "$DEF_PORT"
+            [ -n "$(mget EFFORT "$a")" ] || mset EFFORT "$a" "$DEF_EFFORT"
         done
     elif [ "${#AGENTS[@]}" -eq 0 ]; then
         AGENTS=(architect)
         mset CLI architect "$DEF_CLI"
         mset PROF architect "$DEF_PROFILE"
+        mset MODEL architect "$DEF_MODEL"
+        mset PORT architect "$DEF_PORT"
+        mset EFFORT architect "$DEF_EFFORT"
     fi
 
     read -rp "Use more than one account? [y/N]: " USE_PROFILES
@@ -623,10 +670,20 @@ if [ "$INTERACTIVE" -eq 1 ]; then
     # default-following agent and a brand-new one, while leaving an agent
     # whose CLI already differs from the old default alone.
     OLD_DEF_CLI="$DEF_CLI"
-    read -rp "  Default CLI (claude/codex/agy) [$DEF_CLI]: " IN_CLI
+    read -rp "  Default CLI (claude/codex/agy/grok) [$DEF_CLI]: " IN_CLI
     DEF_CLI="$(slug "${IN_CLI:-$DEF_CLI}")"
     for a in "${AGENTS[@]}"; do
         [ "$(mget CLI "$a")" = "$OLD_DEF_CLI" ] && mset CLI "$a" "$DEF_CLI"
+    done
+
+    # Same follow-the-old-default rule as DEF_CLI: only agents that were on
+    # the old default move; a per-agent port override survives a re-run.
+    OLD_DEF_PORT="$DEF_PORT"
+    read -rp "  Default agent mode (tmux/headless/openshell) [$DEF_PORT]: " IN_PORT
+    DEF_PORT="$(slug "${IN_PORT:-$DEF_PORT}")"
+    validate_port_id "$DEF_PORT" || exit 2
+    for a in "${AGENTS[@]}"; do
+        [ "$(mget PORT "$a")" = "$OLD_DEF_PORT" ] && mset PORT "$a" "$DEF_PORT"
     done
 
     if [ "${#PROFILES[@]}" -gt 1 ] || [ "${PROFILES[0]}" != "default" ]; then
@@ -645,9 +702,25 @@ if [ "$INTERACTIVE" -eq 1 ]; then
     for want in ${EXC//,/ }; do
         want="$(slug "$want")"
         printf '%s\n' "${AGENTS[@]}" | grep -qx "$want" || { echo "  (skipping '$want' -- not an agent)"; continue; }
-        read -rp "    $want -- CLI [$DEF_CLI]: " C; mset CLI "$want" "$(slug "${C:-$DEF_CLI}")"
+        # Blank keeps what the agent has now, so editing only mode/effort
+        # never resets an existing CLI or account override.
+        CURRENT_CLI="$(mget CLI "$want")"; CURRENT_CLI="${CURRENT_CLI:-$DEF_CLI}"
+        read -rp "    $want -- CLI [$CURRENT_CLI]: " C; mset CLI "$want" "$(slug "${C:-$CURRENT_CLI}")"
+        CURRENT_PORT="$(mget PORT "$want")"; CURRENT_PORT="${CURRENT_PORT:-$DEF_PORT}"
+        read -rp "    $want -- mode (tmux/headless/openshell) [$CURRENT_PORT]: " IN_AGENT_PORT
+        IN_AGENT_PORT="$(slug "${IN_AGENT_PORT:-$CURRENT_PORT}")"
+        validate_port_id "$IN_AGENT_PORT" || exit 2
+        mset PORT "$want" "$IN_AGENT_PORT"
+        if [ "$IN_AGENT_PORT" != "tmux" ]; then
+            CURRENT_EFFORT="$(mget EFFORT "$want")"
+            read -rp "    $want -- reasoning effort [${CURRENT_EFFORT:-CLI default; optional}]: " IN_AGENT_EFFORT
+            CHOSEN_EFFORT="${IN_AGENT_EFFORT:-$CURRENT_EFFORT}"
+            validate_effort_id "$CHOSEN_EFFORT" || exit 2
+            mset EFFORT "$want" "$CHOSEN_EFFORT"
+        fi
         if [ "${#PROFILES[@]}" -gt 1 ]; then
-            read -rp "    $want -- account [$DEF_PROFILE]: " P; P="$(slug "${P:-$DEF_PROFILE}")"
+            CURRENT_PROFILE="$(mget PROF "$want")"; CURRENT_PROFILE="${CURRENT_PROFILE:-$DEF_PROFILE}"
+            read -rp "    $want -- account [$CURRENT_PROFILE]: " P; P="$(slug "${P:-$CURRENT_PROFILE}")"
             if printf '%s\n' "${PROFILES[@]}" | grep -qx "$P"; then mset PROF "$want" "$P"
             else echo "    (no account '$P' -- keeping $(mget PROF "$want"))"; fi
         fi
@@ -658,6 +731,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
             claude) echo "  Model examples for claude: sonnet, opus (hints only)." ;;
             codex) echo "  Model example for codex: gpt-5-codex (hint only)." ;;
             agy) echo "  Model example for agy: gemini-2.5-pro (hint only)." ;;
+            grok) echo "  Model example for grok: grok-code-fast-1 (hint only)." ;;
         esac
     }
     model_hint "$DEF_CLI"
@@ -679,6 +753,21 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         validate_model_id "$CHOSEN_MODEL" || exit 1
         mset MODEL "$want" "$CHOSEN_MODEL"
     done
+
+    # Only an office that actually uses openshell is asked about its gateway.
+    # (Re-reading the persisted value never prints a bearer token: that one
+    # is kept in the tenant config and never prompted for or echoed.)
+    WANT_OPENSHELL=0
+    [ "$DEF_PORT" = "openshell" ] && WANT_OPENSHELL=1
+    for a in "${AGENTS[@]}"; do
+        [ "$(mget PORT "$a")" = "openshell" ] && WANT_OPENSHELL=1
+    done
+    if [ "$WANT_OPENSHELL" -eq 1 ]; then
+        read -rp "  OpenShell gateway endpoint${OPENSHELL_ENDPOINT:+ [$OPENSHELL_ENDPOINT]}: " IN_OS_ENDPOINT
+        OPENSHELL_ENDPOINT="${IN_OS_ENDPOINT:-$OPENSHELL_ENDPOINT}"
+        read -rp "  OpenShell sandbox image${OPENSHELL_IMAGE:+ [$OPENSHELL_IMAGE]}: " IN_OS_IMAGE
+        OPENSHELL_IMAGE="${IN_OS_IMAGE:-$OPENSHELL_IMAGE}"
+    fi
 
     read -rp "Point any agent at a local model provider? [y/N]: " USE_PROVIDER
     if check_bool "$USE_PROVIDER" "n"; then
@@ -797,8 +886,14 @@ fi
 # merged_daemon_env -- without this, a later "h-mesh start"/upgrade run
 # from a clean shell would silently come up without whatever only ever
 # lived in this run's exported env).
-CLI_MAP=(); MODEL_MAP=(); PROFILE_MAP=(); PROVIDER_MAP=()
+CLI_MAP=(); MODEL_MAP=(); PORT_MAP=(); EFFORT_MAP=(); PROFILE_MAP=(); PROVIDER_MAP=()
 for a in "${AGENTS[@]}"; do
+    # An agent never given an explicit model/mode/effort follows the default.
+    [ -n "$(mget MODEL "$a")" ] || mset MODEL "$a" "$DEF_MODEL"
+    [ -n "$(mget PORT "$a")" ] || mset PORT "$a" "$DEF_PORT"
+    [ -n "$(mget EFFORT "$a")" ] || mset EFFORT "$a" "$DEF_EFFORT"
+    [ "$(mget PORT "$a")" != "$DEF_PORT" ] && PORT_MAP+=("${a}=$(mget PORT "$a")")
+    [ "$(mget EFFORT "$a")" != "$DEF_EFFORT" ] && EFFORT_MAP+=("${a}=$(mget EFFORT "$a")")
     [ "$(mget CLI "$a")" != "$DEF_CLI" ] && CLI_MAP+=("${a}=$(mget CLI "$a")")
     [ "$(mget MODEL "$a")" != "$DEF_MODEL" ] && MODEL_MAP+=("${a}=$(mget MODEL "$a")")
     [ "$(mget PROF "$a")" != "$DEF_PROFILE" ] && PROFILE_MAP+=("${a}=$(mget PROF "$a")")
@@ -829,6 +924,10 @@ persist_line() {
 persist_line AGENTS "$(IFS=,; echo "${AGENTS[*]}")"
 persist_line DEFAULT_CLI "$DEF_CLI"
 [ -n "$DEF_MODEL" ] && persist_line DEFAULT_MODEL "$DEF_MODEL"
+persist_line DEFAULT_PORT "$DEF_PORT"
+[ -n "$DEF_EFFORT" ] && persist_line DEFAULT_EFFORT "$DEF_EFFORT"
+[ -n "$OPENSHELL_ENDPOINT" ] && persist_line OPENSHELL_GATEWAY_ENDPOINT "$OPENSHELL_ENDPOINT"
+[ -n "$OPENSHELL_IMAGE" ] && persist_line OPENSHELL_SANDBOX_IMAGE "$OPENSHELL_IMAGE"
 persist_line ACCOUNTS "$(IFS=,; echo "${PROFILES[*]}")"
 persist_line DEFAULT_ACCOUNT "$DEF_PROFILE"
 for tv in $TOKEN_VARS; do
@@ -837,7 +936,26 @@ for tv in $TOKEN_VARS; do
 done
 [ "${#CLI_MAP[@]}"      -gt 0 ] && persist_line AGENT_CLIS "$(IFS=,; echo "${CLI_MAP[*]}")"
 [ "${#MODEL_MAP[@]}"    -gt 0 ] && persist_line AGENT_MODELS "$(IFS=,; echo "${MODEL_MAP[*]}")"
+[ "${#PORT_MAP[@]}"     -gt 0 ] && persist_line AGENT_PORTS "$(IFS=,; echo "${PORT_MAP[*]}")"
+[ "${#EFFORT_MAP[@]}"   -gt 0 ] && persist_line AGENT_EFFORTS "$(IFS=,; echo "${EFFORT_MAP[*]}")"
 [ "${#PROFILE_MAP[@]}"  -gt 0 ] && persist_line AGENT_PROFILES "$(IFS=,; echo "${PROFILE_MAP[*]}")"
+# ⚠ A provider binding with no endpoint must never be dropped quietly: the
+# agent would then be hired as if it had no provider override and run against
+# the vendor (a headless/openshell agent would even get a vendor --model).
+# Refuse before anything is written or hired.
+# setup configures exactly one provider endpoint (EP_NAME); a binding naming
+# any other provider would be persisted without its endpoint and fail at
+# hire/delivery time, so it is refused here too.
+for pair in "${PROVIDER_MAP[@]}"; do
+    if [ "$(provider_key_prefix "${pair#*=}")" != "$(provider_key_prefix "$EP_NAME")" ]; then
+        echo "error: AGENT_PROVIDERS entry '$pair' names provider '${pair#*=}', but the only provider setup configures is '$EP_NAME' -- refusing to continue rather than hire an agent against an endpoint that does not exist." >&2
+        exit 1
+    fi
+done
+if [ "${#PROVIDER_MAP[@]}" -gt 0 ] && [ -z "$LOCAL_URL" ]; then
+    echo "error: AGENT_PROVIDERS binds agent(s) (${PROVIDER_MAP[*]}) to provider '$EP_NAME' but $(provider_key_prefix "$EP_NAME")_URL is not set -- refusing to continue rather than run them against the vendor." >&2
+    exit 1
+fi
 if [ "${#PROVIDER_MAP[@]}" -gt 0 ] && [ -n "$LOCAL_URL" ]; then
     persist_line AGENT_PROVIDERS "$(IFS=,; echo "${PROVIDER_MAP[*]}")"
     persist_line PROVIDER_NAME "$EP_NAME"
@@ -854,7 +972,10 @@ persist_line API_TOKEN "$RESOLVED_API_TOKEN"
 
 # Whole-config writes must retain transport and trust settings too. Both a
 # clean-shell rerun and later daemon/agent restarts need the same CA path.
-for transport_key in API_TLS_CERT API_TLS_KEY SESSION_TLS_CERT SESSION_TLS_KEY H_MESH_CA_CERT H_MESH_ALLOW_PLAINTEXT; do
+# The OpenShell gateway's credential and TLS settings are never prompted for
+# here, only carried across a whole-config rewrite (values are never printed).
+for transport_key in API_TLS_CERT API_TLS_KEY SESSION_TLS_CERT SESSION_TLS_KEY H_MESH_CA_CERT H_MESH_ALLOW_PLAINTEXT \
+    OPENSHELL_GATEWAY_BEARER_TOKEN OPENSHELL_GATEWAY_TLS_CA OPENSHELL_GATEWAY_TLS_CERT OPENSHELL_GATEWAY_TLS_KEY; do
     transport_value="$(ENV_TENANT_GET "$transport_key")"
     [ -z "$transport_value" ] || persist_line "$transport_key" "$transport_value"
 done
@@ -871,9 +992,16 @@ printf '%s\n' "${PERSIST_LINES[@]}" | "$PYTHON" -m services.tenant_config set "$
 CLI_MAP_EXISTING="$(TENANT_ENV_GET AGENT_CLIS "")"
 PROFILE_MAP_EXISTING="$(TENANT_ENV_GET AGENT_PROFILES "")"
 PROVIDER_MAP_EXISTING="$(TENANT_ENV_GET AGENT_PROVIDERS "")"
+PORT_MAP_EXISTING="$(TENANT_ENV_GET AGENT_PORTS "")"
+EFFORT_MAP_EXISTING="$(TENANT_ENV_GET AGENT_EFFORTS "")"
 DEFAULT_MODEL="$DEF_MODEL"
 AGENT_MODELS="$(TENANT_ENV_GET AGENT_MODELS "")"
 export DEFAULT_MODEL AGENT_MODELS
+# The same for the OpenShell settings the wizard may have edited: daemon
+# startup layers this process's exported env over the persisted config, so a
+# stale value exported by the caller would otherwise win over the answer.
+[ -z "$OPENSHELL_ENDPOINT" ] || export OPENSHELL_GATEWAY_ENDPOINT="$OPENSHELL_ENDPOINT"
+[ -z "$OPENSHELL_IMAGE" ] || export OPENSHELL_SANDBOX_IMAGE="$OPENSHELL_IMAGE"
 
 echo
 printf '  %-16s %-8s %-10s\n' AGENT CLI ACCOUNT
@@ -1038,10 +1166,10 @@ except DaemonError as exc:
 import sys
 sys.path.insert(0, "h-app")
 import os, redis
-from core.registry import port_type
+from core.registry import COLLEAGUE_PORT_TYPES, port_type
 r = redis.Redis.from_url(os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"))
 pt = port_type(r, pod=os.environ["POD"], tenant=os.environ["TENANT"], agent=sys.argv[1])
-print("1" if pt == "tmux" else "0")
+print("1" if pt in COLLEAGUE_PORT_TYPES else "0")
 ' "$a")"
             if [ "$ALREADY" = "1" ]; then
                 echo "  • $a: already running"
@@ -1053,6 +1181,12 @@ print("1" if pt == "tmux" else "0")
             for pair in ${PROFILE_MAP_EXISTING//,/ }; do [ "${pair%%=*}" = "$a" ] && PROF_FOR_A="${pair#*=}"; done
             EP_FOR_A=""
             for pair in ${PROVIDER_MAP_EXISTING//,/ }; do [ "${pair%%=*}" = "$a" ] && EP_FOR_A="${pair#*=}"; done
+            PORT_FOR_A="$("$PYTHON" -m services.tenant_config get "$TENANT" DEFAULT_PORT tmux)"
+            for pair in ${PORT_MAP_EXISTING//,/ }; do [ "${pair%%=*}" = "$a" ] && PORT_FOR_A="${pair#*=}"; done
+            MODEL_FOR_A="${DEFAULT_MODEL:-}"
+            for pair in ${AGENT_MODELS//,/ }; do [ "${pair%%=*}" = "$a" ] && MODEL_FOR_A="${pair#*=}"; done
+            EFFORT_FOR_A="$("$PYTHON" -m services.tenant_config get "$TENANT" DEFAULT_EFFORT "")"
+            for pair in ${EFFORT_MAP_EXISTING//,/ }; do [ "${pair%%=*}" = "$a" ] && EFFORT_FOR_A="${pair#*=}"; done
 
             # ⚠ --wait, not a bare exit-code check -- hire's own exit 0
             # without it only proves the StartAgent envelope was durably
@@ -1090,6 +1224,20 @@ print("1" if pt == "tmux" else "0")
             HIRE_ARGS=("$a" --cli "$CLI_FOR_A" --wait)
             [ "$PROF_FOR_A" != "default" ] && HIRE_ARGS+=(--profile "$PROF_FOR_A")
             [ -n "$EP_FOR_A" ] && HIRE_ARGS+=(--provider "$EP_FOR_A")
+            # ⚠ --model/--effort are headless/openshell-only: `office hire`
+            # rejects them on a tmux hire (a tmux agent's model comes from
+            # the reconciler's own DEFAULT_MODEL/AGENT_MODELS env instead).
+            # A local provider's model wins over a vendor model, so --model
+            # is withheld whenever a provider is set.
+            if [ "$PORT_FOR_A" != "tmux" ]; then
+                HIRE_ARGS+=(--port "$PORT_FOR_A")
+            fi
+            if [ "$PORT_FOR_A" = "headless" ] || [ "$PORT_FOR_A" = "openshell" ]; then
+                [ -n "$MODEL_FOR_A" ] && [ -z "$EP_FOR_A" ] && HIRE_ARGS+=(--model "$MODEL_FOR_A")
+                [ -n "$EFFORT_FOR_A" ] && HIRE_ARGS+=(--effort "$EFFORT_FOR_A")
+            fi
+            PORT_NOTE=""
+            [ "$PORT_FOR_A" != "tmux" ] && PORT_NOTE=", port=$PORT_FOR_A"
             HIRE_OUTPUT="$(AGENT_NAME=host POD="$POD" TENANT="$TENANT" REDIS_URL="$REDIS_URL" \
                 "$PYTHON" -m modules.office.cli hire "${HIRE_ARGS[@]}" 2>&1)"
             HIRE_STATUS=$?
@@ -1098,14 +1246,14 @@ print("1" if pt == "tmux" else "0")
                 HIRE_HAD_ERROR=1
                 HIRE_ERROR_SUMMARY+=("$a: hire failed (rejected -- see the line above for detail)")
             elif [ "$HIRE_STATUS" -eq 2 ]; then
-                echo "  • $a: requested ($CLI_FOR_A${PROF_FOR_A:+, account=$PROF_FOR_A}${EP_FOR_A:+, provider=$EP_FOR_A}) -- no rejection seen; run 'office status' if you want to confirm it came up"
+                echo "  • $a: requested ($CLI_FOR_A${PORT_NOTE}${PROF_FOR_A:+, account=$PROF_FOR_A}${EP_FOR_A:+, provider=$EP_FOR_A}) -- no rejection seen; run 'office status' if you want to confirm it came up"
             elif [ "$HIRE_STATUS" -eq 0 ]; then
                 # Not currently reachable via --wait (see modules/office/
                 # cli.py's own contract) -- kept as its own explicit case,
                 # not folded into the error branch below, so a future
                 # attributable-success signal can land here without this
                 # dispatch silently mis-routing it.
-                echo "  • $a: hired ($CLI_FOR_A${PROF_FOR_A:+, account=$PROF_FOR_A}${EP_FOR_A:+, provider=$EP_FOR_A})"
+                echo "  • $a: hired ($CLI_FOR_A${PORT_NOTE}${PROF_FOR_A:+, account=$PROF_FOR_A}${EP_FOR_A:+, provider=$EP_FOR_A})"
             else
                 echo "  • $a: hire setup error (unexpected exit $HIRE_STATUS, not admitted or rejected -- treat as not sent) -- $HIRE_OUTPUT" >&2
                 HIRE_HAD_ERROR=1

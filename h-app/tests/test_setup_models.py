@@ -142,7 +142,7 @@ def test_wizard_models_keep_exceptions_when_default_changes(wizard_env, monkeypa
     args = ["--venv", sys.prefix, "--skip-install", "--skip-deps", "--no-daemons"]
     answers = [
         "", "", "2", "", "observer",  # roster
-        "", "", "", "observer", "codex",  # accounts / CLI exception
+        "", "", "", "", "observer", "codex", "",  # accounts / default mode / CLI + mode exception
         "tenant-model", "observer", "agent-model",  # vendor models
         "", "",  # provider / Telegram
     ]
@@ -151,7 +151,7 @@ def test_wizard_models_keep_exceptions_when_default_changes(wizard_env, monkeypa
     assert "Model examples for claude" in output
     assert "Model example for codex" in output
     rerun = list(DEFAULT_PATH_ANSWERS)
-    rerun[7] = "new-model"
+    rerun[8] = "new-model"
     output, code = _run_wizard(str(REPO_ROOT), args, ctx["env"], rerun)
     assert code == 0, output
     output, code = _run_wizard(str(REPO_ROOT), args, ctx["env"], DEFAULT_PATH_ANSWERS)

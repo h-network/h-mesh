@@ -78,7 +78,8 @@ def _env(bin_dir: Path) -> dict:
                            "API_TLS_KEY", "H_MESH_ALLOW_PLAINTEXT", "H_MESH_CA_CERT",
                            "SESSION_TLS_CERT", "SESSION_TLS_KEY", "H_MESH_TLS_DIR",
                            "H_MESH_OFFICE_NETWORK", "H_MESH_OFFICE_ALIAS", "OFFICE_NETWORK",
-                           "AGENT_PROVIDERS")):
+                           "AGENT_PROVIDERS", "DEFAULT_PORT", "OPENSHELL_GATEWAY_ENDPOINT",
+                           "OPENSHELL_SANDBOX_IMAGE", "OPENSHELL_GATEWAY_BEARER_TOKEN")):
             del env[key]
     return env
 
@@ -88,8 +89,8 @@ def _env_file_text(path: Path) -> str:
 
 
 def _with_defaults(answers: list[str]) -> list[str]:
-    """Accept default office network, default port publishing, default single account, and no local provider."""
-    return [*answers[:2], "", "", "", "", "", answers[2], "", *answers[3:]]
+    """Accept default agent mode, default office network, default port publishing, default single account, and no local provider."""
+    return [*answers[:2], "", "", "", "", "", "", answers[2], "", *answers[3:]]
 
 
 def test_banner_prints_at_a_real_terminal(tmp_path):
@@ -292,7 +293,7 @@ def test_port_prompt_accepts_custom_ports(tmp_path):
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
         # agents, cli, office net=none, bind=yes, api, session, single account, oauth, local provider=no, telegram=no
-        answers=["", "", "", "y", "18080", "18081", "", "", "", "n", "", "y"],
+        answers=["", "", "", "", "y", "18080", "18081", "", "", "", "n", "", "y"],
     )
     assert code == 0, output
     text = _env_file_text(env_file)
@@ -308,7 +309,7 @@ def test_port_prompt_can_disable_host_publishing(tmp_path):
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
         # agents, cli, office net=none, bind=no (no port prompts), single account, oauth, local provider=no, telegram=no (no TLS prompt when unreachable)
-        answers=["", "", "", "n", "", "", "", "n"],
+        answers=["", "", "", "", "n", "", "", "", "n"],
     )
     assert code == 0, output
     assert "H_MESH_BIND_PORTS=0" in _env_file_text(env_file)
@@ -324,7 +325,7 @@ def test_multiple_accounts_and_oauth_tokens_are_persisted(tmp_path):
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
         # agents, cli, office net=none, bind=yes, api, session, multi=yes, count, account names/tokens, default, local provider=no, telegram=no
-        answers=["", "", "", "", "", "", "y", "2", "", "tok-default", "backup", "tok-backup", "backup", "", "n", "", "y"],
+        answers=["", "", "", "", "", "", "", "y", "2", "", "tok-default", "backup", "tok-backup", "backup", "", "n", "", "y"],
     )
     assert code == 0, output
     text = _env_file_text(env_file)
@@ -347,7 +348,7 @@ def test_multiple_account_rerun_keeps_existing_names_and_tokens(tmp_path):
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
         # agents, cli, office net=none, bind=yes, api, session, multi=yes, keep count/names/tokens/default, local provider=no, telegram=no
-        answers=["", "", "", "", "", "", "y", "", "", "", "", "", "", "", "n", "", "y"],
+        answers=["", "", "", "", "", "", "", "y", "", "", "", "", "", "", "", "n", "", "y"],
     )
     assert code == 0, output
     text = _env_file_text(env_file)
@@ -366,7 +367,7 @@ def test_local_provider_interactive_and_noninteractive_and_rerun(tmp_path):
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
         answers=[
-            "architect,worker", "", "", "n", "", "",
+            "architect,worker", "", "", "", "n", "", "",
             "y", "http://10.0.0.5:8000/v1/", "nemotron-30b", "", "secret-prov-tok",
             "n",
         ],
@@ -388,7 +389,7 @@ def test_local_provider_interactive_and_noninteractive_and_rerun(tmp_path):
     output_rerun, code_rerun = _run_wizard(
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
-        answers=["", "", "", "", "", "", "", "n"],
+        answers=["", "", "", "", "", "", "", "", "n"],
     )
     assert code_rerun == 0, output_rerun
     assert "A local model provider is already configured (http://10.0.0.5:8000, nemotron-30b). Keep it? [Y/n]:" in output_rerun
@@ -403,7 +404,7 @@ def test_local_provider_interactive_and_noninteractive_and_rerun(tmp_path):
     output_remove, code_remove = _run_wizard(
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
-        answers=["", "", "", "", "", "", "n", "n"],
+        answers=["", "", "", "", "", "", "", "n", "n"],
     )
     assert code_remove == 0, output_remove
     assert "A local model provider is already configured (http://10.0.0.5:8000, nemotron-30b). Keep it? [Y/n]:" in output_remove
@@ -448,3 +449,52 @@ def test_local_provider_interactive_and_noninteractive_and_rerun(tmp_path):
     assert "PROVIDER_LOCAL_MODEL=" not in cleared
     assert "PROVIDER_LOCAL_TOKEN=" not in cleared
     assert "AGENT_PROVIDERS=" not in cleared
+
+
+def test_wizard_default_mode_is_tmux_and_never_asks_about_openshell(tmp_path):
+    _fake_docker(tmp_path)
+    env_file = tmp_path / "office.env"
+    output, code = _run_wizard(
+        ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
+        env=_env(tmp_path),
+        answers=_with_defaults(["", "", "", "n", "", "y"]),
+    )
+    assert code == 0, output
+    assert "Default agent mode (tmux/headless/openshell) [tmux]:" in output
+    assert "OpenShell gateway endpoint" not in output
+    assert "DEFAULT_PORT=tmux" in _env_file_text(env_file)
+
+
+def test_wizard_grok_and_headless_are_accepted_without_openshell_prompts(tmp_path):
+    _fake_docker(tmp_path)
+    env_file = tmp_path / "office.env"
+    answers = _with_defaults(["", "grok", "", "n", "", "y"])
+    answers[2] = "headless"  # default agent mode follows the CLI prompt
+    output, code = _run_wizard(
+        ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
+        env=_env(tmp_path), answers=answers,
+    )
+    assert code == 0, output
+    text = _env_file_text(env_file)
+    assert "DEFAULT_CLI=grok" in text and "DEFAULT_PORT=headless" in text
+    assert "OpenShell gateway endpoint" not in output
+    assert "OPENSHELL_" not in text
+
+
+def test_wizard_openshell_mode_prompts_for_gateway_and_image_and_persists_them(tmp_path):
+    _fake_docker(tmp_path)
+    env_file = tmp_path / "office.env"
+    answers = _with_defaults(["", "", "", "n", "", "y"])
+    # CLI blank, mode=openshell, then the two OpenShell prompts, then the rest
+    answers[2:3] = ["openshell", "https://gw.example:8443", "registry.example/sandbox:1"]
+    output, code = _run_wizard(
+        ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
+        env=_env(tmp_path), answers=answers,
+    )
+    assert code == 0, output
+    text = _env_file_text(env_file)
+    assert "DEFAULT_PORT=openshell" in text
+    assert "OPENSHELL_GATEWAY_ENDPOINT=https://gw.example:8443" in text
+    assert "OPENSHELL_SANDBOX_IMAGE=registry.example/sandbox:1" in text
+    summary = (tmp_path / "SUMMARY.md").read_text()
+    assert "gateway https://gw.example:8443, image registry.example/sandbox:1" in summary

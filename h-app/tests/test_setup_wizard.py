@@ -24,9 +24,9 @@ SETUP_SH = REPO_ROOT / "setup.sh"
 
 # One blank answer per prompt in the "accept every default" path: pod,
 # tenant, agent count, multiple-accounts?, default account's OAuth token,
-# default CLI, CLI/account exceptions, default model, model exceptions,
+# default CLI, default agent mode, CLI/mode/account exceptions, default model, model exceptions,
 # local provider?, Telegram bot?.
-DEFAULT_PATH_ANSWERS = [""] * 11
+DEFAULT_PATH_ANSWERS = [""] * 12
 
 
 def _run_wizard(cwd: str, args: list[str], env: dict, answers: list[str], timeout: float = 60) -> tuple[str, int]:
@@ -263,8 +263,10 @@ def test_wizard_hires_a_per_agent_cli_exception_with_the_right_cli(wizard_env):
         "",       # use more than one account? -> n
         "",       # OAuth token for 'default'
         "",       # default CLI -> claude
+        "",       # default agent mode -> tmux
         "sme-2",  # any agents differing
         "codex",  # sme-2 -- CLI
+        "",  # sme-2 -- mode -> tmux
         "",       # default vendor model -> CLI default
         "",       # model exceptions -> none
         "",       # local model provider? -> n
@@ -320,8 +322,10 @@ def test_wizard_rerun_preserves_a_per_agent_cli_exception(wizard_env, monkeypatc
         "",           # use more than one account? -> n
         "",           # OAuth token for 'default'
         "",           # default CLI -> claude
+        "",           # default agent mode -> tmux
         "observer",   # any agents differing
         "codex",      # observer -- CLI
+        "",      # observer -- mode -> tmux
         "",           # default vendor model -> CLI default
         "",           # model exceptions -> none
         "",           # local model provider? -> n
@@ -375,9 +379,11 @@ def test_wizard_rerun_preserves_a_per_agent_account_exception(wizard_env, monkey
         "backup",     # account #2 name
         "",           # OAuth token for 'backup'
         "",           # default CLI -> claude
+        "",           # default agent mode -> tmux
         "",           # default account for every agent -> default
         "observer",   # any agents differing
         "",           # observer -- CLI [claude] -> keep
+        "",           # observer -- mode -> tmux
         "backup",     # observer -- account
         "",           # default vendor model -> CLI default
         "",           # model exceptions -> none
@@ -410,6 +416,7 @@ def test_wizard_rerun_preserves_a_per_agent_account_exception(wizard_env, monkey
         "",  # account #2 name [backup] -> keep
         "",  # OAuth token for 'backup' [keep existing]
         "",  # default CLI -> claude
+        "",  # default agent mode -> tmux
         "",  # default account for every agent [default] -> keep
         "",  # any agents differing -> blank, no exceptions re-typed
         "",  # default vendor model -> CLI default
@@ -445,6 +452,7 @@ def test_wizard_provided_token_reaches_the_daemon_hiring_the_first_agent_in_the_
         "",              # use more than one account? -> n
         "test-token-abc",  # OAuth token for 'default'
         "",              # default CLI
+        "",              # default agent mode -> tmux
         "",              # any agents differing
         "",              # default vendor model -> CLI default
         "",              # model exceptions -> none
@@ -506,6 +514,7 @@ def test_wizard_persists_telegram_config_and_generates_an_api_token(wizard_env, 
         "",                     # use more than one account? -> n
         "",                     # OAuth token for 'default'
         "",                     # default CLI
+        "",                     # default agent mode -> tmux
         "",                     # any agents differing
         "",                     # default vendor model -> CLI default
         "",                     # model exceptions -> none
@@ -539,7 +548,7 @@ def test_wizard_persists_telegram_config_and_generates_an_api_token(wizard_env, 
 def test_wizard_requires_both_bot_token_and_chat_id(wizard_env, monkeypatch):
     ctx = wizard_env
     answers = [
-        "", "", "", "", "", "", "", "", "", "",  # defaults through local provider
+        "", "", "", "", "", "", "", "", "", "", "",  # defaults through local provider
         "y",                    # Run the Telegram bot? -> y
         "fake-bot-token-123",   # Telegram Bot Token
         "",                     # Telegram Chat ID -- left blank
@@ -583,6 +592,7 @@ def test_wizard_round_trips_a_custom_provider_name_through_a_re_run(wizard_env, 
         "",                   # use more than one account? -> n
         "",                   # OAuth token for 'default'
         "",                   # default CLI
+        "",                   # default agent mode -> tmux
         "",                   # any agents differing
         "",                   # default vendor model -> CLI default
         "",                   # model exceptions -> none
@@ -626,6 +636,7 @@ def test_wizard_round_trips_a_custom_provider_name_through_a_re_run(wizard_env, 
         "",  # use more than one account? -> n
         "",  # OAuth token for 'default'
         "",  # default CLI
+        "",  # default agent mode -> tmux
         "",  # any agents differing
         "",  # default vendor model -> CLI default
         "",  # model exceptions -> none
@@ -649,3 +660,184 @@ def test_wizard_round_trips_a_custom_provider_name_through_a_re_run(wizard_env, 
         "declining the provider prompt on a re-run must not create a redundant "
         "'local'-named entry alongside the real one"
     )
+
+
+_NO_DAEMONS_ARGS = ["--venv", sys.prefix, "--skip-install", "--skip-deps", "--no-daemons"]
+
+
+def _persisted(ctx, monkeypatch):
+    monkeypatch.setenv("H_MESH_STATE_DIR", ctx["env"]["H_MESH_STATE_DIR"])
+    return read_tenant_env(ctx["tenant"])
+
+
+def test_wizard_default_path_keeps_tmux_and_persists_no_headless_settings(wizard_env, monkeypatch):
+    ctx = wizard_env
+    output, code = _run_wizard(
+        cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=DEFAULT_PATH_ANSWERS,
+    )
+    assert code == 0, output
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted.get("DEFAULT_PORT") == "tmux"
+    for key in ("AGENT_PORTS", "DEFAULT_EFFORT", "AGENT_EFFORTS",
+                "OPENSHELL_GATEWAY_ENDPOINT", "OPENSHELL_SANDBOX_IMAGE"):
+        assert key not in persisted
+    assert "OpenShell gateway endpoint" not in output
+    assert "ambient" not in "".join(persisted.values())
+
+
+def test_wizard_default_agent_mode_headless_is_persisted_without_openshell_prompts(wizard_env, monkeypatch):
+    ctx = wizard_env
+    answers = list(DEFAULT_PATH_ANSWERS)
+    answers[6] = "headless"  # default agent mode
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=answers)
+    assert code == 0, output
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted["DEFAULT_PORT"] == "headless"
+    assert "AGENT_PORTS" not in persisted
+    assert "OpenShell gateway endpoint" not in output
+
+
+def test_wizard_default_agent_mode_openshell_prompts_for_gateway_and_image(wizard_env, monkeypatch):
+    ctx = wizard_env
+    answers = [
+        "", "", "", "", "",   # pod, tenant, agents, more accounts?, token
+        "grok",               # default CLI
+        "openshell",          # default agent mode
+        "",                   # exceptions
+        "",                   # default vendor model
+        "",                   # model exceptions
+        "https://gw.example:8443",  # OpenShell gateway endpoint
+        "registry.example/sandbox:1",  # OpenShell sandbox image
+        "",                   # local provider?
+        "",                   # Telegram bot?
+    ]
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=answers)
+    assert code == 0, output
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted["DEFAULT_CLI"] == "grok"
+    assert persisted["DEFAULT_PORT"] == "openshell"
+    assert persisted["OPENSHELL_GATEWAY_ENDPOINT"] == "https://gw.example:8443"
+    assert persisted["OPENSHELL_SANDBOX_IMAGE"] == "registry.example/sandbox:1"
+
+
+def test_wizard_per_agent_exception_can_set_cli_mode_and_effort(wizard_env, monkeypatch):
+    ctx = wizard_env
+    answers = [
+        "", "", "2", "", "sme-2", "", "",  # pod, tenant, 2 agents, names, accounts, token
+        "",                                 # default CLI
+        "",                                 # default agent mode -> tmux
+        "sme-2",                            # agents differing
+        "grok",                             # sme-2 -- CLI
+        "headless",                         # sme-2 -- mode
+        "high",                             # sme-2 -- reasoning effort (asked: not tmux)
+        "",                                 # default vendor model
+        "",                                 # model exceptions
+        "",                                 # local provider?
+        "",                                 # Telegram bot?
+    ]
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=answers)
+    assert code == 0, output
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted["AGENT_CLIS"] == "sme-2=grok"
+    assert persisted["AGENT_PORTS"] == "sme-2=headless"
+    assert persisted["AGENT_EFFORTS"] == "sme-2=high"
+    assert persisted["DEFAULT_PORT"] == "tmux"
+    assert "DEFAULT_EFFORT" not in persisted
+
+
+def test_wizard_rejects_an_unknown_agent_mode(wizard_env):
+    ctx = wizard_env
+    answers = list(DEFAULT_PATH_ANSWERS)
+    answers[6] = "bogus"
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=answers)
+    assert code == 2, output
+    assert "must be one of: tmux, headless, openshell" in output
+
+
+def test_wizard_resolved_openshell_settings_beat_values_exported_by_the_caller(wizard_env, tmp_path):
+    ctx = wizard_env
+    # A stand-in interpreter: the daemon-start step only records the
+    # OpenShell settings it was exported (what merged_daemon_env would layer
+    # over the persisted config), and the roster hire is a forced "requested".
+    log = tmp_path / "daemon-env.log"
+    fake_venv = tmp_path / "fake_venv"
+    (fake_venv / "bin").mkdir(parents=True)
+    wrapper = fake_venv / "bin" / "python"
+    wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        'case " $* " in\n'
+        f'  *start_daemons*) printf \'%s|%s\\n\' "${{OPENSHELL_GATEWAY_ENDPOINT:-}}" "${{OPENSHELL_SANDBOX_IMAGE:-}}" > "{log}"; exit 0 ;;\n'
+        '  *"modules.office.cli hire "*) exit 2 ;;\n'
+        "esac\n"
+        f'exec {sys.executable} "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    env = dict(ctx["env"])
+    env["OPENSHELL_GATEWAY_ENDPOINT"] = "https://old.invalid:1"
+    env["OPENSHELL_SANDBOX_IMAGE"] = "old/image:1"
+    answers = [
+        "", "", "", "", "",   # pod, tenant, agents, more accounts?, token
+        "",                   # default CLI
+        "openshell",          # default agent mode
+        "",                   # exceptions
+        "",                   # default vendor model
+        "",                   # model exceptions
+        "https://new.example:8443",  # OpenShell gateway endpoint (overrides the exported one)
+        "new/image:2",        # OpenShell sandbox image
+        "",                   # local provider?
+        "",                   # Telegram bot?
+    ]
+    output, code = _run_wizard(
+        cwd=str(REPO_ROOT), args=["--venv", str(fake_venv), "--skip-install", "--skip-deps"],
+        env=env, answers=answers, timeout=90,
+    )
+    assert code == 0, output
+    assert log.read_text().strip() == "https://new.example:8443|new/image:2"
+
+
+def test_wizard_default_single_agent_seeds_its_model_and_survives_a_blank_rerun(wizard_env, monkeypatch):
+    # No roster yet + a non-tmux default + a default model: the implicit
+    # "architect" must follow the default model, not persist `architect=`.
+    ctx = wizard_env
+    ctx["env"]["DEFAULT_PORT"] = "headless"
+    ctx["env"]["DEFAULT_MODEL"] = "vendor-m"
+    for run in (1, 2):
+        output, code = _run_wizard(
+            cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=DEFAULT_PATH_ANSWERS,
+        )
+        assert code == 0, f"run {run}: {output}"
+        persisted = _persisted(ctx, monkeypatch)
+        assert persisted["DEFAULT_PORT"] == "headless"
+        assert persisted["DEFAULT_MODEL"] == "vendor-m"
+        assert "AGENT_MODELS" not in persisted, persisted.get("AGENT_MODELS")
+        assert "AGENT_PORTS" not in persisted and "AGENT_EFFORTS" not in persisted
+
+
+def test_wizard_editing_only_mode_keeps_an_agents_cli_and_account_overrides(wizard_env, monkeypatch):
+    ctx = wizard_env
+    first = [
+        "", "", "2", "", "observer",  # pod, tenant, 2 agents
+        "y", "2", "", "", "backup", "",  # two accounts, no tokens
+        "", "", "",                    # default CLI, default mode, default account
+        "observer", "codex", "", "backup",  # observer: CLI codex, mode tmux, account backup
+        "", "", "", "",                # default model, model exceptions, provider, Telegram
+    ]
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=first, timeout=60)
+    assert code == 0, output
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted["AGENT_CLIS"] == "observer=codex"
+    assert persisted["AGENT_PROFILES"] == "observer=backup"
+
+    rerun = [
+        "", "", "",                    # pod, tenant, keep roster
+        "y", "", "", "", "", "",       # keep both accounts, no new tokens
+        "", "", "",                    # default CLI, default mode, default account
+        "observer", "", "headless", "", "",  # observer: CLI keep, mode headless, effort blank, account keep
+        "", "", "", "",                # default model, model exceptions, provider, Telegram
+    ]
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=rerun, timeout=60)
+    assert code == 0, output
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted["AGENT_CLIS"] == "observer=codex"
+    assert persisted["AGENT_PROFILES"] == "observer=backup"
+    assert persisted["AGENT_PORTS"] == "observer=headless"

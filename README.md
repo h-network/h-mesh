@@ -64,7 +64,9 @@ container or host installation, defaulting to container; press Enter for
 container or type `host` for the host path. `--host` skips that picker and
 opens the interactive host wizard: pod/tenant name, how many agents and
 their names (`architect` is agent #1 by default), which CLI each runs
-(claude/codex/agy), account setup if more than one credential is needed,
+(claude/codex/agy/grok), how agents are hired (`tmux`, `headless` or
+`openshell` -- a default plus per-agent exceptions, with a reasoning effort for
+non-tmux agents), account setup if more than one credential is needed,
 optional vendor-model choice (a default and per-agent exceptions),
 optional local model provider config (endpoint URL and model id, verified
 with a real probe against the endpoint before it's accepted), and optional
@@ -76,8 +78,8 @@ Piped, scripted, or passed `--non-interactive`, it defaults to host unless
 `--container` or `H_MESH_INSTALL_MODE=container` selects container explicitly.
 It never prompts -- flags,
 environment, and whatever's already been configured for that tenant are all
-it uses. Per-agent exceptions (`AGENT_CLIS`, `AGENT_MODELS`, `AGENT_PROFILES`,
-`AGENT_PROVIDERS`) are each set as a comma-separated list of `agent=value`
+it uses. Per-agent exceptions (`AGENT_CLIS`, `AGENT_MODELS`, `AGENT_PORTS`,
+`AGENT_EFFORTS`, `AGENT_PROFILES`, `AGENT_PROVIDERS`) are each set as a comma-separated list of `agent=value`
 pairs, e.g. `AGENT_CLIS=worker1=codex,worker2=agy` -- exactly one `=` per
 pair, agent name on the left. A malformed entry (wrong separator, a missing
 value) is a hard error, not a silently-ignored one: this matters most for
@@ -184,6 +186,36 @@ quoted `-c model="<id>"` override, including when resuming. Local-provider
 agents use `PROVIDER_<NAME>_MODEL` instead and receive no vendor-model flag.
 Settings are loaded when the reconciler starts and apply to subsequent
 launches; changing them does not switch an already-running CLI session.
+
+### Agent mode, effort and OpenShell
+
+`DEFAULT_PORT` (`tmux`, `headless` or `openshell`; default `tmux`) chooses how
+the roster is hired, and `AGENT_PORTS=agent=mode,...` overrides it per agent.
+`DEFAULT_EFFORT` / `AGENT_EFFORTS` set an optional reasoning effort the same
+way (free text without whitespace or commas, like a model ID). An unknown mode,
+a malformed pair, or an effort with whitespace or commas is a hard error and
+nothing is saved. The interactive wizard asks `Default agent mode
+(tmux/headless/openshell) [tmux]:` right after the default CLI (blank keeps the
+saved or `tmux` value), and, for an agent you customise, its mode and (for a
+non-tmux agent) its effort.
+
+Roster hires pass `--port <mode>` for non-tmux agents. Only `headless` and
+`openshell` agents also get `--model` (omitted for an agent on a local
+provider, whose model wins) and `--effort`; `office hire` rejects both on a
+`tmux` agent, so they are never passed there. Agents already registered as
+`headless` or `openshell` are skipped on a rerun, like running tmux agents.
+
+`OPENSHELL_GATEWAY_ENDPOINT` and `OPENSHELL_SANDBOX_IMAGE` are saved when set
+in the environment or the tenant config; the interactive wizard asks for them
+only when the default mode or some agent's mode is `openshell`. The gateway
+bearer token (`OPENSHELL_GATEWAY_BEARER_TOKEN`) and TLS settings are never
+prompted for or printed; they are carried across a setup rerun.
+
+```bash
+AGENTS=architect,worker DEFAULT_CLI=grok DEFAULT_PORT=headless DEFAULT_EFFORT=medium \
+  AGENT_PORTS=worker=openshell OPENSHELL_GATEWAY_ENDPOINT=https://gw.example:8443 \
+  ./setup.sh --host --non-interactive
+```
 Restart the office daemons to reload settings after changing them on a rerun.
 
 ## Container
@@ -207,7 +239,9 @@ which you want before anything else, with container as the default -- see
 "Bootstrap script" above. Selecting container or passing `--container`
 hands off entirely to `container/bootstrap.sh`, a smaller wizard (same
 banner as the host wizard) that collects `POD`/`TENANT`/`AGENTS`/
-`DEFAULT_CLI`, an optional shared `h-mesh` office network choice (`1` none,
+`DEFAULT_CLI` (claude/codex/agy/grok), the default agent mode `DEFAULT_PORT`
+(`tmux`/`headless`/`openshell`; with `openshell` it also asks for
+`OPENSHELL_GATEWAY_ENDPOINT` and `OPENSHELL_SANDBOX_IMAGE`), an optional shared `h-mesh` office network choice (`1` none,
 `2` create a new office network, or `3` join an existing office network),
 whether to publish the API/session ports (and which host
 ports to use), one or more Claude account names, and each account's OAuth
@@ -316,7 +350,8 @@ own `$HOME/.h-mesh/tmux` socket directory -- not the host's tmux, and not
 guessable from a bare `tmux attach` run outside the container.
 
 Every non-interactive env var from "Bootstrap script" above (`AGENTS`,
-`DEFAULT_CLI`, `ACCOUNTS`, `AGENT_CLIS`/`AGENT_PROFILES`/`AGENT_PROVIDERS`,
+`DEFAULT_CLI`, `DEFAULT_PORT`, `ACCOUNTS`, `AGENT_CLIS`/`AGENT_PROFILES`/`AGENT_PROVIDERS`,
+`AGENT_PORTS`/`AGENT_EFFORTS`/`DEFAULT_EFFORT`, `OPENSHELL_GATEWAY_ENDPOINT`/`OPENSHELL_SANDBOX_IMAGE`,
 `CLAUDE_OAUTH_TOKEN_<PROFILE>`, `PROVIDER_LOCAL_*`, `TELEGRAM_*`,
 `API_TOKEN`, `H_MESH_BIND_PORTS`, `API_PORT`, and `SESSION_PORT`) applies
 unchanged. `bootstrap.sh`'s interactive wizard prompts
@@ -332,7 +367,11 @@ or non-interactively via `--provider-url`,
 incorrectly, treated as file-only "advanced" options; a working office
 always needs some credential, and the choice to enable Telegram is one the
 host wizard already offered. Per-agent CLI/account assignment and other
-exceptions (`AGENT_CLIS`/`AGENT_PROFILES`) remain file-only. `API_TOKEN` is never
+exceptions (`AGENT_CLIS`/`AGENT_PROFILES`/`AGENT_PORTS`/`AGENT_EFFORTS`) remain file-only.
+Non-interactive flags are `--cli <claude|codex|agy|grok>`, `--port <tmux|headless|openshell>`,
+`--openshell-gateway URL` and `--openshell-image IMAGE`; `SUMMARY.md` and the pre-launch
+summary show the mode, gateway and image, and only whether a gateway bearer token is
+set (never its value). `API_TOKEN` is never
 prompted anywhere. Both host setup and container bootstrap generate 32 random
 bytes (64 hex characters) when no token is configured, including without
 Telegram. Container bootstrap persists it in `offices/<pod>/<tenant>/.env`

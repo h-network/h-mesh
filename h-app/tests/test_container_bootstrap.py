@@ -158,8 +158,8 @@ def test_bootstrap_interactive_without_telegram_explicitly_selects_transport(tmp
     log = tmp_path / "docker.log"
     _fake_docker(tmp_path, log)
     env_file = tmp_path / ".env"
-    # agents, CLI, office network, publish, API port, session port, accounts, OAuth, local provider, Telegram
-    answers = ["", "", "", "", "", "", "", "", "", ""]
+    # agents, CLI, agent mode, office network, publish, API port, session port, accounts, OAuth, local provider, Telegram
+    answers = ["", "", "", "", "", "", "", "", "", "", ""]
     answers += ["", "y"] if transport == "plaintext" else [str(cert), str(key), ""]
     output, code = _bootstrap_wizard(env_file, _env_with_fake_docker(tmp_path), answers)
     assert code == 0, output
@@ -181,7 +181,7 @@ def test_bootstrap_interactive_declining_plaintext_requires_tls(tmp_path):
     log = tmp_path / "docker.log"
     _fake_docker(tmp_path, log)
     env_file = tmp_path / ".env"
-    output, code = _bootstrap_wizard(env_file, _env_with_fake_docker(tmp_path), [""] * 12)
+    output, code = _bootstrap_wizard(env_file, _env_with_fake_docker(tmp_path), [""] * 13)
     assert code != 0
     assert "choose TLS or explicitly accept plaintext" in output
     assert "up -d" not in log.read_text()
@@ -204,6 +204,10 @@ _SCRUBBED_BOOTSTRAP_ENV_VARS = (
     "TENANT",
     "AGENTS",
     "DEFAULT_CLI",
+    "DEFAULT_PORT",
+    "OPENSHELL_GATEWAY_ENDPOINT",
+    "OPENSHELL_SANDBOX_IMAGE",
+    "OPENSHELL_GATEWAY_BEARER_TOKEN",
     "H_MESH_OFFICE_NETWORK",
     "H_MESH_OFFICE_ALIAS",
     "OFFICE_NETWORK",
@@ -894,7 +898,7 @@ def test_office_network_idempotent_rerun_and_explicit_detach(tmp_path):
 
     # Interactive rerun with all blank answers also keeps the existing office network.
     out_interactive, code_interactive = _bootstrap_wizard(
-        env_file, base_env, ["", "", "", "", "", "", "", ""]
+        env_file, base_env, ["", "", "", "", "", "", "", "", ""]
     )
     assert code_interactive == 0, out_interactive
     assert "H_MESH_OFFICE_NETWORK=hmesh-idem" in env_file.read_text()
@@ -960,7 +964,7 @@ def test_office_network_interactive_picker_filters_by_label_and_creates_or_joins
     env_file = office_dir / ".env"
 
     # Choice 3 (join existing) -> pick #2 (hmesh-beta) -> publish ports default no ("") -> accounts/OAuth/local provider/Telegram -> plaintext ("", "y")
-    answers_join = ["", "", "3", "2", "", "", "", "", "", "", "y"]
+    answers_join = ["", "", "", "3", "2", "", "", "", "", "", "", "y"]
     output, code = _bootstrap_wizard(env_file, _env_with_fake_docker(tmp_path), answers_join)
     assert code == 0, output
     assert "1) hmesh-alpha" in output
@@ -988,7 +992,7 @@ def test_office_network_interactive_picker_filters_by_label_and_creates_or_joins
     single_env = _env_with_fake_docker(tmp_path)
     single_env["PATH"] = f"{single_bin}:{single_env['PATH']}"
     single_env["H_MESH_ALLOW_PLAINTEXT"] = "1"
-    answers_join_single = ["", "", "3", "", "", "", "", "", ""]
+    answers_join_single = ["", "", "", "3", "", "", "", "", "", ""]
     output_single, code_single = _bootstrap_wizard(env_single, single_env, answers_join_single)
     assert code_single == 0, output_single
     assert "Join office network (number or name) [hmesh-only]:" in output_single
@@ -999,7 +1003,7 @@ def test_office_network_interactive_picker_filters_by_label_and_creates_or_joins
     office2_dir.mkdir(parents=True)
     env_file2 = office2_dir / ".env"
     env2 = {**_env_with_fake_docker(tmp_path), "H_MESH_ALLOW_PLAINTEXT": "1"}
-    answers_create = ["", "", "2", "hmesh-created", "", "", "", "", ""]
+    answers_create = ["", "", "", "2", "hmesh-created", "", "", "", "", ""]
     output2, code2 = _bootstrap_wizard(env_file2, env2, answers_create)
     assert code2 == 0, output2
     assert "network create --label io.h-mesh.office-network=1 hmesh-created" in log.read_text()
@@ -1074,3 +1078,127 @@ def test_dockerfile_copied_runtime_scripts_are_world_readable_and_executable(tmp
 
 
 
+
+
+def _run_noninteractive(tmp_path, *extra, env_extra=None, env_file=None):
+    _fake_docker(tmp_path, tmp_path / "docker.log")
+    env_file = env_file or tmp_path / ".env"
+    env = _env_with_fake_docker(tmp_path)
+    env.update(env_extra or {})
+    res = subprocess.run([*_bootstrap_args(env_file), "--non-interactive", *extra],
+                         env=env, capture_output=True, text=True, timeout=10)
+    return res, env_file
+
+
+def test_bootstrap_accepts_grok_and_persists_it(tmp_path):
+    res, env_file = _run_noninteractive(tmp_path, "--cli", "grok")
+    assert res.returncode == 0, res.stderr
+    assert "DEFAULT_CLI=grok" in env_file.read_text()
+    assert "Default CLI:  grok" in res.stdout
+    assert "**Default CLI:** grok" in (tmp_path / "SUMMARY.md").read_text()
+
+
+def test_bootstrap_still_rejects_an_unknown_cli(tmp_path):
+    res, env_file = _run_noninteractive(tmp_path, "--cli", "vim")
+    assert res.returncode == 1
+    assert "claude, codex, agy, or grok" in res.stderr
+    assert "up -d" not in (tmp_path / "docker.log").read_text()
+
+
+def test_bootstrap_default_port_is_tmux_and_openshell_is_not_configured(tmp_path):
+    res, env_file = _run_noninteractive(tmp_path)
+    assert res.returncode == 0, res.stderr
+    text = env_file.read_text()
+    assert "DEFAULT_PORT=tmux" in text
+    assert "OPENSHELL_" not in text
+    assert "Default mode: tmux" in res.stdout
+    assert "OpenShell:" not in res.stdout
+    summary = (tmp_path / "SUMMARY.md").read_text()
+    assert "**Default mode:** tmux" in summary
+    assert "**OpenShell:** not configured" in summary
+
+
+@pytest.mark.parametrize("flag", ["headless", "openshell"])
+def test_bootstrap_port_flag_is_persisted_and_summarised(tmp_path, flag):
+    res, env_file = _run_noninteractive(tmp_path, "--port", flag)
+    assert res.returncode == 0, res.stderr
+    assert f"DEFAULT_PORT={flag}" in env_file.read_text()
+    assert f"Default mode: {flag}" in res.stdout
+    assert f"**Default mode:** {flag}" in (tmp_path / "SUMMARY.md").read_text()
+
+
+def test_bootstrap_port_from_env_and_existing_file_with_flag_winning(tmp_path):
+    res, env_file = _run_noninteractive(tmp_path, env_extra={"DEFAULT_PORT": "headless"})
+    assert res.returncode == 0, res.stderr
+    assert "DEFAULT_PORT=headless" in env_file.read_text()
+    # an existing value is kept on a rerun with no flag or env, and a flag overrides it
+    again, _ = _run_noninteractive(tmp_path, env_file=env_file)
+    assert again.returncode == 0, again.stderr
+    assert "DEFAULT_PORT=headless" in env_file.read_text()
+    flagged, _ = _run_noninteractive(tmp_path, "--port", "openshell", env_file=env_file)
+    assert flagged.returncode == 0, flagged.stderr
+    assert "DEFAULT_PORT=openshell" in env_file.read_text()
+    assert "DEFAULT_PORT=headless" not in env_file.read_text()
+
+
+@pytest.mark.parametrize("bad", ["bogus", "tmux,headless", "Head less"])
+def test_bootstrap_rejects_an_unknown_port_before_writing_or_starting(tmp_path, bad):
+    res, env_file = _run_noninteractive(tmp_path, "--port", bad)
+    assert res.returncode == 1
+    assert "--port must be tmux, headless, or openshell" in res.stderr
+    assert "up -d" not in (tmp_path / "docker.log").read_text()
+    assert not env_file.exists() or "DEFAULT_PORT" not in env_file.read_text()
+
+
+def test_bootstrap_openshell_settings_are_persisted_and_the_summary_is_secret_free(tmp_path):
+    secret = "bearer-secret-value-123"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"OPENSHELL_GATEWAY_BEARER_TOKEN={secret}\n")
+    res, _ = _run_noninteractive(
+        tmp_path, "--port", "openshell",
+        "--openshell-gateway", "https://gw.example:8443",
+        "--openshell-image", "registry.example/sandbox:1",
+        env_file=env_file,
+    )
+    assert res.returncode == 0, res.stderr
+    text = env_file.read_text()
+    assert "OPENSHELL_GATEWAY_ENDPOINT=https://gw.example:8443" in text
+    assert "OPENSHELL_SANDBOX_IMAGE=registry.example/sandbox:1" in text
+    assert f"OPENSHELL_GATEWAY_BEARER_TOKEN={secret}" in text, "an operator-added credential survives"
+    expected = ("gateway https://gw.example:8443, image registry.example/sandbox:1 "
+                "(bearer token: configured)")
+    assert f"OpenShell:    {expected}" in res.stdout
+    summary = (tmp_path / "SUMMARY.md").read_text()
+    assert f"**OpenShell:** {expected}" in summary
+    for surface in (res.stdout, res.stderr, summary, (tmp_path / "attach.sh").read_text(),
+                    (tmp_path / "docker.log").read_text()):
+        assert secret not in surface
+
+
+def test_bootstrap_openshell_values_can_come_from_the_environment(tmp_path):
+    res, env_file = _run_noninteractive(tmp_path, env_extra={
+        "DEFAULT_PORT": "openshell",
+        "OPENSHELL_GATEWAY_ENDPOINT": "https://gw.env:8443",
+        "OPENSHELL_SANDBOX_IMAGE": "img:env",
+    })
+    assert res.returncode == 0, res.stderr
+    text = env_file.read_text()
+    assert "OPENSHELL_GATEWAY_ENDPOINT=https://gw.env:8443" in text
+    assert "OPENSHELL_SANDBOX_IMAGE=img:env" in text
+    assert "bearer token: not set" in res.stdout
+
+
+@pytest.mark.parametrize("flag", ["--openshell-gateway", "--openshell-image"])
+def test_bootstrap_rejects_whitespace_in_openshell_values(tmp_path, flag):
+    res, env_file = _run_noninteractive(tmp_path, flag, "has space")
+    assert res.returncode == 1
+    assert "must not contain whitespace" in res.stderr
+    assert "up -d" not in (tmp_path / "docker.log").read_text()
+
+
+def test_bootstrap_help_documents_the_new_options():
+    res = subprocess.run(["bash", str(BOOTSTRAP), "--help"], capture_output=True, text=True, timeout=10)
+    assert res.returncode == 0
+    for needle in ("claude|codex|agy|grok", "--port <tmux|headless|openshell>",
+                   "--openshell-gateway", "--openshell-image"):
+        assert needle in res.stdout
