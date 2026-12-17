@@ -54,6 +54,7 @@ from lib.board_interaction import (
 )
 from lib.chat_memory import TTL_SECONDS_MAX as _CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
+from lib.git_identity import configure_repo_git_identity_if_unset
 from lib.paths import ensure_workdir_ownership, get_workdir_root
 from lib import doc_store, provider_config
 from lib.paths import get_workdir_root
@@ -2503,7 +2504,13 @@ def _clone_agents(r, *, pod: str, tenant: str, requested: str | None) -> list[st
     return selected
 
 
-def _git_clone(source: str, target: Path, upstream: str) -> tuple[bool, str]:
+def _git_clone(
+    source: str,
+    target: Path,
+    upstream: str,
+    *,
+    agent: str | None = None,
+) -> tuple[bool, str]:
     try:
         clone = subprocess.run(
             ["git", "clone", source, str(target)],
@@ -2514,18 +2521,23 @@ def _git_clone(source: str, target: Path, upstream: str) -> tuple[bool, str]:
         if clone.returncode:
             detail = clone.stderr.strip() or clone.stdout.strip() or "git clone failed"
             return False, detail
-        remote = subprocess.run(
-            ["git", "-C", str(target), "remote", "set-url", "origin", upstream],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if remote.returncode:
-            detail = remote.stderr.strip() or remote.stdout.strip() or "could not set origin"
-            return False, detail
-        ensure_workdir_ownership(target)
-        return True, ""
-    except OSError as exc:
+        try:
+            remote = subprocess.run(
+                ["git", "-C", str(target), "remote", "set-url", "origin", upstream],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if remote.returncode:
+                detail = remote.stderr.strip() or remote.stdout.strip() or "could not set origin"
+                return False, detail
+            if agent is not None:
+                configure_repo_git_identity_if_unset(target, agent)
+            return True, ""
+        finally:
+            if target.exists():
+                ensure_workdir_ownership(target)
+    except (OSError, ValueError, RuntimeError) as exc:
         return False, str(exc)
 
 
@@ -2566,7 +2578,7 @@ def _clone_to_all_command(argv: list[str]) -> None:
             continue
 
         source = str(local_source) if local_source is not None else args.repo_url
-        ok, detail = _git_clone(source, target, args.repo_url)
+        ok, detail = _git_clone(source, target, args.repo_url, agent=agent)
         if ok:
             cloned += 1
             local_source = local_source or target
