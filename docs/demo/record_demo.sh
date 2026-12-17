@@ -11,6 +11,8 @@
 # builds a real office (pod/tenant demo/showcase unless DEMO_POD/DEMO_TENANT say
 # otherwise). Every DEMO_* setting of walkthrough.sh passes straight through.
 #
+# A recording whose walkthrough fails (any nonzero exit) stops before agg and ffmpeg.
+#
 # Usage: docs/demo/record_demo.sh [--check] [--help]
 #   --check   verify asciinema, agg and ffmpeg are installed, then exit (records nothing)
 #   --help    this text
@@ -58,8 +60,28 @@ fi
 cd "$ROOT"
 mkdir -p "$(dirname "$CAST_PATH")" "$(dirname "$GIF_PATH")" "$(dirname "$MP4_PATH")"
 
+# asciinema exits 0 even when the recorded command fails (on every version), so the
+# exit status of the walkthrough is carried out of band: a wrapper writes it to a
+# fresh private file, and only a recorded "0" lets the GIF and MP4 be produced.
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+STATUS_FILE="$WORK/status"
+WRAPPER="$WORK/record-walkthrough.sh"
+cat > "$WRAPPER" <<WRAP
+#!/usr/bin/env bash
+docs/demo/walkthrough.sh
+status=\$?
+echo "\$status" > "$STATUS_FILE"
+exit "\$status"
+WRAP
+chmod 700 "$WRAPPER"
+
 echo "1/3 recording $CAST_PATH ..."
-asciinema rec --overwrite --command "docs/demo/walkthrough.sh" "$CAST_PATH"
+asciinema rec --overwrite --command "$WRAPPER" "$CAST_PATH"
+if [ ! -s "$STATUS_FILE" ] || [ "$(cat "$STATUS_FILE")" != "0" ]; then
+    echo "error: the walkthrough did not finish successfully (exit status: $(cat "$STATUS_FILE" 2>/dev/null || echo 'none recorded')); not rendering a GIF or MP4 from a failed recording. $CAST_PATH is left for inspection." >&2
+    exit 1
+fi
 echo "2/3 rendering $GIF_PATH ..."
 agg "$CAST_PATH" "$GIF_PATH"
 echo "3/3 encoding $MP4_PATH ..."

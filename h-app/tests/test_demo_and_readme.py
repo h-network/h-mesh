@@ -16,13 +16,18 @@ BADGE = REPO_ROOT / "docs" / "assets" / "badges" / "agents.svg"
 BANNER_SVG = REPO_ROOT / "docs" / "assets" / "banner.svg"
 README = REPO_ROOT / "README.md"
 
+PROVIDER = {"DEMO_PROVIDER": "gpu", "DEMO_PROVIDER_URL": "http://10.0.0.5:8000",
+            "DEMO_PROVIDER_MODEL": "qwen"}
 BLUE = "\x1b[1;34m"
 YELLOW = "\x1b[1;33m"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _env(**extra):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("DEMO_", "AGENT_", "POD", "TENANT"))}
+    # A clean shell: nothing of the live office this suite may be running from.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("DEMO_", "AGENT_", "POD", "TENANT", "TMUX_SESSION", "TMUX_SOCKET",
+                                "H_MESH_RUN_DIR", "REDIS_URL"))}
     env.update(extra)
     return env
 
@@ -97,7 +102,7 @@ def test_every_printed_office_command_parses_with_the_real_cli():
     sys.path.insert(0, str(REPO_ROOT / "h-app"))
     from modules.office import cli
     checked = set()
-    for command in _commands(_dry_run(DEMO_PROVIDER="gpu")):
+    for command in _commands(_dry_run(**PROVIDER)):
         words = shlex.split(command)
         if words[0] != "h-mesh-office":
             continue
@@ -114,7 +119,7 @@ def test_every_printed_office_command_parses_with_the_real_cli():
 
 
 def test_provider_context_and_cli_settings_reach_the_commands():
-    cmds = _commands(_dry_run(DEMO_PROVIDER="gpu", DEMO_CONTEXT="standup", DEMO_POD="p1", DEMO_TENANT="t1",
+    cmds = _commands(_dry_run(**PROVIDER, DEMO_CONTEXT="standup", DEMO_POD="p1", DEMO_TENANT="t1",
                                DEMO_PM_CLI="codex", DEMO_TMUX_CLIS="grok", DEMO_HEADLESS_CLIS="agy"))
     hires = [c for c in cmds if c.startswith("h-mesh-office hire")]
     assert hires and all(c.endswith("--provider gpu") for c in hires)
@@ -160,19 +165,32 @@ def test_recorder_check_passes_and_records_nothing_when_the_tools_exist(tmp_path
     assert proc.returncode == 0 and "All recording tools present." in proc.stdout
 
 
-def test_recorder_runs_the_three_steps_in_order_with_the_documented_flags(tmp_path):
-    log = tmp_path / "calls.log"
-    for tool in ("asciinema", "agg", "ffmpeg"):
+def _stub_tools(tmp_path, log):
+    """agg/ffmpeg only log; asciinema logs, runs the --command it was given, and exits 0 regardless."""
+    for tool in ("agg", "ffmpeg"):
         fake = tmp_path / tool
         fake.write_text(f'#!/bin/sh\necho "{tool} $*" >> "{log}"\n')
         fake.chmod(0o755)
+    fake = tmp_path / "asciinema"
+    fake.write_text(
+        f'#!/bin/bash\necho "asciinema $*" >> "{log}"\n'
+        'while [ "$1" != "--command" ]; do shift; done\n'
+        'bash -c "$2" >/dev/null 2>&1 || true\n'
+        'exit 0\n')
+    fake.chmod(0o755)
+
+
+def test_recorder_runs_the_three_steps_in_order_with_the_documented_flags(tmp_path):
+    log = tmp_path / "calls.log"
+    _stub_tools(tmp_path, log)
     proc = subprocess.run([str(RECORDER)], env=_env(PATH=f"{tmp_path}:{os.environ['PATH']}",
+                          DEMO_DRY_RUN="1", DEMO_PAUSE="0",
                           CAST_PATH=str(tmp_path / "c.cast"), GIF_PATH=str(tmp_path / "d.gif"),
                           MP4_PATH=str(tmp_path / "d.mp4")),
                           capture_output=True, text=True, timeout=10, cwd=str(tmp_path))
     assert proc.returncode == 0, proc.stderr
     lines = log.read_text().splitlines()
-    assert lines[0] == f"asciinema rec --overwrite --command docs/demo/walkthrough.sh {tmp_path}/c.cast"
+    assert re.fullmatch(rf"asciinema rec --overwrite --command \S+/record-walkthrough\.sh {re.escape(str(tmp_path))}/c\.cast", lines[0]), lines[0]
     assert lines[1] == f"agg {tmp_path}/c.cast {tmp_path}/d.gif"
     assert lines[2].startswith(f"ffmpeg -y -i {tmp_path}/d.gif -movflags faststart -pix_fmt yuv420p -vf ")
     assert "scale=trunc(iw/2)*2:trunc(ih/2)*2" in lines[2] and lines[2].endswith(f"{tmp_path}/d.mp4")
@@ -203,3 +221,122 @@ def test_readme_names_grok_and_documents_the_demo_without_pasting_the_banner():
     for needle in ("docs/demo/walkthrough.sh", "docs/demo/record_demo.sh", "asciinema", "agg", "ffmpeg",
                    "let-go", "--context", "docs/assets/demo.mp4", "docs/demo/poc.cast", "docs/assets/demo.gif"):
         assert needle in section, needle
+
+
+def test_a_failed_walkthrough_stops_the_recorder_before_agg_and_ffmpeg_even_though_asciinema_exits_0(tmp_path):
+    log = tmp_path / "calls.log"
+    _stub_tools(tmp_path, log)
+    proc = subprocess.run([str(RECORDER)], env=_env(PATH=f"{tmp_path}:{os.environ['PATH']}",
+                          DEMO_PM_CLI="bogus",                                  # the walkthrough exits 2
+                          CAST_PATH=str(tmp_path / "c.cast"), GIF_PATH=str(tmp_path / "d.gif"),
+                          MP4_PATH=str(tmp_path / "d.mp4")),
+                          capture_output=True, text=True, timeout=20, cwd=str(tmp_path))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "did not finish successfully (exit status: 2)" in proc.stderr
+    assert "Done:" not in proc.stdout
+    calls = log.read_text().splitlines()
+    assert len(calls) == 1 and calls[0].startswith("asciinema rec")          # agg and ffmpeg never ran
+
+
+def test_a_recording_with_no_completion_marker_is_not_trusted(tmp_path):
+    log = tmp_path / "calls.log"
+    for tool in ("agg", "ffmpeg", "asciinema"):
+        fake = tmp_path / tool
+        fake.write_text(f'#!/bin/sh\necho "{tool} $*" >> "{log}"\n')       # asciinema never runs the command
+        fake.chmod(0o755)
+    proc = subprocess.run([str(RECORDER)], env=_env(PATH=f"{tmp_path}:{os.environ['PATH']}"),
+                          capture_output=True, text=True, timeout=20, cwd=str(tmp_path))
+    assert proc.returncode == 1 and "exit status: none recorded" in proc.stderr
+    assert [l.split()[0] for l in log.read_text().splitlines()] == ["asciinema"]
+
+
+# ── walkthrough hardening ────────────────────────────────────────────────────
+
+def _run(args=(), **env):
+    return subprocess.run([str(WALKTHROUGH), *args], env=_env(**{"DEMO_PAUSE": "0", **env}),
+                          capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+
+
+@pytest.mark.parametrize("env", [
+    {"DEMO_PM_CLI": "bogus"}, {"DEMO_TMUX_CLIS": "codex bogus"},
+    {"DEMO_HEADLESS_CLIS": "claude claude"}, {"DEMO_HEADLESS_CLIS": "  "}, {"DEMO_TMUX_CLIS": "*"},
+    {"DEMO_TMUX_CLIS": "codex; true"}, {"DEMO_CONTEXT": "Bad Context"}, {"DEMO_CONTEXT": "a.b"},
+    {"DEMO_POD": "UP"}, {"DEMO_TENANT": "123"}, {"DEMO_PAUSE": "soon"},
+], ids=lambda e: "-".join(f"{k}={v!r}" for k, v in e.items()))
+def test_bad_settings_are_refused_before_anything_is_printed_or_run(env):
+    proc = _run(["--dry-run"], **env)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert proc.stderr.startswith("error: ") and "$ " not in proc.stdout and "Step 1/4" not in proc.stdout
+
+
+def test_cli_lists_are_split_without_globbing_the_repository(tmp_path):
+    (tmp_path / "codex").write_text("")                      # a file that a glob or word-split could pick up
+    proc = subprocess.run([str(WALKTHROUGH), "--dry-run"], env=_env(DEMO_PAUSE="0", DEMO_TMUX_CLIS="codex"),
+                          capture_output=True, text=True, timeout=30, cwd=str(tmp_path))
+    assert proc.returncode == 0 and "hire tmux-codex" in proc.stdout
+
+
+@pytest.mark.parametrize("env,message", [
+    ({"AGENT_NAME": "architect"}, "AGENT_NAME is set"),
+    ({"TMUX_SESSION": "office"}, "TMUX_SESSION is set"),
+    ({"TMUX_SOCKET": "/tmp/x"}, "TMUX_SOCKET is set"),
+    ({"H_MESH_RUN_DIR": "/tmp/run"}, "H_MESH_RUN_DIR is set"),
+    ({"REDIS_URL": "redis://user:s3cret@127.0.0.1:6379/0"}, "REDIS_URL carries credentials"),
+    ({"POD": "demo", "TENANT": "showcase"}, "demo office itself"),
+])
+def test_a_real_run_refuses_a_live_shell_and_credentialed_redis_before_setup(env, message, tmp_path):
+    proc = _run(HOME=str(tmp_path), H_MESH_STATE_DIR=str(tmp_path / "state"), **env)
+    assert proc.returncode == 2 and message in proc.stderr, proc.stderr
+    assert "s3cret" not in proc.stdout + proc.stderr
+    assert "$ " not in proc.stdout                                   # nothing was shown, let alone run
+    assert not (tmp_path / "state").exists()
+    assert _run(["--dry-run"], **env).returncode == 0                # a dry run touches nothing, so it is fine
+
+
+def test_a_real_run_refuses_a_tenant_that_already_has_state_instead_of_reusing_or_retiring_it(tmp_path):
+    (tmp_path / "state" / "showcase").mkdir(parents=True)
+    proc = _run(HOME=str(tmp_path), H_MESH_STATE_DIR=str(tmp_path / "state"))
+    assert proc.returncode == 2 and "already has state" in proc.stderr and "DEMO_TENANT" in proc.stderr
+    assert "$ " not in proc.stdout
+
+
+def test_a_local_provider_binds_pm_too_and_keeps_its_token_out_of_the_recording():
+    out = _dry_run(**PROVIDER, DEMO_PROVIDER_TOKEN="tok-secret")
+    assert "tok-secret" not in out and "10.0.0.5" not in out          # the endpoint is passed by environment only
+    cmds = _commands(out)
+    setup = next(c for c in cmds if "./setup.sh" in c)
+    assert "PROVIDER_NAME=gpu" in setup and "AGENT_PROVIDERS=pm=gpu" in setup
+    assert all(c.endswith("--provider gpu") for c in cmds if c.startswith("h-mesh-office hire"))
+
+
+@pytest.mark.parametrize("env", [
+    {"DEMO_PROVIDER": "gpu"},
+    {"DEMO_PROVIDER": "gpu", "DEMO_PROVIDER_URL": "http://h:1"},
+    {**PROVIDER, "DEMO_PROVIDER_URL": "http://user:pw@h:1"},
+    {**PROVIDER, "DEMO_PROVIDER_URL": "ftp://h"},
+    {**PROVIDER, "DEMO_PROVIDER": "Bad Name"},
+    {**PROVIDER, "DEMO_PROVIDER_MODEL": "two words"},
+], ids=["no-url", "no-model", "credentialed-url", "not-http", "bad-name", "bad-model"])
+def test_a_local_provider_without_its_endpoint_or_with_an_unsafe_one_is_refused(env):
+    proc = _run(["--dry-run"], **env)
+    assert proc.returncode == 2 and proc.stderr.startswith("error: "), proc.stdout + proc.stderr
+    assert "pw" not in proc.stderr.replace("password", "")
+
+
+def test_walkthrough_says_memory_is_per_agent_not_shared():
+    out = ANSI.sub("", _dry_run())
+    assert "Memory is per agent" in out and "do not read each other's" in out
+    assert "shared context" not in out and "share the memory" not in out
+    readme = README.read_text().split("## Demo & walkthrough", 1)[1].split("\n## ", 1)[0]
+    assert "Memory is per agent" in readme and "memory they share" not in readme
+
+
+def test_setup_never_prints_redis_credentials(tmp_path):
+    env = _env(HOME=str(tmp_path), H_MESH_STATE_DIR=str(tmp_path / "state"), H_MESH_RUN_DIR=str(tmp_path / "run"),
+               REDIS_URL="redis://user:s3cret@127.0.0.1:1/0", PYTHONPATH=str(REPO_ROOT / "h-app"))
+    proc = subprocess.run([str(REPO_ROOT / "setup.sh"), "--host", "--non-interactive", "--skip-install", "--skip-deps",
+                           "--no-daemons", "--pod", "p", "--tenant", "t", "--venv", __import__("sys").prefix],
+                          env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    text = proc.stdout + proc.stderr
+    assert "s3cret" not in text
+    assert "redis://***@127.0.0.1:1/0" in text

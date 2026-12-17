@@ -105,6 +105,9 @@ fi
 POD="${POD:-default}"
 TENANT="${TENANT:-default}"
 REDIS_URL="${REDIS_URL:-redis://127.0.0.1:6379/0}"
+# A URL printed to the terminal (or into an asciinema recording) must not carry
+# its credentials: mask the userinfo ("redis://user:pw@host" -> "redis://***@host").
+redact_url() { printf '%s' "$1" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@#\1***@#'; }
 TMUX_SESSION="${TMUX_SESSION:-}"
 TMUX_TMPDIR="${TMUX_TMPDIR:-$HOME/.h-mesh/tmux}"
 TMUX_SOCKET="${TMUX_SOCKET:-}"
@@ -473,7 +476,7 @@ clear_transport_setting() { API_CLEARED="$API_CLEARED$1 "; unset "$1"; }
 
 echo "Pod:          $POD"
 echo "Tenant:       $TENANT"
-echo "Redis URL:    $REDIS_URL"
+echo "Redis URL:    $(redact_url "$REDIS_URL")"
 echo
 
 # Everything below the pod/tenant prompt reads existing tenant config (or a
@@ -1217,7 +1220,7 @@ echo "Installing claude statusline (context-usage progress bar)..."
 echo
 
 # 3. Verify Redis connection
-echo "Checking Redis connection at $REDIS_URL..."
+echo "Checking Redis connection at $(redact_url "$REDIS_URL")..."
 if ! REDIS_URL="$REDIS_URL" "$PYTHON" -c '
 import os, sys, redis
 redis_url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
@@ -1226,7 +1229,9 @@ try:
     r.ping()
     print("✓ Redis is reachable")
 except Exception as e:
-    print(f"error: failed to connect to Redis at {redis_url}: {e}", file=sys.stderr)
+    import re
+    mask = lambda text: re.sub(r"(://)[^/\s]*@", r"\1***@", str(text))
+    print(f"error: failed to connect to Redis at {mask(redis_url)}: {mask(e)}", file=sys.stderr)
     sys.exit(1)
 '; then
     exit 1
