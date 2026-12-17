@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>H-MESH // Agentic Office</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <aside id="sidebar" class="sidebar" aria-label="Office and agent navigation">
+      <div class="brand-bar">
+        <div class="brand-title">
+          <span class="brand-mark" aria-hidden="true">H-MESH</span>
+          <span class="brand-sub">office console</span>
+        </div>
+        <button id="sidebar-close-btn" class="icon-btn mobile-only" type="button" aria-label="Close navigation">&times;</button>
+      </div>
+
+      <section class="office-panel" aria-label="Office switcher">
+        <div class="section-row">
+          <label class="section-label" for="office-select">Office</label>
+          <span id="connection-pill" class="conn-pill conn-offline">Disconnected</span>
+        </div>
+        <div class="office-controls">
+          <select id="office-select" class="select-input" aria-label="Select office"></select>
+          <button id="add-office-btn" class="btn btn-secondary btn-sm" type="button" title="Add or manage offices">+ Office</button>
+        </div>
+        <div id="office-meta" class="office-meta">No office connected</div>
+      </section>
+
+      <section class="roster-panel" aria-label="Agent roster">
+        <div class="section-row">
+          <span class="section-label">Agents <span id="agent-count" class="count-pill">0</span></span>
+          <div class="section-actions">
+            <button id="refresh-roster-btn" class="icon-btn" type="button" title="Refresh agents" aria-label="Refresh agents">&#8635;</button>
+            <button id="hire-agent-btn" class="btn btn-primary btn-sm" type="button">+ Hire</button>
+          </div>
+        </div>
+        <div id="agent-list" class="agent-list" role="list"></div>
+      </section>
+    </aside>
+
+    <div class="workspace-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="sidebar-open-btn" class="icon-btn mobile-only" type="button" aria-label="Open navigation">&#9776;</button>
+          <nav class="tab-nav" role="tablist" aria-label="Workspace views">
+            <button class="tab-btn is-active" type="button" role="tab" data-tab="chat" aria-selected="true">Chat</button>
+            <button class="tab-btn" type="button" role="tab" data-tab="feed" aria-selected="false">
+              Office Feed <span id="feed-badge" class="tab-badge is-hidden">0</span>
+            </button>
+            <button class="tab-btn" type="button" role="tab" data-tab="board" aria-selected="false">Task Board</button>
+            <button class="tab-btn" type="button" role="tab" data-tab="alerts" aria-selected="false">
+              Alerts &amp; Providers <span id="alerts-badge" class="tab-badge is-hidden">0</span>
+            </button>
+          </nav>
+        </div>
+        <div class="topbar-right">
+          <button id="manage-offices-btn" class="btn btn-ghost btn-sm" type="button">Offices</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section id="panel-chat" class="tab-panel is-active" role="tabpanel" aria-label="Agent chat"></section>
+        <section id="panel-feed" class="tab-panel" role="tabpanel" aria-label="Office traffic feed"></section>
+        <section id="panel-board" class="tab-panel" role="tabpanel" aria-label="Task board"></section>
+        <section id="panel-alerts" class="tab-panel" role="tabpanel" aria-label="Alerts and providers"></section>
+      </main>
+    </div>
+  </div>
+
+  <div id="modal-root" class="modal-root is-hidden" aria-hidden="true"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

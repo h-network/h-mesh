@@ -1,0 +1,559 @@
+"""Tests for the decoupled headless-native Web UI SPA (h-app/clients/webui/)."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+H_APP = Path(__file__).resolve().parents[1]
+if str(H_APP) not in sys.path:
+    sys.path.insert(0, str(H_APP))
+
+from clients.webui.server import CSP_HEADER, STATIC_ROOT, create_server
+
+WEBUI_DIR = H_APP / "clients" / "webui"
+
+EXPECTED_FILES = (
+    "__init__.py",
+    "README.md",
+    "index.html",
+    "styles.css",
+    "api.js",
+    "markdown.js",
+    "app.js",
+    "server.py",
+    "ui/dom.js",
+    "ui/sidebar.js",
+    "ui/chat.js",
+    "ui/feed.js",
+    "ui/board.js",
+    "ui/alerts.js",
+    "ui/modals.js",
+)
+
+
+class _StrictHtmlAuditor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inline_event_attrs: list[tuple[str, str]] = []
+        self.style_tags = 0
+        self.style_attrs = 0
+        self.scripts: list[dict[str, str | None]] = []
+        self.stylesheets: list[str] = []
+        self._in_script = False
+        self._script_buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        for name, _ in attrs:
+            if name.lower().startswith("on"):
+                self.inline_event_attrs.append((tag, name))
+            if name.lower() == "style":
+                self.style_attrs += 1
+        if tag.lower() == "style":
+            self.style_tags += 1
+        if tag.lower() == "link" and attr_map.get("rel") == "stylesheet" and attr_map.get("href"):
+            self.stylesheets.append(attr_map["href"])
+        if tag.lower() == "script":
+            self._in_script = True
+            self._script_buf = []
+            self.scripts.append({"type": attr_map.get("type"), "src": attr_map.get("src"), "body": ""})
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self._script_buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_script:
+            self.scripts[-1]["body"] = "".join(self._script_buf)
+            self._in_script = False
+            self._script_buf = []
+
+
+def _start_server(server: ThreadingHTTPServer) -> tuple[str, int, threading.Thread]:
+    host, port = server.server_address[:2]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return host, port, thread
+
+
+def _http_request(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection(host, port, timeout=10)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        raw = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, resp_headers, raw
+    finally:
+        conn.close()
+
+
+def test_webui_static_assets_exist_and_html_is_csp_strict():
+    for rel in EXPECTED_FILES:
+        path = WEBUI_DIR / rel
+        assert path.is_file(), f"missing expected Web UI asset: {rel}"
+
+    html = (WEBUI_DIR / "index.html").read_text(encoding="utf-8")
+    auditor = _StrictHtmlAuditor()
+    auditor.feed(html)
+
+    assert auditor.inline_event_attrs == [], f"inline event handlers forbidden: {auditor.inline_event_attrs}"
+    assert auditor.style_tags == 0, "inline <style> tags forbidden under strict CSP"
+    assert auditor.style_attrs == 0, "inline style= attributes forbidden"
+    assert auditor.stylesheets == ["./styles.css"]
+    assert len(auditor.scripts) == 1
+    assert auditor.scripts[0]["type"] == "module"
+    assert auditor.scripts[0]["src"] == "./app.js"
+    assert not (auditor.scripts[0]["body"] or "").strip(), "inline <script> body forbidden"
+
+
+def test_all_es_module_imports_resolve_and_have_no_disallowed_patterns():
+    js_files = sorted(WEBUI_DIR.rglob("*.js"))
+    assert len(js_files) >= 10
+    import_re = re.compile(r"""^\s*import\s+[\s\S]*?\s+from\s+["']([^"']+)["'];?""", re.MULTILINE)
+    node_bin = shutil.which("node")
+
+    for js_file in js_files:
+        text = js_file.read_text(encoding="utf-8")
+        rel_name = js_file.relative_to(WEBUI_DIR).as_posix()
+
+        # Verify every ES module import resolves cleanly within clients/webui/
+        for spec in import_re.findall(text):
+            assert spec.startswith("./") or spec.startswith("../"), (
+                f"non-relative import {spec!r} in {rel_name}"
+            )
+            target = (js_file.parent / spec).resolve()
+            assert target.is_file(), f"broken import {spec!r} in {rel_name} -> {target}"
+            target.relative_to(WEBUI_DIR.resolve())
+
+        # Security and decoupling invariants
+        assert "eval(" not in text, f"eval() forbidden in {rel_name}"
+        assert "new Function(" not in text, f"new Function() forbidden in {rel_name}"
+        assert "EventSource(" not in text, f"EventSource() forbidden (use fetch SSE with Bearer) in {rel_name}"
+        assert "?token=" not in text, f"query-string token forbidden in {rel_name}"
+        assert "xterm" not in text.lower(), f"xterm dependency forbidden in {rel_name}"
+        assert "console.log(" not in text, f"console.log forbidden (no token leaks) in {rel_name}"
+        if rel_name != "ui/dom.js":
+            assert ".innerHTML" not in text, f"direct innerHTML forbidden outside ui/dom.js: {rel_name}"
+
+        if node_bin:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".mjs", encoding="utf-8") as tmp:
+                tmp.write(text)
+                tmp.flush()
+                proc = subprocess.run(
+                    [node_bin, "--check", tmp.name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            assert proc.returncode == 0, f"node --check failed for {rel_name}: {proc.stderr}"
+
+
+def test_api_contract_endpoints_and_bearer_auth_in_api_js():
+    api_text = (WEBUI_DIR / "api.js").read_text(encoding="utf-8")
+    for required_endpoint in (
+        '"/whoami"',
+        '"/agents"',
+        '"/providers"',
+        "/contexts",
+        "/envelopes",
+        '"/agents/api/messages"',
+        '"/agents/api/messages/stream"',
+        '"/messages"',
+        '"/messages/stream"',
+        '"/board"',
+        '"/alerts"',
+        '"/alerts/stream"',
+        "Authorization",
+        "Bearer ",
+        "Last-Event-ID",
+        "getReader",
+    ):
+        assert required_endpoint in api_text, f"missing {required_endpoint!r} in api.js"
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        api_b64 = base64.b64encode(api_text.encode("utf-8")).decode("ascii")
+        api_uri = f"data:text/javascript;base64,{api_b64}"
+        script = f"""
+import assert from "node:assert/strict";
+import {{
+  OfficeClient,
+  normalizeAgent,
+  normalizeBaseUrl,
+  normalizeMessageEvent,
+  parseSSEChunk,
+}} from {json.dumps(api_uri)};
+
+assert.equal(normalizeBaseUrl("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
+assert.equal(normalizeBaseUrl("/api/"), "/api");
+assert.throws(() => normalizeBaseUrl("javascript:alert(1)"));
+assert.throws(() => normalizeBaseUrl("ftp://example.com"));
+
+const events = [];
+let buf = "id: 1-0\\nevent: message\\ndata: {{\\"text\\":\\"hi\\"}}\\n\\n: keepalive\\n\\nid: 2-0\\ndata: partial";
+buf = parseSSEChunk(buf, (ev) => events.push(ev));
+assert.equal(events.length, 1);
+assert.equal(events[0].id, "1-0");
+assert.equal(events[0].data.text, "hi");
+assert.ok(buf.includes("partial"));
+buf = parseSSEChunk(buf + "\\n\\n", (ev) => events.push(ev));
+assert.equal(events.length, 2);
+assert.equal(events[1].id, "2-0");
+assert.equal(events[1].data, "partial");
+
+const rich = normalizeAgent({{ agent: "bob", port_type: "headless", cli: "claude", presence: "ready", queued: 2 }});
+assert.deepEqual(
+  {{ name: rich.name, port_type: rich.port_type, cli: rich.cli, presence: rich.presence, queued: rich.queued }},
+  {{ name: "bob", port_type: "headless", cli: "claude", presence: "ready", queued: 2 }}
+);
+
+const normMsg = normalizeMessageEvent({{
+  stream_id: "s1", l2: {{ source: "alice", destination: "bob" }}, payload: {{ text: "yo", context: "c1" }}
+}});
+assert.equal(normMsg.source, "alice");
+assert.equal(normMsg.destination, "bob");
+assert.equal(normMsg.text, "yo");
+assert.equal(normMsg.context, "c1");
+
+// Verify streamSSE sends Authorization header and NEVER puts token in URL
+const seenCalls = [];
+const fakeFetch = async (url, init) => {{
+  seenCalls.push({{ url, headers: init.headers }});
+  const encoder = new TextEncoder();
+  const body = new ReadableStream({{
+    start(controller) {{
+      controller.enqueue(encoder.encode('id: 9-0\\nevent: message\\ndata: {{"text":"ok"}}\\n\\n'));
+      controller.close();
+    }},
+  }});
+  return {{ ok: true, status: 200, body }};
+}};
+const client = new OfficeClient({{ baseUrl: "http://127.0.0.1:8080", token: "secret-tok", fetchImpl: fakeFetch }});
+const streamed = [];
+await client.streamSSE("/messages/stream", {{
+  after: "1-0",
+  reconnect: false,
+  onEvent: (ev) => streamed.push(ev),
+}});
+assert.equal(seenCalls.length, 1);
+assert.ok(!seenCalls[0].url.includes("secret-tok"));
+assert.equal(seenCalls[0].headers.Authorization, "Bearer secret-tok");
+assert.equal(seenCalls[0].headers["Last-Event-ID"], "1-0");
+assert.equal(streamed.length, 1);
+assert.equal(streamed[0].data.text, "ok");
+"""
+        proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"api.js Node contract test failed: {proc.stderr}"
+
+
+def test_markdown_xss_neutralization():
+    md_text = (WEBUI_DIR / "markdown.js").read_text(encoding="utf-8")
+    for ch_escape in ("&amp;", "&lt;", "&gt;", "&quot;", "&#39;"):
+        assert ch_escape in md_text
+    assert 'startsWith("http://")' in md_text and 'startsWith("https://")' in md_text
+    assert 'rel="noopener noreferrer"' in md_text
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        md_b64 = base64.b64encode(md_text.encode("utf-8")).decode("ascii")
+        md_uri = f"data:text/javascript;base64,{md_b64}"
+        script = f"""
+import assert from "node:assert/strict";
+import {{ escapeHtml, renderMarkdown, sanitizeHref }} from {json.dumps(md_uri)};
+
+assert.equal(sanitizeHref("https://example.com/path?a=1"), "https://example.com/path?a=1");
+assert.equal(sanitizeHref("http://127.0.0.1:8080"), "http://127.0.0.1:8080/");
+for (const bad of [
+  "javascript:alert(1)",
+  "JaVaScRiPt:alert(1)",
+  "  javascript:alert(1)",
+  "data:text/html,<script>alert(1)</script>",
+  "vbscript:msgbox(1)",
+  "file:///etc/passwd",
+  "https://example.com/\\nfoo",
+]) {{
+  assert.equal(sanitizeHref(bad), null, `expected null for ${{bad}}`);
+}}
+
+const scriptOut = renderMarkdown("<script>alert(1)</script>");
+assert.ok(!scriptOut.toLowerCase().includes("<script"));
+assert.ok(scriptOut.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+const imgOut = renderMarkdown('<img src=x onerror="alert(1)">');
+assert.ok(!imgOut.toLowerCase().includes("<img"));
+assert.ok(!imgOut.includes('onerror="alert(1)"'));
+
+const jsLinkOut = renderMarkdown("[click me](javascript:alert(1))");
+assert.ok(!jsLinkOut.includes("<a "));
+assert.ok(jsLinkOut.includes("javascript:alert(1)"));
+
+const dataLinkOut = renderMarkdown("[x](data:text/html,<script>1</script>)");
+assert.ok(!dataLinkOut.includes("<a "));
+assert.ok(!dataLinkOut.includes("<script"));
+
+const safeLinkOut = renderMarkdown("[H-MESH](https://github.com/h-network/h-mesh)");
+assert.ok(safeLinkOut.includes('<a href="https://github.com/h-network/h-mesh" target="_blank" rel="noopener noreferrer">H-MESH</a>'));
+
+const fenceOut = renderMarkdown("```html\\n<script>alert(1)</script>\\n```");
+assert.ok(fenceOut.includes('<pre><code class="lang-html">&lt;script&gt;alert(1)&lt;/script&gt;</code></pre>'));
+
+const boldOut = renderMarkdown("**bold <img src=x onerror=1>** and `code <b>`");
+assert.ok(boldOut.includes("<strong>bold &lt;img src=x onerror=1&gt;</strong>"));
+assert.ok(boldOut.includes("<code>code &lt;b&gt;</code>"));
+"""
+        proc = subprocess.run([node_bin, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"markdown.js Node XSS test failed: {proc.stderr}"
+
+
+def test_styles_css_uses_h_mesh_palette_and_balanced_braces():
+    css = (WEBUI_DIR / "styles.css").read_text(encoding="utf-8")
+    for color in ("#0d1117", "#161b22", "#e3b341", "#56d4dd"):
+        assert color in css.lower(), f"missing H-MESH brand color {color}"
+    assert css.count("{") == css.count("}") and css.count("{") > 20
+
+
+def test_server_serves_static_assets_with_correct_mime_and_security_headers():
+    server = create_server("127.0.0.1", 0)
+    host, port, _ = _start_server(server)
+    try:
+        for path, expected_mime, marker in (
+            ("/", "text/html; charset=utf-8", b"H-MESH"),
+            ("/index.html", "text/html; charset=utf-8", b"app.js"),
+            ("/styles.css", "text/css; charset=utf-8", b"#0d1117"),
+            ("/api.js", "application/javascript; charset=utf-8", b"OfficeClient"),
+            ("/ui/chat.js", "application/javascript; charset=utf-8", b"renderChat"),
+        ):
+            status, headers, body = _http_request(host, port, "GET", path)
+            assert status == 200, (path, status)
+            assert headers["content-type"] == expected_mime
+            assert headers["x-content-type-options"] == "nosniff"
+            assert headers["referrer-policy"] == "no-referrer"
+            assert headers["x-frame-options"] == "DENY"
+            assert headers["content-security-policy"] == CSP_HEADER
+            assert marker in body
+
+        status_404, headers_404, _ = _http_request(host, port, "GET", "/does-not-exist.js")
+        assert status_404 == 404
+        assert headers_404["x-content-type-options"] == "nosniff"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_server_blocks_path_traversal_hidden_files_and_python_sources():
+    assert STATIC_ROOT == WEBUI_DIR.resolve()
+    server = create_server("127.0.0.1", 0)
+    host, port, _ = _start_server(server)
+    try:
+        for blocked_path in (
+            "/../web/app.js",
+            "/%2e%2e/web/app.js",
+            "/ui/../../modules/api/server.py",
+            "/server.py",
+            "/__init__.py",
+            "/README.md",
+            "/.hidden.js",
+            "/ui/..%2fserver.py",
+        ):
+            status, headers, body = _http_request(host, port, "GET", blocked_path)
+            assert status in (403, 404), (blocked_path, status)
+            assert headers["x-content-type-options"] == "nosniff"
+            assert b"WebUIRequestHandler" not in body
+
+        status_post, _, _ = _http_request(host, port, "POST", "/index.html", body=b"{}")
+        assert status_post == 405
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_server_rejects_api_proxy_when_unconfigured():
+    with pytest.raises(ValueError):
+        create_server("127.0.0.1", 0, api_url="ftp://127.0.0.1:8080")
+    with pytest.raises(ValueError):
+        create_server("127.0.0.1", 0, api_url="file:///etc/passwd")
+
+    server = create_server("127.0.0.1", 0, api_url=None)
+    host, port, _ = _start_server(server)
+    try:
+        for method, path in (
+            ("GET", "/api/whoami"),
+            ("POST", "/api/agents"),
+            ("DELETE", "/api/agents/bob"),
+        ):
+            status, headers, body = _http_request(
+                host,
+                port,
+                method,
+                path,
+                headers={"Authorization": "Bearer tok"},
+                body=b"{}" if method == "POST" else None,
+            )
+            assert status == 404, (method, path, status)
+            assert headers["x-content-type-options"] == "nosniff"
+            assert "not configured" in json.loads(body.decode("utf-8"))["detail"].lower()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_server_proxies_api_requests_with_authorization_and_streams_sse():
+    recorded: list[dict] = []
+
+    class _FakeUpstream(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            recorded.append(
+                {
+                    "method": "GET",
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "last_event_id": self.headers.get("Last-Event-ID"),
+                }
+            )
+            if self.path.startswith("/messages/stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(b'id: 2-0\nevent: message\ndata: {"text":"live"}\n\n')
+                self.wfile.flush()
+                return
+            payload = json.dumps({"office": "pod/demo", "participant": None}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b""
+            recorded.append(
+                {
+                    "method": "POST",
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                    "content_type": self.headers.get("Content-Type"),
+                    "body": json.loads(raw.decode("utf-8")),
+                }
+            )
+            payload = json.dumps({"stream_id": "sid-123"}).encode("utf-8")
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_DELETE(self):  # noqa: N802
+            recorded.append(
+                {
+                    "method": "DELETE",
+                    "path": self.path,
+                    "auth": self.headers.get("Authorization"),
+                }
+            )
+            payload = json.dumps({"status": "accepted"}).encode("utf-8")
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), _FakeUpstream)
+    up_host, up_port, _ = _start_server(upstream)
+    server = create_server("127.0.0.1", 0, api_url=f"http://{up_host}:{up_port}")
+    host, port, _ = _start_server(server)
+    try:
+        # GET /api/whoami
+        status, headers, body = _http_request(
+            host, port, "GET", "/api/whoami", headers={"Authorization": "Bearer tok-abc"}
+        )
+        assert status == 200
+        assert headers["x-content-type-options"] == "nosniff"
+        assert json.loads(body.decode("utf-8"))["office"] == "pod/demo"
+
+        # POST /api/agents/bob/envelopes
+        post_body = json.dumps({"text": "hello", "context": "ctx-1", "as": "api"}).encode("utf-8")
+        status, _, body = _http_request(
+            host,
+            port,
+            "POST",
+            "/api/agents/bob/envelopes",
+            headers={"Authorization": "Bearer tok-abc", "Content-Type": "application/json"},
+            body=post_body,
+        )
+        assert status == 202
+        assert json.loads(body.decode("utf-8"))["stream_id"] == "sid-123"
+
+        # DELETE /api/agents/bob
+        status, _, _ = _http_request(
+            host, port, "DELETE", "/api/agents/bob", headers={"Authorization": "Bearer tok-abc"}
+        )
+        assert status == 202
+
+        # SSE proxy stream with Authorization + Last-Event-ID + query string
+        status, headers, body = _http_request(
+            host,
+            port,
+            "GET",
+            "/api/messages/stream?after=1-0",
+            headers={
+                "Authorization": "Bearer tok-abc",
+                "Accept": "text/event-stream",
+                "Last-Event-ID": "1-0",
+            },
+        )
+        assert status == 200
+        assert "text/event-stream" in headers["content-type"]
+        assert b'data: {"text":"live"}' in body
+
+        # Path traversal inside /api/ is blocked before reaching upstream
+        status_bad, _, _ = _http_request(host, port, "GET", "/api/agents/../../etc/passwd")
+        assert status_bad == 403
+
+        assert len(recorded) == 4
+        assert recorded[0] == {"method": "GET", "path": "/whoami", "auth": "Bearer tok-abc", "last_event_id": None}
+        assert recorded[1] == {
+            "method": "POST",
+            "path": "/agents/bob/envelopes",
+            "auth": "Bearer tok-abc",
+            "content_type": "application/json",
+            "body": {"text": "hello", "context": "ctx-1", "as": "api"},
+        }
+        assert recorded[2] == {"method": "DELETE", "path": "/agents/bob", "auth": "Bearer tok-abc"}
+        assert recorded[3] == {
+            "method": "GET",
+            "path": "/messages/stream?after=1-0",
+            "auth": "Bearer tok-abc",
+            "last_event_id": "1-0",
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+        upstream.shutdown()
+        upstream.server_close()
