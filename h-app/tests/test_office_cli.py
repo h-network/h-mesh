@@ -506,7 +506,7 @@ def test_send_reply_to_rejects_malformed_id_before_sending(mock_send, monkeypatc
 def test_send_context_is_threaded_into_the_payload(mock_send, monkeypatch, capsys):
     _env(monkeypatch)
     mock_send.return_value = "stream-3"
-    r = FakeRedis(registry={"backend": "claude_sdk"})
+    r = FakeRedis(registry={"backend": "headless"})
     with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
         office_main(["send", "-a", "backend", "--context", "bgp-65001", "hello there"])
     kwargs = mock_send.call_args[1]
@@ -517,7 +517,7 @@ def test_send_context_is_threaded_into_the_payload(mock_send, monkeypatch, capsy
 def test_send_without_context_omits_the_field_entirely(mock_send, monkeypatch, capsys):
     _env(monkeypatch)
     mock_send.return_value = "stream-4"
-    r = FakeRedis(registry={"backend": "claude_sdk"})
+    r = FakeRedis(registry={"backend": "headless"})
     with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
         office_main(["send", "-a", "backend", "hello there"])
     kwargs = mock_send.call_args[1]
@@ -527,7 +527,7 @@ def test_send_without_context_omits_the_field_entirely(mock_send, monkeypatch, c
 @patch("modules.office.cli.send")
 def test_send_context_rejects_invalid_value_before_sending(mock_send, monkeypatch, capsys):
     _env(monkeypatch)
-    r = FakeRedis(registry={"backend": "claude_sdk"})
+    r = FakeRedis(registry={"backend": "headless"})
     with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
         with pytest.raises(SystemExit):
             office_main(["send", "-a", "backend", "--context", "Not_Valid!", "hello there"])
@@ -578,7 +578,7 @@ def test_contexts_rejects_unknown_agent(real_redis, monkeypatch, capsys):
     assert "unknown agent" in capsys.readouterr().err
 
 
-def test_contexts_rejects_non_claude_sdk_agent(real_redis, monkeypatch, capsys):
+def test_contexts_rejects_non_headless_agent(real_redis, monkeypatch, capsys):
     tenant = f"contexts-{os.urandom(8).hex()}"
     real_redis.hset(prefix(POD, tenant, resource="registry"), "backend", "tmux")
     with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):
@@ -589,7 +589,7 @@ def test_contexts_rejects_non_claude_sdk_agent(real_redis, monkeypatch, capsys):
 
 def test_contexts_reports_none_for_a_fresh_agent(real_redis, monkeypatch, capsys):
     tenant = f"contexts-{os.urandom(8).hex()}"
-    real_redis.hset(prefix(POD, tenant, resource="registry"), "bob", "claude_sdk")
+    real_redis.hset(prefix(POD, tenant, resource="registry"), "bob", "headless")
     with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):
         office_main(["contexts", "-a", "bob"])
     assert "no live memory contexts" in capsys.readouterr().out
@@ -599,7 +599,7 @@ def test_contexts_lists_live_contexts(real_redis, monkeypatch, capsys):
     from lib.chat_memory import ChatMemory
 
     tenant = f"contexts-{os.urandom(8).hex()}"
-    real_redis.hset(prefix(POD, tenant, resource="registry"), "bob", "claude_sdk")
+    real_redis.hset(prefix(POD, tenant, resource="registry"), "bob", "headless")
     memory = ChatMemory(real_redis, POD, tenant, "bob", ttl_seconds_max=3600)
     memory.write_turn("bgp-65001", "user", "hi", 3600)
     memory.write_turn("ospf-area0", "user", "hi", 3600)
@@ -2435,6 +2435,71 @@ def test_usage_reports_agy_as_not_collected_and_outside_the_total(monkeypatch, c
     assert line.split() == ["scout", "agy", "not", "collected", "-", "-", "-", "-", "unpriced"]
 
 
+def _headless_usage_row(**overrides):
+    row = {
+        "ts": "2026-12-16T10:00:00Z", "agent": "bot", "cli": "codex", "model": "gpt-x",
+        "run_id": "r1", "status": "completed",
+        "usage": {"input_tokens": 11, "cached_input_tokens": 2, "output_tokens": 5},
+        "usage_is_incomplete": False,
+    }
+    row.update(overrides)
+    return json.dumps(row)
+
+
+def test_usage_json_includes_headless_native_counters_unpriced(monkeypatch, capsys):
+    _env(monkeypatch)
+    r = FakeRedis(registry={"architect": "tmux", "bot": "headless", "other": "headless"})
+    key = prefix(POD, TENANT, "bot", "headless.usage")
+    r.lists[key].extend([
+        _headless_usage_row(),
+        _headless_usage_row(usage={"input_tokens": 1, "reasoning": 3}, usage_is_incomplete=True),
+        _headless_usage_row(usage=None),
+        "not json",
+    ])
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        office_main(["usage", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["rows"] == [] and payload["total_usd"] == 0
+    assert payload["headless"] == [{
+        "agent": "bot", "cli": "codex", "model": "gpt-x", "runs": 2,
+        "usage": {"input_tokens": 12, "cached_input_tokens": 2, "output_tokens": 5, "reasoning": 3},
+        "usage_is_incomplete": True,
+    }]
+
+
+def test_usage_text_prints_headless_section_without_usd(monkeypatch, capsys):
+    _env(monkeypatch)
+    r = FakeRedis(registry={"bot": "headless"})
+    r.lists[prefix(POD, TENANT, "bot", "headless.usage")].append(_headless_usage_row(model=None))
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        office_main(["usage"])
+    out = capsys.readouterr().out
+    assert "headless (native counters" in out
+    line = next(l for l in out.splitlines() if l.startswith("bot"))
+    assert "runs=1" in line and "input_tokens=11" in line and "output_tokens=5" in line
+    assert "USD" not in line and "$" not in line
+
+
+def test_usage_headless_respects_agent_and_since_filters_and_omits_when_absent(monkeypatch, capsys):
+    _env(monkeypatch)
+    r = FakeRedis(registry={"bot": "headless", "other": "headless", "tm": "tmux"})
+    r.lists[prefix(POD, TENANT, "bot", "headless.usage")].extend([
+        _headless_usage_row(ts="2026-12-16T10:00:00Z"),
+        _headless_usage_row(ts="2026-12-10T10:00:00Z"),
+    ])
+    r.lists[prefix(POD, TENANT, "other", "headless.usage")].append(_headless_usage_row(agent="other"))
+    r.lists[prefix(POD, TENANT, "tm", "headless.usage")].append(_headless_usage_row(agent="tm"))
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        office_main(["usage", "--json", "-a", "bot", "--since", "2026-12-15T00:00:00Z"])
+    payload = json.loads(capsys.readouterr().out)
+    assert [(row["agent"], row["runs"]) for row in payload["headless"]] == [("bot", 1)]
+
+    empty = FakeRedis(registry={"bot": "headless"})
+    with patch("modules.office.cli._context", return_value=(empty, POD, TENANT, "architect")):
+        office_main(["usage", "--json"])
+    assert "headless" not in json.loads(capsys.readouterr().out)
+
+
 # ---------------------------------------------------------------------------
 # peers / status / broadcast
 # ---------------------------------------------------------------------------
@@ -2582,14 +2647,13 @@ def test_peers_lists_all_colleagues_and_labels_non_tmux(monkeypatch, capsys):
         "backend": "tmux",
         "research": "headless",
         "sandbox": "openshell",
-        "sdkbot": "claude_sdk",
         "api": "api",
         "host": "office",
     })
     with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
         office_main(["peers"])
     out = capsys.readouterr().out.strip()
-    assert out == "backend, research (headless), sandbox (openshell), sdkbot (claude_sdk)"
+    assert out == "backend, research (headless), sandbox (openshell)"
 
 
 def test_peers_verbose_includes_port_model_and_effort(monkeypatch, capsys):
@@ -2665,7 +2729,6 @@ def test_broadcast_excludes_headless_by_default_and_includes_with_flag(mock_send
         "backend": "tmux",
         "research": "headless",
         "sandbox": "openshell",
-        "sdkbot": "claude_sdk",
         "api": "api",
     })
     with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):

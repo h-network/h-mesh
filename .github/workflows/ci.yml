@@ -51,6 +51,7 @@ jobs:
 
           import core.service
           import modules.api
+          import modules.headless.port
           import modules.office.cli
           import modules.office.port
           import modules.openshell.port
@@ -63,6 +64,7 @@ jobs:
 
           expected = {
               "h-mesh-api",
+              "h-mesh-headless-port",
               "h-mesh-openshell-port",
               "h-mesh-session",
               "h-mesh-switch",
@@ -115,12 +117,12 @@ jobs:
           POD: ci-template
           TENANT: ci-template
         run: python3 h-app/tools/templates/demo_template_port.py
-      - name: claude_sdk context-memory smoke test (real Redis)
+      - name: Headless port context-memory smoke test (real Redis, fake h-agent)
         env:
           REDIS_URL: redis://127.0.0.1:6379/0
-          POD: ci-claude-sdk
-          TENANT: ci-claude-sdk
-        run: python3 h-app/tools/smoke_claude_sdk.py
+          POD: ci-headless
+          TENANT: ci-headless
+        run: python3 h-app/tools/smoke_headless.py
       - name: Tmux port smoke test (real Redis and isolated tmux)
         env:
           REDIS_URL: redis://127.0.0.1:6379/0

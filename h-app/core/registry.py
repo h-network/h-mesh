@@ -10,9 +10,9 @@ RELAY_PARTICIPANT = "relay"
 
 # Shared port-type capability sets (single source of truth across core,
 # lifecycle, office CLI, API, and watchdog).
-COLLEAGUE_PORT_TYPES = frozenset({"tmux", "headless", "openshell", "claude_sdk"})
+COLLEAGUE_PORT_TYPES = frozenset({"tmux", "headless", "openshell"})
 TUI_PORT_TYPES = frozenset({"tmux"})
-CONTEXT_MEMORY_PORT_TYPES = frozenset({"headless", "claude_sdk"})
+CONTEXT_MEMORY_PORT_TYPES = frozenset({"headless"})
 
 
 def members(r, *, pod: str, tenant: str) -> set[str]:

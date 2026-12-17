@@ -12,7 +12,7 @@
 
 An agentic CLI framework where agents address each other directly, by name, and a single switch forwards every message to its destination. Work is tracked on a shared board per agent: pull a ticket, work it, mark it done.
 
-Each agent is a real, stateful terminal session -- not a one-shot API call. It runs its own CLI (Claude, Codex, or Gemini/agy) in a live TUI, with conversation history that persists and resumes across restarts. One deliberate exception: a `claude_sdk`-type agent is the reverse of this by design -- a stateless one-off SDK call per message, with optional context-addressed memory layered on top instead of a persistent pane (see [One-off SDK agents and memory](#one-off-sdk-agents-and-memory) below).
+Each agent is a real, stateful terminal session -- not a one-shot API call. It runs its own CLI (Claude, Codex, or Gemini/agy) in a live TUI, with conversation history that persists and resumes across restarts. One deliberate exception: a `headless`-type agent is the reverse of this by design -- a stateless one-off `h-agent run` per message, with optional context-addressed memory layered on top instead of a persistent pane (see [Headless agents and memory](#headless-agents-and-memory) below).
 
 The design borrows its layering from networking, not just its name -- a bus layer that only knows envelopes and queues, a switch layer that forwards by address without reading payloads, and an edge layer where each agent's actual delivery -- a terminal, a mailbox, or another destination-specific target -- lives. Same separation of concerns Ethernet uses between physical transport, switching, and the endpoint.
 
@@ -427,14 +427,12 @@ network just to boot.
 `clients/web` (the browser console) is not part of this image -- it has its
 own separate container path; see `clients/web/README.md`.
 
-## One-off SDK agents and memory
+## Headless agents and memory
 
-Not every agent needs a persistent terminal session. A `claude_sdk`-type
-agent (see `modules/claude_sdk/README.md`) runs one Claude Agent SDK
-`query()` call per message instead of hosting a live CLI pane -- no
-`ClaudeSDKClient`, no persistent session, the opener sends the reply itself.
-There's no `office hire` path for one yet; it's registered directly in the
-tenant registry.
+Not every agent needs a persistent terminal session. A `headless`-type
+agent (see `modules/headless/README.md`) runs one `h-agent run` process per
+message instead of hosting a live CLI pane -- no persistent vendor session,
+the opener sends the reply itself. Hire one with `office hire --headless`.
 
 A `Message` payload's `context` field names a hot-tier, TTL-evicted
 conversation (`lib/chat_memory.py`) -- the same `context` on a later
@@ -602,7 +600,7 @@ provides these process entry points:
 - `h-mesh-watchdog` — the delivery and presence watchdog daemon
 - `h-mesh-tmux-port AGENT` — direct tmux delivery-port invocation
 - `h-mesh` — the unified command dispatcher (`h-mesh start`, `h-mesh upgrade`, ...)
-- `h-mesh-claude-sdk-port AGENT` — direct claude_sdk delivery-port invocation
+- `h-mesh-headless-port AGENT` — direct headless delivery-port invocation
 - `h-mesh-office` — the operator CLI
 - `h-mesh-clone-to-all` — the standalone clone-to-all compatibility command
 - `h-mesh-upgrade` — pull, reinstall, and cleanly restart the daemons setup.sh started
