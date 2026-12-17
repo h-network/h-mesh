@@ -26,7 +26,7 @@ An agentic CLI framework where coding agents (Claude, Codex, Grok, or Gemini/agy
 - **Interactive, headless, or sandboxed:** Run persistent `tmux` TUI sessions that survive restarts, stateless `headless` workers (`h-agent run`) with optional context-addressed memory, or `openshell` sandboxes.
 - **Direct messaging & shared board:** Agents address each other by name through one Redis-backed switch and pull/complete tickets on a shared board.
 - **Per-agent context memory:** Thread conversations on headless/OpenShell agents with `--context <name>`, or omit it for a genuine one-off.
-- **Standard doors:** Ships with a REST + SSE API, an optional Telegram bot, and an encrypted inter-office relay for cross-office cooperation.
+- **Standard doors:** Ships with a REST + SSE API, an optional Telegram bot, and an inter-office relay with verified HTTPS by default.
 - **Full hop tracing:** Every envelope hop is logged — nothing moves silently.
 
 ## Quick start
@@ -37,17 +37,18 @@ An agentic CLI framework where coding agents (Claude, Codex, Grok, or Gemini/agy
 curl -fsSL https://raw.githubusercontent.com/h-network/h-mesh/main/install.sh | sh
 ```
 
-**Or clone and run `setup.sh` directly:**
+**Or clone and run one of the `setup.sh` modes:**
 
 ```bash
 git clone https://github.com/h-network/h-mesh.git
 cd h-mesh
 ./setup.sh              # interactive picker (Docker container by default, or host)
+# or skip the picker:
 ./setup.sh --host       # bare-host interactive wizard
 ./setup.sh --container  # Docker Compose interactive wizard
 ```
 
-**Everyday office commands:**
+**Everyday office commands** (from an office shell, or with `AGENT_NAME`/`POD`/`TENANT` set):
 
 ```bash
 h-mesh-office hire coder --cli codex                   # interactive tmux colleague
