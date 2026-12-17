@@ -51,6 +51,10 @@ class PresenceSampler:
         only carries `input`, never `output`/`tool`, but that is enough for
         `working`/`idle` the same way it is enough for verification's aliveness
         check: recency of *any* activity, not which kind.
+
+        `grok` stays out of this set until Grok Build exposes a verified
+        on-disk session transcript format, so a tmux `grok` agent honestly
+        reads `unknown` instead of being guessed `idle`.
         """
         launch = _text(self.r.get(prefix(self.pod, self.tenant, agent, "launch")))
         return launch in ("claude", "codex", "agy")

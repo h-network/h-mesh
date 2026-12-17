@@ -260,6 +260,17 @@ def test_unknown_cli_is_refused(home):
         purge_session_history("worker", "bash")
 
 
+def test_grok_session_history_and_purge_are_clean_noops(home):
+    assert has_session_history("worker", "grok") is False
+    assert has_session_history("worker", "grok", profile="acct") is False
+    assert purge_session_history("worker", "grok") == 0
+    assert purge_session_history("worker", "grok", profile="acct") == 0
+    with pytest.raises(PurgeError, match="invalid profile"):
+        purge_session_history("worker", "grok", profile="../x")
+    with pytest.raises(PurgeError, match="refusing"):
+        purge_session_history("worker", "grok", cwd="/")
+
+
 @pytest.mark.parametrize("cwd", [
     pytest.param("/", id="root"),
     pytest.param("relative/dir", id="relative"),
