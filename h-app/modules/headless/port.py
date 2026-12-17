@@ -147,14 +147,18 @@ def _build_env(
     return env
 
 
-def _agent_cwd(r, pod: str, tenant: str, agent: str) -> str:
-    workdir = get_agent_workdir(agent, _agent_setting(r, pod, tenant, agent, "cwd") or None)
+def _agent_cwd(r, pod: str, tenant: str, agent: str) -> tuple[str, bool]:
+    """The workspace and whether the operator chose it, from ONE read of ``cwd``."""
+    custom = _agent_setting(r, pod, tenant, agent, "cwd") or None
+    workdir = get_agent_workdir(agent, custom)
     os.makedirs(workdir, exist_ok=True)
     ensure_workdir_ownership(workdir)
-    return workdir
+    return workdir, custom is not None
 
 
-def _seed_guide(r, pod: str, tenant: str, agent: str, cwd: str, profile: str | None, cli: str) -> None:
+def _seed_guide(
+    r, pod: str, tenant: str, agent: str, cwd: str, custom: bool, profile: str | None, cli: str,
+) -> None:
     """Write the headless AGENTS.md into the agent's workspace; never fails a delivery.
 
     A custom ``--cwd`` is the operator's own project: ``write_agent_guide(managed=False)``
@@ -166,7 +170,6 @@ def _seed_guide(r, pod: str, tenant: str, agent: str, cwd: str, profile: str | N
             enrolled = {m.decode() if isinstance(m, bytes) else m for m in members(r, pod=pod, tenant=tenant)}
         except Exception:
             enrolled = None
-        custom = bool(_agent_setting(r, pod, tenant, agent, "cwd"))
         write_agent_guide(
             cwd, agent, tenant, lead=lead, profile=profile, cli=cli,
             enrolled_entrances=enrolled, port_type="headless", managed=not custom,
@@ -273,8 +276,8 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         stdin = prompt
 
     env = _build_env(r, pod, tenant, agent, profile, provider)
-    cwd = _agent_cwd(r, pod, tenant, agent)
-    _seed_guide(r, pod, tenant, agent, cwd, profile, cli)
+    cwd, custom_cwd = _agent_cwd(r, pod, tenant, agent)
+    _seed_guide(r, pod, tenant, agent, cwd, custom_cwd, profile, cli)
 
     log_record(
         MODULE, "headless_run_started", stream_id=stream_id, correlation_id=correlation_id,

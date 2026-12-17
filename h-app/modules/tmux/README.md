@@ -203,10 +203,15 @@ README): it explains that the final response is delivered to the sender
 automatically (so no duplicate `send`), notes per-agent context memory, and
 omits the `## Task board` section (`office add` refuses headless targets). The
 default `port_type="tmux"` output is byte-identical to before.
-`write_agent_guide(managed=False)` is for an operator-chosen `--cwd`: an
-`AGENTS.md` or `CLAUDE.md` there that does not open like a generated guide
-(`is_generated_guide`) is never overwritten, and a project `CLAUDE.md` is never
-replaced by the dual-write. The default managed workspace is always refreshed.
+`write_agent_guide(managed=False)` is for an operator-chosen `--cwd`: a file
+there is replaced (or a duplicate `CLAUDE.md` removed) only if its full bytes
+are ones h-mesh wrote for that agent and directory (hashes recorded under
+`<state>/<tenant>/guides/`); an edited, partial or foreign file is never touched.
+In every workspace a symlink (even dangling), non-regular or unreadable
+`AGENTS.md`/`CLAUDE.md` is left alone, absent files are created with
+`O_EXCL|O_NOFOLLOW`, and existing ones are replaced atomically. `port_type="headless"`
+skips profile, trust and statusline seeding. The default managed workspace is
+always refreshed.
 
 **What cannot be detected:** organisation/remote policy settings (not readable
 from files); settings added after the last check; a claude binary replaced

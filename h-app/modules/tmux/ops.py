@@ -1,13 +1,16 @@
+import hashlib
 import json
 import os
 import re
+import stat
+import tempfile
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from typing import Set
 
-from core.config import state_path
+from core.config import state_dir, state_path
 from core.keys import validate_segment
 from core.logging import log_record
 from lib.git_identity import git_identity_env, restore_unmanaged_git_config_system
@@ -203,8 +206,7 @@ def generate_agents_md(
     if headless:
         messaging_intro = (
             "Each message runs you once, as `h-agent run`. The prompt arrives as\n"
-            "`[message from <name>] …`, led by its UTC send time and a short `#id` so you\n"
-            "can order and de-duplicate messages.\n\n"
+            "`[message from <name>] <text>`.\n\n"
             "Your final response (stdout) is delivered back to the sender automatically.\n"
             f"Do NOT also run `{cmd} send` to repeat it to them. Use `send` only to message\n"
             "OTHER colleagues or the lead, by name, whether or not `peers` lists them:\n\n"
@@ -1000,12 +1002,103 @@ def migrate_agent_guide(cwd: str, profile: str | None = None) -> str:
     return "removed" if not os.path.lexists(claude_md) else "kept: differs from AGENTS.md"
 
 
-_GENERATED_GUIDE_RE = re.compile(rb"\AYou are \*\*[a-z0-9-]+\*\*, an agent in this office\.\n")
+def _inspect(path: str) -> tuple[str, bytes | None]:
+    """('absent' | 'ok' | 'unsafe', bytes) for a guide file, never following a link.
+
+    ⚠ 'unsafe' is a symlink (dangling or not), anything but a regular file, or a
+    file that cannot be read: it is neither ours to overwrite nor missing.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "unsafe", None
+    if not stat.S_ISREG(info.st_mode):
+        return "unsafe", None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            return "ok", handle.read()
+    except OSError:
+        return "unsafe", None
 
 
-def is_generated_guide(data: bytes | None) -> bool:
-    """True if `data` opens like a guide `generate_agents_md` wrote (tmux or headless)."""
-    return bool(data) and _GENERATED_GUIDE_RE.match(data) is not None
+def _write_guide_file(path: str, content: str, *, exists: bool) -> bool:
+    """Create (exclusively) or atomically replace `path`; never write through a link."""
+    data = content.encode("utf-8")
+    try:
+        if not exists:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            return True
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+        fd, tmp = tempfile.mkstemp(prefix=".guide.", dir=os.path.dirname(path) or ".")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                os.fchmod(handle.fileno(), mode)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return True
+    except OSError as exc:
+        _log("error", f"could not write {path}: {exc}")
+        return False
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _guide_record_path(tenant: str, agent: str) -> Path:
+    return state_dir() / tenant / "guides" / f"{agent}.json"
+
+
+def _recorded_digests(tenant: str, agent: str, cwd: str, name: str) -> set[str]:
+    try:
+        data = json.loads(_guide_record_path(tenant, agent).read_text(encoding="utf-8"))
+        return set(data["files"].get(f"{os.path.realpath(cwd)}::{name}", []))
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return set()
+
+
+def _record_digest(tenant: str, agent: str, cwd: str, name: str, digest: str) -> bool:
+    """Remember a hash BEFORE the file is written: a crash in between leaves the
+    old file unproven (kept), never a written file we cannot prove is ours."""
+    path = _guide_record_path(tenant, agent)
+    try:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            files = data["files"]
+            if not isinstance(files, dict):
+                raise TypeError
+        except FileNotFoundError:
+            files = {}
+        key = f"{os.path.realpath(cwd)}::{name}"
+        known = [d for d in files.get(key, []) if isinstance(d, str) and d != digest]
+        files[key] = (known + [digest])[-20:]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix="guides.", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"files": files}, handle, indent=2, sort_keys=True)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return True
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        _log("error", f"could not record guide ownership for {agent}: {exc}")
+        return False
 
 
 def write_agent_guide(
@@ -1020,7 +1113,8 @@ def write_agent_guide(
 
     ⚠ `managed=False` is a workspace the operator chose (`hire --cwd`): it may
     hold the project's own AGENTS.md or CLAUDE.md. Neither is ever overwritten
-    or removed there unless it is provably an h-mesh guide (`is_generated_guide`).
+    or removed there unless its full bytes are ones h-mesh wrote for this agent there.
+    `port_type="headless"` skips profile/trust/statusline seeding (no TUI to seed).
     """
     try:
         os.makedirs(cwd, exist_ok=True)
@@ -1041,62 +1135,79 @@ def write_agent_guide(
 
         # What an older dual-write left as AGENTS.md is the proof that a
         # CLAUDE.md beside it is ours, even if the template has changed since.
-        previous_agents = _read_bytes(os.path.join(cwd, "AGENTS.md"))
+        agents_path = os.path.join(cwd, "AGENTS.md")
         claude_md = os.path.join(cwd, "CLAUDE.md")
-        write_guide = True
-        write_claude_md_ok = True
-        if not managed:
-            if previous_agents is not None and not is_generated_guide(previous_agents):
-                write_guide = False
-                _log("guide_kept", f"{cwd}/AGENTS.md is not an h-mesh guide; left untouched")
-            existing_claude = _read_bytes(claude_md) if os.path.lexists(claude_md) else None
-            if write_guide and os.path.lexists(claude_md) and (
-                existing_claude is None or not is_generated_guide(existing_claude)
-            ):
-                write_claude_md_ok = False
-                _log("guide_kept", f"{claude_md} is not an h-mesh guide; left untouched")
-            if not write_guide:
-                write_claude_md_ok = False
-        if write_guide:
-            with open(os.path.join(cwd, "AGENTS.md"), "w", encoding="utf-8") as f:
-                f.write(content)
+        agents_state, previous_agents = _inspect(agents_path)
+        claude_state, previous_claude = _inspect(claude_md)
+        content_bytes = content.encode("utf-8")
 
+        def ours(name: str, state: str, data: bytes | None) -> bool:
+            """May `name` be replaced? Absent: yes. Unsafe: never. A managed
+            workspace is h-mesh's own. A custom --cwd is the operator's project:
+            only a file whose FULL bytes h-mesh wrote for this agent there."""
+            if state == "absent":
+                return True
+            if state != "ok" or data is None:
+                return False
+            if managed or data == content_bytes:
+                return True
+            return _digest(data) in _recorded_digests(tenant, agent_name, cwd, name)
+
+        write_guide = ours("AGENTS.md", agents_state, previous_agents)
+        if not write_guide:
+            _log("guide_kept", f"{agents_path} is not a guide h-mesh wrote for {agent_name} here; left untouched")
+        elif not managed and not _record_digest(tenant, agent_name, cwd, "AGENTS.md", _digest(content_bytes)):
+            write_guide = False
+        if write_guide:
+            write_guide = _write_guide_file(agents_path, content, exists=agents_state == "ok")
+        if write_guide:
             single, why = claude_reads_agents_md(cwd, profile)
             if single:
-                _remove_generated_claude_md(cwd, [previous_agents, content.encode("utf-8")])
-            elif write_claude_md_ok:
-                # ⚠ Unchanged dual-write: the fallback cannot be relied on here.
-                with open(claude_md, "w", encoding="utf-8") as f:
-                    f.write(content)
-                _log("guide_dual_write", f"also wrote CLAUDE.md: {why}")
+                if claude_state == "ok":
+                    _remove_generated_claude_md(cwd, [previous_agents, content_bytes])
+            else:
+                claude_ok = ours("CLAUDE.md", claude_state, previous_claude) or (
+                    not managed and previous_claude is not None and previous_claude == previous_agents
+                )
+                if not claude_ok:
+                    _log("guide_kept", f"{claude_md} is not a guide h-mesh wrote for {agent_name} here; left untouched")
+                elif not managed and not _record_digest(tenant, agent_name, cwd, "CLAUDE.md", _digest(content_bytes)):
+                    pass
+                elif _write_guide_file(claude_md, content, exists=claude_state == "ok"):
+                    # ⚠ Unchanged dual-write: the fallback cannot be relied on here.
+                    _log("guide_dual_write", f"also wrote CLAUDE.md: {why}")
 
-        # ⚠ SEED THE PROFILE DIR BEFORE TRUST, AND THE ORDER IS LOAD-BEARING.
-        # A CLI pointed at CLAUDE_CONFIG_DIR=~/.claude-<profile> does NOT fall
-        # back to ~/.claude for its settings or its first-run state — measured
-        # in the base image, where `CLAUDE_CONFIG_DIR=~/.claude-test claude`
-        # stops on the theme picker. So a profiled agent needs that directory
-        # populated or it waits forever for a keypress and looks exactly like an
-        # agent with nothing to say.
-        #
-        # ⚠ `seedProfile` never overwrites an existing file. The trust helpers
-        # below CREATE `<dir>/.claude.json`, so running them first leaves a file
-        # carrying trust and no `hasCompletedOnboarding` — which seedProfile then
-        # declines to touch, and the picker returns. Seed first, always.
-        _seed_profile_dirs(profile)
+        # A headless run is non-interactive: it has no trust picker, theme
+        # picker or statusline to seed. Skipping also keeps a per-message
+        # delivery from rewriting the shared ~/.claude*.json / codex / agy files.
+        if port_type != "headless":
+            # ⚠ SEED THE PROFILE DIR BEFORE TRUST, AND THE ORDER IS LOAD-BEARING.
+            # A CLI pointed at CLAUDE_CONFIG_DIR=~/.claude-<profile> does NOT fall
+            # back to ~/.claude for its settings or its first-run state — measured
+            # in the base image, where `CLAUDE_CONFIG_DIR=~/.claude-test claude`
+            # stops on the theme picker. So a profiled agent needs that directory
+            # populated or it waits forever for a keypress and looks exactly like an
+            # agent with nothing to say.
+            #
+            # ⚠ `seedProfile` never overwrites an existing file. The trust helpers
+            # below CREATE `<dir>/.claude.json`, so running them first leaves a file
+            # carrying trust and no `hasCompletedOnboarding` — which seedProfile then
+            # declines to touch, and the picker returns. Seed first, always.
+            _seed_profile_dirs(profile)
 
-        ensure_claude_project_trusted(cwd, profile=profile)
-        ensure_codex_project_trusted(cwd, profile=profile)
-        ensure_agy_project_trusted(cwd)
+            ensure_claude_project_trusted(cwd, profile=profile)
+            ensure_codex_project_trusted(cwd, profile=profile)
+            ensure_agy_project_trusted(cwd)
 
-        # ⚠ claude only. setup.sh/h-mesh upgrade cover the default account's
-        # ~/.claude up front, but a profiled account's ~/.claude-<profile>
-        # doesn't exist until an agent using that profile is hired -- this
-        # is that profile's only chance to get it. Idempotent, so calling it
-        # on every hire (not just the first) is cheap and correct.
-        if cli == "claude":
-            home_dir = os.environ.get("HOME", os.path.expanduser("~"))
-            config_dir = Path(home_dir) / (f".claude-{profile}" if profile else ".claude")
-            install_statusline(config_dir, log=lambda msg: None)
+            # ⚠ claude only. setup.sh/h-mesh upgrade cover the default account's
+            # ~/.claude up front, but a profiled account's ~/.claude-<profile>
+            # doesn't exist until an agent using that profile is hired -- this
+            # is that profile's only chance to get it. Idempotent, so calling it
+            # on every hire (not just the first) is cheap and correct.
+            if cli == "claude":
+                home_dir = os.environ.get("HOME", os.path.expanduser("~"))
+                config_dir = Path(home_dir) / (f".claude-{profile}" if profile else ".claude")
+                install_statusline(config_dir, log=lambda msg: None)
         ensure_workdir_ownership(cwd)
     except Exception as exc:
         # ⚠ Never raise into a delivery path — but never vanish either.

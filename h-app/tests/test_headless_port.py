@@ -239,6 +239,7 @@ class HeadlessPortTests(unittest.TestCase):
             "VIRTUAL_ENV": str(self.venv),
             "HOME": str(self.home),
             "H_MESH_STATE_DIR": str(self.home / "state"),
+            "H_MESH_WORKDIR": str(Path(self.tmp.name) / "agents"),
             "CLAUDE_OAUTH_TOKEN_DEFAULT": "",
             "REDIS_URL": os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"),
         })
@@ -537,14 +538,16 @@ class HeadlessPortTests(unittest.TestCase):
     def test_profile_env_name_and_cwd_reach_the_child_only(self):
         self.set_config("profile", "work")
         before = dict(os.environ)
-        with patch.dict(os.environ, {"CLAUDE_OAUTH_TOKEN_WORK": "tok-work", "HOME": "/home/x"}):
+        profile_home = Path(self.tmp.name) / "profile-home"
+        profile_home.mkdir()
+        with patch.dict(os.environ, {"CLAUDE_OAUTH_TOKEN_WORK": "tok-work", "HOME": str(profile_home)}):
             self.queue()
             self.deliver()
             after_keys = {k for k in ("CLAUDE_CONFIG_DIR", "AGENT_NAME", "CODEX_HOME") if k in os.environ}
         (call,) = self.calls()
         self.assertEqual(call["env"]["AGENT_NAME"], "bob")
-        self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], "/home/x/.claude-work")
-        self.assertEqual(call["env"]["CODEX_HOME"], "/home/x/.codex-work")
+        self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], f"{profile_home}/.claude-work")
+        self.assertEqual(call["env"]["CODEX_HOME"], f"{profile_home}/.codex-work")
         self.assertEqual(call["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "tok-work")
         self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(self.workdir))
         self.assertTrue(self.workdir.is_dir())
@@ -599,6 +602,34 @@ class HeadlessPortTests(unittest.TestCase):
         (default / "AGENTS.md").write_text("stale\n")
         files = self._guide_call()
         self.assertIn("an agent in this office", files["AGENTS.md"])
+
+    def test_delivery_never_touches_shared_cli_config(self):
+        self.set_config("profile", "work")
+        self.queue()
+        self.deliver()
+        self.assertEqual(sorted(p.name for p in self.home.iterdir() if p.name.startswith(".")), [])
+        self.assertFalse((self.home / ".claude.json").exists())
+
+    def test_clearing_cwd_mid_delivery_cannot_make_a_project_managed(self):
+        from modules.headless import port
+
+        self.workdir.mkdir()
+        (self.workdir / "AGENTS.md").write_text("project rules\n")
+        reads = []
+        real = port._agent_setting
+
+        def clearing(r, pod, tenant, agent, resource):
+            value = real(r, pod, tenant, agent, resource)
+            if resource == "cwd":
+                reads.append(value)
+                self.redis.delete(prefix(POD, self.tenant, agent="bob", resource="cwd"))
+            return value
+
+        with patch.object(port, "_agent_setting", clearing):
+            self.queue()
+            self.deliver()
+        self.assertEqual(reads, [str(self.workdir)])
+        self.assertEqual((self.workdir / "AGENTS.md").read_text(), "project rules\n")
 
     def test_guide_failure_never_fails_the_delivery(self):
         with patch("modules.headless.port.write_agent_guide", side_effect=OSError("disk full")):

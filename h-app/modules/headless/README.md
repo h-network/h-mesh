@@ -53,13 +53,21 @@ with the agent's live contexts.
 Before each run the port writes the headless guide
 (`generate_agents_md(port_type="headless")`, see `modules/tmux/README.md`) into
 the agent's working directory with `write_agent_guide`, using the office
-`lead`, the agent's `profile`/`cli`, and the enrolled participants, and seeds
-profile/project trust as a tmux hire does. A default managed workspace is
-refreshed every time. A custom `--cwd` is the operator's project: an existing
-`AGENTS.md` or `CLAUDE.md` that h-mesh did not generate is never overwritten or
-removed, and the guide is written there only if no `AGENTS.md` exists or the
-existing one is a generated guide. A failure to write the guide is logged
-(`warning`) and never fails or dead-letters the delivery.
+`lead` and the enrolled participants. It does not seed profile, trust or
+statusline files: a headless run has no TUI to seed, so delivery never rewrites
+the shared `~/.claude*.json`, codex or agy config.
+
+`cwd` is read from Redis once per delivery; the path and the managed-or-custom
+decision come from that one read. A default workspace is refreshed every time
+(a symlink, non-regular or unreadable `AGENTS.md`/`CLAUDE.md` is still left
+alone). A custom `--cwd` is the operator's project: `AGENTS.md` or `CLAUDE.md`
+is created or replaced only when its full bytes are ones h-mesh wrote for this
+agent in this directory (SHA-256s recorded under
+`<state>/<tenant>/guides/<agent>.json`, or equal to the guide about to be
+written). An edited, partial, other-agent or foreign file is kept, and a project
+`CLAUDE.md` is never replaced by the dual-write. Files are created exclusively
+and replaced atomically, never through a symlink. A failure to write the guide
+is logged (`warning`) and never fails or dead-letters the delivery.
 
 ## Child environment: PATH, OFFICE_TOOLS, POD/TENANT
 

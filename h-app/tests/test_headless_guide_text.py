@@ -6,7 +6,7 @@ H_APP = Path(__file__).resolve().parents[1]
 if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
-from modules.tmux.ops import generate_agents_md, is_generated_guide
+from modules.tmux.ops import generate_agents_md
 
 
 class HeadlessGuideTextTests(unittest.TestCase):
@@ -22,7 +22,9 @@ class HeadlessGuideTextTests(unittest.TestCase):
     def test_headless_guide_explains_the_automatic_reply(self):
         guide = generate_agents_md("bob", "office", lead="pm", port_type="headless")
         self.assertIn("Each message runs you once, as `h-agent run`", guide)
-        self.assertIn("`[message from <name>] …`", guide)
+        self.assertIn("`[message from <name>] <text>`", guide)
+        self.assertNotIn("UTC", guide)
+        self.assertNotIn("#id", guide)
         self.assertIn("delivered back to the sender automatically", guide)
         self.assertIn("Do NOT also run `h-mesh-office send` to repeat it", guide)
         self.assertIn("OTHER colleagues or the lead", guide)
@@ -47,14 +49,6 @@ class HeadlessGuideTextTests(unittest.TestCase):
         self.assertIn("You are the lead of this office", lead)
         self.assertIn("clone-to-all", lead)
         self.assertNotIn("is the lead", generate_agents_md("bob", "o", port_type="headless").split("Environment")[0])
-
-    def test_generated_guides_are_recognised_and_project_files_are_not(self):
-        for port_type in ("tmux", "headless"):
-            self.assertTrue(is_generated_guide(generate_agents_md("bob-2", "o", port_type=port_type).encode()))
-        self.assertFalse(is_generated_guide(b"# My project\n"))
-        self.assertFalse(is_generated_guide(b""))
-        self.assertFalse(is_generated_guide(None))
-        self.assertFalse(is_generated_guide(b"Notes.\nYou are **bob**, an agent in this office.\n"))
 
 
 if __name__ == "__main__":
