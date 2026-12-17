@@ -24,9 +24,10 @@ from starlette.concurrency import run_in_threadpool
 from core.channels import DeadLetter, send
 from core.envelope import EnvelopeError, resolve_destination
 from core.keys import ingress_stalled_key, prefix, validate_segment
-from core.registry import CONTEXT_MEMORY_PORT_TYPES, is_member, members, port_type
+from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, is_member, members, port_type
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
+from lib import provider_config
 from lib import audit as audit_store
 from lib.coop_tokens import TOKEN_PREFIX as COOP_TOKEN_PREFIX
 from lib.coop_tokens import diagnose as diagnose_coop_token
@@ -83,6 +84,15 @@ COOP_FORBIDDEN_DESTINATIONS = frozenset({"all", "host", "api"})
 COOP_FORBIDDEN_DESTINATION_TYPES = frozenset({"api", "office"})
 # Cooperation tokens re-check revocation on open streams at this interval.
 COOP_STREAM_RECHECK_INTERVAL_S = 1.0
+# Names POST /agents (the Web UI's hire) refuses: the fixed participants and
+# the daemons' own addresses. They are not agents a person can enrol, whatever
+# the segment rule says.
+RESERVED_AGENT_NAMES = frozenset({"host", "api", "relay", "all", "switch", "watchdog", "office"})
+FIXED_PARTICIPANTS = frozenset({"host", "api", "relay"})
+HIRE_CLIS = ("claude", "codex", "agy", "grok")
+HIRE_PORT_TYPES = ("headless", "tmux", "openshell")
+HIRE_EFFORTS = ("low", "medium", "high")
+_HIRE_KEYS = frozenset({"name", "cli", "port_type", "provider", "profile", "model", "effort", "cwd"})
 _COOP_POST_RE = re.compile(r"^/agents/([^/]+)/envelopes$")
 _COOP_READ_RE = re.compile(r"^/agents/([^/]+)/messages(?:/stream)?$")
 WHOAMI_PATH = "/whoami"
@@ -364,11 +374,23 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -d \'{"tool":"Bash","args":"ls","exit":0}\' http://localhost:8080/agents/sme-2/audit',
         },
         "/agents": {
-            "desc": "List all enrolled agents from the tenant registry.",
+            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent -- never a provider URL or token). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents',
         },
+        "/providers": {
+            "desc": "The configured local model providers (name, url, model, small_model, has_token). Never a token value; an inherited URL that is not a valid endpoint reads `(invalid)`. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/providers',
+        },
+        "/messages": {
+            "desc": "The office-wide message feed: every Message the switch forwarded, one entry per concrete destination, newest last (`{ts, stream_id, correlation_id, in_reply_to, source, destination, context, text}`), capped at about 1000 entries. Cursor catch-up with `?after=<cursor>` and `limit`. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages?after=1723150000000-0&limit=50"',
+        },
+        "/messages/stream": {
+            "desc": "Live Server-Sent Events (SSE) stream of the office-wide message feed. Supports cursor (`?after=<cursor>`). Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages/stream"',
+        },
         "/agents/{agent}": {
-            "desc": "Get queue depths, activity-derived presence, and any separate unverified-delivery marker for an agent.",
+            "desc": "GET: queue depths, activity-derived presence, and any separate unverified-delivery marker for an agent. DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
@@ -376,8 +398,8 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts',
         },
         "/agents/{agent}/contexts/{context}": {
-            "desc": "Forget one hot-tier memory context for a context-memory agent (headless or openshell), removing its turns, index, and dedup markers.",
-            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts/bgp-65001',
+            "desc": "GET: the turns (oldest first) of one hot-tier memory context, `{agent, context, turns}`. DELETE: forget that context for a context-memory agent (headless or openshell), removing its turns, index, and dedup markers.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts/bgp-65001',
         },
         "/agents/{agent}/envelopes": {
             "desc": "Post an envelope of any kind to a specific agent or broadcast to 'all'. Accepts standard envelope shape, sugar `{\"text\": \"...\"}` for Message, and optional `\"as\"` for api client source identity.",
@@ -993,9 +1015,146 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             "api": WHOAMI_API_VERSION,
         }
 
+    def _agent_setting(agent: str, resource: str) -> str | None:
+        try:
+            raw = client.get(prefix(settings.pod, settings.tenant, agent=agent, resource=resource))
+        except Exception:
+            return None
+        value = _decode(raw).strip() if raw else ""
+        return value or None
+
     @app.get("/agents")
-    def agents() -> dict[str, list[str]]:
-        return {"agents": sorted(_decode(agent) for agent in members(client, pod=settings.pod, tenant=settings.tenant))}
+    def agents() -> dict[str, Any]:
+        names = sorted(_decode(agent) for agent in members(client, pod=settings.pod, tenant=settings.tenant))
+        details = []
+        for name in names:
+            kind = port_type(client, pod=settings.pod, tenant=settings.tenant, agent=name)
+            colleague = kind in COLLEAGUE_PORT_TYPES
+            details.append({
+                "agent": name,
+                "port_type": kind,
+                # The provider's NAME only: its address and token never leave the host.
+                "cli": _agent_setting(name, "launch") if colleague else None,
+                "provider": _agent_setting(name, "provider") if colleague else None,
+            })
+        return {"agents": names, "agent_details": details}
+
+    def _hire_error(detail: str) -> HTTPException:
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+    def _optional_segment(body: dict[str, Any], field: str) -> str | None:
+        value = body.get(field)
+        if value is None:
+            return None
+        try:
+            if not isinstance(value, str) or not value:
+                raise KeyError(value)
+            prefix("check", "check", agent=value, resource="provider")
+        except KeyError:
+            raise _hire_error(f"{field} must be a lowercase name (letters, digits, hyphens)") from None
+        return value
+
+    def _optional_text(body: dict[str, Any], field: str) -> str | None:
+        value = body.get(field)
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise _hire_error(f"{field} must be a non-empty single-line string")
+        return value
+
+    @app.post("/agents", status_code=status.HTTP_202_ACCEPTED)
+    def hire_agent(body: dict[str, Any]) -> dict[str, Any]:
+        """Queue a StartAgent for the host: the same request `h-mesh-office hire` makes."""
+        unknown = sorted(set(body) - _HIRE_KEYS)
+        if unknown:
+            raise _hire_error(f"unknown field {unknown[0]!r}")
+        name = body.get("name")
+        try:
+            if not isinstance(name, str):
+                raise KeyError(name)
+            validate_segment(name)
+            prefix(settings.pod, settings.tenant, agent=name)
+        except KeyError:
+            raise _hire_error("name must be a lowercase name (letters, digits, hyphens; not all digits)") from None
+        if name in RESERVED_AGENT_NAMES:
+            raise _hire_error(f"{name!r} is a reserved name")
+        cli = body.get("cli", "claude")
+        if cli not in HIRE_CLIS:
+            raise _hire_error(f"cli must be one of: {', '.join(HIRE_CLIS)}")
+        kind = body.get("port_type", "headless")
+        if kind not in HIRE_PORT_TYPES:
+            raise _hire_error(f"port_type must be one of: {', '.join(HIRE_PORT_TYPES)}")
+        provider = _optional_segment(body, "provider")
+        profile = _optional_segment(body, "profile")
+        model = _optional_text(body, "model")
+        effort = body.get("effort")
+        if effort is not None and effort not in HIRE_EFFORTS:
+            raise _hire_error(f"effort must be one of: {', '.join(HIRE_EFFORTS)}")
+        cwd = _optional_text(body, "cwd")
+        if kind not in ("headless", "openshell") and (model is not None or effort is not None):
+            raise _hire_error("model and effort only apply to headless or openshell agents")
+        if cwd is not None and kind != "headless":
+            raise _hire_error("cwd only applies to headless agents")
+        if is_member(client, pod=settings.pod, tenant=settings.tenant, agent=name):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"agent {name!r} is already enrolled")
+        payload: dict[str, Any] = {"agent": name, "port_type": kind, "cli": cli}
+        for field, value in (("provider", provider), ("profile", profile), ("model", model),
+                             ("effort", effort), ("cwd", cwd)):
+            if value is not None:
+                payload[field] = value
+        try:
+            stream_id = send(
+                client, pod=settings.pod, tenant=settings.tenant, source="api", destination="host",
+                payload=payload, kind="StartAgent", module="api",
+            )
+        except EnvelopeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"agent": name, "port_type": kind, "cli": cli, "stream_id": stream_id}
+
+    @app.delete("/agents/{agent}", status_code=status.HTTP_202_ACCEPTED)
+    def retire_agent(agent: str) -> dict[str, Any]:
+        """Queue a StopAgent for the host: the same request `h-mesh-office let-go` makes."""
+        try:
+            prefix(settings.pod, settings.tenant, agent=agent)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid agent") from exc
+        if agent in FIXED_PARTICIPANTS:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"{agent!r} is a system participant")
+        if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
+            raise HTTPException(status_code=404, detail="unknown agent")
+        if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) not in COLLEAGUE_PORT_TYPES:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="not a colleague agent")
+        try:
+            stream_id = send(
+                client, pod=settings.pod, tenant=settings.tenant, source="api", destination="host",
+                payload={"agent": agent}, kind="StopAgent", module="api",
+            )
+        except EnvelopeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"agent": agent, "stream_id": stream_id}
+
+    @app.get("/providers")
+    def providers() -> dict[str, Any]:
+        try:
+            listed = provider_config.list_providers(settings.tenant)
+        except provider_config.ProviderConfigError:
+            # The store itself is unreadable; nothing in the body can be trusted or safely echoed.
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store unreadable") from None
+        return {"providers": listed}
+
+    @app.get("/messages")
+    def office_messages(
+        after: str | None = None,
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        feed_key = prefix(settings.pod, settings.tenant, resource="feed")
+        messages = _read_stream_entries(client, feed_key, after=after, limit=limit, preferred_field="message")
+        return {"messages": messages, "next_cursor": messages[-1]["cursor"] if messages else after}
+
+    @app.get("/messages/stream", include_in_schema=False)
+    async def office_messages_stream(request: Request, after: str | None = None) -> StreamingResponse:
+        feed_key = prefix(settings.pod, settings.tenant, resource="feed")
+        return _stream_response(request, client, feed_key, "message", after, "message")
 
     @app.get("/agents/{agent}")
     def agent_queues(agent: str) -> dict[str, Any]:
@@ -1322,6 +1481,27 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         # lib/chat_memory.py store directly.
         memory = _context_memory_agent(agent)
         return {"agent": agent, "contexts": memory.list_chat_ids()}
+
+    def _checked_context(context: str) -> str:
+        try:
+            # ChatMemory prefixes the chat id with 'c' in `chat-index.c<id>`,
+            # allowing all-digit ids like '42' and reserved words like 'all',
+            # while disallowing dots, invalid segment chars, and >62 chars.
+            if not context or "." in context:
+                raise KeyError(context)
+            validate_segment(f"c{context}")
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid context name (must be 1-62 lowercase alphanumeric/hyphen chars with no dots)",
+            ) from exc
+        return context
+
+    @app.get("/agents/{agent}/contexts/{context}")
+    def get_agent_context(agent: str, context: str) -> dict[str, Any]:
+        memory = _context_memory_agent(agent)
+        _checked_context(context)
+        return {"agent": agent, "context": context, "turns": memory.read_turns(context)}
 
     @app.delete("/agents/{agent}/contexts/{context}")
     def delete_agent_context(agent: str, context: str) -> dict[str, Any]:

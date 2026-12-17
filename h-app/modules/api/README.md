@@ -67,6 +67,40 @@ scope rules as `GET /agents/{agent}/contexts` (requires the office-wide
 receive `404`, and malformed or over-length (>62 chars) context names receive
 `400`).
 
+## Web UI endpoints
+
+All require the office-wide `API_TOKEN`; cooperation tokens receive `403`.
+
+- `GET /agents` keeps `{"agents": [...]}` and adds `"agent_details"`: one
+  `{agent, port_type, cli, provider}` per agent. `cli` and `provider` are set
+  only for colleague agents (`tmux`, `headless`, `openshell`) that have them;
+  `provider` is the provider's name, never its URL or token.
+- `POST /agents` hires an agent: it queues the same `StartAgent` for the host
+  that `h-mesh-office hire` does and returns `202 {agent, port_type, cli,
+  stream_id}`. Body: `name` (required), `cli` (`claude`|`codex`|`agy`|`grok`,
+  default `claude`), `port_type` (`headless`|`tmux`|`openshell`, default
+  `headless`), and optional `provider`, `profile`, `model`, `effort`
+  (`low`|`medium`|`high`) and `cwd` (headless only). `model`/`effort` need
+  `headless` or `openshell`. A bad or unknown field, or a reserved name
+  (`host`, `api`, `relay`, `all`, `switch`, `watchdog`, `office`), is `400`; an
+  already-enrolled name is `409`. The host performs the start, so `202` means
+  queued, not running.
+- `DELETE /agents/{agent}` queues a `StopAgent` (as `h-mesh-office let-go`) and
+  returns `202 {agent, stream_id}`. `host`, `api` and `relay` are `403`, an
+  unknown agent `404`, a participant that is not a colleague agent `400`.
+- `GET /providers` returns `{"providers": [{name, url, model, small_model,
+  has_token}]}` from `lib/provider_config.py`. A token value is never
+  returned; an unreadable provider store is a generic `500`.
+- `GET /agents/{agent}/contexts/{context}` returns `{agent, context, turns}`
+  (`ChatMemory.read_turns`). Same scope and `400`/`404` rules as the delete.
+- `GET /messages?after=<cursor>&limit=<1-1000, default 100>` reads the office
+  message feed, oldest first: `{"messages": [...], "next_cursor": ...}`. Each
+  record has `ts`, `stream_id`, `correlation_id`, `in_reply_to`, `source`,
+  `destination`, `context` and `text` (cut at 16384 characters), plus `cursor`.
+  `GET /messages/stream` is the same feed as SSE (`event: message`, resumable
+  with `after` or `Last-Event-ID`). The feed is written by the switch
+  (`core/README.md`), so it shows what was forwarded, not what was read.
+
 ## Authentication: office-wide token and cooperation tokens
 
 Two kinds of bearer token are accepted (`authorize` in `server.py`):
