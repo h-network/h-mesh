@@ -64,11 +64,14 @@ and `OFFICE_TOOLS`: the caller's value when it is set and not blank (whitespace
 only counts as blank), else `h-mesh-office`. This process's own `os.environ` is never modified.
 
 Troubleshooting a child that cannot reach the office: first tell an absent
-installation from a missing `PATH` entry. `command -v h-mesh-office` run as
-the agent's user (or `ls <venv>/bin/h-mesh-office`) says whether it is
-installed at all; if it is, check that its directory is the venv `bin`, a user
-bin directory above, or on the port's own `PATH`. Check only those paths and
-names -- do not dump the whole environment, which holds credentials.
+installation from a missing `PATH` entry. A failed `command -v h-mesh-office`
+alone cannot show absence (it only searches the shell's own `PATH`), so check
+the venv executable directly -- `ls -l <venv>/bin/h-mesh-office` -- and the
+user bin directories listed above. If the file exists, the problem is a
+missing `PATH` entry (its directory is not the venv `bin`, a user bin
+directory, or on the port's own `PATH`); if it does not, h-mesh is not
+installed in that venv. Check only those paths and names -- do not dump the
+whole environment, which holds credentials.
 
 ## Usage
 
