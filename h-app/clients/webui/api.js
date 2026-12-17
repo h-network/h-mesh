@@ -173,31 +173,33 @@ export function normalizeAgent(entry) {
 
 /**
  * Normalize a message record from /agents/api/messages or /messages (supports
- * both nested envelopes {l2, payload} and flat Wave 1A feed entries).
+ * Wave 1A `{cursor, message: {...}}` records, nested envelopes `{l2, payload}`,
+ * and flat message records).
  */
 export function normalizeMessageEvent(raw) {
   if (!raw || typeof raw !== "object") return null;
-  const l2 = raw.l2 && typeof raw.l2 === "object" ? raw.l2 : {};
-  const payload = raw.payload && typeof raw.payload === "object" ? raw.payload : {};
+  const inner = raw.message && typeof raw.message === "object" ? raw.message : raw;
+  const l2 = inner.l2 && typeof inner.l2 === "object" ? inner.l2 : {};
+  const payload = inner.payload && typeof inner.payload === "object" ? inner.payload : {};
   const text =
     typeof payload.text === "string"
       ? payload.text
-      : typeof raw.text === "string"
-        ? raw.text
-        : typeof raw.payload === "string"
-          ? raw.payload
+      : typeof inner.text === "string"
+        ? inner.text
+        : typeof inner.payload === "string"
+          ? inner.payload
           : "";
   return {
-    stream_id: raw.stream_id || raw.id || null,
-    cursor: raw.cursor || null,
-    source: raw.source || l2.source || "unknown",
-    destination: raw.destination || l2.destination || "unknown",
-    kind: raw.kind || "Message",
+    stream_id: inner.stream_id || inner.id || raw.stream_id || null,
+    cursor: raw.cursor || inner.cursor || null,
+    source: inner.source || l2.source || "unknown",
+    destination: inner.destination || l2.destination || "unknown",
+    kind: inner.kind || "Message",
     text,
-    context: payload.context ?? raw.context ?? null,
-    ts: raw.ts || raw.timestamp || null,
-    in_reply_to: raw.in_reply_to || null,
-    correlation_id: raw.correlation_id || null,
+    context: payload.context ?? inner.context ?? null,
+    ts: inner.ts || inner.timestamp || raw.ts || null,
+    in_reply_to: inner.in_reply_to || null,
+    correlation_id: inner.correlation_id || null,
   };
 }
 
@@ -348,10 +350,39 @@ export class OfficeClient {
     return this.request("/whoami", { signal });
   }
 
-  async listAgents({ signal } = {}) {
+  async listAgents({ signal, withStatus = true } = {}) {
     const data = await this.request("/agents", { signal });
-    const raw = Array.isArray(data.agents) ? data.agents : [];
-    return raw.map(normalizeAgent).filter(Boolean);
+    const sourceList =
+      Array.isArray(data.agent_details) && data.agent_details.length > 0
+        ? data.agent_details
+        : Array.isArray(data.agents)
+          ? data.agents
+          : [];
+    const agents = sourceList.map(normalizeAgent).filter(Boolean);
+    if (!withStatus) return agents;
+
+    // Wave 1A GET /agents returns static metadata in agent_details; enrich
+    // colleague agents with live presence and ingress queue depth via GET /agents/{agent}.
+    await Promise.allSettled(
+      agents
+        .filter((a) => a.port_type !== "api" && a.port_type !== "office")
+        .map(async (agent) => {
+          const detail = await this.getAgent(agent.name, { signal });
+          if (!detail || typeof detail !== "object") return;
+          if (detail.port_type) agent.port_type = detail.port_type;
+          if (detail.presence && typeof detail.presence === "object" && detail.presence.state) {
+            agent.presence = String(detail.presence.state).toLowerCase();
+          } else if (typeof detail.presence === "string") {
+            agent.presence = detail.presence.toLowerCase();
+          }
+          if (detail.depths && typeof detail.depths.ingress === "number") {
+            agent.queued = detail.depths.ingress;
+          } else if (typeof detail.queued === "number") {
+            agent.queued = detail.queued;
+          }
+        })
+    );
+    return agents;
   }
 
   getAgent(agent, { signal } = {}) {

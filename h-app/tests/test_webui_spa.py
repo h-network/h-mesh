@@ -189,6 +189,8 @@ def test_api_contract_endpoints_and_bearer_auth_in_api_js():
         "Bearer ",
         "Last-Event-ID",
         "getReader",
+        "agent_details",
+        "raw.message",
     ):
         assert required_endpoint in api_text, f"missing {required_endpoint!r} in api.js"
 
@@ -236,6 +238,68 @@ assert.equal(normMsg.source, "alice");
 assert.equal(normMsg.destination, "bob");
 assert.equal(normMsg.text, "yo");
 assert.equal(normMsg.context, "c1");
+
+// Wave 1A /messages wrapper shape: {{cursor, message: {{...}}}}
+const feedMsg = normalizeMessageEvent({{
+  cursor: "7-0",
+  message: {{
+    ts: "2026-12-17T08:55:00Z",
+    stream_id: "s9",
+    correlation_id: "c9",
+    in_reply_to: "s8",
+    source: "alice",
+    destination: "bob",
+    context: "sprint-1",
+    text: "status?",
+  }},
+}});
+assert.equal(feedMsg.cursor, "7-0");
+assert.equal(feedMsg.stream_id, "s9");
+assert.equal(feedMsg.source, "alice");
+assert.equal(feedMsg.destination, "bob");
+assert.equal(feedMsg.context, "sprint-1");
+assert.equal(feedMsg.text, "status?");
+
+// Wave 1A GET /agents agent_details + GET /agents/{{agent}} presence/queue merge
+const agentsClient = new OfficeClient({{
+  baseUrl: "http://127.0.0.1:8080",
+  token: "tok-agents",
+  fetchImpl: async (url) => {{
+    if (url.endsWith("/agents")) {{
+      return {{
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({{
+          agents: ["api", "bob"],
+          agent_details: [
+            {{ agent: "api", port_type: "api", cli: null, provider: null }},
+            {{ agent: "bob", port_type: "headless", cli: "claude", provider: "local-gpu" }},
+          ],
+        }}),
+      }};
+    }}
+    if (url.endsWith("/agents/bob")) {{
+      return {{
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({{
+          agent: "bob",
+          port_type: "headless",
+          presence: {{ state: "ready" }},
+          depths: {{ ingress: 3, egress: 0, dead: 0 }},
+        }}),
+      }};
+    }}
+    throw new Error(`unexpected URL: ${{url}}`);
+  }},
+}});
+const listed = await agentsClient.listAgents();
+const bob = listed.find((a) => a.name === "bob");
+assert.equal(bob.port_type, "headless");
+assert.equal(bob.cli, "claude");
+assert.equal(bob.provider, "local-gpu");
+assert.equal(bob.presence, "ready");
+assert.equal(bob.queued, 3);
 
 // Verify streamSSE sends Authorization header and NEVER puts token in URL
 const seenCalls = [];
