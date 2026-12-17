@@ -203,8 +203,8 @@ module).
 copy-pasteable flags and zero repo-specific instructions:
 
 - **Identity & lead role:** `$AGENT_NAME`, `$TENANT`, `$OFFICE_TOOLS`, plus a
-  short lead role sentence (`status` blocked check for the lead; `<lead> is the
-  lead of this office` for non-lead agents).
+  short lead role sentence (`status` blocked check and a bias-to-action rule
+  for the lead; `<lead> is the lead of this office` for non-lead agents).
 - **Colleagues & status:** `{cmd} peers` (tmux, headless, and openshell
   colleagues) and `{cmd} status [AGENT]`.
 - **Messaging:** exact flags for `{cmd} send` (`-a <name>`, `--stdin`,
@@ -219,11 +219,12 @@ copy-pasteable flags and zero repo-specific instructions:
   `done --outcome completed|passed|failed`, `note "TEXT"`, `return`, and
   `show ID`.
 - **Commands & colleagues:** copy-pasteable flags for `hire` (`--cli`,
-  `--headless`, `--port`, `--provider`, `--effort`, `--model`), `let-go`,
-  `contexts` / `contexts forget`, `providers` (plus lead-only `provider-add`,
-  `provider-rm`, `clone-to-all`), and a pointer to `{cmd} --help` /
-  `{cmd} <cmd> --help` instead of dumping the full command table into every
-  agent's context window.
+  `--port` / `--headless`, `--provider`, with `--model`/`--effort` qualified
+  as headless/openshell-only and `--cwd` as headless-only), `let-go`,
+  `contexts -a AGENT` / `contexts forget`, `providers` (plus lead-guide lines
+  for lead-only `provider-add`/`provider-rm` and `clone-to-all REPO-URL`), and
+  a pointer to `{cmd} --help` / `{cmd} <cmd> --help` instead of dumping the
+  full command table into every agent's context window.
 - **Universal rules:** work only in your own directory, reply via `{cmd} send`
   without looping on closing acknowledgments, never dump credential values, and
   don't go silent on long-running work. Repo/git/CI workflow rules, hardcoded
@@ -257,10 +258,10 @@ symlinks, and rewrites agy's shared file atomically instead of deleting it.
 - `start_agent_command("grok", resume=True, model=...)` emits
   `["h-agent", "grok", "--continue", ...]` (matching `h-agent`'s verified
   `--continue` / `--model` support for Grok Build).
-- `has_session_history` and `purge_session_history` accept `"grok"` cleanly
-  (returning `False` and `0` respectively, while still enforcing profile and
-  `cwd` validation) because Grok Build has no verified on-disk per-workspace
-  session history path in `h-agent`/`h-mesh`.
+- `has_session_history` accepts `"grok"` and returns `False` directly (read-only,
+  without running purge checks); `purge_session_history` accepts `"grok"`, enforces
+  its normal `profile` and `cwd` validation, and returns `0` — because Grok Build
+  has no verified on-disk per-workspace session history path in `h-agent`/`h-mesh`.
 - `grok` is deliberately excluded from `VERIFIABLE_CLIS` in `modules/tmux/port.py`
   because Grok Build writes no verified on-disk session transcript to tail;
   excluding it prevents tmux `grok` deliveries from generating false

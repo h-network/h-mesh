@@ -532,7 +532,9 @@ class RealTmuxIntegrationTests(unittest.TestCase):
             self.assertIn("h-mesh-office return", lead_guide)
             self.assertIn("h-mesh-office show ID", lead_guide)
             self.assertIn("h-mesh-office hire NAME", lead_guide)
-            self.assertIn("h-mesh-office contexts [-a AGENT]", lead_guide)
+            self.assertIn("headless/openshell only", lead_guide)
+            self.assertIn("h-mesh-office contexts -a AGENT", lead_guide)
+            self.assertNotIn("contexts [-a AGENT]", lead_guide)
             self.assertIn("h-mesh-office providers", lead_guide)
             self.assertNotIn("`office ", lead_guide)
 

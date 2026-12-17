@@ -88,10 +88,10 @@ def test_guide_includes_essential_flags_and_help_pointer():
         f"{CMD} return",
         f"{CMD} show ID",
         f"{CMD} hire NAME [--cli claude|codex|agy|grok] "
-        "[--headless | --port tmux|headless|openshell] "
-        "[--provider NAME] [--effort low|medium|high] [--model M]",
+        "[--port tmux|headless|openshell | --headless] [--provider NAME]",
+        "[--model M --effort low|medium|high]  (headless/openshell only; --cwd PATH headless only)",
         f"{CMD} let-go NAME",
-        f"{CMD} contexts [-a AGENT]",
+        f"{CMD} contexts -a AGENT",
         f"{CMD} contexts forget -a AGENT CONTEXT",
         f"{CMD} providers",
         f"Run `{CMD} --help` or `{CMD} <cmd> --help` for all commands and options.",
@@ -120,11 +120,24 @@ def test_guide_uses_custom_office_command_everywhere():
 def test_guide_lead_gets_lead_commands_and_ordinary_agent_does_not():
     lead_guide = _guide(agent="architect", lead="architect")
     worker_guide = _guide(agent="worker", lead="architect")
+    no_lead_guide = _guide(agent="worker", lead=None)
+    bias_line = (
+        "Act directly on clear instructions — execute routine steps "
+        "(hiring, delegating, inspecting, testing) without asking for "
+        "confirmation at each step. Only pause to ask when a choice is "
+        "genuinely ambiguous or irreversible."
+    )
 
     assert "You are the lead of this office." in lead_guide
     assert "`blocked`" in lead_guide
-    assert f"{CMD} provider-add | provider-rm | clone-to-all" in lead_guide
+    assert bias_line in lead_guide
+    assert f"{CMD} provider-add | provider-rm" in lead_guide
+    assert f"{CMD} clone-to-all REPO-URL" in lead_guide
+    clone_line = next(l for l in lead_guide.splitlines() if "clone-to-all" in l)
+    assert "lead-only" not in clone_line
 
     assert "architect is the lead of this office." in worker_guide
+    assert bias_line not in worker_guide
+    assert bias_line not in no_lead_guide
     assert "provider-add" not in worker_guide
     assert "clone-to-all" not in worker_guide

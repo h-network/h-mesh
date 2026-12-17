@@ -183,9 +183,13 @@ def generate_agents_md(
     if is_lead:
         lead_sentence = (
             f"You are the lead of this office. Check `{cmd} status` before assigning\n"
-            "work — hold work for any `blocked` agent and say so rather than trying to fix it.\n\n"
+            "work — hold work for any `blocked` agent and say so rather than trying to fix it.\n"
+            "Act directly on clear instructions — execute routine steps (hiring, delegating, inspecting, testing) without asking for confirmation at each step. Only pause to ask when a choice is genuinely ambiguous or irreversible.\n\n"
         )
-        lead_commands = f"    {cmd} provider-add | provider-rm | clone-to-all   (lead-only; see --help)\n"
+        lead_commands = (
+            f"    {cmd} provider-add | provider-rm             (lead-only; see --help)\n"
+            f"    {cmd} clone-to-all REPO-URL                clone a repo into agent workspaces\n"
+        )
     elif lead:
         lead_sentence = f"{lead} is the lead of this office. Their direction is the office's direction.\n\n"
         lead_commands = ""
@@ -233,9 +237,10 @@ Take a ticket *before* starting work (`doing` is how the office tracks your work
 
 ## Commands & colleagues
 
-    {cmd} hire NAME [--cli claude|codex|agy|grok] [--headless | --port tmux|headless|openshell] [--provider NAME] [--effort low|medium|high] [--model M]
+    {cmd} hire NAME [--cli claude|codex|agy|grok] [--port tmux|headless|openshell | --headless] [--provider NAME]
+                   [--model M --effort low|medium|high]  (headless/openshell only; --cwd PATH headless only)
     {cmd} let-go NAME
-    {cmd} contexts [-a AGENT]                  list headless/openshell contexts
+    {cmd} contexts -a AGENT                    list headless/openshell contexts
     {cmd} contexts forget -a AGENT CONTEXT     forget one context
     {cmd} providers                            list configured model providers
 {lead_commands}
