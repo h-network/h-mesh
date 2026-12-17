@@ -51,8 +51,10 @@ docs/demo/record_demo.sh             # asciinema -> agg -> ffmpeg
 that can run `./setup.sh --host` and has the vendor CLIs logged in. The recorder stops, and renders
 no GIF or MP4, if the walkthrough fails (`asciinema` itself exits 0 either way). The real run refuses
 to start from a live office's shell (`AGENT_NAME`, `TMUX_SESSION`, `TMUX_SOCKET`, `H_MESH_RUN_DIR`),
-with a credential-bearing `REDIS_URL`, or on a tenant that already has state, and it validates every
-CLI name first. Set `DEMO_PROVIDER` (plus `DEMO_PROVIDER_URL`, `DEMO_PROVIDER_MODEL` and optionally
+with a `REDIS_URL` that carries userinfo, a query or a fragment (any of which can hold a password), or
+on a pod/tenant that already has state -- on disk, resolved from the repo root, or in Redis, checked by
+`setup.sh --require-fresh-office` before anything is written (and refused if that cannot be checked) --
+and it validates every CLI name first. Set `DEMO_PROVIDER` (plus `DEMO_PROVIDER_URL`, `DEMO_PROVIDER_MODEL` and optionally
 `DEMO_PROVIDER_TOKEN`) to run the whole office, `pm` included, on a local provider; without it every
 agent uses its vendor CLI's own login. Other settings: `DEMO_POD` / `DEMO_TENANT` / `DEMO_PAUSE` /
 `DEMO_PM_CLI` / `DEMO_TMUX_CLIS` / `DEMO_HEADLESS_CLIS` / `DEMO_CONTEXT`, `DEMO_DRY_RUN=1` to change the cast (see

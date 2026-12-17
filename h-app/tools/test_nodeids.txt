@@ -2384,7 +2384,6 @@ h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_live_shell_and_cr
 h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_live_shell_and_credentialed_redis_before_setup[env1-TMUX_SESSION is set]
 h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_live_shell_and_credentialed_redis_before_setup[env2-TMUX_SOCKET is set]
 h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_live_shell_and_credentialed_redis_before_setup[env3-H_MESH_RUN_DIR is set]
-h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_live_shell_and_credentialed_redis_before_setup[env4-REDIS_URL carries credentials]
 h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_live_shell_and_credentialed_redis_before_setup[env5-demo office itself]
 h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_tenant_that_already_has_state_instead_of_reusing_or_retiring_it
 h-app/tests/test_demo_and_readme.py::test_a_recording_with_no_completion_marker_is_not_trusted
@@ -2402,3 +2401,19 @@ h-app/tests/test_demo_and_readme.py::test_bad_settings_are_refused_before_anythi
 h-app/tests/test_demo_and_readme.py::test_cli_lists_are_split_without_globbing_the_repository
 h-app/tests/test_demo_and_readme.py::test_setup_never_prints_redis_credentials
 h-app/tests/test_demo_and_readme.py::test_walkthrough_says_memory_is_per_agent_not_shared
+h-app/tests/test_demo_and_readme.py::test_a_fresh_office_passes_the_preflight_and_is_then_set_up
+h-app/tests/test_demo_and_readme.py::test_a_preexisting_registry_on_a_shared_redis_is_refused_before_anything_is_written
+h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_live_shell_and_credentialed_redis_before_setup[env4-userinfo, a query or a fragment]
+h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_redis_url_with_a_query_or_fragment[redis://127.0.0.1:6379/0#qsecret]
+h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_redis_url_with_a_query_or_fragment[redis://127.0.0.1:6379/0?password=qsecret]
+h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_redis_url_with_a_query_or_fragment[unix:///var/run/redis.sock?password=qsecret]
+h-app/tests/test_demo_and_readme.py::test_any_other_key_of_the_pod_and_tenant_also_means_not_fresh
+h-app/tests/test_demo_and_readme.py::test_existing_state_on_disk_is_refused_even_with_a_relative_state_directory
+h-app/tests/test_demo_and_readme.py::test_freshness_that_cannot_be_established_is_a_refusal_without_leaking_the_url
+h-app/tests/test_demo_and_readme.py::test_setup_never_prints_a_redis_password_from_the_query_or_fragment[redis://127.0.0.1:1/0?db=0&password=qsecret#qsecret]
+h-app/tests/test_demo_and_readme.py::test_setup_never_prints_a_redis_password_from_the_query_or_fragment[redis://127.0.0.1:1/0?password=qsecret]
+h-app/tests/test_demo_and_readme.py::test_setup_never_prints_a_redis_password_from_the_query_or_fragment[redis://user:usecret@127.0.0.1:1/0?password=qsecret]
+h-app/tests/test_demo_and_readme.py::test_setup_never_prints_a_redis_password_from_the_query_or_fragment[unix:///nonexistent-h-mesh.sock?password=qsecret&db=0]
+h-app/tests/test_demo_and_readme.py::test_the_setup_command_demands_a_fresh_office
+h-app/tests/test_demo_and_readme.py::test_the_state_directory_is_resolved_from_the_repo_root_like_setup_does
+h-app/tests/test_demo_and_readme.py::test_every_command_runs_with_stdin_from_dev_null_so_daemons_cannot_hold_the_recording_open

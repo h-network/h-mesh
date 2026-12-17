@@ -74,7 +74,7 @@ def test_dry_run_commands_are_real_and_in_the_four_step_order():
     cmds = _commands(_dry_run())
     def first(prefix):
         return next(i for i, c in enumerate(cmds) if c.startswith(prefix))
-    setup = first("env AGENTS=pm DEFAULT_PORT=tmux DEFAULT_CLI=claude ./setup.sh --host --non-interactive --pod demo --tenant showcase")
+    setup = first("env AGENTS=pm DEFAULT_PORT=tmux DEFAULT_CLI=claude ./setup.sh --host --non-interactive --require-fresh-office --pod demo --tenant showcase")
     tmux_hire = [i for i, c in enumerate(cmds) if c.startswith("h-mesh-office hire tmux-") and "--port tmux" in c]
     head_hire = [i for i, c in enumerate(cmds) if c.startswith("h-mesh-office hire hl-") and "--headless" in c]
     sends = [i for i, c in enumerate(cmds) if c.startswith("h-mesh-office send -a hl-") and "--context sprint-review" in c]
@@ -281,7 +281,7 @@ def test_cli_lists_are_split_without_globbing_the_repository(tmp_path):
     ({"TMUX_SESSION": "office"}, "TMUX_SESSION is set"),
     ({"TMUX_SOCKET": "/tmp/x"}, "TMUX_SOCKET is set"),
     ({"H_MESH_RUN_DIR": "/tmp/run"}, "H_MESH_RUN_DIR is set"),
-    ({"REDIS_URL": "redis://user:s3cret@127.0.0.1:6379/0"}, "REDIS_URL carries credentials"),
+    ({"REDIS_URL": "redis://user:s3cret@127.0.0.1:6379/0"}, "userinfo, a query or a fragment"),
     ({"POD": "demo", "TENANT": "showcase"}, "demo office itself"),
 ])
 def test_a_real_run_refuses_a_live_shell_and_credentialed_redis_before_setup(env, message, tmp_path):
@@ -340,3 +340,152 @@ def test_setup_never_prints_redis_credentials(tmp_path):
     text = proc.stdout + proc.stderr
     assert "s3cret" not in text
     assert "redis://***@127.0.0.1:1/0" in text
+
+
+@pytest.mark.parametrize("url", [
+    "redis://127.0.0.1:1/0?password=qsecret",
+    "redis://127.0.0.1:1/0?db=0&password=qsecret#qsecret",
+    "unix:///nonexistent-h-mesh.sock?password=qsecret&db=0",
+    "redis://user:usecret@127.0.0.1:1/0?password=qsecret",
+])
+def test_setup_never_prints_a_redis_password_from_the_query_or_fragment(url, tmp_path):
+    env = _env(HOME=str(tmp_path), H_MESH_STATE_DIR=str(tmp_path / "state"), H_MESH_RUN_DIR=str(tmp_path / "run"),
+               REDIS_URL=url, PYTHONPATH=str(REPO_ROOT / "h-app"))
+    proc = subprocess.run([str(REPO_ROOT / "setup.sh"), "--host", "--non-interactive", "--skip-install", "--skip-deps",
+                           "--no-daemons", "--pod", "p", "--tenant", "t", "--venv", __import__("sys").prefix],
+                          env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    text = proc.stdout + proc.stderr
+    assert "qsecret" not in text and "usecret" not in text
+    assert "failed to connect to Redis" in text and "(" in text.split("failed to connect to Redis", 1)[1]
+
+
+@pytest.mark.parametrize("url", [
+    "redis://127.0.0.1:6379/0?password=qsecret", "redis://127.0.0.1:6379/0#qsecret",
+    "unix:///var/run/redis.sock?password=qsecret",
+])
+def test_a_real_run_refuses_a_redis_url_with_a_query_or_fragment(url, tmp_path):
+    proc = _run(HOME=str(tmp_path), H_MESH_STATE_DIR=str(tmp_path / "state"), REDIS_URL=url)
+    assert proc.returncode == 2 and "userinfo, a query or a fragment" in proc.stderr
+    assert "qsecret" not in proc.stdout + proc.stderr and "$ " not in proc.stdout
+    assert _run(["--dry-run"], REDIS_URL=url).returncode == 0       # nothing runs in a dry run
+
+
+def test_the_state_directory_is_resolved_from_the_repo_root_like_setup_does(tmp_path):
+    state = tmp_path / "state"
+    (state / "showcase").mkdir(parents=True)
+    relative = os.path.relpath(state, REPO_ROOT)                     # relative to the repo root, not to the caller
+    proc = subprocess.run([str(WALKTHROUGH)], env=_env(DEMO_PAUSE="0", HOME=str(tmp_path), H_MESH_STATE_DIR=relative),
+                          capture_output=True, text=True, timeout=30, cwd=str(tmp_path), stdin=subprocess.DEVNULL)
+    assert proc.returncode == 2 and "already has state" in proc.stderr
+    tilde = subprocess.run([str(WALKTHROUGH)], env=_env(DEMO_PAUSE="0", HOME=str(tmp_path), H_MESH_STATE_DIR="~/state"),
+                           capture_output=True, text=True, timeout=30, cwd=str(tmp_path), stdin=subprocess.DEVNULL)
+    assert tilde.returncode == 2 and "already has state" in tilde.stderr
+
+
+def test_the_setup_command_demands_a_fresh_office():
+    setup = next(c for c in _commands(_dry_run()) if "./setup.sh" in c)
+    assert "--require-fresh-office" in setup
+
+
+# ── setup.sh --require-fresh-office, against a real Redis ────────────────────
+
+@pytest.fixture
+def fresh_office(tmp_path):
+    import redis
+    from core.keys import prefix
+    url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
+    r = redis.Redis.from_url(url)
+    try:
+        r.ping()
+    except Exception:
+        pytest.skip("Redis server not available at REDIS_URL")
+    pod, tenant = f"fresh-{os.urandom(3).hex()}", f"t-{os.urandom(3).hex()}"
+    state = tmp_path / "state"
+    ctx = {"r": r, "pod": pod, "tenant": tenant, "state": state, "prefix": prefix, "url": url}
+    ctx["env"] = _env(HOME=str(tmp_path), H_MESH_STATE_DIR=str(state), H_MESH_RUN_DIR=str(tmp_path / "run"),
+                      REDIS_URL=url, PYTHONPATH=str(REPO_ROOT / "h-app"), API_BIND="127.0.0.1", API_PORT="0")
+    yield ctx
+    keys = r.keys(f"pod:{pod}:tenant:{tenant}:*")
+    if keys:
+        r.delete(*keys)
+
+
+def _setup_fresh(ctx, env=None):
+    return subprocess.run(
+        [str(REPO_ROOT / "setup.sh"), "--host", "--non-interactive", "--skip-install", "--skip-deps", "--no-daemons",
+         "--require-fresh-office", "--pod", ctx["pod"], "--tenant", ctx["tenant"], "--venv", __import__("sys").prefix],
+        env=env or ctx["env"], capture_output=True, text=True, timeout=90, cwd=str(REPO_ROOT), stdin=subprocess.DEVNULL)
+
+
+def _snapshot(ctx):
+    return sorted(k.decode() for k in ctx["r"].keys(f"pod:{ctx['pod']}:tenant:{ctx['tenant']}:*"))
+
+
+def test_a_fresh_office_passes_the_preflight_and_is_then_set_up(fresh_office):
+    proc = _setup_fresh(fresh_office)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert fresh_office["r"].exists(fresh_office["prefix"](fresh_office["pod"], fresh_office["tenant"], resource="registry"))
+
+
+def test_a_preexisting_registry_on_a_shared_redis_is_refused_before_anything_is_written(fresh_office):
+    ctx = fresh_office
+    ctx["r"].hset(ctx["prefix"](ctx["pod"], ctx["tenant"], resource="registry"), "old-agent", "tmux")
+    before = _snapshot(ctx)
+    proc = _setup_fresh(ctx)
+    assert proc.returncode == 1 and "already has state in Redis" in proc.stderr, proc.stdout + proc.stderr
+    assert "retire its agents" in proc.stderr
+    assert _snapshot(ctx) == before and ctx["r"].hkeys(before[0]) == [b"old-agent"]
+    assert not (ctx["state"] / ctx["tenant"]).exists()                 # no tenant config written either
+
+
+def test_any_other_key_of_the_pod_and_tenant_also_means_not_fresh(fresh_office):
+    ctx = fresh_office
+    ctx["r"].set(ctx["prefix"](ctx["pod"], ctx["tenant"], agent="ghost", resource="inbox"), "x")
+    proc = _setup_fresh(ctx)
+    assert proc.returncode == 1 and "already has state in Redis" in proc.stderr
+    assert not (ctx["state"] / ctx["tenant"]).exists()
+
+
+def test_existing_state_on_disk_is_refused_even_with_a_relative_state_directory(fresh_office, tmp_path):
+    ctx = fresh_office
+    (ctx["state"] / ctx["tenant"]).mkdir(parents=True)
+    env = dict(ctx["env"], H_MESH_STATE_DIR=os.path.relpath(ctx["state"], REPO_ROOT))   # resolved from where setup runs
+    proc = _setup_fresh(ctx, env)
+    assert proc.returncode == 1 and "already has state on disk" in proc.stderr
+    assert _snapshot(ctx) == []                                          # and Redis was not touched
+
+
+def test_freshness_that_cannot_be_established_is_a_refusal_without_leaking_the_url(fresh_office):
+    ctx = fresh_office
+    env = dict(ctx["env"], REDIS_URL="redis://user:s3cret@127.0.0.1:1/0?password=qsecret")
+    proc = _setup_fresh(ctx, env)
+    assert proc.returncode == 1 and "cannot establish" in proc.stderr
+    text = proc.stdout + proc.stderr
+    assert "s3cret" not in text and "qsecret" not in text
+    assert not (ctx["state"] / ctx["tenant"]).exists()
+
+
+def test_every_command_runs_with_stdin_from_dev_null_so_daemons_cannot_hold_the_recording_open(tmp_path):
+    """setup.sh's background daemons inherit stdin; a terminal there keeps asciinema's pty open forever."""
+    root = tmp_path / "repo"
+    (root / "docs" / "demo").mkdir(parents=True)
+    script = root / "docs" / "demo" / "walkthrough.sh"
+    script.write_text(WALKTHROUGH.read_text())
+    script.chmod(0o755)
+    log = tmp_path / "stdin.log"
+    probe = f'#!/bin/bash\necho "$(basename "$0") $(readlink /proc/self/fd/0)" >> "{log}"\n'
+    setup = root / "setup.sh"
+    setup.write_text(probe)
+    setup.chmod(0o755)
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    office = venv_bin / "h-mesh-office"
+    office.write_text(probe)
+    office.chmod(0o755)
+    proc = subprocess.run([str(script)], input="a terminal would be here\n", text=True, capture_output=True,
+                          timeout=60, env=_env(DEMO_PAUSE="0", DEMO_WAIT="0", HOME=str(tmp_path),
+                                               H_MESH_STATE_DIR=str(tmp_path / "state"), DEMO_VENV=str(tmp_path / "venv")))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    seen = log.read_text().splitlines()
+    assert seen[0] == "setup.sh /dev/null"
+    assert len(seen) > 20 and all(line.endswith(" /dev/null") for line in seen), seen

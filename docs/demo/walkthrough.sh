@@ -113,9 +113,15 @@ if [ "$DRY_RUN" -eq 0 ]; then
     [ "${POD:-}" = "$D_POD" ] && [ "${TENANT:-}" = "$D_TENANT" ] && [ -n "${TENANT:-}" ] \
         && fail "POD/TENANT in this shell are the demo office itself; pick another DEMO_POD/DEMO_TENANT"
     case "${REDIS_URL:-}" in
-        *@*) fail "REDIS_URL carries credentials, and setup.sh would print it into the recording. Unset it, or use a credential-free URL." ;;
+        *@*|*\?*|*\#*) fail "REDIS_URL carries userinfo, a query or a fragment (any of which can hold a password), and a recording must never show one. Unset it, or use a plain redis://host:port/db URL." ;;
     esac
+    # Resolve the state directory the way setup.sh will: from the repo root, with
+    # a leading ~ expanded. (setup.sh --require-fresh-office then checks the exact
+    # pod/tenant on disk AND in Redis before it writes anything; this is the early,
+    # cheap half so a plain mistake is refused before the banner.)
+    cd "$ROOT"
     STATE_DIR="${H_MESH_STATE_DIR:-$HOME/.h-mesh}"
+    case "$STATE_DIR" in "~"|"~/"*) STATE_DIR="$HOME${STATE_DIR#\~}" ;; esac
     [ ! -e "$STATE_DIR/$D_TENANT" ] \
         || fail "an office named '$D_TENANT' already has state in $STATE_DIR; the demo only runs on a fresh one -- set DEMO_TENANT to a new name."
 fi
@@ -152,7 +158,10 @@ run() {
     local shown
     shown="$(printf '%q ' "$@")"
     printf '%s$ %s%s\n' "$YELLOW" "${shown% }" "$RESET"
-    if [ "$DRY_RUN" -eq 0 ]; then "$@"; fi
+    # stdin from /dev/null: setup.sh starts background daemons that would otherwise
+    # inherit the terminal and hold asciinema's pty open after this script exits,
+    # so the recording would never see EOF.
+    if [ "$DRY_RUN" -eq 0 ]; then "$@" </dev/null; fi
     pause
 }
 
@@ -166,7 +175,8 @@ pause
 # ── 1. pm, in tmux ───────────────────────────────────────────────────────────
 say "Step 1/4 -- set up h-mesh in tmux mode with one agent, pm (a $DEMO_PM_CLI session)."
 run env "${SETUP_ENV[@]}" \
-    ./setup.sh --host --non-interactive --pod "$D_POD" --tenant "$D_TENANT" --venv "$DEMO_VENV"
+    ./setup.sh --host --non-interactive --require-fresh-office \
+    --pod "$D_POD" --tenant "$D_TENANT" --venv "$DEMO_VENV"
 if [ "$DRY_RUN" -eq 0 ]; then
     export PATH="$DEMO_VENV/bin:$PATH"
 fi

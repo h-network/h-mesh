@@ -107,7 +107,9 @@ TENANT="${TENANT:-default}"
 REDIS_URL="${REDIS_URL:-redis://127.0.0.1:6379/0}"
 # A URL printed to the terminal (or into an asciinema recording) must not carry
 # its credentials: mask the userinfo ("redis://user:pw@host" -> "redis://***@host").
-redact_url() { printf '%s' "$1" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@#\1***@#'; }
+# Query and fragment are dropped too: a Redis URL can carry its password there
+# (redis://host/0?password=..., unix:///sock?password=...).
+redact_url() { printf '%s' "$1" | sed -E 's#^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@#\1***@#; s#[?\#].*$##'; }
 TMUX_SESSION="${TMUX_SESSION:-}"
 TMUX_TMPDIR="${TMUX_TMPDIR:-$HOME/.h-mesh/tmux}"
 TMUX_SOCKET="${TMUX_SOCKET:-}"
@@ -117,6 +119,7 @@ SKIP_INSTALL=0
 SKIP_DEPS=0
 NO_DAEMONS=0
 NON_INTERACTIVE=0
+REQUIRE_FRESH_OFFICE=0
 
 usage() {
     cat <<EOF
@@ -135,6 +138,8 @@ Options:
   --skip-deps             Skip system dependency checks/auto-install (redis-server, python3-venv, h-agent)
   --no-daemons            Seed registry only, do not start background daemons
   --non-interactive       Never prompt, even at a terminal; use flags/env/persisted config only
+  --require-fresh-office  Refuse to run if this pod/tenant already has state (tenant config on disk or
+                          anything in Redis); checked before anything is written. For throwaway demo offices
   --host                  Install on this host (skips the host-vs-container prompt)
   --container             Run in a Docker container (interactive default) -- hands off entirely to
                           container/bootstrap.sh, which has its own flag surface (--help there
@@ -197,6 +202,8 @@ while [ $# -gt 0 ]; do
             NO_DAEMONS=1; shift ;;
         --non-interactive)
             NON_INTERACTIVE=1; shift ;;
+        --require-fresh-office)
+            REQUIRE_FRESH_OFFICE=1; shift ;;
         -h|--help)
             usage ;;
         *)
@@ -473,6 +480,37 @@ ENV_TENANT_GET() {
 # otherwise fall back to the persisted value through ENV_TENANT_GET.
 API_CLEARED=" "
 clear_transport_setting() { API_CLEARED="$API_CLEARED$1 "; unset "$1"; }
+
+# --require-fresh-office: before anything below writes tenant config or touches the
+# registry, prove this exact pod/tenant has no state -- on disk (resolved exactly as
+# core.config.state_dir() does, from this working directory) and in Redis (any key of
+# the pod/tenant, the registry above all). Failing to find out is a refusal too.
+if [ "$REQUIRE_FRESH_OFFICE" -eq 1 ]; then
+    POD="$POD" TENANT="$TENANT" REDIS_URL="$REDIS_URL" "$PYTHON" -c '
+import os, re, sys
+sys.path.insert(0, "h-app")
+from core.config import state_dir
+from core.keys import prefix
+pod, tenant = os.environ["POD"], os.environ["TENANT"]
+def fail(message):
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(1)
+tenant_dir = state_dir() / tenant
+if tenant_dir.exists():
+    fail(f"the office {pod}/{tenant} already has state on disk ({tenant_dir}); --require-fresh-office refuses to reuse it")
+try:
+    import redis
+    r = redis.Redis.from_url(os.environ["REDIS_URL"])
+    r.ping()
+    registry = prefix(pod, tenant, resource="registry")
+    if r.exists(registry) or next(iter(r.scan_iter(match=prefix(pod, tenant) + ":*", count=200)), None) is not None:
+        fail(f"the office {pod}/{tenant} already has state in Redis; --require-fresh-office refuses to reuse or retire its agents")
+except SystemExit:
+    raise
+except Exception as exc:
+    fail(f"cannot establish that {pod}/{tenant} is a fresh office ({type(exc).__name__} talking to Redis); refusing, since nothing was checked")
+' || exit 1
+fi
 
 echo "Pod:          $POD"
 echo "Tenant:       $TENANT"
@@ -1230,8 +1268,9 @@ try:
     print("✓ Redis is reachable")
 except Exception as e:
     import re
-    mask = lambda text: re.sub(r"(://)[^/\s]*@", r"\1***@", str(text))
-    print(f"error: failed to connect to Redis at {mask(redis_url)}: {mask(e)}", file=sys.stderr)
+    mask = lambda text: re.sub(r"[?#].*$", "", re.sub(r"(://)[^/\s]*@", r"\1***@", str(text)))
+    # The exception text can embed the URL (and so its credentials): name its type only.
+    print(f"error: failed to connect to Redis at {mask(redis_url)} ({type(e).__name__})", file=sys.stderr)
     sys.exit(1)
 '; then
     exit 1
