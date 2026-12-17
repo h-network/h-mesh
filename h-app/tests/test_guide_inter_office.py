@@ -30,10 +30,12 @@ def _section(guide):
 
 
 def _lead_only_commands():
+    # Only the commands that link offices belong in the inter-office text;
+    # other lead-only commands (provider-add, provider-rm) are not about it.
     return {
         names[0]
         for names, description, _ in office_cli._COMMAND_TABLE
-        if "lead only" in description.lower()
+        if "lead only" in description.lower() and names[0].startswith(("office-", "coop-"))
     }
 
 

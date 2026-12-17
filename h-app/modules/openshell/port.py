@@ -46,6 +46,7 @@ from lib.h_agent_contract import (
     build_json_stdin,
     parse_json_result,
 )
+from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.reply_correlation import record_delivered
 
 from .client import OpenShellClient, OpenShellUnavailable
@@ -145,31 +146,31 @@ def _profile_env_suffix(profile: str | None) -> str:
     return (profile or "default").upper().replace("-", "_")
 
 
-def _resolve_provider_env(provider_name: str | None) -> dict[str, str] | None:
-    """Resolve host PROVIDER_<UPPER>_* vars into sandbox AGENT_PROVIDER_* vars.
+def _resolve_provider_env(tenant: str | None, provider_name: str | None) -> dict[str, str] | None:
+    """Resolve a named provider into sandbox AGENT_PROVIDER_* vars.
 
-    If a provider name is configured in Redis but PROVIDER_<UPPER>_URL is
-    missing from the host environment, fail pre-exec with DeadLetter rather
-    than silently falling back to vendor billing.
+    Resolved per call through ``lib.provider_config`` (runtime ``provider-add``
+    and ``provider-rm`` are live). A provider name that resolves to nothing
+    fails pre-exec with DeadLetter rather than silently falling back to vendor
+    billing.
     """
     if not provider_name:
         return None
-    upper = provider_name.upper().replace("-", "_")
-    url = (os.environ.get(f"PROVIDER_{upper}_URL") or "").strip()
-    if not url:
+    try:
+        provider = resolve_provider(tenant or os.environ.get("TENANT", "default"), provider_name)
+    except ProviderConfigError as exc:
+        raise DeadLetter(f"provider {provider_name!r} cannot be resolved: {exc}") from None
+    if provider is None:
         raise DeadLetter(
-            f"provider {provider_name!r} has no PROVIDER_{upper}_URL configured"
+            f"provider {provider_name!r} has no {env_key(provider_name)}_URL configured"
         )
-    env: dict[str, str] = {"AGENT_PROVIDER_URL": url.rstrip("/")}
-    token = os.environ.get(f"PROVIDER_{upper}_TOKEN")
-    if token:
-        env["AGENT_PROVIDER_TOKEN"] = token
-    model = os.environ.get(f"PROVIDER_{upper}_MODEL")
-    if model:
-        env["AGENT_PROVIDER_MODEL"] = model
-        small_model = os.environ.get(f"PROVIDER_{upper}_SMALL_MODEL")
-        if small_model:
-            env["AGENT_PROVIDER_SMALL_MODEL"] = small_model
+    env: dict[str, str] = {"AGENT_PROVIDER_URL": provider["url"].rstrip("/")}
+    if provider["token"]:
+        env["AGENT_PROVIDER_TOKEN"] = provider["token"]
+    if provider["model"]:
+        env["AGENT_PROVIDER_MODEL"] = provider["model"]
+        if provider["small_model"]:
+            env["AGENT_PROVIDER_SMALL_MODEL"] = provider["small_model"]
     return env
 
 
@@ -328,6 +329,7 @@ def _exec_headless(
     *,
     agent: str | None = None,
     provider_name: str | None = None,
+    tenant: str | None = None,
     model: str | None = None,
     effort: str | None = None,
     skip_permissions: bool | None = None,
@@ -342,7 +344,7 @@ def _exec_headless(
     immediately after. Credentials must never be persisted in the sandbox
     creation environment.
     """
-    provider_env = _resolve_provider_env(provider_name)
+    provider_env = _resolve_provider_env(tenant, provider_name)
     try:
         command = build_h_agent_run_command(
             cli,
@@ -536,6 +538,7 @@ def _deliver_text(
         profile=config["profile"],
         agent=agent,
         provider_name=config["provider"],
+        tenant=tenant,
         model=config["model"],
         effort=config["effort"],
         skip_permissions=config["skip_permissions"],
@@ -621,6 +624,7 @@ def _deliver_attachment(
         profile=config["profile"],
         agent=agent,
         provider_name=config["provider"],
+        tenant=tenant,
         model=config["model"],
         effort=config["effort"],
         skip_permissions=config["skip_permissions"],

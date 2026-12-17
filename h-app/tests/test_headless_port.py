@@ -238,6 +238,7 @@ class HeadlessPortTests(unittest.TestCase):
             "PATH": self.inherited_path,
             "VIRTUAL_ENV": str(self.venv),
             "HOME": str(self.home),
+            "H_MESH_STATE_DIR": str(self.home / "state"),
             "CLAUDE_OAUTH_TOKEN_DEFAULT": "",
             "REDIS_URL": os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"),
         })
@@ -494,6 +495,37 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual(call["env"]["AGENT_PROVIDER_TOKEN"], "tok")
         self.assertEqual(call["env"]["AGENT_PROVIDER_MODEL"], "qwen")
         self.assertEqual(call["env"]["AGENT_PROVIDER_SMALL_MODEL"], "qwen-s")
+
+    def test_provider_add_and_rm_are_live_without_a_restart(self):
+        from lib import provider_config
+        self.set_config("provider", "late-gpu")
+        with patch.dict(os.environ, {"PROVIDER_LATE_GPU_URL": "http://stale:8000"}):
+            # a runtime add beats the stale daemon environment
+            provider_config.add_provider(self.tenant, "late-gpu", "http://fresh:9000/", "new-model", token="t2")
+            self.queue()
+            self.deliver()
+            (call,) = self.calls()
+            self.assertEqual(call["env"]["AGENT_PROVIDER_URL"], "http://fresh:9000")
+            self.assertEqual(call["env"]["AGENT_PROVIDER_MODEL"], "new-model")
+            self.assertEqual(call["env"]["AGENT_PROVIDER_TOKEN"], "t2")
+            # a runtime rm hides it even though the old PROVIDER_* is still inherited
+            provider_config.remove_provider(self.tenant, "late-gpu")
+            self.queue()
+            self.deliver()
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.dead(), 1)
+
+    def test_unreadable_provider_store_dead_letters_instead_of_using_the_vendor(self):
+        from lib import provider_config
+        self.set_config("provider", "late-gpu")
+        path = provider_config.store_path(self.tenant)
+        path.parent.mkdir(parents=True)
+        path.write_text("{broken")
+        with patch.dict(os.environ, {"PROVIDER_LATE_GPU_URL": "http://stale:8000"}):
+            self.queue()
+            self.deliver()
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.dead(), 1)
 
     def test_provider_without_url_dead_letters_instead_of_using_the_vendor(self):
         self.set_config("provider", "nowhere")

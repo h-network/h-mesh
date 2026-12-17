@@ -24,6 +24,13 @@ model passthrough while preserving the existing argv when no model is chosen.
 Claude and agy use `--model <id>`; Codex uses `-c` with a quoted model string.
 The reconciler resolves `AGENT_MODELS` before `DEFAULT_MODEL` from its merged
 tenant environment for both the initial session window and later windows.
+Providers resolve through `lib/provider_config.py` on every pass, so
+`h-mesh-office provider-add` / `provider-rm` take effect without a restart. The
+reconciler fails closed: an agent bound to a provider that is not configured
+(no URL, removed, or an unreadable `providers.json`) is never launched, not for
+the session's first window either; the error is logged
+(`tmux_reconciler error`), the agent waits in the usual failure backoff (up to
+60s), and it starts on the first eligible pass after the provider is added.
 An agent with a local provider receives no vendor-model argument: the provider
 model stays authoritative. The settings affect launches, not a CLI already
 running; restart the reconciler to reload changed tenant configuration.

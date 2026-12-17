@@ -103,7 +103,7 @@ Options:
   --session-port <port>   Session host port (default: \$SESSION_PORT, existing value, or 8081)
   --provider-url <url>    Local OpenAI-compatible provider base URL (sets PROVIDER_LOCAL_URL)
   --provider-model <id>   Local model name (sets PROVIDER_LOCAL_MODEL)
-  --provider-agents <a,b> Agents using the local provider, or 'all' (sets AGENT_PROVIDERS; default: all agents)
+  --provider-agents <a,b> Agents using the local provider, or 'all' (sets AGENT_PROVIDERS; default: all agents, or 'none' to register the provider without binding any agent)
   --no-provider           Remove local model provider configuration from the office env file
   --env-file <path>       Use this exact env file instead of offices/<pod>/<tenant>/.env
                           (advanced/testing use -- also disables the project-name isolation
@@ -285,6 +285,9 @@ EXISTING_PROVIDER_URL="$(env_file_get PROVIDER_LOCAL_URL)"
 EXISTING_PROVIDER_MODEL="$(env_file_get PROVIDER_LOCAL_MODEL)"
 EXISTING_PROVIDER_TOKEN="$(env_file_get PROVIDER_LOCAL_TOKEN)"
 EXISTING_AGENT_PROVIDERS="$(env_file_get AGENT_PROVIDERS)"
+# 'none' is how a register-only provider is written down (see the upsert
+# below); as an existing value it means "no bindings", not an agent list.
+[ "$(printf '%s' "$EXISTING_AGENT_PROVIDERS" | tr '[:upper:]' '[:lower:]')" = "none" ] && EXISTING_AGENT_PROVIDERS=""
 EXISTING_TG_TOKEN="$(env_file_get TELEGRAM_BOT_TOKEN)"
 EXISTING_TG_CHAT="$(env_file_get TELEGRAM_CHAT_ID)"
 EXISTING_TG_VOICE="$(env_file_get TELEGRAM_VOICE)"
@@ -694,6 +697,11 @@ build_agent_providers_map() {
     local raw="$1" roster_csv="$2" item agent prov
     local -a roster=() pairs=() seen=()
     IFS=',' read -r -a roster <<< "$roster_csv"
+    # 'none' registers the provider without binding any agent; a lead binds
+    # agents later (or `h-mesh-office provider-add` adds more providers).
+    if [ "$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')" = "none" ]; then
+        return 0
+    fi
     if [ "$raw" = "all" ] || [ "$raw" = "ALL" ]; then
         raw="$roster_csv"
     fi
@@ -742,11 +750,9 @@ elif [ "$INTERACTIVE" -eq 1 ] && [ "$PROVIDER_EXPLICIT" -eq 0 ]; then
             PROVIDER_LOCAL_URL="${PROVIDER_LOCAL_URL%/v1}"
             PROVIDER_LOCAL_MODEL="$_existing_model"
             PROVIDER_LOCAL_TOKEN="${PROVIDER_LOCAL_TOKEN:-$EXISTING_PROVIDER_TOKEN}"
-            if [ -n "${AGENT_PROVIDERS:-$EXISTING_AGENT_PROVIDERS}" ]; then
-                AGENT_PROVIDERS="${AGENT_PROVIDERS:-$EXISTING_AGENT_PROVIDERS}"
-            else
-                AGENT_PROVIDERS="$(build_agent_providers_map "$AGENTS" "$AGENTS")" || exit 1
-            fi
+            # A provider kept with no agent bindings stays register-only; it is
+            # not silently bound to every agent on a rerun.
+            AGENT_PROVIDERS="${AGENT_PROVIDERS:-$EXISTING_AGENT_PROVIDERS}"
             WANT_PROVIDER_PERSIST=1
         else
             NO_PROVIDER=1
@@ -766,8 +772,12 @@ elif [ "$INTERACTIVE" -eq 1 ] && [ "$PROVIDER_EXPLICIT" -eq 0 ]; then
             _def_model="${PROVIDER_LOCAL_MODEL:-$EXISTING_PROVIDER_MODEL}"
             read -rp "  Local model name${_def_model:+ [$_def_model]}: " _in_model
             PROVIDER_LOCAL_MODEL="${_in_model:-$_def_model}"
-            _def_prov_agents="$(provider_agents_from_map "${AGENT_PROVIDERS:-$EXISTING_AGENT_PROVIDERS}" "$AGENTS")"
-            read -rp "  Which agents use it? (comma- or space-separated, or 'all') [$_def_prov_agents]: " _in_agents
+            if [ -n "$EXISTING_PROVIDER_URL" ] && [ -z "${AGENT_PROVIDERS:-$EXISTING_AGENT_PROVIDERS}" ]; then
+                _def_prov_agents="none"
+            else
+                _def_prov_agents="$(provider_agents_from_map "${AGENT_PROVIDERS:-$EXISTING_AGENT_PROVIDERS}" "$AGENTS")"
+            fi
+            read -rp "  Which agents use it? (comma- or space-separated, 'all', or 'none' to only register it) [$_def_prov_agents]: " _in_agents
             _in_agents="${_in_agents:-$_def_prov_agents}"
             if [ -n "${PROVIDER_LOCAL_TOKEN:-$EXISTING_PROVIDER_TOKEN}" ]; then
                 read -rsp "  Optional API token for local provider [keep existing]: " _in_tok; echo
@@ -806,7 +816,9 @@ else
         AGENT_PROVIDERS="$(build_agent_providers_map "$AGENT_PROVIDERS" "$AGENTS")" || exit 1
     elif [ -n "$EXISTING_AGENT_PROVIDERS" ]; then
         AGENT_PROVIDERS="$EXISTING_AGENT_PROVIDERS"
-    elif [ -n "$PROVIDER_LOCAL_URL" ] && [ -n "$PROVIDER_LOCAL_MODEL" ]; then
+    elif [ -n "$PROVIDER_LOCAL_URL" ] && [ -n "$PROVIDER_LOCAL_MODEL" ] && [ -z "$EXISTING_PROVIDER_URL" ]; then
+        # A new provider binds every agent by default; an existing one with no
+        # bindings was registered on purpose and stays unbound.
         AGENT_PROVIDERS="$(build_agent_providers_map "$AGENTS" "$AGENTS")" || exit 1
     fi
     if [ "$PROVIDER_EXPLICIT" -eq 1 ]; then
@@ -815,7 +827,7 @@ else
             exit 1
         fi
         WANT_PROVIDER_PERSIST=1
-    elif [ -n "$PROVIDER_LOCAL_URL" ] && [ -n "$PROVIDER_LOCAL_MODEL" ] && [ -n "$AGENT_PROVIDERS" ]; then
+    elif [ -n "$PROVIDER_LOCAL_URL" ] && [ -n "$PROVIDER_LOCAL_MODEL" ] && { [ -n "$AGENT_PROVIDERS" ] || [ -n "$EXISTING_PROVIDER_URL" ]; }; then
         WANT_PROVIDER_PERSIST=1
     fi
 fi
@@ -905,7 +917,9 @@ if [ "$NO_PROVIDER" -eq 1 ]; then
 elif [ "$WANT_PROVIDER_PERSIST" -eq 1 ]; then
     upsert_env_line PROVIDER_LOCAL_URL "$PROVIDER_LOCAL_URL" || exit 1
     upsert_env_line PROVIDER_LOCAL_MODEL "$PROVIDER_LOCAL_MODEL" || exit 1
-    upsert_env_line AGENT_PROVIDERS "$AGENT_PROVIDERS" || exit 1
+    # Explicit, never omitted: the tenant state volume survives a restart and
+    # setup.sh would otherwise reload the previous bindings from it.
+    upsert_env_line AGENT_PROVIDERS "${AGENT_PROVIDERS:-none}" || exit 1
     [ -z "$PROVIDER_LOCAL_TOKEN" ] || upsert_env_line PROVIDER_LOCAL_TOKEN "$PROVIDER_LOCAL_TOKEN" || exit 1
 fi
 if [ "$WANT_TELEGRAM_PERSIST" -eq 1 ]; then

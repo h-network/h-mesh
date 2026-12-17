@@ -85,8 +85,14 @@ pair, agent name on the left. A malformed entry (wrong separator, a missing
 value) is a hard error, not a silently-ignored one: this matters most for
 `AGENT_PROVIDERS`, since an agent with no override that setup.sh recognizes
 runs against the real vendor API, not the local provider you configured for
-it -- a typo there is real spend, not just a wrong setting. Either way it
-also:
+it -- a typo there is real spend, not just a wrong setting. A provider
+can also be registered with no agent bound to it (`AGENT_PROVIDERS=none` clears
+earlier bindings; in the host wizard a blank "Which agents use it?" does the
+same): set `PROVIDER_LOCAL_URL` and
+`PROVIDER_LOCAL_MODEL` and leave `AGENT_PROVIDERS` empty; `PROVIDER_NAME`,
+`PROVIDER_<NAME>_URL/_MODEL/_TOKEN` are persisted and the lead binds agents or
+adds more providers later with `h-mesh-office provider-add` (see below). Either
+way it also:
 
 - verifies/auto-installs system dependencies (`redis-server`, `python3-venv`,
   and `h-agent` itself via its own installer) -- skip with `--skip-deps`
@@ -362,7 +368,12 @@ for the account count and names, each account's corresponding
 `A local model provider is already configured (<url>, <model>). Keep it? [Y/n]:`
 keeps it on `Y`/blank and removes it on `n`, the same effect as `--no-provider`;
 or non-interactively via `--provider-url`,
-`--provider-model`, `--provider-agents`, `--no-provider`), and for
+`--provider-model`, `--provider-agents`, `--no-provider`; answering `none` at
+"Which agents use it?", or passing `--provider-agents none` /
+`AGENT_PROVIDERS=none`, registers the provider with no agent bound; `.env` then carries an explicit
+`AGENT_PROVIDERS=none`, which setup.sh reads as "clear the bindings" so a
+restart on the persisted tenant state cannot bring old ones back, and a rerun
+keeps it that way instead of binding every agent), and for
 `TELEGRAM_*` directly, mirroring the host wizard -- these were previously,
 incorrectly, treated as file-only "advanced" options; a working office
 always needs some credential, and the choice to enable Telegram is one the

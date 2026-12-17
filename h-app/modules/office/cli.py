@@ -55,7 +55,7 @@ from lib.board_interaction import (
 from lib.chat_memory import TTL_SECONDS_MAX as _CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib.paths import ensure_workdir_ownership, get_workdir_root
-from lib import doc_store
+from lib import doc_store, provider_config
 from lib.paths import get_workdir_root
 from lib.tls_context import TlsConfigError, build_context, check_ca_file, resolve_ca_file
 from lib.reply_correlation import is_valid_reply_id
@@ -3566,6 +3566,108 @@ def _office_rm_command(argv: list[str]) -> None:
     print(f"removed office {name}")
 
 
+def _provider_text(value: str, what: str) -> str:
+    value = (value or "").strip()
+    if not value or any(ch in value for ch in "\r\n\0"):
+        raise OfficeError(f"invalid {what}: must be one non-empty line")
+    return value
+
+
+def _provider_url(value: str) -> str:
+    try:
+        return provider_config.normalize_url(value)
+    except provider_config.ProviderConfigError as exc:
+        # Never echo the input: a pasted URL may carry credentials.
+        raise OfficeError(f"invalid --url: {exc}") from None
+
+
+def _provider_add_command(argv: list[str]) -> None:
+    parser = _operation_parser(
+        "provider-add",
+        "Add (or update) a named local model provider. Lead only. Live at once, no restart. "
+        "A token is read from a file or stdin and is never printed or logged.",
+    )
+    parser.add_argument("name", help="provider name agents are bound to (lowercase slug)")
+    parser.add_argument("--url", required=True, help="endpoint base URL, no trailing /v1")
+    parser.add_argument("--model", required=True, help="model the endpoint serves")
+    parser.add_argument("--small-model", help="optional smaller model for background work")
+    secret = parser.add_mutually_exclusive_group()
+    secret.add_argument("--token-file", metavar="PATH", help="read the endpoint token from this file")
+    secret.add_argument("--token-stdin", action="store_true", help="read the endpoint token from stdin")
+    args = parser.parse_args(argv)
+    try:
+        name = provider_config.validate_name(args.name)
+    except provider_config.ProviderConfigError as exc:
+        raise OfficeError(str(exc)) from None
+    url = _provider_url(args.url)
+    model = _provider_text(args.model, "--model")
+    small_model = _provider_text(args.small_model, "--small-model") if args.small_model is not None else None
+    token = None
+    if args.token_file is not None:
+        try:
+            raw = Path(args.token_file).expanduser().read_text()
+        except OSError as exc:
+            raise OfficeError(f"cannot read --token-file: {exc.strerror or exc}") from None
+        token = _provider_text(raw, "token in --token-file")
+    elif args.token_stdin:
+        token = _provider_text(sys.stdin.read(), "token on stdin")
+
+    r, pod, tenant, source = _context()
+    _require_lead(r, pod=pod, tenant=tenant, source=source, command="provider-add")
+    try:
+        existed = provider_config.add_provider(
+            tenant, name, url, model, small_model=small_model, token=token,
+        )
+    except (provider_config.ProviderConfigError, OSError) as exc:
+        raise OfficeError(f"cannot save provider {name!r}: {exc}") from None
+    log_record("office", "provider_added", source=source, destination=name, evidence=url)
+    print(f"{'updated' if existed else 'added'} provider {name} -> {url} (model {model})"
+          + ("; token saved" if token else ""))
+
+
+def _providers_command(argv: list[str]) -> None:
+    parser = _operation_parser("providers", "List the configured local model providers (no secrets).")
+    parser.parse_args(argv)
+    _, _, tenant, _ = _context()
+    try:
+        found = provider_config.list_providers(tenant)
+    except provider_config.ProviderConfigError as exc:
+        raise OfficeError(str(exc)) from None
+    if not found:
+        print("no providers configured")
+        return
+    for item in found:
+        line = f"{item['name']}\t{item['url']}\tmodel {item['model'] or '-'}"
+        if item["small_model"]:
+            line += f"\tsmall model {item['small_model']}"
+        line += f"\ttoken {'set' if item['has_token'] else 'none'}"
+        print(line)
+
+
+def _provider_rm_command(argv: list[str]) -> None:
+    parser = _operation_parser(
+        "provider-rm",
+        "Remove a local model provider. Lead only. Live at once; agents bound to it are "
+        "refused rather than run against the vendor.",
+    )
+    parser.add_argument("name")
+    args = parser.parse_args(argv)
+    try:
+        name = provider_config.validate_name(args.name)
+    except provider_config.ProviderConfigError as exc:
+        raise OfficeError(str(exc)) from None
+    r, pod, tenant, source = _context()
+    _require_lead(r, pod=pod, tenant=tenant, source=source, command="provider-rm")
+    try:
+        provider_config.remove_provider(tenant, name)
+    except KeyError:
+        raise OfficeError(f"unknown provider {name!r}") from None
+    except (provider_config.ProviderConfigError, OSError) as exc:
+        raise OfficeError(f"cannot remove provider {name!r}: {exc}") from None
+    log_record("office", "provider_removed", source=source, destination=name)
+    print(f"removed provider {name}")
+
+
 def _coop_tokens():
     try:
         return importlib.import_module("lib.coop_tokens")
@@ -3745,6 +3847,9 @@ _COMMAND_TABLE: tuple[tuple[tuple[str, ...], str, "callable"], ...] = (
     (("office-add",), "add another office to the address book (lead only)", _office_add_command),
     (("offices",), "list other offices in the address book", _offices_command),
     (("office-rm",), "remove another office from the address book (lead only)", _office_rm_command),
+    (("provider-add",), "add or update a local model provider (lead only)", _provider_add_command),
+    (("providers",), "list the configured local model providers", _providers_command),
+    (("provider-rm",), "remove a local model provider (lead only)", _provider_rm_command),
     (("coop-grant",), "grant another office a cooperation token (lead only)", _coop_grant_command),
     (("coop-revoke",), "revoke a cooperation token (lead only)", _coop_revoke_command),
     (("coops",), "list granted cooperation tokens", _coops_command),
