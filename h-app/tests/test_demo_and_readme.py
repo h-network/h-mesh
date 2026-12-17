@@ -15,6 +15,7 @@ RECORDER = REPO_ROOT / "docs" / "demo" / "record_demo.sh"
 BADGE = REPO_ROOT / "docs" / "assets" / "badges" / "agents.svg"
 BANNER_SVG = REPO_ROOT / "docs" / "assets" / "banner.svg"
 README = REPO_ROOT / "README.md"
+DEMO_README = REPO_ROOT / "docs" / "demo" / "README.md"
 
 PROVIDER = {"DEMO_PROVIDER": "gpu", "DEMO_PROVIDER_URL": "http://10.0.0.5:8000",
             "DEMO_PROVIDER_MODEL": "qwen"}
@@ -217,10 +218,13 @@ def test_readme_names_grok_and_documents_the_demo_without_pasting_the_banner():
     assert "(Claude, Codex, Grok, or Gemini/agy)" in text
     assert "docs/assets/banner.svg" in text.split("# h-mesh")[0]               # the hero stays the svg
     assert "██" not in text                                                    # no pasted ASCII block
-    section = text.split("## Demo & walkthrough", 1)[1].split("\n## ", 1)[0]
+    section = text.split("## Demo\n", 1)[1].split("\n## ", 1)[0]
+    for needle in ("docs/assets/demo.gif", "docs/assets/demo.mp4", "docs/demo/poc.cast", "docs/demo/README.md"):
+        assert needle in section, needle
+    demo_doc = DEMO_README.read_text()
     for needle in ("docs/demo/walkthrough.sh", "docs/demo/record_demo.sh", "asciinema", "agg", "ffmpeg",
                    "let-go", "--context", "docs/assets/demo.mp4", "docs/demo/poc.cast", "docs/assets/demo.gif"):
-        assert needle in section, needle
+        assert needle in demo_doc, needle
 
 
 def test_a_failed_walkthrough_stops_the_recorder_before_agg_and_ffmpeg_even_though_asciinema_exits_0(tmp_path):
@@ -327,8 +331,8 @@ def test_walkthrough_says_memory_is_per_agent_not_shared():
     out = ANSI.sub("", _dry_run())
     assert "Memory is per agent" in out and "do not read each other's" in out
     assert "shared context" not in out and "share the memory" not in out
-    readme = README.read_text().split("## Demo & walkthrough", 1)[1].split("\n## ", 1)[0]
-    assert "Memory is per agent" in readme and "memory they share" not in readme
+    demo_doc = DEMO_README.read_text()
+    assert "Memory is per agent" in demo_doc and "memory they share" not in demo_doc
 
 
 def test_setup_never_prints_redis_credentials(tmp_path):
