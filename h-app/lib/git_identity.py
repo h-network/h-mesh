@@ -34,6 +34,7 @@ non-routable and never associated with any GitHub account:
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import subprocess
@@ -70,6 +71,24 @@ def sandbox_git_config_path(agent: str) -> str:
     """Return the in-sandbox fallback gitconfig path for an OpenShell agent."""
     valid_agent, _ = default_agent_git_identity(agent)
     return f"{SANDBOX_GIT_CONFIG_DIR}/{valid_agent}.gitconfig"
+
+
+def sandbox_git_identity_seed_command(agent: str) -> tuple[list[str], bytes]:
+    """Return ``(argv, stdin_bytes)`` that ensures the sandbox fallback gitconfig is readable.
+
+    If ``/sandbox/.h-mesh/git/<agent>.gitconfig`` already exists and is a
+    readable regular file, exits 0 without rewriting; otherwise writes it
+    atomically with mode ``0644``.
+    """
+    path = sandbox_git_config_path(agent)
+    directory = path.rsplit("/", 1)[0]
+    content = render_agent_git_system_config(agent)
+    encoded = base64.b64encode(content.encode("utf-8"))
+    script = (
+        '(test -f "$2" && test -r "$2") || '
+        '(mkdir -p "$1" && base64 -d > "$2.tmp" && chmod 644 "$2.tmp" && mv -f "$2.tmp" "$2")'
+    )
+    return ["/bin/sh", "-c", script, "sh", directory, path], encoded
 
 
 def _format_git_config_path(path: str) -> str:
@@ -249,15 +268,16 @@ def ensure_agent_git_system_config(
     except ValueError:
         raise ValueError(f"git config directory escapes state_dir: {git_dir}") from None
 
-    if config_path.is_file():
+    resolved_config = resolved_dir / f"{valid_agent}.gitconfig"
+    if resolved_config.is_file():
         try:
-            if config_path.read_text(encoding="utf-8") == content:
-                return config_path
+            if resolved_config.read_text(encoding="utf-8") == content:
+                return resolved_config
         except OSError:
             pass
 
     fd, tmp_name = tempfile.mkstemp(
-        dir=str(git_dir),
+        dir=str(resolved_dir),
         prefix=f".{valid_agent}.gitconfig.",
         suffix=".tmp",
     )
@@ -265,14 +285,14 @@ def ensure_agent_git_system_config(
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
         os.chmod(tmp_name, 0o644)
-        os.replace(tmp_name, config_path)
+        os.replace(tmp_name, resolved_config)
     except Exception:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
         raise
-    return config_path
+    return resolved_config
 
 
 def _is_git_env_true(value: str | None) -> bool:
@@ -298,18 +318,63 @@ def git_identity_env(
     return {"GIT_CONFIG_SYSTEM": str(path)}
 
 
+def _is_managed_path_shape(path: Path) -> bool:
+    """Return True if ``path`` sits at ``state_dir()/<tenant>/git/<agent>.gitconfig``."""
+    try:
+        rel = path.resolve(strict=False).relative_to(state_dir().resolve(strict=False))
+    except (OSError, ValueError):
+        return False
+    parts = rel.parts
+    if len(parts) != 3 or parts[1] != "git" or not parts[2].endswith(".gitconfig"):
+        return False
+    try:
+        validate_segment(parts[0])
+        validate_segment(parts[2][: -len(".gitconfig")])
+    except KeyError:
+        return False
+    return True
+
+
+def restore_unmanaged_git_config_system(
+    base_env: Mapping[str, str] | None = None,
+) -> tuple[bool, str | None]:
+    """Strip an inherited h-mesh-managed ``GIT_CONFIG_SYSTEM`` without losing its base.
+
+    Returns ``(changed, value)``:
+    * ``(False, None)`` -- ``GIT_CONFIG_SYSTEM`` is absent, empty, or points to
+      a non-managed file; caller should leave it untouched.
+    * ``(True, None)`` -- ``GIT_CONFIG_SYSTEM`` pointed to a managed file whose
+      underlying base is ``/etc/gitconfig``; caller should unset it.
+    * ``(True, path_or_empty)`` -- ``GIT_CONFIG_SYSTEM`` pointed to a managed
+      file wrapping an explicit caller ``GIT_CONFIG_SYSTEM`` (custom path or
+      ``""``); caller should set ``GIT_CONFIG_SYSTEM`` to that value.
+    """
+    env = os.environ if base_env is None else base_env
+    if "GIT_CONFIG_SYSTEM" not in env:
+        return False, None
+    raw = env["GIT_CONFIG_SYSTEM"]
+    if not raw:
+        return False, None
+    candidate = Path(raw)
+    managed, inner = _read_managed_include_target(candidate)
+    if not managed:
+        if _is_managed_path_shape(candidate):
+            return True, None
+        return False, None
+    unwrapped = _unwrap_base_system_config(inner)
+    if unwrapped == DEFAULT_SYSTEM_GIT_CONFIG:
+        return True, None
+    return True, unwrapped
+
+
 def _clean_env_for_identity_check(base_env: Mapping[str, str] | None) -> dict[str, str]:
     env = dict(os.environ if base_env is None else base_env)
-    if "GIT_CONFIG_SYSTEM" in env:
-        raw = env["GIT_CONFIG_SYSTEM"]
-        if raw:
-            managed, inner = _read_managed_include_target(Path(raw))
-            if managed:
-                unwrapped = _unwrap_base_system_config(inner)
-                if unwrapped == DEFAULT_SYSTEM_GIT_CONFIG:
-                    env.pop("GIT_CONFIG_SYSTEM", None)
-                else:
-                    env["GIT_CONFIG_SYSTEM"] = unwrapped
+    changed, restored = restore_unmanaged_git_config_system(env)
+    if changed:
+        if restored is None:
+            env.pop("GIT_CONFIG_SYSTEM", None)
+        else:
+            env["GIT_CONFIG_SYSTEM"] = restored
     return env
 
 
@@ -321,9 +386,12 @@ def _git_config_get(repo_path: Path, key: str, *, env: Mapping[str, str]) -> str
         env=dict(env),
         check=False,
     )
-    if proc.returncode != 0:
+    if proc.returncode == 0:
+        return proc.stdout.strip()
+    if proc.returncode == 1:
         return ""
-    return proc.stdout.strip()
+    detail = proc.stderr.strip() or proc.stdout.strip() or "unknown git config error"
+    raise RuntimeError(f"git config --get {key} failed (exit {proc.returncode}): {detail}")
 
 
 def configure_repo_git_identity_if_unset(
@@ -337,7 +405,9 @@ def configure_repo_git_identity_if_unset(
     Checks explicit env vars (``GIT_AUTHOR_*`` / ``GIT_COMMITTER_*``) and Git
     config (system/global/local) with any h-mesh-managed ``GIT_CONFIG_SYSTEM``
     stripped so an outer agent's fallback never masks a missing human identity.
-    Returns ``True`` if at least one repo-local key was written.
+    Raises ``RuntimeError`` if reading or writing Git config fails (only Git
+    exit code 1 is treated as an unset key). Returns ``True`` if at least one
+    repo-local key was written.
     """
     name, email = default_agent_git_identity(agent)
     check_env = _clean_env_for_identity_check(base_env)
@@ -354,24 +424,23 @@ def configure_repo_git_identity_if_unset(
     )
 
     wrote = False
-    if not has_name:
+    for key, value, already_set in (
+        ("user.name", name, has_name),
+        ("user.email", email, has_email),
+    ):
+        if already_set:
+            continue
         proc = subprocess.run(
-            ["git", "-C", str(repo_path), "config", "--local", "user.name", name],
+            ["git", "-C", str(repo_path), "config", "--local", key, value],
             capture_output=True,
             text=True,
             env=check_env,
             check=False,
         )
-        if proc.returncode == 0:
-            wrote = True
-    if not has_email:
-        proc = subprocess.run(
-            ["git", "-C", str(repo_path), "config", "--local", "user.email", email],
-            capture_output=True,
-            text=True,
-            env=check_env,
-            check=False,
-        )
-        if proc.returncode == 0:
-            wrote = True
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or "unknown git config error"
+            raise RuntimeError(
+                f"git config --local {key} failed (exit {proc.returncode}): {detail}"
+            )
+        wrote = True
     return wrote

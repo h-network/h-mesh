@@ -37,7 +37,7 @@ from core.logging import configure_logging, log_record
 from lib.chat_memory import HOT_KEEP_COUNT as CHAT_MEMORY_HOT_KEEP_COUNT
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
-from lib.git_identity import git_identity_env
+from lib.git_identity import git_identity_env, restore_unmanaged_git_config_system
 from lib.h_agent_contract import (
     HeadlessResult,
     build_headless_command,
@@ -136,6 +136,12 @@ def _build_env(
             destination=agent,
             reason=str(exc),
         )
+        scrub, restored = restore_unmanaged_git_config_system(env)
+        if scrub:
+            if restored is None:
+                env.pop("GIT_CONFIG_SYSTEM", None)
+            else:
+                env["GIT_CONFIG_SYSTEM"] = restored
     return env
 
 

@@ -494,6 +494,7 @@ class OpenShellReconcilerTests(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.exec_calls: list[dict] = []
+                self.next_exec_results: list[object] = []
                 self._seq = 0
 
             def create_sandbox(self, name, *, image=None, labels=None, environment=None, **kwargs):
@@ -513,15 +514,26 @@ class OpenShellReconcilerTests(unittest.TestCase):
                         "env": env,
                     }
                 )
+                if self.next_exec_results:
+                    nxt = self.next_exec_results.pop(0)
+                    if isinstance(nxt, Exception):
+                        raise nxt
+                    return nxt
                 return ExecResult(0, "", "")
 
         client = _ExecFakeClient()
+        # First seed fails transiently on create; second pass retries and succeeds; create env remains empty.
+        client.next_exec_results = [ExecResult(1, "", "transient seed failure"), ExecResult(0, "", "")]
         self.redis.hset(self.registry, "sbx-bob", "openshell")
         rec = OpenShellReconciler(pod=POD, tenant=TENANT, redis_url="redis://unused")
 
         rec.reconcile_once(self.redis, client)
+        self.assertIsNone(client.created_calls[0]["environment"])
         self.assertEqual(len(client.exec_calls), 1)
-        call = client.exec_calls[0]
+        # Retry on next pass recovers and caches sandbox id.
+        rec.reconcile_once(self.redis, client)
+        self.assertEqual(len(client.exec_calls), 2)
+        call = client.exec_calls[1]
         self.assertEqual(call["sandbox_id"], "id-sbx-bob-1")
         self.assertEqual(call["command"][-2:], ["/sandbox/.h-mesh/git", "/sandbox/.h-mesh/git/sbx-bob.gitconfig"])
         decoded = base64.b64decode(call["stdin"]).decode("utf-8")
@@ -530,17 +542,17 @@ class OpenShellReconcilerTests(unittest.TestCase):
         self.assertIn("[include]\n\tpath = /etc/gitconfig", decoded)
         self.assertLess(decoded.index("[user]"), decoded.index("[include]"))
 
-        # Second pass on same sandbox id does not re-seed.
+        # Third pass on same sandbox id does not re-seed.
         rec.reconcile_once(self.redis, client)
-        self.assertEqual(len(client.exec_calls), 1)
+        self.assertEqual(len(client.exec_calls), 2)
 
         # Retire, delete, and re-hire -> new sandbox id gets seeded again.
         self.redis.hdel(self.registry, "sbx-bob")
         rec.reconcile_once(self.redis, client)
         self.redis.hset(self.registry, "sbx-bob", "openshell")
         rec.reconcile_once(self.redis, client)
-        self.assertEqual(len(client.exec_calls), 2)
-        self.assertEqual(client.exec_calls[1]["sandbox_id"], "id-sbx-bob-2")
+        self.assertEqual(len(client.exec_calls), 3)
+        self.assertEqual(client.exec_calls[2]["sandbox_id"], "id-sbx-bob-2")
 
         # Stopped + paused sandbox is not exec'd until unpaused and started.
         self.redis.hset(self.registry, "carol", "openshell")
@@ -552,14 +564,14 @@ class OpenShellReconcilerTests(unittest.TestCase):
             status=SimpleNamespace(phase=openshell_pb2.SANDBOX_PHASE_STOPPED),
         )
         rec.reconcile_once(self.redis, client)
-        self.assertEqual(len(client.exec_calls), 2)
+        self.assertEqual(len(client.exec_calls), 3)
 
         self.redis.kv.pop(prefix(POD, TENANT, agent="carol", resource="paused"), None)
         rec.reconcile_once(self.redis, client)
-        self.assertEqual(len(client.exec_calls), 3)
-        self.assertEqual(client.exec_calls[2]["sandbox_id"], "id-carol-stopped")
+        self.assertEqual(len(client.exec_calls), 4)
+        self.assertEqual(client.exec_calls[3]["sandbox_id"], "id-carol-stopped")
         self.assertEqual(
-            client.exec_calls[2]["command"][-1],
+            client.exec_calls[3]["command"][-1],
             "/sandbox/.h-mesh/git/carol.gitconfig",
         )
 

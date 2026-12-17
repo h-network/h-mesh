@@ -24,7 +24,6 @@ converges the OpenShell workspace's sandboxes to match:
 
 from __future__ import annotations
 
-import base64
 import json
 import signal
 import threading
@@ -36,7 +35,7 @@ from openshell._proto import openshell_pb2
 from core.keys import prefix
 from core.logging import log_record
 from core.registry import member_types
-from lib.git_identity import render_agent_git_system_config, sandbox_git_config_path
+from lib.git_identity import sandbox_git_identity_seed_command
 
 from .client import OpenShellClient, OpenShellNotFound, OpenShellUnavailable
 from .naming import sandbox_name, workspace_name
@@ -181,17 +180,9 @@ class OpenShellReconciler:
         exec_fn = getattr(client, "exec_sandbox", None)
         if not callable(exec_fn):
             return
-        path = sandbox_git_config_path(agent)
-        directory = path.rsplit("/", 1)[0]
-        content = render_agent_git_system_config(agent)
-        encoded = base64.b64encode(content.encode("utf-8"))
-        script = 'mkdir -p "$1" && base64 -d > "$2.tmp" && chmod 644 "$2.tmp" && mv -f "$2.tmp" "$2"'
+        cmd, encoded = sandbox_git_identity_seed_command(agent)
         try:
-            result = exec_fn(
-                sandbox_id,
-                ["/bin/sh", "-c", script, "sh", directory, path],
-                stdin=encoded,
-            )
+            result = exec_fn(sandbox_id, cmd, stdin=encoded)
         except OpenShellUnavailable as exc:
             log_record(
                 "openshell_reconciler",

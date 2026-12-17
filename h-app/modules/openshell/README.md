@@ -144,9 +144,10 @@ are scoped strictly to one `ExecSandbox` call:
   dead-letters pre-exec rather than falling back to vendor billing --
   `_TOKEN`, `_MODEL`, and `_SMALL_MODEL`) and forwarded as `AGENT_PROVIDER_*`;
   vendor credentials are not injected, and `--model` is omitted.
-- Every exec receives `AGENT_NAME=<agent>` and
-  `GIT_CONFIG_SYSTEM=/sandbox/.h-mesh/git/<agent>.gitconfig` (lowest-precedence
-  fallback identity seeded by `openshell_reconciler`; `/etc/gitconfig`,
+- Every exec receives `AGENT_NAME=<agent>`, plus `GIT_CONFIG_SYSTEM=/sandbox/.h-mesh/git/<agent>.gitconfig`
+  only after confirming the file exists and is readable inside the sandbox
+  (seeding it atomically if absent and omitting `GIT_CONFIG_SYSTEM` on seed
+  failure so `/etc/gitconfig` is never masked; `/etc/gitconfig`,
   `/sandbox/.gitconfig`, repo `.git/config`, and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`
   still override it), plus `AGENT_SKIP_PERMISSIONS` and `AGENT_CLAUDE_TOOLS`
   when configured in Redis.

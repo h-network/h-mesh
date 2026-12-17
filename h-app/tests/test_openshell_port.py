@@ -200,11 +200,20 @@ class OpenShellPortTests(unittest.TestCase):
             self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
         )
 
-        self.client.exec_sandbox.assert_called_once_with(
-            "sbx-1",
-            ["h-agent", "run", "claude", "--json", "-"],
-            stdin=b"[message from alice] hello",
-            env={
+        calls = self.client.exec_sandbox.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0].args[1][-2:],
+            ["/sandbox/.h-mesh/git", "/sandbox/.h-mesh/git/bob.gitconfig"],
+        )
+        self.assertEqual(
+            calls[1].args,
+            ("sbx-1", ["h-agent", "run", "claude", "--json", "-"]),
+        )
+        self.assertEqual(calls[1].kwargs["stdin"], b"[message from alice] hello")
+        self.assertEqual(
+            calls[1].kwargs["env"],
+            {
                 "AGENT_NAME": "bob",
                 "GIT_CONFIG_SYSTEM": "/sandbox/.h-mesh/git/bob.gitconfig",
             },
@@ -323,6 +332,7 @@ class OpenShellPortTests(unittest.TestCase):
         )
         self.client.exec_sandbox.side_effect = [
             ExecResult(0, "", ""),
+            ExecResult(0, "", ""),
             _json_result("received"),
         ]
         deliver_openshell(
@@ -336,13 +346,14 @@ class OpenShellPortTests(unittest.TestCase):
         )
         self.assertEqual(base64.b64decode(write.kwargs["stdin"]), b"hello")
         self.assertIn(f"/sandbox/attachments/{stream_id}/note.txt", write.args[1])
-        notice = self.client.exec_sandbox.call_args_list[1].kwargs["stdin"]
+        notice = self.client.exec_sandbox.call_args_list[2].kwargs["stdin"]
         self.assertIn(b"[attachment from alice]", notice)
         raw = self.redis.lpop(prefix(POD, TENANT, "bob", "egress"))
         self.assertEqual(parse(raw)["payload"], {"text": "received"})
 
     def test_codex_credential_is_written_and_wiped_after_failed_exec(self):
         self.client.exec_sandbox.side_effect = [
+            ExecResult(0, "", ""),
             ExecResult(0, "", ""),
             RuntimeError("cli failed"),
             ExecResult(0, "", ""),
@@ -356,21 +367,23 @@ class OpenShellPortTests(unittest.TestCase):
                 )
 
         calls = self.client.exec_sandbox.call_args_list
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[0].args[1][-1], "/sandbox/.h-mesh/git/bob.gitconfig")
         self.assertEqual(
-            base64.b64decode(calls[0].kwargs["stdin"]), b'{"token":"secret"}'
+            base64.b64decode(calls[1].kwargs["stdin"]), b'{"token":"secret"}'
         )
-        self.assertEqual(calls[0].args[1][-1], "/sandbox/.codex/auth.json")
-        self.assertEqual(calls[1].args[1], ["h-agent", "run", "codex", "--json", "-"])
+        self.assertEqual(calls[1].args[1][-1], "/sandbox/.codex/auth.json")
+        self.assertEqual(calls[2].args[1], ["h-agent", "run", "codex", "--json", "-"])
         self.assertEqual(
-            calls[2].args[1][2],
+            calls[3].args[1][2],
             'shred -u "$1" 2>/dev/null || rm -f "$1" 2>/dev/null || true',
         )
-        self.assertEqual(calls[2].args[1][-1], "/sandbox/.codex/auth.json")
+        self.assertEqual(calls[3].args[1][-1], "/sandbox/.codex/auth.json")
 
     def test_grok_agy_and_claude_credential_isolation(self):
         # Grok writes /sandbox/.grok/auth.json and wipes in finally.
         self.client.exec_sandbox.side_effect = [
+            ExecResult(0, "", ""),
             ExecResult(0, "", ""),
             _json_result("grok ok", provider="grok"),
             ExecResult(0, "", ""),
@@ -383,15 +396,17 @@ class OpenShellPortTests(unittest.TestCase):
             )
         self.assertEqual(res.exit_code, 0)
         calls = self.client.exec_sandbox.call_args_list
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(calls[0].args[1][-1], "/sandbox/.grok/auth.json")
-        self.assertEqual(base64.b64decode(calls[0].kwargs["stdin"]), b'{"api_key":"g"}')
-        self.assertEqual(calls[1].args[1], ["h-agent", "run", "grok", "--json", "-"])
-        self.assertEqual(calls[2].args[1][-1], "/sandbox/.grok/auth.json")
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[0].args[1][-1], "/sandbox/.h-mesh/git/bob.gitconfig")
+        self.assertEqual(calls[1].args[1][-1], "/sandbox/.grok/auth.json")
+        self.assertEqual(base64.b64decode(calls[1].kwargs["stdin"]), b'{"api_key":"g"}')
+        self.assertEqual(calls[2].args[1], ["h-agent", "run", "grok", "--json", "-"])
+        self.assertEqual(calls[3].args[1][-1], "/sandbox/.grok/auth.json")
 
         # Agy writes /sandbox/.gemini/antigravity-cli/antigravity-oauth-token and wipes.
         self.client.exec_sandbox.reset_mock()
         self.client.exec_sandbox.side_effect = [
+            ExecResult(0, "", ""),
             ExecResult(0, "", ""),
             _json_result("agy ok", provider="agy"),
             ExecResult(0, "", ""),
@@ -401,17 +416,17 @@ class OpenShellPortTests(unittest.TestCase):
         ):
             _exec_headless(self.client, "bob", "agy", "hi", agent="bob")
         calls = self.client.exec_sandbox.call_args_list
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertEqual(
-            calls[0].args[1][-1],
+            calls[1].args[1][-1],
             "/sandbox/.gemini/antigravity-cli/antigravity-oauth-token",
         )
         self.assertEqual(
-            calls[2].args[1][-1],
+            calls[3].args[1][-1],
             "/sandbox/.gemini/antigravity-cli/antigravity-oauth-token",
         )
 
-        # Claude injects CLAUDE_CODE_OAUTH_TOKEN in exec env only (no file write).
+        # Claude injects CLAUDE_CODE_OAUTH_TOKEN in exec env only (no cred file write).
         self.client.exec_sandbox.reset_mock()
         self.client.exec_sandbox.side_effect = None
         self.client.exec_sandbox.return_value = _json_result("claude ok")
@@ -421,11 +436,14 @@ class OpenShellPortTests(unittest.TestCase):
             _exec_headless(
                 self.client, "bob", "claude", "hi", profile="work", agent="bob"
             )
-        self.client.exec_sandbox.assert_called_once_with(
-            "sbx-1",
-            ["h-agent", "run", "claude", "--json", "-"],
-            stdin=b"hi",
-            env={
+        calls = self.client.exec_sandbox.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].args[1][-1], "/sandbox/.h-mesh/git/bob.gitconfig")
+        self.assertEqual(calls[1].args, ("sbx-1", ["h-agent", "run", "claude", "--json", "-"]))
+        self.assertEqual(calls[1].kwargs["stdin"], b"hi")
+        self.assertEqual(
+            calls[1].kwargs["env"],
+            {
                 "AGENT_NAME": "bob",
                 "GIT_CONFIG_SYSTEM": "/sandbox/.h-mesh/git/bob.gitconfig",
                 "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat",
@@ -448,21 +466,29 @@ class OpenShellPortTests(unittest.TestCase):
             self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
         )
 
-        self.client.exec_sandbox.assert_called_once_with(
-            "sbx-1",
-            [
-                "h-agent",
-                "run",
-                "claude",
-                "--model",
-                "claude-sonnet-4-5",
-                "--effort",
-                "high",
-                "--json",
-                "-",
-            ],
-            stdin=b"[message from alice] hello",
-            env={
+        calls = self.client.exec_sandbox.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[1].args,
+            (
+                "sbx-1",
+                [
+                    "h-agent",
+                    "run",
+                    "claude",
+                    "--model",
+                    "claude-sonnet-4-5",
+                    "--effort",
+                    "high",
+                    "--json",
+                    "-",
+                ],
+            ),
+        )
+        self.assertEqual(calls[1].kwargs["stdin"], b"[message from alice] hello")
+        self.assertEqual(
+            calls[1].kwargs["env"],
+            {
                 "AGENT_NAME": "bob",
                 "GIT_CONFIG_SYSTEM": "/sandbox/.h-mesh/git/bob.gitconfig",
                 "AGENT_SKIP_PERMISSIONS": "0",
@@ -772,6 +798,33 @@ class OpenShellPortTests(unittest.TestCase):
         lock.assert_called_once_with(self.redis, pod=POD, tenant=TENANT, agent="bob")
         deliver.assert_called_once_with(self.redis, pod=POD, tenant=TENANT, agent="bob")
 
+    def test_git_identity_seed_failure_omits_override_and_recovers(self):
+        # Turn 1: seed fails with nonzero exit -> GIT_CONFIG_SYSTEM omitted so /etc/gitconfig is not masked.
+        self.client.exec_sandbox.side_effect = [
+            ExecResult(1, "", "read-only filesystem"),
+            _json_result("turn1 ok"),
+            # Turn 2: seed raises OpenShellUnavailable -> GIT_CONFIG_SYSTEM omitted.
+            OpenShellUnavailable("transient seed rpc error"),
+            _json_result("turn2 ok"),
+            # Turn 3: seed succeeds -> GIT_CONFIG_SYSTEM restored.
+            ExecResult(0, "", ""),
+            _json_result("turn3 ok"),
+        ]
+        for msg in ("one", "two", "three"):
+            self.queue("Message", {"text": msg})
+            deliver_openshell(
+                self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            )
+
+        calls = self.client.exec_sandbox.call_args_list
+        self.assertEqual(len(calls), 6)
+        self.assertNotIn("GIT_CONFIG_SYSTEM", calls[1].kwargs["env"])
+        self.assertNotIn("GIT_CONFIG_SYSTEM", calls[3].kwargs["env"])
+        self.assertEqual(
+            calls[5].kwargs["env"]["GIT_CONFIG_SYSTEM"],
+            "/sandbox/.h-mesh/git/bob.gitconfig",
+        )
+
 
 class OpenShellChatMemoryTests(unittest.TestCase):
     def setUp(self):
@@ -812,7 +865,9 @@ class OpenShellChatMemoryTests(unittest.TestCase):
         for ctx in ("42", "c" * 62):
             self.client.exec_sandbox.reset_mock()
             self.client.exec_sandbox.side_effect = [
+                ExecResult(0, "", ""),
                 _json_result("first answer"),
+                ExecResult(0, "", ""),
                 _json_result("second answer"),
             ]
             self._queue("Message", {"text": "turn one", "context": ctx})
@@ -824,7 +879,7 @@ class OpenShellChatMemoryTests(unittest.TestCase):
                 self.r, pod=POD, tenant=self.tenant, agent="bob", client=self.client
             )
 
-            first_call, second_call = self.client.exec_sandbox.call_args_list
+            _, first_call, _, second_call = self.client.exec_sandbox.call_args_list
             self.assertEqual(
                 first_call.args[1],
                 ["h-agent", "run", "claude", "--input-format", "json", "--json", "-"],
@@ -875,6 +930,7 @@ class OpenShellChatMemoryTests(unittest.TestCase):
 
     def test_failed_and_cancelled_runs_do_not_commit_to_chat_memory(self):
         self.client.exec_sandbox.side_effect = [
+            ExecResult(0, "", ""),
             _json_result(
                 "bad",
                 status="failed",
@@ -882,8 +938,11 @@ class OpenShellChatMemoryTests(unittest.TestCase):
                 usage={"input_tokens": 5},
                 error={"code": "err", "message": "fail"},
             ),
+            ExecResult(0, "", ""),
             _json_result("partial", status="cancelled", exit_code=130),
+            ExecResult(0, "", ""),
             ExecResult(0, "not valid json", ""),
+            ExecResult(0, "", ""),
             _json_result(
                 "contradictory",
                 status="completed",

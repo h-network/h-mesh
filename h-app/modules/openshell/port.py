@@ -39,7 +39,7 @@ from lib.board_interaction import add_ticket
 from lib.chat_memory import HOT_KEEP_COUNT as CHAT_MEMORY_HOT_KEEP_COUNT
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
-from lib.git_identity import sandbox_git_config_path
+from lib.git_identity import sandbox_git_config_path, sandbox_git_identity_seed_command
 from lib.h_agent_contract import (
     HEADLESS_CLIS as SUPPORTED_CLIS,
     HeadlessResult,
@@ -298,6 +298,39 @@ def _wipe_credential_file(client: OpenShellClient, sandbox_id: str, path: str) -
         pass
 
 
+def _ensure_sandbox_git_identity(
+    client: OpenShellClient, sandbox_id: str, agent: str
+) -> bool:
+    """Verify or seed the sandbox fallback gitconfig before exec.
+
+    Returns True only when the file is confirmed readable inside the sandbox.
+    On failure, logs a warning and returns False so the caller omits
+    ``GIT_CONFIG_SYSTEM`` rather than pointing Git at a missing file that would
+    mask ``/etc/gitconfig``.
+    """
+    try:
+        cmd, encoded = sandbox_git_identity_seed_command(agent)
+        result = client.exec_sandbox(sandbox_id, cmd, stdin=encoded)
+    except (OpenShellUnavailable, ValueError) as exc:
+        log_record(
+            MODULE,
+            "openshell_git_identity_seed_failed",
+            destination=agent,
+            reason=str(exc),
+        )
+        return False
+    if getattr(result, "exit_code", 1) != 0:
+        detail = getattr(result, "stderr", "") or getattr(result, "stdout", "")
+        log_record(
+            MODULE,
+            "openshell_git_identity_seed_failed",
+            destination=agent,
+            reason=f"exit={getattr(result, 'exit_code', '?')} {detail}".strip(),
+        )
+        return False
+    return True
+
+
 def _build_exec_env(
     *,
     agent: str,
@@ -306,11 +339,11 @@ def _build_exec_env(
     provider_env: dict[str, str] | None,
     skip_permissions: bool | None,
     claude_tools: str | None,
+    git_config_system: str | None = None,
 ) -> dict[str, str]:
-    env: dict[str, str] = {
-        "AGENT_NAME": agent,
-        "GIT_CONFIG_SYSTEM": sandbox_git_config_path(agent),
-    }
+    env: dict[str, str] = {"AGENT_NAME": agent}
+    if git_config_system:
+        env["GIT_CONFIG_SYSTEM"] = git_config_system
     if provider_env:
         env.update(provider_env)
     if skip_permissions is not None:
@@ -361,13 +394,16 @@ def _exec_headless(
         raise DeadLetter(str(exc)) from exc
     ref = _sandbox_before_effect(client, sbx_name)
     stdin = stdin_text.encode("utf-8")
+    effective_agent = agent or sbx_name
+    git_seeded = _ensure_sandbox_git_identity(client, ref.id, effective_agent)
     env = _build_exec_env(
-        agent=agent or sbx_name,
+        agent=effective_agent,
         cli=cli,
         profile=profile,
         provider_env=provider_env,
         skip_permissions=skip_permissions,
         claude_tools=claude_tools,
+        git_config_system=sandbox_git_config_path(effective_agent) if git_seeded else None,
     )
 
     if provider_env is not None or cli == "claude":

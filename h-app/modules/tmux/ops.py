@@ -10,7 +10,7 @@ from typing import Set
 from core.config import state_path
 from core.keys import validate_segment
 from core.logging import log_record
-from lib.git_identity import git_identity_env
+from lib.git_identity import git_identity_env, restore_unmanaged_git_config_system
 from lib.paths import (
     build_pane_path, ensure_workdir_ownership, get_agent_workdir, get_workdir_root, resolve_venv_bin,
 )
@@ -434,6 +434,12 @@ def window_env(
             reason=f"git identity config failed for {agent_name}: {exc}",
         )
         git_env = {}
+        scrub, restored = restore_unmanaged_git_config_system(os.environ)
+        if scrub:
+            if restored is None:
+                env_vars[1:1] = ["-u", "GIT_CONFIG_SYSTEM"]
+            else:
+                env_vars.append(f"GIT_CONFIG_SYSTEM={restored}")
     env_vars.extend(f"{key}={value}" for key, value in git_env.items())
 
     # ⚠ Both are `h-agent`'s own knobs (base image, not h-mesh's), threaded
