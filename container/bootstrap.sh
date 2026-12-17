@@ -195,6 +195,7 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 if ! docker compose version >/dev/null 2>&1; then
     echo "error: 'docker compose' is required (docker compose v2 plugin, not standalone docker-compose)" >&2
+    echo "  Install it: 'docker-compose-plugin' (Docker's apt repo) or 'docker-compose-v2' (Ubuntu/Debian), then re-run." >&2
     exit 1
 fi
 

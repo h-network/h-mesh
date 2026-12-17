@@ -3587,7 +3587,9 @@ def _provider_add_command(argv: list[str]) -> None:
         "Add (or update) a named local model provider. Lead only. Live at once, no restart. "
         "A token is read from a file or stdin and is never printed or logged.",
     )
-    parser.add_argument("name", help="provider name agents are bound to (lowercase slug)")
+    parser.add_argument("name", help="provider name agents are bound to: a lowercase segment "
+                        "(letters, digits, hyphens; 1-63 chars; not all digits or reserved; "
+                        "no leading or trailing hyphen -- stricter than hire --provider's segment rule)")
     parser.add_argument("--url", required=True, help="endpoint base URL, no trailing /v1")
     parser.add_argument("--model", required=True, help="model the endpoint serves")
     parser.add_argument("--small-model", help="optional smaller model for background work")

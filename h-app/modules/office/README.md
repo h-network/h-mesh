@@ -26,7 +26,8 @@ file). URLs are `http(s)://host[:port]` with a trailing `/` or `/v1` stripped; o
 with credentials (`user:pass@`), a query or fragment, a bad port or host is
 refused without echoing it, and inherited URLs that fail the same check show as
 `(invalid)` in `providers` and make agents bound to them fail closed. NAME
-follows the same rule as `hire --provider` (no all-digit or reserved names).
+follows `hire --provider`'s segment rule (no all-digit or reserved names) and is
+stricter in one way: no leading or trailing hyphen.
 `provider-rm` always records the removal, so a daemon started earlier with
 `PROVIDER_<NAME>_URL` in its environment cannot bring the provider back.
 The token is read from a file or stdin, never from an argument, and is never

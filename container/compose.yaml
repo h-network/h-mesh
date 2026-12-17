@@ -26,6 +26,12 @@
 #     --env-file offices/<pod>/<tenant>/.env down -v    # also drops it
 services:
   h-mesh:
+    # A readable, per-office container name (h-mesh-lab-ops, not Compose's
+    # h-mesh-lab-ops-h-mesh-1) for `docker exec` / `docker ps`. The Compose
+    # project name (-p), the service name and the volume names are unchanged.
+    # POD/TENANT come from the office .env (--env-file). Two offices still get
+    # distinct names because pod/tenant differ; H_MESH_CONTAINER_NAME overrides.
+    container_name: ${H_MESH_CONTAINER_NAME:-h-mesh-${POD:-default}-${TENANT:-default}}
     build:
       context: ..
       dockerfile: container/Dockerfile

@@ -263,8 +263,30 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
     fi
     rm -rf "$VENV_PROBE_DIR"
 
+    # An h-agent on PATH is not enough: an older pre-baked one lacks `run`
+    # (the headless/openshell ports) or `grok`. Probe its own --help, with no
+    # tty and no external tools (the check must work on a minimal PATH).
+    h_agent_missing_capabilities() {
+        local help missing=""
+        help="$(h-agent --help </dev/null 2>&1)" || true
+        [[ "$help" =~ (^|[^[:alnum:]_-])run([^[:alnum:]_-]|$) ]] || missing="run"
+        [[ "$help" =~ (^|[^[:alnum:]_-])grok([^[:alnum:]_-]|$) ]] || missing="${missing:+$missing, }grok"
+        printf '%s' "$missing"
+    }
+    h_agent_was_present=0
+    h_agent_needs_install=1
     if command -v h-agent >/dev/null 2>&1; then
-        echo "  ✓ h-agent present"
+        h_agent_was_present=1
+        h_agent_missing="$(h_agent_missing_capabilities)"
+        if [ -z "$h_agent_missing" ]; then
+            h_agent_needs_install=0
+            echo "  ✓ h-agent present"
+        else
+            echo "  h-agent present but lacks: $h_agent_missing -- trying its installer to upgrade it..."
+        fi
+    fi
+    if [ "$h_agent_needs_install" -eq 0 ]; then
+        :
     else
         H_AGENT_URL="${H_AGENT_INSTALL_URL:-https://raw.githubusercontent.com/h-network/h-agent/main/install.sh}"
         if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
@@ -280,7 +302,11 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
         h_agent_installed=0
         h_agent_install_statuses=()
         for attempt in 1 2; do
-            echo "  h-agent not found -- installing via its own installer (attempt $attempt/2)..."
+            if [ "$h_agent_was_present" -eq 1 ]; then
+                echo "  upgrading h-agent via its own installer (attempt $attempt/2)..."
+            else
+                echo "  h-agent not found -- installing via its own installer (attempt $attempt/2)..."
+            fi
             if command -v curl >/dev/null 2>&1; then
                 curl -fsSL "$H_AGENT_URL" | bash
             else
@@ -337,7 +363,21 @@ if [ "$SKIP_DEPS" -eq 0 ]; then
             echo "  Install it manually (see $H_AGENT_URL) and re-run setup.sh." >&2
             exit 1
         fi
-        echo "  ✓ h-agent installed"
+        if [ "$h_agent_install_status" -ne 0 ]; then
+            # h-agent is on PATH, so this is not the hard failure above, but the
+            # installer also installs the vendor CLIs and it did not finish.
+            echo "warning: h-agent installer exited $h_agent_install_status after placing h-agent -- one or more vendor CLIs may have failed to install" >&2
+        elif [ "$h_agent_was_present" -eq 1 ]; then
+            echo "  ✓ h-agent upgraded"
+        else
+            echo "  ✓ h-agent installed"
+        fi
+        h_agent_missing="$(h_agent_missing_capabilities)"
+        if [ -n "$h_agent_missing" ]; then
+            # Not fatal: an upstream release may predate these, and a tmux-only
+            # office does not need them. Say so rather than pretend it is current.
+            echo "warning: h-agent is on PATH but still lacks: $h_agent_missing -- headless/openshell agents (run) and grok need a newer h-agent; update it once upstream promotes a release that has them." >&2
+        fi
     fi
     echo
 fi
@@ -844,6 +884,52 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         # interactive mode uses, so a human declining here can't diverge
         # from what a non-interactive run with the same env would resolve to.
     fi
+
+    # Optional exposure of the API / inter-office door beyond this host. A blank
+    # answer changes nothing: the door stays on loopback (or on whatever bind and
+    # port an earlier run persisted), exactly as before this prompt existed.
+    # Reuses the existing API_BIND / API_PORT / API_TLS_CERT / API_TLS_KEY /
+    # H_MESH_ALLOW_PLAINTEXT names (modules/api/server.py enforces them at
+    # start-up), so nothing here is new configuration.
+    API_BIND_CFG="$(TENANT_ENV_GET API_BIND "")"
+    API_PORT_CFG="$(TENANT_ENV_GET API_PORT "")"
+    read -rp "Expose the API / inter-office door beyond this host? [y/N]: " WANT_API_EXPOSE
+    if check_bool "$WANT_API_EXPOSE" "n"; then
+        _def_bind="${API_BIND_CFG:-0.0.0.0}"
+        _def_api_port="${API_PORT_CFG:-8080}"
+        read -rp "  Bind address [$_def_bind]: " IN_API_BIND
+        API_BIND_NEW="${IN_API_BIND:-$_def_bind}"
+        read -rp "  Port [$_def_api_port]: " IN_API_PORT
+        API_PORT_NEW="${IN_API_PORT:-$_def_api_port}"
+        if ! [[ "$API_PORT_NEW" =~ ^[0-9]+$ ]] || [ "$API_PORT_NEW" -lt 1 ] || [ "$API_PORT_NEW" -gt 65535 ]; then
+            echo "error: API port must be 1-65535 (got '$API_PORT_NEW')" >&2
+            exit 2
+        fi
+        read -rp "  TLS certificate file (blank for none)${API_TLS_CERT:+ [${API_TLS_CERT:-}]}: " IN_API_CERT
+        IN_API_CERT="${IN_API_CERT:-${API_TLS_CERT:-}}"
+        if [ -n "$IN_API_CERT" ]; then
+            read -rp "  TLS private key file${API_TLS_KEY:+ [${API_TLS_KEY:-}]}: " IN_API_KEY
+            IN_API_KEY="${IN_API_KEY:-${API_TLS_KEY:-}}"
+            if [ ! -r "$IN_API_CERT" ] || [ -z "$IN_API_KEY" ] || [ ! -r "$IN_API_KEY" ]; then
+                echo "error: the TLS certificate and key must both be readable files -- nothing saved" >&2
+                exit 2
+            fi
+            API_TLS_CERT="$IN_API_CERT"; API_TLS_KEY="$IN_API_KEY"
+        else
+            read -rp "  No TLS: allow plaintext http on $API_BIND_NEW:$API_PORT_NEW? [y/N]: " WANT_API_PLAIN
+            if check_bool "$WANT_API_PLAIN" "n"; then
+                H_MESH_ALLOW_PLAINTEXT=1
+            else
+                case "$API_BIND_NEW" in
+                    127.*|localhost|::1|"[::1]") : ;;
+                    *)
+                        echo "  The API refuses a non-loopback bind without TLS or plaintext consent -- keeping it on 127.0.0.1." >&2
+                        API_BIND_NEW="127.0.0.1"
+                        ;;
+                esac
+            fi
+        fi
+    fi
 fi
 
 # ── Settings that apply regardless of how AGENTS/CLI/PROF/TELEGRAM_* above
@@ -983,6 +1069,13 @@ fi
 [ -n "$TELEGRAM_CHAT_ID" ] && persist_line TELEGRAM_CHAT_ID "$TELEGRAM_CHAT_ID"
 [ "$TELEGRAM_VOICE" = "1" ] && persist_line TELEGRAM_VOICE "1"
 persist_line API_TOKEN "$RESOLVED_API_TOKEN"
+# The API door's bind/port are carried across the whole-config rewrite (and set
+# by the host wizard's exposure prompt). Only the persisted value or the
+# wizard's answer counts: a caller's ambient API_BIND/API_PORT is not written.
+API_BIND_OUT="${API_BIND_NEW:-$(TENANT_ENV_GET API_BIND "")}"
+API_PORT_OUT="${API_PORT_NEW:-$(TENANT_ENV_GET API_PORT "")}"
+[ -n "$API_BIND_OUT" ] && persist_line API_BIND "$API_BIND_OUT"
+[ -n "$API_PORT_OUT" ] && persist_line API_PORT "$API_PORT_OUT"
 
 # Whole-config writes must retain transport and trust settings too. Both a
 # clean-shell rerun and later daemon/agent restarts need the same CA path.
@@ -1026,9 +1119,9 @@ export DEFAULT_MODEL AGENT_MODELS
 [ -z "$OPENSHELL_IMAGE" ] || export OPENSHELL_SANDBOX_IMAGE="$OPENSHELL_IMAGE"
 
 echo
-printf '  %-16s %-8s %-10s\n' AGENT CLI ACCOUNT
+printf '  %-16s %-8s %-10s %-10s\n' AGENT CLI MODE ACCOUNT
 for a in "${AGENTS[@]}"; do
-    printf '  %-16s %-8s %-10s\n' "$a" "$(mget CLI "$a")" "$(mget PROF "$a")"
+    printf '  %-16s %-8s %-10s %-10s\n' "$a" "$(mget CLI "$a")" "$(mget PORT "$a")" "$(mget PROF "$a")"
 done
 echo
 if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
@@ -1038,6 +1131,19 @@ if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
 else
     echo "  Telegram bot: not enabled"
 fi
+# API door status. Setup always starts the API; this says where it listens.
+_api_bind="${API_BIND_OUT:-127.0.0.1}"
+_api_port="${API_PORT_OUT:-8080}"
+_api_tls="$(ENV_TENANT_GET API_TLS_CERT "")"
+case "$_api_bind" in
+    127.*|localhost|::1|"[::1]") _api_scope="loopback only" ;;
+    *)
+        if [ -n "$_api_tls" ]; then _api_scope="exposed, TLS"
+        elif [ "$(ENV_TENANT_GET H_MESH_ALLOW_PLAINTEXT "")" = "1" ]; then _api_scope="exposed, PLAINTEXT"
+        else _api_scope="exposed (needs TLS or plaintext consent to start)"; fi
+        ;;
+esac
+echo "  API: ${_api_bind}:${_api_port} (${_api_scope})"
 echo
 
 # 2. Install h-mesh package

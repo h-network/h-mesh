@@ -29,7 +29,10 @@ SETUP_SH = REPO_ROOT / "setup.sh"
 DEFAULT_PATH_ANSWERS = [""] * 12
 
 
-def _run_wizard(cwd: str, args: list[str], env: dict, answers: list[str], timeout: float = 60) -> tuple[str, int]:
+def _run_wizard(
+    cwd: str, args: list[str], env: dict, answers: list[str], timeout: float = 60,
+    api_answers: list[str] | None = None,
+) -> tuple[str, int]:
     """Drive setup.sh through a real pty, sending one scripted answer per
     prompt. A pty is the only faithful way to exercise the `[ -t 0 ]`
     interactive branch -- a piped/redirected stdin (what subprocess.run
@@ -39,6 +42,10 @@ def _run_wizard(cwd: str, args: list[str], env: dict, answers: list[str], timeou
     # host-vs-container picker that now runs before it would otherwise
     # consume the first scripted answer in `answers` (it recognizes the same
     # ":"-ending prompt heuristic below) and desync every prompt after it.
+    # The API / inter-office exposure prompt is the wizard's last question, after
+    # Telegram (whatever the Telegram answers were). `api_answers` scripts it; the
+    # default is the one blank answer: do not expose, change nothing.
+    answers = [*answers, *([""] if api_answers is None else api_answers)]
     master, slave = pty.openpty()
     proc = subprocess.Popen(
         [str(SETUP_SH), "--host", *args],
@@ -862,3 +869,77 @@ def test_wizard_editing_only_mode_keeps_an_agents_cli_and_account_overrides(wiza
     assert persisted["AGENT_CLIS"] == "observer=codex"
     assert persisted["AGENT_PROFILES"] == "observer=backup"
     assert persisted["AGENT_PORTS"] == "observer=headless"
+
+
+def test_wizard_summary_has_a_mode_column_and_an_api_line(wizard_env, monkeypatch):
+    ctx = wizard_env
+    answers = list(DEFAULT_PATH_ANSWERS)
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=answers)
+    assert code == 0, output
+    header = next(l for l in output.splitlines() if "AGENT" in l and "ACCOUNT" in l)
+    assert header.split() == ["AGENT", "CLI", "MODE", "ACCOUNT"]
+    row = next(l for l in output.splitlines() if l.split()[:1] == ["architect"] and "tmux" in l)
+    assert row.split() == ["architect", "claude", "tmux", "default"]
+    assert "API: 127.0.0.1:8080 (loopback only)" in output
+    persisted = _persisted(ctx, monkeypatch)
+    assert "API_BIND" not in persisted and "API_PORT" not in persisted     # blank answer changes nothing
+
+
+def test_wizard_mode_column_follows_the_chosen_agent_mode(wizard_env):
+    ctx = wizard_env
+    answers = list(DEFAULT_PATH_ANSWERS)
+    answers[6] = "headless"                                    # default agent mode
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=answers)
+    assert code == 0, output
+    assert any(l.split()[:3] == ["architect", "claude", "headless"] for l in output.splitlines() if l.split())
+
+
+def test_wizard_exposes_the_api_with_plaintext_consent_and_keeps_it_on_a_blank_rerun(wizard_env, monkeypatch):
+    ctx = wizard_env
+    output, code = _run_wizard(
+        cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=list(DEFAULT_PATH_ANSWERS),
+        api_answers=["y", "0.0.0.0", "18080", "", "y"],      # expose, bind, port, no TLS, plaintext ok
+    )
+    assert code == 0, output
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted.get("API_BIND") == "0.0.0.0" and persisted.get("API_PORT") == "18080"
+    assert persisted.get("H_MESH_ALLOW_PLAINTEXT") == "1"
+    assert "API: 0.0.0.0:18080 (exposed, PLAINTEXT)" in output
+    # a blank rerun (do not expose) must not silently take it back
+    output, code = _run_wizard(cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=list(DEFAULT_PATH_ANSWERS))
+    assert code == 0, output
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted.get("API_BIND") == "0.0.0.0" and persisted.get("API_PORT") == "18080"
+    assert persisted.get("H_MESH_ALLOW_PLAINTEXT") == "1"
+
+
+def test_wizard_exposure_without_tls_or_plaintext_consent_stays_on_loopback(wizard_env, monkeypatch):
+    ctx = wizard_env
+    output, code = _run_wizard(
+        cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=list(DEFAULT_PATH_ANSWERS),
+        api_answers=["y", "0.0.0.0", "", "", ""],              # no TLS, plaintext declined
+    )
+    assert code == 0, output
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted.get("API_BIND") == "127.0.0.1"
+    assert "H_MESH_ALLOW_PLAINTEXT" not in persisted
+    assert "keeping it on 127.0.0.1" in output
+
+
+def test_wizard_exposure_with_tls_needs_readable_cert_and_key(wizard_env, monkeypatch, tmp_path):
+    ctx = wizard_env
+    cert, key = tmp_path / "c.pem", tmp_path / "k.pem"
+    cert.write_text("c"); key.write_text("k")
+    output, code = _run_wizard(
+        cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=list(DEFAULT_PATH_ANSWERS),
+        api_answers=["y", "0.0.0.0", "8443", str(cert), str(key)],
+    )
+    assert code == 0, output
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted["API_TLS_CERT"] == str(cert) and persisted["API_TLS_KEY"] == str(key)
+    assert "API: 0.0.0.0:8443 (exposed, TLS)" in output
+    bad, code = _run_wizard(
+        cwd=str(REPO_ROOT), args=_NO_DAEMONS_ARGS, env=ctx["env"], answers=list(DEFAULT_PATH_ANSWERS),
+        api_answers=["y", "0.0.0.0", "8443", str(tmp_path / "missing.pem"), "x"],
+    )
+    assert code == 2 and "must both be readable files" in bad
