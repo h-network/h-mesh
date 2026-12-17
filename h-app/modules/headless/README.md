@@ -54,12 +54,14 @@ startup files, so it does not hand its own `PATH` on unchanged. The child's
 panes use): the venv `bin` first (`VIRTUAL_ENV`, else the interpreter's own
 directory), then `$PREFIX/bin`, `~/.local/bin` and `~/bin`, then the entries
 this process was started with, then the standard system directories, with
-duplicates removed. `h-agent` itself is resolved through this PATH too.
+duplicates removed. This is the tmux panes' precedence: the h-mesh venv and user
+bin directories come before the caller's own `PATH` entries. `h-agent` itself is
+resolved through this PATH too.
 
 The child also gets `AGENT_NAME` (the agent), `POD` and `TENANT` (this
 office), so any `h-mesh-office` command it runs addresses exactly this agent,
-and `OFFICE_TOOLS`: the caller's value when it is set and non-empty, else
-`h-mesh-office`. This process's own `os.environ` is never modified.
+and `OFFICE_TOOLS`: the caller's value when it is set and not blank (whitespace
+only counts as blank), else `h-mesh-office`. This process's own `os.environ` is never modified.
 
 Troubleshooting a child that cannot reach the office: first tell an absent
 installation from a missing `PATH` entry. `command -v h-mesh-office` run as

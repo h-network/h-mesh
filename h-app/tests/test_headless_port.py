@@ -560,7 +560,7 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual(dict(os.environ), before)
 
     def test_office_tools_defaults_to_h_mesh_office_and_an_explicit_value_wins(self):
-        for value, expected in ((None, "h-mesh-office"), ("", "h-mesh-office"),
+        for value, expected in ((None, "h-mesh-office"), ("", "h-mesh-office"), ("  \t ", "h-mesh-office"),
                                 ("/custom/office-tools", "/custom/office-tools")):
             with patch.dict(os.environ):
                 os.environ.pop("OFFICE_TOOLS", None)

@@ -103,11 +103,11 @@ def _build_env(
     ``h-mesh-office`` must resolve without any shell startup file. POD/TENANT
     and AGENT_NAME address the child's own office commands at this exact
     agent, and OFFICE_TOOLS names the command it should use to reach the
-    office (an explicit non-empty caller value wins).
+    office (an explicit caller value that is not blank wins).
     """
     env = dict(os.environ)
     env["PATH"] = build_pane_path(venv_bin=venv_bin)
-    env["OFFICE_TOOLS"] = os.environ.get("OFFICE_TOOLS") or "h-mesh-office"
+    env["OFFICE_TOOLS"] = (os.environ.get("OFFICE_TOOLS") or "").strip() or "h-mesh-office"
     env["POD"] = pod
     env["TENANT"] = tenant
     env["AGENT_NAME"] = agent
