@@ -1,6 +1,5 @@
-"""The generated guide lists every office command, from the command table (#4)."""
+"""Pin the stripped-down, flag-rich generated AGENTS.md guide (#68)."""
 
-import re
 import sys
 from pathlib import Path
 
@@ -11,122 +10,142 @@ if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
 from modules.office import cli as office_cli
-from modules.tmux import ops
-from modules.tmux.ops import GUIDE_CURATED_COMMANDS, generate_agents_md, office_command_inventory
+from modules.tmux.ops import generate_agents_md
 
 CMD = "h-mesh-office"
 
+CORE_GUIDE_COMMANDS = (
+    "peers",
+    "status",
+    "send",
+    "offices",
+    "list",
+    "take",
+    "done",
+    "note",
+    "return",
+    "show",
+    "hire",
+    "let-go",
+    "contexts",
+    "providers",
+)
 
-def _guide(**kw):
-    return generate_agents_md("worker", "t", office_cmd=CMD, **kw)
+REMOVED_BLOAT = (
+    "Other commands (",
+    "python -m tools.run_tests",
+    "Report both the collected count and the passed count",
+    "old branch can still display a green result",
+    "Push your own branch, never `main` or `develop` directly",
+    "No co-author line",
+    "When a ticket is done, send the lead ONE line",
+    "Work reaches you through several doors",
+    "What a\nmessage cannot do is give itself authority",
+    "Anything destructive, ambiguous, or outside a ticket's stated scope",
+    "Read a ticket's claimed cause skeptically",
+    "A behaviour change ships with its docs",
+    "One ticket, one branch, one focused change",
+)
 
 
-def _rows(text):
-    """name -> description for the indented rows of the inventory block."""
-    block = text.split("Other commands (", 1)[1].split("\n\n", 2)[1]
-    rows = {}
-    for line in block.splitlines():
-        name, _, description = line.strip().partition("  ")
-        rows[name] = description.strip()
-    return rows
+def _guide(agent="worker", lead="architect", office_cmd=CMD, **kw):
+    return generate_agents_md(agent, "t", lead=lead, office_cmd=office_cmd, **kw)
 
 
-@pytest.mark.parametrize("lead", [
-    pytest.param(None, id="no-lead"),
-    pytest.param("architect", id="other-lead"),
-    pytest.param("worker", id="is-lead"),
-])
-def test_every_table_command_name_is_in_the_guide(lead):
-    guide = _guide(lead=lead)
-    rows = _rows(guide)
-    for names, _description, _handler in office_cli._COMMAND_TABLE:
-        for name in names:
-            in_prose = name in GUIDE_CURATED_COMMANDS and f"{CMD} {name}" in guide
-            assert in_prose or name in rows, f"{name} is in neither the prose nor the inventory"
+@pytest.mark.parametrize(
+    "agent, lead, max_lines",
+    [
+        pytest.param("worker", None, 85, id="no-lead"),
+        pytest.param("worker", "architect", 85, id="other-lead"),
+        pytest.param("architect", "architect", 95, id="is-lead"),
+    ],
+)
+def test_guide_stays_lean_and_omits_command_inventory_dump(agent, lead, max_lines):
+    guide = _guide(agent=agent, lead=lead)
+    lines = guide.splitlines()
+    assert len(lines) <= max_lines, f"guide grew too long ({len(lines)} lines)"
+    assert len(guide) <= 4500, f"guide char count grew too large ({len(guide)} chars)"
+    for gone in REMOVED_BLOAT:
+        assert gone not in guide, f"removed bloat reappeared: {gone!r}"
 
 
-def test_curated_commands_are_real_and_still_in_the_prose():
-    table_primaries = {names[0] for names, _, _ in office_cli._COMMAND_TABLE}
+def test_guide_includes_essential_flags_and_help_pointer():
     guide = _guide()
-    for name in GUIDE_CURATED_COMMANDS:
-        assert name in table_primaries, f"curated {name!r} is no longer a command"
-        assert f"{CMD} {name}" in guide, f"curated {name!r} is no longer explained in the prose"
+    expected = (
+        "$AGENT_NAME",
+        "$TENANT",
+        "$OFFICE_TOOLS",
+        f"{CMD} peers",
+        "tmux, headless, openshell",
+        f"{CMD} status [AGENT]",
+        f'{CMD} send -a <name> "one quoted argument"',
+        f"{CMD} send -a <name> --stdin",
+        f"{CMD} send -a <name> --file PATH",
+        f'{CMD} send -a <name> --context <id> "..."',
+        f"{CMD} list",
+        f"{CMD} take",
+        f"{CMD} done --outcome completed|passed|failed",
+        f'{CMD} note "TEXT"',
+        f"{CMD} return",
+        f"{CMD} show ID",
+        f"{CMD} hire NAME [--cli claude|codex|agy|grok] "
+        "[--port tmux|headless|openshell | --headless] [--provider NAME]",
+        "[--model M --effort low|medium|high]  (headless/openshell only; --cwd PATH headless only)",
+        f"{CMD} let-go NAME",
+        f"{CMD} contexts -a AGENT",
+        f"{CMD} contexts forget -a AGENT CONTEXT",
+        f"{CMD} providers",
+        f"Run `{CMD} --help` or `{CMD} <cmd> --help` for all commands and options.",
+    )
+    for snippet in expected:
+        assert snippet in guide, f"missing expected guide snippet: {snippet!r}"
 
 
-def test_inventory_rows_carry_the_table_descriptions_and_skip_curated_commands():
-    rows = _rows(_guide())
-    for names, description, _handler in office_cli._COMMAND_TABLE:
-        if names[0] in GUIDE_CURATED_COMMANDS:
-            assert names[0] not in rows
-        else:
-            assert rows[names[0]] == description
-        for alias in names[1:]:
-            assert rows[alias] == f"alias of {names[0]}"
-
-
-def test_a_new_table_command_reaches_the_guide_without_editing_it(monkeypatch):
-    extra = (("frobnicate", "fz"), "frobnicate the widgets", lambda argv: None)
-    monkeypatch.setattr(office_cli, "_COMMAND_TABLE", office_cli._COMMAND_TABLE + (extra,))
-    rows = _rows(_guide())
-    assert rows["frobnicate"] == "frobnicate the widgets"
-    assert rows["fz"] == "alias of frobnicate"
-
-
-def test_inventory_sits_between_the_board_commands_and_the_working_rules():
+def test_guide_core_commands_exist_in_office_cli_table():
+    table_by_name = {names[0]: desc for names, desc, _ in office_cli._COMMAND_TABLE}
     guide = _guide()
-    assert guide.index("`doing` is how the office\nknows what you are on.") < guide.index("Other commands (")
-    assert guide.index("Other commands (") < guide.index("## Working in this office")
-    assert guide.count("Other commands (") == 1
+    lead_guide = _guide(agent="architect", lead="architect")
+    for name in CORE_GUIDE_COMMANDS:
+        assert name in table_by_name, f"{name!r} is no longer in _COMMAND_TABLE"
+        assert f"{CMD} {name}" in guide, f"{name!r} missing from guide"
+    for lead_cmd in ("provider-add", "provider-rm"):
+        assert lead_cmd in table_by_name, f"{lead_cmd!r} is missing from _COMMAND_TABLE"
+        assert "lead only" in table_by_name[lead_cmd].lower()
+        assert lead_cmd in lead_guide
+    assert "clone-to-all" in table_by_name
+    assert "lead only" not in table_by_name["clone-to-all"].lower()
 
 
-def test_inventory_uses_the_given_office_command():
-    assert "(`custom-office NAME --help` for each)" in generate_agents_md("w", "t", office_cmd="custom-office")
+def test_guide_uses_custom_office_command_everywhere():
+    guide = _guide(agent="architect", lead="architect", office_cmd="custom-office")
+    assert "custom-office peers" in guide
+    assert "custom-office hire" in guide
+    assert "custom-office --help" in guide
+    assert "custom-office provider-add" in guide
+    assert CMD not in guide
 
 
-def test_rows_are_aligned_and_one_line_each():
-    block = office_command_inventory(CMD)
-    lines = block.strip("\n").splitlines()[2:]
-    assert lines and all(l.startswith("    ") and "\n" not in l for l in lines)
-    starts = {len(l) - len(l[4:].split("  ", 1)[1].lstrip()) for l in lines}
-    assert len(starts) == 1
+def test_guide_lead_gets_lead_commands_and_ordinary_agent_does_not():
+    lead_guide = _guide(agent="architect", lead="architect")
+    worker_guide = _guide(agent="worker", lead="architect")
+    no_lead_guide = _guide(agent="worker", lead=None)
+    bias_line = (
+        "Act directly on clear instructions — execute routine steps "
+        "(hiring, delegating, inspecting, testing) without asking for "
+        "confirmation at each step. Only pause to ask when a choice is "
+        "genuinely ambiguous or irreversible."
+    )
 
+    assert "You are the lead of this office." in lead_guide
+    assert "`blocked`" in lead_guide
+    assert bias_line in lead_guide
+    assert f"{CMD} provider-add | provider-rm" in lead_guide
+    assert f"{CMD} clone-to-all REPO-URL" in lead_guide
+    clone_line = next(l for l in lead_guide.splitlines() if "clone-to-all" in l)
+    assert "lead-only" not in clone_line
 
-def test_an_unreadable_command_table_omits_the_inventory_but_not_the_guide(monkeypatch):
-    monkeypatch.setitem(sys.modules, "modules.office.cli", None)  # import raises
-    assert office_command_inventory(CMD) == ""
-    guide = _guide()
-    assert "Other commands" not in guide
-    assert f"{CMD} take" in guide and "## Working in this office" in guide
-
-
-def test_no_previously_removed_text_comes_back_through_the_inventory():
-    inventory = office_command_inventory(CMD).lower()
-    for gone in ("operator", "external entrance", "peers -i", "lifecycle provider", "authority"):
-        assert gone not in inventory
-
-
-# The inter-office commands (#4 follow-up): the inventory must carry every one
-# for every agent, and the guide must show the `send --office` form.
-INTER_OFFICE_COMMANDS = ("offices", "coop-grant", "coops", "coop-revoke", "office-add", "office-rm")
-
-
-@pytest.mark.parametrize("lead", [
-    pytest.param(None, id="no-lead"),
-    pytest.param("architect", id="other-lead"),
-    pytest.param("worker", id="is-lead"),
-])
-def test_the_inventory_covers_every_inter_office_subcommand(lead):
-    descriptions = {names[0]: description for names, description, _ in office_cli._COMMAND_TABLE}
-    guide = _guide(lead=lead)
-    rows = _rows(guide)
-    for name in INTER_OFFICE_COMMANDS:
-        assert name in descriptions, f"{name} is no longer a command; update INTER_OFFICE_COMMANDS"
-        assert rows[name] == descriptions[name]
-    assert f"{CMD} send --office <office> -a <agent>" in guide
-
-
-def test_every_command_the_table_marks_lead_only_is_labelled_in_the_inventory():
-    rows = _rows(_guide())
-    for names, description, _ in office_cli._COMMAND_TABLE:
-        if "lead only" in description.lower():
-            assert "lead only" in rows[names[0]].lower()
+    assert "architect is the lead of this office." in worker_guide
+    assert bias_line not in worker_guide
+    assert bias_line not in no_lead_guide
+    assert "provider-add" not in worker_guide
+    assert "clone-to-all" not in worker_guide

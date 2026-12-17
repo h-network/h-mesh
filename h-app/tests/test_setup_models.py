@@ -21,7 +21,9 @@ from test_setup_wizard import DEFAULT_PATH_ANSWERS, REPO_ROOT, _run_wizard, wiza
     ("codex", True, ["h-agent", "codex", "resume", "--last", "-c", 'model="chosen-model"']),
     ("agy", False, ["h-agent", "agy", "--model", "chosen-model"]),
     ("agy", True, ["h-agent", "agy", "--continue", "--model", "chosen-model"]),
-], ids=["claude-fresh", "claude-resume", "codex-fresh", "codex-resume", "agy-fresh", "agy-resume"])
+    ("grok", False, ["h-agent", "grok", "--model", "chosen-model"]),
+    ("grok", True, ["h-agent", "grok", "--continue", "--model", "chosen-model"]),
+], ids=["claude-fresh", "claude-resume", "codex-fresh", "codex-resume", "agy-fresh", "agy-resume", "grok-fresh", "grok-resume"])
 def test_vendor_model_argv(cli, resume, expected):
     assert ops.start_agent_command(cli, resume=resume, model="chosen-model") == expected
 
