@@ -159,6 +159,7 @@ def generate_agents_md(
     operator_entrance: str | None = None,
     enrolled_entrances: set[str] | list[str] | None = None,
     raise_on_invalid: bool = True,
+    port_type: str = "tmux",
 ) -> str:
     cmd = office_cmd or os.environ.get("OFFICE_TOOLS", "h-mesh-office")
     entrance = operator_entrance if operator_entrance is not None else os.environ.get("OPERATOR_ENTRANCE")
@@ -198,32 +199,34 @@ def generate_agents_md(
         lead_sentence = ""
         lead_commands = ""
 
-    return f"""You are **{agent_name}**, an agent in this office.
+    headless = port_type == "headless"
+    if headless:
+        messaging_intro = (
+            "Each message runs you once, as `h-agent run`. The prompt arrives as\n"
+            "`[message from <name>] …`, led by its UTC send time and a short `#id` so you\n"
+            "can order and de-duplicate messages.\n\n"
+            "Your final response (stdout) is delivered back to the sender automatically.\n"
+            f"Do NOT also run `{cmd} send` to repeat it to them. Use `send` only to message\n"
+            "OTHER colleagues or the lead, by name, whether or not `peers` lists them:\n\n"
+        )
+        task_block_text = ""
+        reply_rule = (
+            "- Answer the sender with your final response: it is delivered automatically, so do not `send` it again. "
+            f"Use `{cmd} send` only for other colleagues or the lead. Once an exchange is down to pure closing acknowledgments "
+            "(\"thanks\", \"got it\", \"noted\") with nothing new, let it end instead of looping.\n"
+            "- Memory is per agent: a message sent with `--context <id>` carries that context's recent turns; "
+            "one without a context starts fresh.\n"
+        )
+    else:
+        messaging_intro = (
+            "A message arrives in your terminal as `[message from <name>] …`, led by its UTC\n"
+            "send time and a short `#id` so you can order and de-duplicate messages — reply\n"
+            "by name, whether or not `peers` lists it:\n\n"
+        )
+        task_block_text = None
+        reply_rule = None
 
-{lead_sentence}Environment: `$AGENT_NAME` (you), `$TENANT` (office), `$OFFICE_TOOLS` (`{cmd}`).
-
-## Colleagues & status
-
-    {cmd} peers              list colleagues (tmux, headless, openshell)
-    {cmd} status [AGENT]     agent presence, queue depth, and active work
-
-## Messaging
-
-A message arrives in your terminal as `[message from <name>] …`, led by its UTC
-send time and a short `#id` so you can order and de-duplicate messages — reply
-by name, whether or not `peers` lists it:
-
-    {cmd} send -a <name> "one quoted argument"
-    {cmd} send -a <name> --stdin              < body on stdin
-    {cmd} send -a <name> --file PATH          body from a file
-    {cmd} send -a <name> --context <id> "..." headless/openshell memory context
-
-⚠ The body is ONE argument. Unquoted words after the first are rejected; put
-long or multi-line text on `--stdin` or `--file`. Check the printed byte count
-to confirm it arrived intact.
-
-{inter_office_guide(cmd, is_lead)}
-## Task board
+    task_board = task_block_text if task_block_text is not None else f"""## Task board
 
 Nothing notifies you about new tickets — check it yourself:
 
@@ -236,7 +239,35 @@ Nothing notifies you about new tickets — check it yourself:
 
 Take a ticket *before* starting work (`doing` is how the office tracks your work).
 
-## Commands & colleagues
+"""
+    if reply_rule is None:
+        reply_rule = (
+            f"- Always reply through `{cmd} send`, not just terminal output (especially short confirmations). "
+            "Once an exchange is down to pure closing acknowledgments (\"thanks\", \"got it\", \"noted\") "
+            "with nothing new, let it end instead of looping.\n"
+        )
+    return f"""You are **{agent_name}**, an agent in this office.
+
+{lead_sentence}Environment: `$AGENT_NAME` (you), `$TENANT` (office), `$OFFICE_TOOLS` (`{cmd}`).
+
+## Colleagues & status
+
+    {cmd} peers              list colleagues (tmux, headless, openshell)
+    {cmd} status [AGENT]     agent presence, queue depth, and active work
+
+## Messaging
+
+{messaging_intro}    {cmd} send -a <name> "one quoted argument"
+    {cmd} send -a <name> --stdin              < body on stdin
+    {cmd} send -a <name> --file PATH          body from a file
+    {cmd} send -a <name> --context <id> "..." headless/openshell memory context
+
+⚠ The body is ONE argument. Unquoted words after the first are rejected; put
+long or multi-line text on `--stdin` or `--file`. Check the printed byte count
+to confirm it arrived intact.
+
+{inter_office_guide(cmd, is_lead)}
+{task_board}## Commands & colleagues
 
     {cmd} hire NAME [--cli claude|codex|agy|grok] [--port tmux|headless|openshell | --headless] [--provider NAME]
                    [--model M --effort low|medium|high]  (headless/openshell only; --cwd PATH headless only)
@@ -250,8 +281,7 @@ Run `{cmd} --help` or `{cmd} <cmd> --help` for all commands and options.
 ## Rules
 
 - This directory is yours — work only here. Reach other agents via `{cmd} send`, never by reading or writing their files directly.
-- Always reply through `{cmd} send`, not just terminal output (especially short confirmations). Once an exchange is down to pure closing acknowledgments ("thanks", "got it", "noted") with nothing new, let it end instead of looping.
-- Never dump credential values (`env | grep` prints secrets — check presence only).
+{reply_rule}- Never dump credential values (`env | grep` prints secrets — check presence only).
 - Don't go silent on long-running work — background it or answer check-ins with status.
 - Never invent an unverified `@users.noreply.github.com` git email (GitHub maps it to unrelated real accounts); use the configured workspace identity or `116771890+h-network@users.noreply.github.com`.
 """
@@ -970,18 +1000,34 @@ def migrate_agent_guide(cwd: str, profile: str | None = None) -> str:
     return "removed" if not os.path.lexists(claude_md) else "kept: differs from AGENTS.md"
 
 
+_GENERATED_GUIDE_RE = re.compile(rb"\AYou are \*\*[a-z0-9-]+\*\*, an agent in this office\.\n")
+
+
+def is_generated_guide(data: bytes | None) -> bool:
+    """True if `data` opens like a guide `generate_agents_md` wrote (tmux or headless)."""
+    return bool(data) and _GENERATED_GUIDE_RE.match(data) is not None
+
+
 def write_agent_guide(
     cwd: str, agent_name: str, tenant: str = "default", lead: str | None = None,
     profile: str | None = None, cli: str | None = None,
     operator_entrance: str | None = None,
     enrolled_entrances: set[str] | list[str] | None = None,
+    port_type: str = "tmux",
+    managed: bool = True,
 ) -> None:
+    """Write the agent's guide into `cwd` and seed trust. Never raises.
+
+    ⚠ `managed=False` is a workspace the operator chose (`hire --cwd`): it may
+    hold the project's own AGENTS.md or CLAUDE.md. Neither is ever overwritten
+    or removed there unless it is provably an h-mesh guide (`is_generated_guide`).
+    """
     try:
         os.makedirs(cwd, exist_ok=True)
         try:
             content = generate_agents_md(
                 agent_name, tenant, lead=lead, operator_entrance=operator_entrance,
-                enrolled_entrances=enrolled_entrances, raise_on_invalid=True,
+                enrolled_entrances=enrolled_entrances, raise_on_invalid=True, port_type=port_type,
             )
         except ValueError as val_err:
             try:
@@ -990,23 +1036,39 @@ def write_agent_guide(
                 pass
             content = generate_agents_md(
                 agent_name, tenant, lead=lead, operator_entrance=operator_entrance,
-                enrolled_entrances=enrolled_entrances, raise_on_invalid=False,
+                enrolled_entrances=enrolled_entrances, raise_on_invalid=False, port_type=port_type,
             )
 
         # What an older dual-write left as AGENTS.md is the proof that a
         # CLAUDE.md beside it is ours, even if the template has changed since.
         previous_agents = _read_bytes(os.path.join(cwd, "AGENTS.md"))
-        with open(os.path.join(cwd, "AGENTS.md"), "w", encoding="utf-8") as f:
-            f.write(content)
-
-        single, why = claude_reads_agents_md(cwd, profile)
-        if single:
-            _remove_generated_claude_md(cwd, [previous_agents, content.encode("utf-8")])
-        else:
-            # ⚠ Unchanged dual-write: the fallback cannot be relied on here.
-            with open(os.path.join(cwd, "CLAUDE.md"), "w", encoding="utf-8") as f:
+        claude_md = os.path.join(cwd, "CLAUDE.md")
+        write_guide = True
+        write_claude_md_ok = True
+        if not managed:
+            if previous_agents is not None and not is_generated_guide(previous_agents):
+                write_guide = False
+                _log("guide_kept", f"{cwd}/AGENTS.md is not an h-mesh guide; left untouched")
+            existing_claude = _read_bytes(claude_md) if os.path.lexists(claude_md) else None
+            if write_guide and os.path.lexists(claude_md) and (
+                existing_claude is None or not is_generated_guide(existing_claude)
+            ):
+                write_claude_md_ok = False
+                _log("guide_kept", f"{claude_md} is not an h-mesh guide; left untouched")
+            if not write_guide:
+                write_claude_md_ok = False
+        if write_guide:
+            with open(os.path.join(cwd, "AGENTS.md"), "w", encoding="utf-8") as f:
                 f.write(content)
-            _log("guide_dual_write", f"also wrote CLAUDE.md: {why}")
+
+            single, why = claude_reads_agents_md(cwd, profile)
+            if single:
+                _remove_generated_claude_md(cwd, [previous_agents, content.encode("utf-8")])
+            elif write_claude_md_ok:
+                # ⚠ Unchanged dual-write: the fallback cannot be relied on here.
+                with open(claude_md, "w", encoding="utf-8") as f:
+                    f.write(content)
+                _log("guide_dual_write", f"also wrote CLAUDE.md: {why}")
 
         # ⚠ SEED THE PROFILE DIR BEFORE TRUST, AND THE ORDER IS LOAD-BEARING.
         # A CLI pointed at CLAUDE_CONFIG_DIR=~/.claude-<profile> does NOT fall

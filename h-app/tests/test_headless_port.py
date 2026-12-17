@@ -550,6 +550,64 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertTrue(self.workdir.is_dir())
         self.assertEqual(after_keys, set(k for k in ("CLAUDE_CONFIG_DIR", "AGENT_NAME", "CODEX_HOME") if k in before))
 
+    def _guide_call(self):
+        fake_h_agent.configure(self.bin, read=["AGENTS.md", "CLAUDE.md"])
+        self.queue()
+        self.deliver()
+        (call,) = self.calls()
+        return call["files"]
+
+    def test_guide_is_written_before_h_agent_runs(self):
+        self.redis.set(prefix(POD, self.tenant, resource="lead"), "pm")
+        files = self._guide_call()
+        guide = files["AGENTS.md"]
+        self.assertIn("You are **bob**, an agent in this office.", guide)
+        self.assertIn("pm is the lead of this office", guide)
+        self.assertIn("Do NOT also run", guide)
+        self.assertNotIn("## Task board", guide)
+
+    def test_custom_cwd_keeps_a_project_agents_md_and_claude_md(self):
+        self.workdir.mkdir()
+        (self.workdir / "AGENTS.md").write_text("project rules\n")
+        (self.workdir / "CLAUDE.md").write_text("my claude rules\n")
+        files = self._guide_call()
+        self.assertEqual(files, {"AGENTS.md": "project rules\n", "CLAUDE.md": "my claude rules\n"})
+        self.assertEqual((self.workdir / "AGENTS.md").read_text(), "project rules\n")
+        self.assertEqual((self.workdir / "CLAUDE.md").read_text(), "my claude rules\n")
+
+    def test_custom_cwd_keeps_a_project_claude_md_but_still_gets_a_guide(self):
+        self.workdir.mkdir()
+        (self.workdir / "CLAUDE.md").write_text("my claude rules\n")
+        files = self._guide_call()
+        self.assertIn("an agent in this office", files["AGENTS.md"])
+        self.assertEqual(files["CLAUDE.md"], "my claude rules\n")
+
+    def test_custom_cwd_writes_when_absent_and_refreshes_its_own_guide(self):
+        files = self._guide_call()
+        self.assertNotIn("is the lead of this office", files["AGENTS.md"])
+        self.redis.set(prefix(POD, self.tenant, resource="lead"), "pm")
+        self.queue()
+        self.deliver()
+        self.assertIn("pm is the lead of this office", (self.workdir / "AGENTS.md").read_text())
+
+    def test_default_workspace_always_refreshes_the_guide(self):
+        from lib.paths import get_agent_workdir
+
+        self.redis.delete(prefix(POD, self.tenant, agent="bob", resource="cwd"))
+        default = Path(get_agent_workdir("bob"))
+        default.mkdir(parents=True, exist_ok=True)
+        (default / "AGENTS.md").write_text("stale\n")
+        files = self._guide_call()
+        self.assertIn("an agent in this office", files["AGENTS.md"])
+
+    def test_guide_failure_never_fails_the_delivery(self):
+        with patch("modules.headless.port.write_agent_guide", side_effect=OSError("disk full")):
+            self.queue()
+            self.deliver()
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.dead(), 0)
+        self.assertEqual(self.reply()["payload"]["text"], "reply-1")
+
     def test_skip_permissions_and_claude_tools_only_when_configured(self):
         with patch.dict(os.environ):
             os.environ.pop("AGENT_SKIP_PERMISSIONS", None)

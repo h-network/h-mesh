@@ -48,6 +48,19 @@ and a string `response` commits the raw `(text, response)` with
 dead-letters the envelope. `--session` is never used. `ListContexts` replies
 with the agent's live contexts.
 
+## Workspace guide (`AGENTS.md`)
+
+Before each run the port writes the headless guide
+(`generate_agents_md(port_type="headless")`, see `modules/tmux/README.md`) into
+the agent's working directory with `write_agent_guide`, using the office
+`lead`, the agent's `profile`/`cli`, and the enrolled participants, and seeds
+profile/project trust as a tmux hire does. A default managed workspace is
+refreshed every time. A custom `--cwd` is the operator's project: an existing
+`AGENTS.md` or `CLAUDE.md` that h-mesh did not generate is never overwritten or
+removed, and the guide is written there only if no `AGENTS.md` exists or the
+existing one is a generated guide. A failure to write the guide is logged
+(`warning`) and never fails or dead-letters the delivery.
+
 ## Child environment: PATH, OFFICE_TOOLS, POD/TENANT
 
 The port is started by the switch from a minimal environment, with no shell

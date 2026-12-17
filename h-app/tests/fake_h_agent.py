@@ -42,11 +42,19 @@ for args in config.get("office", []):
                                 "stdout": proc.stdout[:300], "stderr": proc.stderr[:300]}})
     except Exception as exc:
         office_results.append({{"args": args, "error": type(exc).__name__}})
+# Optional: files (relative to the cwd) to read at run time, so a test can see
+# what the port had written there BEFORE the agent started.
+files = {{}}
+for name in config.get("read", []):
+    try:
+        files[name] = open(name, encoding="utf-8").read()
+    except OSError:
+        files[name] = None
 with open(calls, "a") as handle:
     handle.write(json.dumps({{
         "argv": sys.argv[1:], "stdin": stdin, "cwd": os.getcwd(),
         "env": {{k: os.environ[k] for k in watched if k in os.environ}},
-        "office": office_results,
+        "office": office_results, "files": files,
     }}) + "\\n")
 if "stdout" in config:
     sys.stdout.write(config["stdout"])
