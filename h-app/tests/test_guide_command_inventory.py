@@ -97,7 +97,7 @@ def test_guide_includes_essential_flags_and_help_pointer():
         f"{CMD} providers",
         f"Run `{CMD} --help` or `{CMD} <cmd> --help` for all commands and options.",
         "Never invent a `@users.noreply.github.com` git email (GitHub maps it to unrelated real accounts); "
-        "use the configured workspace identity or a `<name>@h-mesh.invalid` address.",
+        "use the configured workspace identity or a `<name>@h-mesh.h-network.nl` address.",
     )
     for snippet in expected:
         assert snippet in guide, f"missing expected guide snippet: {snippet!r}"

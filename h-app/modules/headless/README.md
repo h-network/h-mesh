@@ -66,7 +66,7 @@ office), so any `h-mesh-office` command it runs addresses exactly this agent,
 only counts as blank), else `h-mesh-office`, and `GIT_CONFIG_SYSTEM` from
 `lib/git_identity.py` (pointing to `<state_dir>/<tenant>/git/<agent>.gitconfig`
 unless `GIT_CONFIG_NOSYSTEM` is truthy), giving unconfigured workspaces a
-lowest-precedence `<agent>` / `<agent>@h-mesh.invalid` fallback without
+lowest-precedence `<agent>` / `<agent>@h-mesh.h-network.nl` fallback without
 overriding `/etc/gitconfig`, `~/.gitconfig`, repo `.git/config`, or
 `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. This process's own `os.environ` is never modified.
 

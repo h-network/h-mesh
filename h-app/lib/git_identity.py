@@ -4,9 +4,10 @@ Agents running in fresh containers without a configured Git identity have been
 observed inventing ``<agent>@users.noreply.github.com`` so ``git commit`` will
 succeed, which GitHub then attributes to unrelated real GitHub user accounts.
 
-This module supplies a lowest-precedence fallback identity using the RFC 2606
-``.invalid`` domain (``<agent>@h-mesh.invalid``), which is guaranteed
-non-routable and never associated with any GitHub account:
+This module supplies a lowest-precedence fallback identity under the
+``h-network``-owned ``h-mesh.h-network.nl`` subdomain
+(``<agent>@h-mesh.h-network.nl``), avoiding unrelated GitHub user accounts
+while making h-mesh agent commits clearly identifiable:
 
 * For local agent processes (tmux panes, headless ``h-agent run``), we write an
   atomic per-agent gitconfig under ``state_dir() / <tenant> / "git" /
@@ -21,7 +22,7 @@ non-routable and never associated with any GitHub account:
 
   Every explicit human, system, or repository identity wins automatically,
   while an unconfigured workspace commits cleanly as ``<agent>`` /
-  ``<agent>@h-mesh.invalid``.
+  ``<agent>@h-mesh.h-network.nl``.
 * For OpenShell sandboxes, ``render_agent_git_system_config`` and
   ``sandbox_git_config_path`` produce the exact same fallback config inside the
   sandbox at ``/sandbox/.h-mesh/git/<agent>.gitconfig``.
@@ -45,7 +46,7 @@ from typing import Mapping
 from core.config import state_dir
 from core.keys import validate_segment
 
-AGENT_GIT_EMAIL_DOMAIN = "h-mesh.invalid"
+AGENT_GIT_EMAIL_DOMAIN = "h-mesh.h-network.nl"
 DEFAULT_SYSTEM_GIT_CONFIG = "/etc/gitconfig"
 SANDBOX_GIT_CONFIG_DIR = "/sandbox/.h-mesh/git"
 
@@ -62,7 +63,7 @@ def _validate_name(kind: str, value: str) -> str:
 
 
 def default_agent_git_identity(agent: str) -> tuple[str, str]:
-    """Validate ``agent`` and return ``(agent, f"{agent}@h-mesh.invalid")``."""
+    """Validate ``agent`` and return ``(agent, f"{agent}@h-mesh.h-network.nl")``."""
     valid_agent = _validate_name("agent", agent)
     return valid_agent, f"{valid_agent}@{AGENT_GIT_EMAIL_DOMAIN}"
 
