@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 import unittest
@@ -13,6 +14,7 @@ from core.envelope import parse
 from core.keys import prefix
 from core.service import Switch
 from lib.chat_memory import ChatMemory
+from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
 from tests.test_api import FakeRedis, request
 from tests import test_channels
@@ -62,6 +64,14 @@ class WebUiApiTests(unittest.TestCase):
             "agent": "carol", "port_type": "headless", "cli": "codex",
             "provider": "local", "model": "m1", "effort": "low", "cwd": "/work",
         })
+
+    def test_hire_sends_resume_false_only_for_tmux(self):
+        for kind in ("tmux", "headless", "openshell"):
+            self.assertEqual(self.call("POST", "/agents", {"name": f"n-{kind}", "port_type": kind})[0], 202)
+        payloads = {f["payload"]["agent"]: f["payload"] for f in self.sent("StartAgent")}
+        self.assertEqual(payloads["n-tmux"], {"agent": "n-tmux", "port_type": "tmux", "cli": "claude", "resume": False})
+        self.assertEqual(payloads["n-headless"], {"agent": "n-headless", "port_type": "headless", "cli": "claude"})
+        self.assertEqual(payloads["n-openshell"], {"agent": "n-openshell", "port_type": "openshell", "cli": "claude"})
 
     def test_hire_rejects_bad_requests_with_400_and_queues_nothing(self):
         bad = [
@@ -139,6 +149,55 @@ class WebUiApiTests(unittest.TestCase):
     def test_messages_empty_feed_keeps_the_caller_cursor(self):
         self.assertEqual(self.call("GET", "/messages"), (200, {"messages": [], "next_cursor": None}))
         self.assertEqual(self.call("GET", "/messages?limit=0")[0], 422)
+
+    def _stream(self, query="", headers=()):
+        """Open /messages/stream, let it run briefly, return the bytes written."""
+        chunks = []
+        first = True
+
+        async def receive():
+            nonlocal first
+            if first:
+                first = False
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await asyncio.sleep(3600)
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+            "scheme": "http", "path": "/messages/stream", "raw_path": b"/messages/stream",
+            "query_string": query.encode(),
+            "headers": [(b"authorization", b"Bearer secret"), *headers],
+            "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8080), "root_path": "",
+        }
+
+        async def run():
+            task = asyncio.ensure_future(self.app(scope, receive, send))
+            await asyncio.sleep(0.3)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        with patch.object(server_module, "SSE_POLL_INTERVAL_S", 0.01):
+            asyncio.run(run())
+        return b"".join(chunks).decode()
+
+    def test_messages_stream_replays_then_resumes_from_after_and_last_event_id(self):
+        self._feed(3)
+        full = self._stream()
+        self.assertEqual([line for line in full.splitlines() if line.startswith("id: ")], ["id: 1-0", "id: 2-0", "id: 3-0"])
+        self.assertIn("event: message", full)
+        self.assertIn('"text": "m0"', full)
+        by_query = self._stream("after=1-0")
+        self.assertNotIn("id: 1-0", by_query)
+        self.assertIn("id: 2-0", by_query)
+        by_header = self._stream(headers=[(b"last-event-id", b"2-0")])
+        self.assertEqual([line for line in by_header.splitlines() if line.startswith("id: ")], ["id: 3-0"])
 
     def test_messages_requires_the_api_token(self):
         self.assertEqual(request(self.app, "GET", "/messages")[0], 401)

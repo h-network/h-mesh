@@ -2467,3 +2467,5 @@ h-app/tests/test_api_webui.py::SwitchFeedTests::test_broadcast_records_one_entry
 h-app/tests/test_api_webui.py::SwitchFeedTests::test_non_message_kinds_are_not_recorded
 h-app/tests/test_api_webui.py::SwitchFeedTests::test_text_is_capped
 h-app/tests/test_api_webui.py::SwitchFeedTests::test_feed_failure_never_blocks_delivery
+h-app/tests/test_api_webui.py::WebUiApiTests::test_hire_sends_resume_false_only_for_tmux
+h-app/tests/test_api_webui.py::WebUiApiTests::test_messages_stream_replays_then_resumes_from_after_and_last_event_id
