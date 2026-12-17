@@ -18,6 +18,7 @@ if str(TESTS) not in sys.path:
 
 import fake_h_agent
 from core.channels import send
+from core.service import Switch
 from core.envelope import parse
 from core.keys import incarnation_key, prefix
 from core.registry import port_type
@@ -596,24 +597,36 @@ class HeadlessPortTests(unittest.TestCase):
         # automatic reply back to the original sender.
         self.redis.hset(prefix(POD, self.tenant, resource="registry"), "peer-a", "tmux")
         fake_h_agent.configure(self.bin, office=[["send", "-a", "peer-a", "checking in from bob"]])
-        self.queue(payload={"text": "please check in with peer-a"})
+        stream_id = self.queue(payload={"text": "please check in with peer-a"})
         self.deliver()
 
         (call,) = self.calls()
         (result,) = call["office"]
         self.assertEqual(result.get("returncode"), 0, result)
-        egress = [parse(raw) for raw in self.redis.lrange(prefix(POD, self.tenant, "bob", "egress"), 0, -1)]
-        by_destination = {env["l2"]["destination"]: env for env in egress}
-        self.assertEqual(set(by_destination), {"alice", "peer-a"})
-        checkin, reply = by_destination["peer-a"], by_destination["alice"]
+        # Route both messages with a tenant-scoped switch (no-op kick, bounded
+        # waits) and check each recipient's ingress separately.
+        switch = Switch(self.redis, pod=POD, tenant=self.tenant, poll_seconds=1,
+                        kick=lambda agent, port_type_name, envelope: None)
+        self.assertTrue(switch.step(timeout=1))
+        self.assertTrue(switch.step(timeout=1))
+        peer = [parse(raw) for raw in self.redis.lrange(prefix(POD, self.tenant, "peer-a", "ingress"), 0, -1)]
+        sender = [parse(raw) for raw in self.redis.lrange(prefix(POD, self.tenant, "alice", "ingress"), 0, -1)]
+        self.assertEqual(len(peer), 1)
+        self.assertEqual(len(sender), 1)
+        checkin, reply = peer[0], sender[0]
         self.assertEqual(checkin["l2"]["source"], "bob")
         self.assertIn("checking in from bob", json.dumps(checkin["payload"]))
         self.assertEqual(reply["payload"], {"text": "reply-1"})
+        self.assertEqual(reply["in_reply_to"], stream_id)
         self.assertNotEqual(checkin["stream_id"], reply["stream_id"])
+        self.assertNotIn("in_reply_to", checkin)
 
     def test_missing_h_agent_executable_dead_letters_cleanly(self):
         (self.bin / "h-agent").unlink()
-        with patch.dict(os.environ, {"PATH": str(self.bin)}):
+        # The rebuilt PATH includes the system bin dirs, where a real h-agent
+        # could be installed: pin the executable to a path that cannot exist.
+        missing = str(Path(self.tmp.name) / "nowhere" / "h-agent")
+        with patch("lib.h_agent_contract.DEFAULT_H_AGENT_BIN", missing):
             self.queue()
             self.deliver()
         self.assertEqual(self.dead(), 1)
