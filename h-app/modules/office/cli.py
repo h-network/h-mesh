@@ -2656,12 +2656,16 @@ def _usage_command(argv: list[str]) -> None:
             f"{in_str:>7}{cr_str:>10}{cw_str:>9}{out_str:>9}{usd_str:>10}"
         )
         if has_rate_limits:
-            rl = row.get("rate_limits") or {}
-            prim = rl.get("primary") or {}
+            rl = row.get("rate_limits") if isinstance(row.get("rate_limits"), dict) else {}
+            prim = rl.get("primary") if isinstance(rl.get("primary"), dict) else {}
             used_pct = prim.get("used_percent")
-            plan = rl.get("plan_type")
-            if used_pct is not None:
-                rl_str = f"{int(used_pct)}% ({plan})" if plan else f"{int(used_pct)}%"
+            plan = rl.get("plan_type") if isinstance(rl.get("plan_type"), str) else None
+            try:
+                shown = int(used_pct) if used_pct is not None else None
+            except (TypeError, ValueError, OverflowError):
+                shown = None
+            if shown is not None:
+                rl_str = f"{shown}% ({plan})" if plan else f"{shown}%"
             else:
                 rl_str = "-"
             line += f"{rl_str:>15}"

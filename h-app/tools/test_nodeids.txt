@@ -2497,3 +2497,9 @@ h-app/tests/test_api_v2.py::UsageTests::test_malformed_usage_records_are_skipped
 h-app/tests/test_api_v2.py::UsageTests::test_the_cli_prints_the_same_report_without_crashing
 h-app/tests/test_api_v2.py::UsageTests::test_since_near_the_datetime_bounds_is_400_not_500
 h-app/tests/test_api_v2.py::UsageTests::test_agent_usage_skips_nan_and_unreadable_runs
+h-app/tests/test_api_v2.py::MalformedRecordTests::test_the_feed_survives_undecodable_null_and_array_entries
+h-app/tests/test_api_v2.py::MalformedRecordTests::test_a_page_of_bad_entries_advances_the_cursor_instead_of_stalling
+h-app/tests/test_api_v2.py::MalformedRecordTests::test_sse_reads_past_a_full_page_of_bad_entries
+h-app/tests/test_api_v2.py::MalformedRecordTests::test_sse_applies_the_same_field_cleanup_as_rest
+h-app/tests/test_api_v2.py::UsageTests::test_malformed_rate_limits_and_huge_numbers_keep_valid_rows_and_never_crash_the_cli
+h-app/tests/test_api_v2.py::UsageTests::test_agent_usage_drops_huge_counters_but_keeps_the_run_and_the_totals

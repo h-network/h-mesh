@@ -29,7 +29,7 @@ from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib import provider_config
 from core.receipts import trace as trace_delivery
-from modules.office.usage_report import collect_usage, load_record as _json_record, parse_timestamp
+from modules.office.usage_report import collect_usage, finite_number, load_record as _json_record, parse_timestamp
 from . import schemas
 from lib import audit as audit_store
 from lib.coop_tokens import TOKEN_PREFIX as COOP_TOKEN_PREFIX
@@ -765,6 +765,58 @@ def _render_restdoc_html(app: FastAPI) -> str:
 </html>"""
 
 
+def _read_stream_page(
+    client: Any,
+    key: str,
+    after: str | None,
+    limit: int,
+    preferred_field: str = "envelope",
+    normalize: Any = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """One XRANGE page as JSON objects, plus the id of the last RAW entry read.
+
+    An entry that cannot be used (undecodable bytes, not JSON, JSON that is not
+    an object, an empty field) is skipped, never fatal. The returned cursor
+    still advances past it, so a page made only of bad entries cannot stall a
+    reader that resumes from the cursor of what it received.
+    """
+    min_id = f"({after}" if after else "-"
+    try:
+        raw_entries = client.xrange(key, min=min_id, max="+", count=limit)
+    except Exception as exc:
+        if isinstance(exc, redis.exceptions.RedisError):
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+        return [], None
+
+    entries: list[dict[str, Any]] = []
+    last_id: str | None = None
+    b_pref = preferred_field.encode()
+    s_pref = preferred_field
+
+    for entry_id, fields in raw_entries:
+        cid = entry_id.decode() if isinstance(entry_id, bytes) else str(entry_id)
+        last_id = cid
+        try:
+            raw_val = None
+            if b_pref in fields:
+                raw_val = fields[b_pref]
+            elif s_pref in fields:
+                raw_val = fields[s_pref]
+            elif fields:
+                raw_val = next(iter(fields.values()))
+            if not raw_val:
+                continue
+            val_str = raw_val.decode() if isinstance(raw_val, bytes) else str(raw_val)
+            val_dict = json.loads(val_str)
+            if not isinstance(val_dict, dict):
+                continue
+            val_dict["cursor"] = cid
+            entries.append(normalize(val_dict) if normalize is not None else val_dict)
+        except (ValueError, TypeError, AttributeError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+            continue
+    return entries, last_id
+
+
 def _read_stream_entries(
     client: Any,
     key: str,
@@ -772,37 +824,7 @@ def _read_stream_entries(
     limit: int,
     preferred_field: str = "envelope",
 ) -> list[dict[str, Any]]:
-    min_id = f"({after}" if after else "-"
-    try:
-        raw_entries = client.xrange(key, min=min_id, max="+", count=limit)
-    except Exception as exc:
-        if isinstance(exc, redis.exceptions.RedisError):
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
-        return []
-
-    entries = []
-    b_pref = preferred_field.encode()
-    s_pref = preferred_field
-
-    for entry_id, fields in raw_entries:
-        cid = entry_id.decode() if isinstance(entry_id, bytes) else str(entry_id)
-        raw_val = None
-        if b_pref in fields:
-            raw_val = fields[b_pref]
-        elif s_pref in fields:
-            raw_val = fields[s_pref]
-        elif fields:
-            raw_val = next(iter(fields.values()))
-        if not raw_val:
-            continue
-        val_str = raw_val.decode() if isinstance(raw_val, bytes) else str(raw_val)
-        try:
-            val_dict = json.loads(val_str)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        val_dict["cursor"] = cid
-        entries.append(val_dict)
-    return entries
+    return _read_stream_page(client, key, after, limit, preferred_field)[0]
 
 
 def _stream_response(
@@ -813,6 +835,7 @@ def _stream_response(
     after: str | None,
     preferred_field: str,
     still_authorized: Any = None,
+    normalize: Any = None,
 ) -> StreamingResponse:
     header_last_id = request.headers.get("last-event-id")
     cursor = after or header_last_id
@@ -834,22 +857,25 @@ def _stream_response(
                     yield 'event: error\ndata: {"error": "token revoked"}\n\n'
                     break
             try:
-                entries = await asyncio.to_thread(
-                    _read_stream_entries,
-                    client, key, cursor, 100, preferred_field
+                entries, last_id = await asyncio.to_thread(
+                    _read_stream_page,
+                    client, key, cursor, 100, preferred_field, normalize
                 )
             except Exception as exc:
                 err_detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
                 err_payload = json.dumps({"error": err_detail})
                 yield f"event: error\ndata: {err_payload}\n\n"
                 break
+            if last_id is not None:
+                cursor = last_id  # past skipped entries too
             if entries:
                 for entry in entries:
                     cid = entry["cursor"]
-                    cursor = cid
                     data_json = json.dumps(entry)
                     yield f"id: {cid}\nevent: {event_name}\ndata: {data_json}\n\n"
                 last_sent = time.monotonic()
+            elif last_id is not None:
+                continue  # a page of unusable entries: read on from the advanced cursor
             else:
                 now = time.monotonic()
                 if now - last_sent >= SSE_KEEPALIVE_INTERVAL_S:
@@ -1362,7 +1388,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             usage = record.get("usage")
             if isinstance(usage, dict):
                 for name, value in usage.items():
-                    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                    if finite_number(value):
                         totals[str(name)] = totals.get(str(name), 0) + value
         return {
             "agent": agent,
@@ -1376,16 +1402,15 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         limit: int = Query(default=100, ge=1, le=1000),
     ) -> dict[str, Any]:
         feed_key = prefix(settings.pod, settings.tenant, resource="feed")
-        messages = [
-            _clean_feed_message(m)
-            for m in _read_stream_entries(client, feed_key, after=after, limit=limit, preferred_field="message")
-        ]
-        return {"messages": messages, "next_cursor": messages[-1]["cursor"] if messages else after}
+        messages, last_id = _read_stream_page(
+            client, feed_key, after, limit, "message", normalize=_clean_feed_message
+        )
+        return {"messages": messages, "next_cursor": last_id or after}
 
     @app.get("/messages/stream", include_in_schema=False)
     async def office_messages_stream(request: Request, after: str | None = None) -> StreamingResponse:
         feed_key = prefix(settings.pod, settings.tenant, resource="feed")
-        return _stream_response(request, client, feed_key, "message", after, "message")
+        return _stream_response(request, client, feed_key, "message", after, "message", normalize=_clean_feed_message)
 
     @app.get("/agents/{agent}", response_model=schemas.AgentStatusResponse)
     def agent_queues(agent: str) -> dict[str, Any]:

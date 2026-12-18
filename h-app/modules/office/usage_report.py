@@ -61,8 +61,48 @@ def load_record(raw) -> dict | None:
     return record if isinstance(record, dict) else None
 
 
-def _finite_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+# A counter outside +-2**53 cannot be represented exactly by a JSON client and is
+# not a plausible token count; such a record is malformed. It also keeps every
+# sum below float range.
+MAX_COUNTER = 2 ** 53
+
+
+def finite_number(value) -> bool:
+    """A real, bounded, finite number (never a bool). Safe for any Python int."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        return -MAX_COUNTER <= value <= MAX_COUNTER
+    return math.isfinite(value) and abs(value) <= MAX_COUNTER
+
+
+def finite_number_sum(value) -> bool:
+    """An aggregate may exceed one counter's bound, but must still be finite."""
+    return not isinstance(value, float) or math.isfinite(value)
+
+
+def _sanitize_rate_limits(value) -> dict | None:
+    """The optional rate-limit metadata if it has the shape `office usage` prints, else None.
+
+    Dropped whole when malformed so the row keeps its counts; `primary` (and
+    `secondary`) must be objects whose `used_percent` is a bounded number, and
+    `plan_type` text.
+    """
+    if not isinstance(value, dict):
+        return None
+    for window in ("primary", "secondary"):
+        entry = value.get(window)
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            return None
+        used = entry.get("used_percent")
+        if used is not None and not finite_number(used):
+            return None
+    plan = value.get("plan_type")
+    if plan is not None and not isinstance(plan, str):
+        return None
+    return value
 
 
 def headless_usage_rows(r, pod: str, tenant: str, agent_filter: str | None, since_dt) -> list[dict]:
@@ -99,7 +139,7 @@ def headless_usage_rows(r, pod: str, tenant: str, agent_filter: str | None, sinc
                 if ts is not None and ts < since_dt:
                     continue
             counters = {
-                str(name): value for name, value in rec["usage"].items() if _finite_number(value)
+                str(name): value for name, value in rec["usage"].items() if finite_number(value)
             }
             key = (agent, cli, model)
             row = grouped.setdefault(
@@ -111,6 +151,8 @@ def headless_usage_rows(r, pod: str, tenant: str, agent_filter: str | None, sinc
                 row["usage_is_incomplete"] = True
             for name, value in counters.items():
                 row["usage"][name] = row["usage"].get(name, 0) + value
+    for row in grouped.values():
+        row["usage"] = {name: value for name, value in row["usage"].items() if finite_number_sum(value)}
     return [grouped[k] for k in sorted(grouped, key=lambda k: (k[0], k[1], k[2] or ""))]
 
 
@@ -155,9 +197,9 @@ def collect_usage(r, pod: str, tenant: str, *, agent: str | None = None, since_d
             }
         except (TypeError, ValueError, OverflowError):
             continue
-        rate_limits = rec.get("rate_limits")
-        if rate_limits is not None and not isinstance(rate_limits, dict):
-            rate_limits = None
+        if not all(finite_number(value) for value in counts.values()):
+            continue
+        rate_limits = _sanitize_rate_limits(rec.get("rate_limits"))
 
         if agent is not None and rec_agent != agent:
             continue
@@ -195,14 +237,19 @@ def collect_usage(r, pod: str, tenant: str, *, agent: str | None = None, since_d
     total_usd = 0.0
 
     for (row_agent, cli, model), counts in sorted(aggregates.items()):
-        cost, is_priced = calculate_cost(
-            model,
-            input_tokens=counts["input"],
-            cache_read=counts["cache_read"],
-            cache_write=counts["cache_write"],
-            output_tokens=counts["output"],
-            pricing=pricing,
-        )
+        try:
+            cost, is_priced = calculate_cost(
+                model,
+                input_tokens=counts["input"],
+                cache_read=counts["cache_read"],
+                cache_write=counts["cache_write"],
+                output_tokens=counts["output"],
+                pricing=pricing,
+            )
+            if cost is not None and not math.isfinite(cost):
+                cost, is_priced = None, False
+        except (OverflowError, ValueError, TypeError):
+            cost, is_priced = None, False
         if is_priced and cost is not None:
             total_usd += cost
         row_dict = {

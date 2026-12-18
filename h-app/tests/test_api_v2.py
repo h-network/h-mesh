@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import os
@@ -18,6 +19,7 @@ from core.envelope import HEADER_WIDTH, build, encode
 from core.keys import prefix
 from lib.chat_memory import ChatMemory
 from lib.coop_tokens import grant
+from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
 from tests.test_api import FakeRedis, request
 from tests.test_api_webui import StreamRedis
@@ -274,6 +276,85 @@ class MalformedRecordTests(RealRedisCase):
         self.assertEqual([m["text"] for m in body["messages"]], ["fine", None])
         self.assertEqual(body["messages"][1]["in_reply_to"], None)
 
+    def feed(self, *values):
+        key = prefix(self.pod, self.tenant, resource="feed")
+        return [self.r.xadd(key, {"message": v}) for v in values]
+
+    @staticmethod
+    def good(text):
+        return json.dumps({"ts": "t", "source": "alice", "destination": "bob", "text": text})
+
+    def stream(self, query="", seconds=0.6):
+        chunks = []
+        first = True
+
+        async def receive():
+            nonlocal first
+            if first:
+                first = False
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await asyncio.sleep(3600)
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
+            "scheme": "http", "path": "/messages/stream", "raw_path": b"/messages/stream",
+            "query_string": query.encode(), "headers": [(b"authorization", b"Bearer secret")],
+            "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8080), "root_path": "",
+        }
+
+        async def run():
+            task = asyncio.ensure_future(self.app(scope, receive, send))
+            await asyncio.sleep(seconds)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        with patch.object(server_module, "SSE_POLL_INTERVAL_S", 0.01):
+            asyncio.run(run())
+        return b"".join(chunks).decode()
+
+    def test_the_feed_survives_undecodable_null_and_array_entries(self):
+        ids = self.feed(self.good("one"), b"\xff\xfe{", "null", "[1, 2]", '"text"', self.good("two"))
+        status, body = self.call("GET", "/messages")
+        self.assertEqual(status, 200)
+        self.assertEqual([m["text"] for m in body["messages"]], ["one", "two"])
+        self.assertEqual(body["next_cursor"], ids[-1].decode())
+        sse = self.stream()
+        self.assertNotIn("event: error", sse)
+        self.assertEqual([line for line in sse.splitlines() if line.startswith("id: ")], [f"id: {ids[0].decode()}", f"id: {ids[-1].decode()}"])
+
+    def test_a_page_of_bad_entries_advances_the_cursor_instead_of_stalling(self):
+        ids = self.feed(*[b"\xff"] * 3, "null", self.good("late"))
+        status, first = self.call("GET", "/messages?limit=2")
+        self.assertEqual((status, first["messages"]), (200, []))
+        self.assertEqual(first["next_cursor"], ids[1].decode())
+        _, second = self.call("GET", f"/messages?limit=2&after={first['next_cursor']}")
+        self.assertEqual(second["messages"], [])
+        self.assertEqual(second["next_cursor"], ids[3].decode())
+        _, third = self.call("GET", f"/messages?limit=2&after={second['next_cursor']}")
+        self.assertEqual([m["text"] for m in third["messages"]], ["late"])
+
+    def test_sse_reads_past_a_full_page_of_bad_entries(self):
+        self.feed(*["[1]"] * 150)
+        (good_id,) = self.feed(self.good("after the storm"))
+        sse = self.stream()
+        self.assertIn(f"id: {good_id.decode()}", sse)
+        self.assertIn("after the storm", sse)
+        self.assertNotIn("event: error", sse)
+
+    def test_sse_applies_the_same_field_cleanup_as_rest(self):
+        self.feed(json.dumps({"ts": 1, "stream_id": 5, "in_reply_to": [1], "text": {"x": 1}, "source": "alice"}))
+        sse = self.stream()
+        data = next(line for line in sse.splitlines() if line.startswith("data: "))
+        record = json.loads(data[len("data: "):])
+        self.assertEqual((record["text"], record["in_reply_to"], record["stream_id"]), (None, None, None))
+
     def test_the_switch_feed_reads_identity_from_the_header_and_nulls_a_bad_reply_id(self):
         from core.service import Switch
 
@@ -367,6 +448,62 @@ class UsageTests(RealRedisCase):
         self.assertNotIn("rate_limits", row)
         (headless,) = body["headless"]
         self.assertEqual((headless["runs"], headless["usage"]), (1, {"input_tokens": 4}))
+
+    def test_malformed_rate_limits_and_huge_numbers_keep_valid_rows_and_never_crash_the_cli(self):
+        from contextlib import redirect_stdout
+        from modules.office import cli
+
+        stream = prefix(self.pod, self.tenant, resource="usage")
+        base = {"cli": "codex", "model": "unpriced", "cache_read": 0, "cache_write": 0, "output": 1}
+        good_limits = {"primary": {"used_percent": 42}, "plan_type": "plus"}
+        for agent, limits in (
+            ("a-good", good_limits),
+            ("a-str-primary", {"primary": "oops"}),
+            ("a-text-percent", {"primary": {"used_percent": "n/a"}}),
+            ("a-list-secondary", {"secondary": [1]}),
+            ("a-plan-num", {"plan_type": 5}),
+            ("a-limits-str", "nope"),
+        ):
+            self.r.xadd(stream, {"usage": json.dumps({**base, "agent": agent, "input": 5, "rate_limits": limits})})
+        for agent, input_value in (("b-huge-int", "1" + "0" * 400), ("b-huge-float", "1e300"), ("b-neg", "-" + "9" * 40)):
+            self.r.xadd(stream, {"usage": f'{{"agent": "{agent}", "cli": "c", "model": "m", "input": {input_value}}}'})
+        self.r.rpush(
+            prefix(self.pod, self.tenant, agent="bob", resource="headless.usage"),
+            '{"cli": "claude", "model": "m", "usage": {"input_tokens": 3, "huge": ' + "9" * 400 + "}}",
+            json.dumps({"cli": "claude", "model": "m", "usage": {"input_tokens": 4}}),
+        )
+        status, body = self.call("GET", "/usage")
+        self.assertEqual(status, 200)
+        by_agent = {row["agent"]: row for row in body["rows"]}
+        self.assertEqual(sorted(by_agent), ["a-good", "a-limits-str", "a-list-secondary", "a-plan-num", "a-str-primary", "a-text-percent"])
+        self.assertTrue(all(row["input"] == 5 for row in by_agent.values()))
+        self.assertIn("rate_limits", by_agent["a-good"])
+        self.assertNotIn("rate_limits", by_agent["a-str-primary"])
+        (headless,) = body["headless"]
+        self.assertEqual((headless["runs"], headless["usage"]), (2, {"input_tokens": 7}))
+        for argv in ([], ["--json"]):
+            out = io.StringIO()
+            with patch.object(cli, "_context", return_value=(self.r, self.pod, self.tenant, "alice")), redirect_stdout(out):
+                cli._usage_command(argv)
+            text = out.getvalue()
+            self.assertIn("a-str-primary", text)
+            self.assertNotIn("b-huge", text)
+        out = io.StringIO()
+        with patch.object(cli, "_context", return_value=(self.r, self.pod, self.tenant, "alice")), redirect_stdout(out):
+            cli._usage_command([])
+        self.assertIn("42% (plus)", out.getvalue())
+
+    def test_agent_usage_drops_huge_counters_but_keeps_the_run_and_the_totals(self):
+        key = prefix(self.pod, self.tenant, agent="bob", resource="headless.usage")
+        self.r.rpush(
+            key,
+            '{"run_id": "big", "usage": {"input_tokens": ' + "7" * 400 + ', "output_tokens": 1e300}}',
+            json.dumps({"run_id": "ok", "usage": {"input_tokens": 2}}),
+        )
+        status, body = self.call("GET", "/agents/bob/usage")
+        self.assertEqual(status, 200)
+        self.assertEqual([r["run_id"] for r in body["runs"]], ["big", "ok"])
+        self.assertEqual(body["summary"]["usage"], {"input_tokens": 2})
 
     def test_the_cli_prints_the_same_report_without_crashing(self):
         from contextlib import redirect_stdout
