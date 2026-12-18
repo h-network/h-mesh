@@ -130,6 +130,17 @@ class StreamAccumulatorTests(unittest.TestCase):
         self.assertIsNone(acc.feed(completed(6, )))
         self.assertTrue(acc.finalize(0).ok)
 
+    def test_a_terminal_whose_status_contradicts_its_type_is_rejected_with_usage_kept(self):
+        for kind, claim, response in (
+            ("run.completed", "cancelled", "an answer"), ("run.completed", "failed", "an answer"),
+            ("run.cancelled", "completed", "an answer"), ("run.failed", "completed", "an answer"),
+        ):
+            with self.subTest(kind=kind, claim=claim):
+                _, _, result = fold([line(1, "run.started"), line(2, kind, status=claim, response=response,
+                                     duration_ms=4, usage={"input_tokens": 8})])
+                self.assertEqual((result.status, result.response, result.ok), ("failed", None, False))
+                self.assertEqual((result.error["code"], result.usage, result.duration_ms), ("invalid_result", {"input_tokens": 8}, 4))
+
     def test_no_terminal_event_is_an_incomplete_failure(self):
         for lines in ([], [line(1, "run.started"), line(2, "assistant.delta", text="cut off")]):
             _, _, result = fold(lines)
@@ -139,6 +150,7 @@ class StreamAccumulatorTests(unittest.TestCase):
         with patch.object(contract, "STREAM_TEXT_MAX_BYTES", 10):
             _, _, result = fold([line(1, "run.started"), line(2, "assistant.delta", text="x" * 11), completed(3)])
         self.assertEqual((result.ok, result.error["code"]), (False, "output_limit"))
+        self.assertEqual((result.usage, result.run_id), ({"input_tokens": 5}, "r1"))  # what was reported is kept
 
 
 class LiveEventTests(unittest.TestCase):

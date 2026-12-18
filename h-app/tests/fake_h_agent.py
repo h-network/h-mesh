@@ -63,7 +63,7 @@ if "--stream" in sys.argv:
     # flushed, so a test can cancel a live run), `spawn_child` (a `sleep` in the
     # same process group, to prove the group is killed) and `stdout` (raw output).
     provider = sys.argv[2] if len(sys.argv) > 2 else "claude"
-    run_id = "run-%d" % number
+    run_id = config.get("run_id", "run-%d" % number)
     seq = [0]
     def emit(kind, **fields):
         seq[0] += 1
@@ -74,7 +74,23 @@ if "--stream" in sys.argv:
     started = os.path.join(directory, "starts.jsonl")
     child = None
     if config.get("spawn_child"):
-        child = subprocess.Popen(["sleep", "300"])
+        # `True`: a `sleep` in this process group; "session": in its own session, like the
+        # vendor the real h-agent starts. Either inherits (and so holds) stdout and stderr.
+        child = subprocess.Popen(["sleep", "300"], start_new_session=(config["spawn_child"] == "session"))
+    if config.get("term") == "forward":
+        import signal
+        def on_term(signum, frame):
+            # What the pinned runner does: stop the vendor's group, then report.
+            if child is not None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL) if config["spawn_child"] == "session" else child.kill()
+                except OSError:
+                    pass
+            for n in range(config.get("flood", 0)):
+                emit("assistant.delta", text="f" * 4000)
+            emit("run.cancelled", status="cancelled", usage={{"input_tokens": 7}}, duration_ms=9)
+            sys.exit(130)
+        signal.signal(signal.SIGTERM, on_term)
     with open(started, "a") as handle:
         handle.write(json.dumps({{"pid": os.getpid(), "pgid": os.getpgid(0),
                                  "child": child.pid if child else None, "run_id": run_id}}) + "\\n")
@@ -100,7 +116,11 @@ if "--stream" in sys.argv:
             result["error"] = {{"code": "vendor_error", "message": "boom", "exit_code": 1}}
         if terminal == "cancelled":
             result.setdefault("response", "partial")
-        emit("run." + terminal, status=terminal, **result)
+        # `status_claim` makes the record contradict its own type.
+        emit("run." + terminal, status=config.get("status_claim", terminal), **result)
+    if config.get("hang_after"):
+        import time
+        time.sleep(config["hang_after"])
     sys.exit(config.get("exit", 0))
 if "stdout" in config:
     sys.stdout.write(config["stdout"])

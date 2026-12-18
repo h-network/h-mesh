@@ -23,6 +23,7 @@ from core.envelope import parse
 from core.keys import incarnation_key, prefix
 from core.registry import port_type
 from lib.chat_memory import ChatMemory
+from lib.run_control import cancel_key
 from lib.h_agent_contract import (
     build_headless_command,
     build_json_stdin,
@@ -681,6 +682,7 @@ class HeadlessPortTests(unittest.TestCase):
         self.deliver()
         self.assertEqual([e["type"] for e in self.runs_events()], ["run.started", "run.failed"])
         self.assertEqual(self.runs_events()[-1]["error"], {"code": "vendor_error", "message": "boom", "exit_code": 1})
+        self.assertEqual(self.runs_events()[-1]["status"], "failed")
         self.assert_only_failure_notice()
         self.assertEqual(self.memory().read_turns("ctx-a"), [])
 
@@ -730,7 +732,8 @@ class HeadlessPortTests(unittest.TestCase):
         port._set_presence(Broken(), POD, self.tenant, "bob", "working")
         events = port._RunEvents(Broken(), POD, self.tenant, "bob", stream_id="s", correlation_id="c", context=None)
         events.publish({"run_id": "r", "provider": "claude", "sequence": 1, "type": "run.started"})
-        events.synthesize_terminal("run.failed", code="x")
+        events.publish({"run_id": "r", "provider": "claude", "sequence": 2, "type": "run.completed", "status": "completed"})
+        events.finish(port.HeadlessResult(returncode=1, status="failed", error={"code": "x"}))
         real_hset, real_pipeline = self.redis.hset, self.redis.pipeline
 
         def hset(key, *args, **kwargs):
@@ -802,7 +805,7 @@ class HeadlessPortTests(unittest.TestCase):
         stream_id = self.queue(payload={"text": "slow", "context": "ctx-a"})
         thread, started = self._start_in_thread()
         self.assertEqual(self.presence()["state"], "working")
-        self.redis.set(prefix(POD, self.tenant, agent="bob", resource=f"run.cancel.{stream_id}"), "1", ex=60)
+        self.redis.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
         self._assert_cancelled(started, stream_id, thread)
 
     def test_cancelling_by_run_id_works_too(self):
@@ -814,7 +817,7 @@ class HeadlessPortTests(unittest.TestCase):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not self.runs_events():
             time.sleep(0.05)
-        self.redis.set(prefix(POD, self.tenant, agent="bob", resource=f"run.cancel.{started['run_id']}"), "1", ex=60)
+        self.redis.set(cancel_key(POD, self.tenant, "bob", started["run_id"]), "1", ex=60)
         self._assert_cancelled(started, stream_id, thread)
 
     def test_a_timeout_kills_the_group_and_publishes_run_failed(self):
@@ -829,6 +832,140 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual(self.runs_events()[-1]["type"], "run.failed")
         self.assertEqual(self.dead(), 1)
         self.assertEqual(self.memory().read_turns("ctx-a"), [])
+
+    # --- terminal accuracy, pipes, descendants, cancellation grace --------------
+
+    def terminals(self):
+        return [e for e in self.runs_events() if e["type"] in ("run.completed", "run.failed", "run.cancelled")]
+
+    def assert_failed_run(self, expected_terminal, *, code=None):
+        self.assertEqual([e["type"] for e in self.terminals()], [expected_terminal])
+        self.assertEqual([e["type"] for e in self.office_events() if e["type"] in ("run.completed", "run.failed", "run.cancelled")], [expected_terminal])
+        self.assertEqual(self.memory().read_turns("ctx-a"), [])
+        self.assert_only_failure_notice()
+        self.assertEqual(self.dead(), 1)
+        if code is not None:
+            self.assertEqual(self.terminals()[0]["error"]["code"], code)
+
+    def test_a_completed_line_followed_by_a_failing_exit_is_published_once_as_failed(self):
+        fake_h_agent.configure(self.bin, exit=1)
+        self.queue(payload={"text": "x", "context": "ctx-a"})
+        self.deliver()
+        self.assert_failed_run("run.failed", code="invalid_result")
+        self.assertEqual(self.usage_rows()[0]["usage"], {"input_tokens": 3, "output_tokens": 2})
+
+    def test_a_contradictory_terminal_is_rejected_keeps_usage_and_commits_nothing(self):
+        fake_h_agent.configure(self.bin, status_claim="cancelled")  # run.completed + status cancelled + a response, exit 0
+        self.queue(payload={"text": "x", "context": "ctx-a"})
+        self.deliver()
+        self.assert_failed_run("run.failed", code="invalid_result")
+        self.assertEqual(self.usage_rows()[0]["usage"], {"input_tokens": 3, "output_tokens": 2})
+
+    def test_a_timeout_after_a_completed_line_is_published_once_as_failed(self):
+        fake_h_agent.configure(self.bin, hang_after=60)
+        with patch("modules.headless.port.RUN_TIMEOUT_SECONDS", 1):
+            self.queue(payload={"text": "x", "context": "ctx-a"})
+            self.deliver()
+        self.assert_failed_run("run.failed")
+
+    def test_a_cancel_after_a_completed_line_is_published_once_as_cancelled(self):
+        fake_h_agent.configure(self.bin, hang_after=60)
+        stream_id = self.queue(payload={"text": "x", "context": "ctx-a"})
+        thread, _ = self._start_in_thread()
+        import time
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not any(e["type"] == "run.started" for e in self.runs_events()):
+            time.sleep(0.05)
+        self.redis.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assert_failed_run("run.cancelled")
+
+    def test_a_marker_that_arrives_between_polls_still_beats_a_fast_completion(self):
+        from modules.headless import port
+        from lib.h_agent_contract import build_headless_command
+
+        calls = []
+
+        def cancelled(run_id):
+            calls.append(run_id)
+            return len(calls) > 1  # quiet at the first poll, set by the time the run has finished
+
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"}
+        result = port._run_h_agent(build_headless_command("claude", stream=True), "x", env, str(self.tmp.name), "claude",
+                                   cancelled=cancelled)
+        self.assertGreater(len(calls), 1)
+        self.assertEqual((result.status, result.ok), ("cancelled", False))
+        self.assertEqual(result.usage, {"input_tokens": 3, "output_tokens": 2})  # accounting is kept
+
+    def test_the_leader_exiting_while_a_child_holds_stdout_and_stderr_neither_hangs_nor_leaks(self):
+        import time
+
+        fake_h_agent.configure(self.bin, spawn_child=True)
+        self.queue()
+        began = time.monotonic()
+        self.deliver()
+        self.assertLess(time.monotonic() - began, 15)
+        started = json.loads((self.bin / "starts.jsonl").read_text().splitlines()[0])
+        deadline = time.monotonic() + 5
+        while self._alive(started["child"]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(self._alive(started["child"]), "a descendant outlived the run")
+        self.assertEqual(self.reply()["payload"], {"text": "reply-1"})
+
+    def test_a_child_in_its_own_session_holding_the_pipes_cannot_hang_the_delivery(self):
+        import signal
+        import time
+
+        fake_h_agent.configure(self.bin, spawn_child="session")
+        self.queue()
+        began = time.monotonic()
+        try:
+            self.deliver()
+            elapsed = time.monotonic() - began
+        finally:
+            started = json.loads((self.bin / "starts.jsonl").read_text().splitlines()[0])
+            try:
+                os.killpg(started["child"], signal.SIGKILL)  # out of reach of the port, by design
+            except ProcessLookupError:
+                pass
+        self.assertLess(elapsed, 15)
+        self.assertEqual(self.reply()["payload"], {"text": "reply-1"})
+
+    def test_cancel_forwards_sigterm_so_the_vendor_session_dies_and_usage_survives(self):
+        fake_h_agent.configure(self.bin, hang=60, spawn_child="session", term="forward")
+        stream_id = self.queue(payload={"text": "slow", "context": "ctx-a"})
+        thread, started = self._start_in_thread()
+        self.redis.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+        self._assert_cancelled(started, stream_id, thread)
+        (terminal,) = self.terminals()
+        self.assertEqual((terminal["type"], terminal["usage"], terminal["duration_ms"]), ("run.cancelled", {"input_tokens": 7}, 9))
+
+    def test_output_keeps_draining_during_the_term_grace_so_a_full_pipe_cannot_block_exit(self):
+        fake_h_agent.configure(self.bin, hang=60, term="forward", flood=300)  # 1.2 MB before run.cancelled
+        stream_id = self.queue(payload={"text": "slow", "context": "ctx-a"})
+        thread, started = self._start_in_thread()
+        self.redis.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.terminals()[0]["usage"], {"input_tokens": 7})
+        self.assertEqual(self.terminals()[0]["type"], "run.cancelled")
+        self.assertEqual(self.memory().read_turns("ctx-a"), [])
+
+    def test_an_all_digit_32_hex_id_cancels_like_any_other(self):
+        digits = "7" * 32
+        fake_h_agent.configure(self.bin, hang=60, spawn_child=True, run_id=digits)
+        stream_id = self.queue(payload={"text": "slow", "context": "ctx-a"})
+        thread, started = self._start_in_thread()
+        self.assertEqual(started["run_id"], digits)
+        import time
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not self.runs_events():
+            time.sleep(0.05)
+        self.redis.set(cancel_key(POD, self.tenant, "bob", digits), "1", ex=60)
+        self._assert_cancelled(started, stream_id, thread)
 
     def test_guide_failure_never_fails_the_delivery(self):
         with patch("modules.headless.port.write_agent_guide", side_effect=OSError("disk full")):

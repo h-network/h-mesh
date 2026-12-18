@@ -160,12 +160,15 @@ Operator token only (cooperation tokens receive `403`):
   headless agent's live run events (`modules/headless/README.md` lists the fields
   and what is never published). `stream_id` (32 lowercase hex, else `400`)
   narrows it to one message; `after` or `Last-Event-ID` resumes. `404` for an
-  unknown agent, `400` for one that is not headless/openshell.
+  unknown agent, `400` for one whose port is not `headless` (`openshell` does not
+  publish run events).
 - `POST /agents/{agent}/runs/{run_id}/cancel` returns `202 {agent, run_id,
   status: "cancel_requested"}` and sets a 300-second marker the port polls; the
   run's process group is then terminated and the message dead-lettered as
-  cancelled. `run_id` is an h-agent run id or the message's `stream_id`
-  (lowercase letters, digits and hyphens, else `400`).
+  cancelled; `400` for a non-`headless` agent (`openshell` does not poll for
+  cancellation). `run_id` is an h-agent run id or the message's `stream_id`
+  (lowercase letters, digits and hyphens, at most 62; an all-digit 32-hex id is
+  fine; else `400`).
 - `GET /events/stream?after=` multiplexes the office onto ONE SSE connection:
   `event: message` (the same records as `/messages`), `event: run` and `event:
   alert` (watchdog alerts), from the capped `events` stream the switch, the

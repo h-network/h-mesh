@@ -29,6 +29,7 @@ from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, is_me
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib import provider_config
+from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
 from core.receipts import trace as trace_delivery
 from modules.office.usage_report import collect_usage, finite_number, load_record as _json_record, parse_timestamp
 from . import schemas
@@ -410,11 +411,11 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages?after=1723150000000-0&limit=50"',
         },
         "/agents/{agent}/runs/stream": {
-            "desc": "SSE of a headless agent's live run events (`event: run`; `run.started`, `assistant.delta`, `assistant.message`, `tool.started`, `tool.completed` and one terminal `run.completed` / `run.failed` / `run.cancelled`), each `{ts, agent, stream_id, correlation_id, context, run_id, sequence, type, text?, tool?, call_id?, status?, duration_ms?, usage?, error?}`; never tool arguments, raw output or the final response. `after=<cursor>` or `Last-Event-ID` resumes, `stream_id=<32 hex>` narrows it to one message. Operator token only; `400` for an agent that is not headless/openshell.",
+            "desc": "SSE of a headless agent's live run events (`event: run`; `run.started`, `assistant.delta`, `assistant.message`, `tool.started`, `tool.completed` and one terminal `run.completed` / `run.failed` / `run.cancelled`), each `{ts, agent, stream_id, correlation_id, context, run_id, sequence, type, text?, tool?, call_id?, status?, duration_ms?, usage?, error?}`; never tool arguments, raw output or the final response. `after=<cursor>` or `Last-Event-ID` resumes, `stream_id=<32 hex>` narrows it to one message. Operator token only; `400` for an agent that is not headless.",
             "curl": 'curl -N -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/runs/stream?stream_id=0123456789abcdef0123456789abcdef"',
         },
         "/agents/{agent}/runs/{run_id}/cancel": {
-            "desc": "POST: ask the headless port to stop a live run, by h-agent `run_id` or the message's `stream_id`. `202 {agent, run_id, status: \"cancel_requested\"}`; the request is a 300-second marker the port polls, then it terminates the run's process group, publishes `run.cancelled`, commits no memory and dead-letters the message as cancelled (the sender gets the usual failure notice, never a fabricated reply). Operator token only.",
+            "desc": "POST: ask the headless port to stop a live run, by h-agent `run_id` or the message's `stream_id`. `202 {agent, run_id, status: \"cancel_requested\"}`; the request is a 300-second marker the port polls, then it terminates the run's process group, publishes `run.cancelled`, commits no memory and dead-letters the message as cancelled (the sender gets the usual failure notice, never a fabricated reply). Headless agents only (`400` otherwise). Operator token only.",
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/runs/0123456789abcdef0123456789abcdef/cancel',
         },
         "/events/stream": {
@@ -986,7 +987,6 @@ def _str_or_none(value: Any, limit: int | None = None) -> str | None:
 
 
 _STREAM_ID_RE = re.compile(r"[0-9a-f]{32}")
-RUN_CANCEL_TTL_SECONDS = 300
 
 
 def _now_iso_utc() -> str:
@@ -1437,9 +1437,10 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         return _stream_response(request, client, feed_key, "message", after, "message", normalize=_clean_feed_message)
 
     def _headless_agent(agent: str) -> None:
+        # Only the headless port publishes run events and polls for cancellation.
         _colleague_or_member(agent)
-        if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) not in ("headless", "openshell"):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="agent does not run headless runs")
+        if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) != "headless":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="agent is not a headless agent")
 
     @app.get("/agents/{agent}/runs/stream", include_in_schema=False)
     async def agent_runs_stream(
@@ -1464,11 +1465,10 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         """Ask the headless port to stop a live run (by its h-agent run_id or the message's stream_id)."""
         _headless_agent(agent)
         try:
-            validate_segment(run_id)
-        except KeyError:
+            key = cancel_key(settings.pod, settings.tenant, agent, run_id)
+        except ValueError:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid run_id") from None
-        key = prefix(settings.pod, settings.tenant, agent=agent, resource=f"run.cancel.{run_id}")
-        client.set(key, _now_iso_utc(), ex=RUN_CANCEL_TTL_SECONDS)
+        client.set(key, _now_iso_utc(), ex=CANCEL_TTL_SECONDS)
         return {"agent": agent, "run_id": run_id, "status": "cancel_requested"}
 
     def _event_name(entry: dict[str, Any]) -> str:

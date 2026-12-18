@@ -14,6 +14,7 @@ from core.envelope import build, encode
 from core.keys import prefix
 from core.service import Switch
 from lib.coop_tokens import grant
+from lib.run_control import cancel_key
 from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
 from tests import test_api_v2 as base
@@ -108,6 +109,7 @@ class RunStreamTests(base.RealRedisCase):
         self.assertEqual(self.call("GET", "/agents/nobody/runs/stream")[0], 404)
         self.assertEqual(self.call("GET", "/agents/BAD_NAME/runs/stream")[0], 404)
         self.assertEqual(self.call("GET", "/agents/alice/runs/stream")[0], 400)  # a tmux agent has no headless runs
+        self.assertEqual(self.call("GET", "/agents/shell/runs/stream")[0], 400)  # nor does openshell publish them
 
     def test_it_needs_the_operator_token(self):
         self.assertEqual(request(self.app, "GET", "/agents/bob/runs/stream")[0], 401)
@@ -117,15 +119,21 @@ class CancelRunTests(base.RealRedisCase):
     def test_cancel_writes_a_ttl_bounded_key_and_returns_202(self):
         status, body = self.call("POST", "/agents/bob/runs/run-abc123/cancel")
         self.assertEqual((status, body), (202, {"agent": "bob", "run_id": "run-abc123", "status": "cancel_requested"}))
-        key = prefix(self.pod, self.tenant, agent="bob", resource="run.cancel.run-abc123")
+        key = cancel_key(self.pod, self.tenant, "bob", "run-abc123")
         self.assertTrue(self.r.exists(key))
         self.assertTrue(0 < self.r.ttl(key) <= 300)
         self.assertEqual(self.call("POST", f"/agents/bob/runs/{A}/cancel")[0], 202)  # a message's stream_id works too
 
+    def test_an_all_digit_32_hex_id_is_accepted_and_uses_the_shared_key(self):
+        for ident in ("0" * 32, "1234567890" * 3 + "12"):
+            with self.subTest(ident=ident):
+                self.assertEqual(self.call("POST", f"/agents/bob/runs/{ident}/cancel")[0], 202)
+                self.assertTrue(self.r.exists(cancel_key(self.pod, self.tenant, "bob", ident)))
+
     def test_cancel_validates_the_agent_and_the_id_and_writes_nothing_on_refusal(self):
         for path, expected in (
             ("/agents/nobody/runs/r1/cancel", 404), ("/agents/BAD_NAME/runs/r1/cancel", 404),
-            ("/agents/alice/runs/r1/cancel", 400), ("/agents/bob/runs/BAD/cancel", 400),
+            ("/agents/alice/runs/r1/cancel", 400), ("/agents/shell/runs/r1/cancel", 400), ("/agents/bob/runs/BAD/cancel", 400),
             ("/agents/bob/runs/a.b/cancel", 400), ("/agents/bob/runs/a_b/cancel", 400),
             (f"/agents/bob/runs/{'x' * 70}/cancel", 400),
         ):

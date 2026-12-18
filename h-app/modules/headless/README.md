@@ -66,19 +66,34 @@ its own process group.
   for `GET /events/stream`). A record is `{ts, agent, stream_id,
   correlation_id, context, run_id, sequence, type, text?, tool?, call_id?,
   status?, duration_ms?, usage?, error?}`: draft text is cut, and tool arguments,
-  raw output, stderr and the final response are never published. A run that
-  ends without its own terminal event (killed, timed out, cut off) gets a
-  synthesized `run.cancelled` / `run.failed`.
+  raw output, stderr and the final response are never published. Non-terminal
+  events go out as they arrive; the **terminal event is held** until the process
+  has exited and the result is validated, then exactly one accurate
+  `run.completed` / `run.failed` / `run.cancelled` is published (a `completed`
+  line followed by a failing exit, an invalid or self-contradictory result
+  (`run.completed` carrying another `status`), a timeout or a cancel is
+  therefore never reported as completed).
 - **Presence**: the `presence` hash is `working` from just before the run until
   `finally`, then `idle` (`since` and `last_activity` are set on each change).
   A write failure is logged, never raised.
+- **Pipes and descendants**: one `select` loop drives raw nonblocking
+  stdin/stdout/stderr (no reader thread can be stuck on a pipe a descendant
+  holds), so a leader that exits while a child keeps the pipes open cannot hang
+  the delivery. The process group is swept (`SIGKILL`) on every exit, normal
+  ones included. A vendor h-agent started in its own session is not in that
+  group; h-agent stops it itself on `SIGTERM`.
 - **Cancellation**: `POST /agents/{agent}/runs/{run_id}/cancel` sets a
-  300-second `run.cancel.<run_id|stream_id>` key. The port polls it every half
-  second while reading output; on a hit it sends `SIGTERM` to the process group,
-  `SIGKILL` after 5 s, publishes `run.cancelled`, commits **nothing** to
-  `ChatMemory`, and dead-letters the message as cancelled (the sender gets the
-  usual failure notice, never an invented reply). `RUN_TIMEOUT_SECONDS` kills the
-  group the same way.
+  300-second marker (`lib/run_control.py` names the key, shared with the API;
+  it works for all-digit ids too). The port polls it every half second while
+  reading, and once more before it accepts a completion, so a marker that
+  arrives between polls still wins. On a hit h-agent gets `SIGTERM` (the pinned
+  runner stops its vendor group and reports `run.cancelled` with usage), output
+  keeps draining for 5 s so a full pipe cannot block that, then the group is
+  killed. Usage the run reported is kept even for a cancelled, timed-out or
+  output-limited run; **nothing** is committed to `ChatMemory`; the message is
+  dead-lettered as cancelled (the sender gets the usual failure notice, never an
+  invented reply). `RUN_TIMEOUT_SECONDS` takes the same path. Only `headless`
+  agents are covered: `openshell` neither publishes run events nor polls.
 
 ## Workspace guide (`AGENTS.md`)
 

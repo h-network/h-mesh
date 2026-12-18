@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 DEFAULT_H_AGENT_BIN = "h-agent"
@@ -387,13 +387,43 @@ class StreamAccumulator:
             self.terminal = event
         return event
 
+    def keep_reported(self, result: HeadlessResult) -> HeadlessResult:
+        """``result`` with whatever accounting the terminal event reported (usage, duration, ids)."""
+        terminal = self.terminal or {}
+        usage = terminal.get("usage")
+        duration = terminal.get("duration_ms")
+        return replace(
+            result,
+            run_id=result.run_id or self.run_id,
+            provider=result.provider or self.provider,
+            usage=usage if isinstance(usage, dict) else result.usage,
+            usage_is_incomplete=_opt(terminal, "usage_is_incomplete", bool) if terminal else result.usage_is_incomplete,
+            duration_ms=duration if _is_type(duration, int) and duration >= 0 else result.duration_ms,
+        )
+
     def finalize(self, returncode: int, stderr: str = "") -> HeadlessResult:
-        if self.over_limit:
-            return _failure(returncode, stderr, "output_limit", "stream text exceeded the limit")
         terminal = self.terminal
+        if self.over_limit:
+            failed = _failure(returncode, stderr, "output_limit", "stream text exceeded the limit")
+            return self.keep_reported(failed)
         if terminal is None:
             return _failure(returncode, stderr, "incomplete_stream", "stream ended without a terminal event")
         status = terminal["type"].split(".", 1)[1]
+        declared = terminal.get("status")
+        if declared is not None and declared != status:
+            # e.g. run.completed claiming status "cancelled": the record contradicts
+            # itself, so none of it is trusted -- but what it reported is kept.
+            usage = terminal.get("usage")
+            duration = terminal.get("duration_ms")
+            return HeadlessResult(
+                returncode=returncode, status="failed",
+                run_id=terminal["run_id"], provider=terminal["provider"],
+                duration_ms=duration if _is_type(duration, int) and duration >= 0 else None,
+                usage=usage if isinstance(usage, dict) else None,
+                usage_is_incomplete=_opt(terminal, "usage_is_incomplete", bool),
+                stderr=stderr,
+                error={"code": "invalid_result", "message": f"{terminal['type']} carries status {str(declared)[:40]!r}"},
+            )
         body = {k: v for k, v in terminal.items() if k not in ("type", "sequence")}
         body["status"] = status
         if status != "completed":

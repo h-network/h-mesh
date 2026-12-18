@@ -125,7 +125,7 @@ class RealRedisCase(unittest.TestCase):
         self.pod = "test"
         self.tenant = f"apiv2-{os.urandom(4).hex()}"
         registry = prefix(self.pod, self.tenant, resource="registry")
-        self.r.hset(registry, mapping={"bob": "headless", "alice": "tmux", "api": "api"})
+        self.r.hset(registry, mapping={"bob": "headless", "alice": "tmux", "api": "api", "shell": "openshell"})
         self.addCleanup(self.cleanup)
         self.app = create_app(
             settings=ApiSettings(pod=self.pod, tenant=self.tenant, api_token=TOKEN), redis_client=self.r
