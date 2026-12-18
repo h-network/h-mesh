@@ -111,6 +111,8 @@ RESERVED_AGENT_NAMES = frozenset({"host", "api", "relay", "all", "switch", "watc
 FIXED_PARTICIPANTS = frozenset({"host", "api", "relay"})
 HIRE_CLIS = ("claude", "codex", "agy", "grok")
 HIRE_PORT_TYPES = ("headless", "tmux", "openshell")
+# Ports that publish live run events (`runs.stream`) and poll `lib.run_control` cancel markers.
+LIVE_RUN_PORT_TYPES = ("headless", "openshell")
 HIRE_EFFORTS = ("low", "medium", "high")
 _HIRE_KEYS = frozenset({"name", "cli", "port_type", "provider", "profile", "model", "effort", "cwd"})
 _COOP_POST_RE = re.compile(r"^/agents/([^/]+)/envelopes$")
@@ -426,15 +428,15 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages?after=1723150000000-0&limit=50"',
         },
         "/agents/{agent}/runs/stream": {
-            "desc": "SSE of a headless agent's live run events (`event: run`; `run.started`, `assistant.delta`, `assistant.message`, `tool.started`, `tool.completed` and one terminal `run.completed` / `run.failed` / `run.cancelled`), each `{ts, agent, stream_id, correlation_id, context, run_id, sequence, type, text?, tool?, call_id?, status?, duration_ms?, usage?, error?}`; never tool arguments, raw output or the final response. `after=<cursor>` or `Last-Event-ID` resumes, `stream_id=<32 hex>` narrows it to one message. Operator token only; `400` for an agent that is not headless.",
+            "desc": "SSE of a headless or openshell agent's live run events (`event: run`; `run.started`, `assistant.delta`, `assistant.message`, `tool.started`, `tool.completed` and one terminal `run.completed` / `run.failed` / `run.cancelled`), each `{ts, agent, stream_id, correlation_id, context, run_id, sequence, type, text?, tool?, call_id?, status?, duration_ms?, usage?, error?}`; never tool arguments, raw output or the final response. `after=<cursor>` or `Last-Event-ID` resumes, `stream_id=<32 hex>` narrows it to one message. Operator token only; `400` for an agent that is not headless or openshell.",
             "curl": 'curl -N -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/runs/stream?stream_id=0123456789abcdef0123456789abcdef"',
         },
         "/agents/{agent}/runs/{run_id}/cancel": {
-            "desc": "POST: ask the headless port to stop a live run, by h-agent `run_id` or the message's `stream_id`. `202 {agent, run_id, status: \"cancel_requested\"}`; the request is a 300-second marker the port polls, then it terminates the run's process group, publishes `run.cancelled`, commits no memory and dead-letters the message as cancelled (the sender gets the usual failure notice, never a fabricated reply). Headless agents only (`400` otherwise). Operator token only.",
+            "desc": "POST: ask the headless or openshell port to stop a live run, by h-agent `run_id` or the message's `stream_id`. `202 {agent, run_id, status: \"cancel_requested\"}`; the request is a 300-second marker the port polls, then it terminates the run (headless: its process group; openshell: the exec RPC is cancelled), publishes `run.cancelled`, commits no memory and dead-letters the message as cancelled (the sender gets the usual failure notice, never a fabricated reply). Headless and openshell agents only (`400` otherwise). Operator token only.",
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/runs/0123456789abcdef0123456789abcdef/cancel',
         },
         "/agents/{agent}/ag-ui": {
-            "desc": "POST: zero-dependency AG-UI 1.0 (`RunAgentInput`) HTTP/SSE adapter for headless agents (OpenBot, CopilotKit, AG-UI 1.0 clients). Maps `threadId` deterministically to server-managed ChatMemory (`agui-<24 hex>`); requires the final entry in `messages` to have `role == 'user'` (rejects trailing `tool`/`assistant`/non-user continuations with `400` instead of replaying stale user turns). Snapshots `runs.stream` and `api:inbox` before sending, streams AG-UI 1.0 `data: <json>\\n\\n` events (`RUN_STARTED`, `TEXT_MESSAGE_*`, `TOOL_CALL_START`/`TOOL_CALL_END`/`TOOL_CALL_RESULT`, `RUN_FINISHED` / `RUN_ERROR`), reconciles the final reply via the provenance-checked `api:inbox` message (`source == agent` and `in_reply_to == stream_id`), detects pre-run dead-letter failures, and cancels the live run on disconnect or stream read failure. Headless agents only (`400` otherwise). Operator token only (`403` for cooperation tokens).",
+            "desc": "POST: zero-dependency AG-UI 1.0 (`RunAgentInput`) HTTP/SSE adapter for headless and openshell agents (OpenBot, CopilotKit, AG-UI 1.0 clients). Maps `threadId` deterministically to server-managed ChatMemory (`agui-<24 hex>`); requires the final entry in `messages` to have `role == 'user'` (rejects trailing `tool`/`assistant`/non-user continuations with `400` instead of replaying stale user turns). Snapshots `runs.stream` and `api:inbox` before sending, streams AG-UI 1.0 `data: <json>\\n\\n` events (`RUN_STARTED`, `TEXT_MESSAGE_*`, `TOOL_CALL_START`/`TOOL_CALL_END`/`TOOL_CALL_RESULT`, `RUN_FINISHED` / `RUN_ERROR`), reconciles the final reply via the provenance-checked `api:inbox` message (`source == agent` and `in_reply_to == stream_id`), detects pre-run dead-letter failures, and cancels the live run on disconnect or stream read failure. Headless and openshell agents only (`400` otherwise). Operator token only (`403` for cooperation tokens).",
             "curl": 'curl -N -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"threadId":"t-1","runId":"r-1","messages":[{"id":"m1","role":"user","content":"hello"}]}\' http://localhost:8080/agents/sme-2/ag-ui',
         },
         "/events/stream": {
@@ -1534,18 +1536,20 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         feed_key = prefix(settings.pod, settings.tenant, resource="feed")
         return _stream_response(request, client, feed_key, "message", after, "message", normalize=_clean_feed_message)
 
-    def _headless_agent(agent: str) -> None:
-        # Only the headless port publishes run events and polls for cancellation.
+    def _live_run_agent(agent: str) -> None:
+        # Only the headless and openshell ports publish run events and poll for cancellation.
         _colleague_or_member(agent)
-        if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) != "headless":
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="agent is not a headless agent")
+        if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) not in LIVE_RUN_PORT_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="agent is not a headless or openshell agent"
+            )
 
     @app.get("/agents/{agent}/runs/stream", include_in_schema=False)
     async def agent_runs_stream(
         agent: str, request: Request, after: str | None = None, stream_id: str | None = None,
     ) -> StreamingResponse:
-        """Live events of a headless agent's runs (SSE `event: run`); `stream_id` narrows it to one message."""
-        _headless_agent(agent)
+        """Live events of a headless or openshell agent's runs (SSE `event: run`); `stream_id` narrows it to one message."""
+        _live_run_agent(agent)
         if stream_id is not None and not _STREAM_ID_RE.fullmatch(stream_id):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="stream_id must be 32 lowercase hex characters")
 
@@ -1560,8 +1564,8 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         response_model=schemas.RunCancelResponse,
     )
     def cancel_run(agent: str, run_id: str) -> dict[str, str]:
-        """Ask the headless port to stop a live run (by its h-agent run_id or the message's stream_id)."""
-        _headless_agent(agent)
+        """Ask the headless or openshell port to stop a live run (by its h-agent run_id or the message's stream_id)."""
+        _live_run_agent(agent)
         try:
             key = cancel_key(settings.pod, settings.tenant, agent, run_id)
         except ValueError:
@@ -1582,8 +1586,8 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         },
     )
     async def agent_agui(agent: str, request: Request) -> StreamingResponse:
-        """Zero-dependency AG-UI 1.0 HTTP/SSE endpoint backed by a headless agent."""
-        _headless_agent(agent)
+        """Zero-dependency AG-UI 1.0 HTTP/SSE endpoint backed by a headless or openshell agent."""
+        _live_run_agent(agent)
         try:
             raw_body = await request.json()
         except (ValueError, UnicodeDecodeError):
