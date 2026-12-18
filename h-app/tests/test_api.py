@@ -1003,6 +1003,10 @@ class CoopTokenApiTests(unittest.TestCase):
         self.assertEqual(request(self.app, "POST", "/agents/coop-a/messages", token=self.token, body={})[0], 405)
         self.assertEqual(request(self.app, "POST", "/agents/alice/board", token=self.token, body={})[0], 405)
         self.assertEqual(request(self.app, "DELETE", "/agents/alice/contexts/ctx-1", token=self.token)[0], 403)
+        for path in ("/providers", "/messages", "/messages/stream", "/agents/bob/contexts/ctx-1"):
+            self.assertEqual(request(self.app, "GET", path, token=self.token)[0], 403, path)
+        self.assertEqual(request(self.app, "POST", "/agents", token=self.token, body={"name": "carol"})[0], 403)
+        self.assertEqual(request(self.app, "DELETE", "/agents/bob", token=self.token)[0], 403)
 
     def test_revoked_token_fails_immediately(self):
         self.assertEqual(self.post("alice", {"text": "hi"})[0], 202)
@@ -1317,7 +1321,7 @@ class AgentContextsRealRedisTests(unittest.TestCase):
     def test_headless_agent_with_no_contexts_yet(self):
         status, body = request(self.app, "GET", "/agents/bob/contexts", token="secret")
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"agent": "bob", "contexts": []})
+        self.assertEqual({k: body[k] for k in ("agent", "contexts")}, {"agent": "bob", "contexts": []})  # context_details is additive
 
     def test_lists_live_contexts_for_the_agent(self):
         memory = ChatMemory(self.r, self.pod, self.tenant, "bob", ttl_seconds_max=3600)
@@ -1326,7 +1330,7 @@ class AgentContextsRealRedisTests(unittest.TestCase):
 
         status, body = request(self.app, "GET", "/agents/bob/contexts", token="secret")
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"agent": "bob", "contexts": ["bgp-65001", "ospf-area0"]})
+        self.assertEqual({k: body[k] for k in ("agent", "contexts")}, {"agent": "bob", "contexts": ["bgp-65001", "ospf-area0"]})  # context_details is additive
 
     def test_headless_agent_lists_live_contexts(self):
         memory = ChatMemory(self.r, self.pod, self.tenant, "research", ttl_seconds_max=3600)
@@ -1334,7 +1338,7 @@ class AgentContextsRealRedisTests(unittest.TestCase):
 
         status, body = request(self.app, "GET", "/agents/research/contexts", token="secret")
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"agent": "research", "contexts": ["sprint-1"]})
+        self.assertEqual({k: body[k] for k in ("agent", "contexts")}, {"agent": "research", "contexts": ["sprint-1"]})  # context_details is additive
 
     def test_delete_context_forgets_and_enforces_scope(self):
         memory = ChatMemory(self.r, self.pod, self.tenant, "research", ttl_seconds_max=3600)
@@ -1349,10 +1353,9 @@ class AgentContextsRealRedisTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body, {"agent": "research", "context": "sprint-1", "removed": 4})
         self.assertEqual(memory.read_turns("sprint-1"), [])
-        self.assertEqual(
-            request(self.app, "GET", "/agents/research/contexts", token="secret"),
-            (200, {"agent": "research", "contexts": ["keep-me"]}),
-        )
+        status, listed = request(self.app, "GET", "/agents/research/contexts", token="secret")
+        self.assertEqual(status, 200)
+        self.assertEqual({k: listed[k] for k in ("agent", "contexts")}, {"agent": "research", "contexts": ["keep-me"]})
         # Idempotent on an already-forgotten context, and dedup key was deleted.
         self.assertEqual(
             request(self.app, "DELETE", "/agents/research/contexts/sprint-1", token="secret"),

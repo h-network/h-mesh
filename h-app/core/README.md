@@ -127,6 +127,21 @@ and a switch restart restarts the clock. Not covered: an `api` participant's
 port keeps draining ingress into `inbox` (capped at 1,000), so the queue never
 stalls; that needs a client-side heartbeat and is a separate design.
 
+## Office message feed
+
+After forwarding a `Message` frame the switch appends one record per recipient
+to the capped stream `<pod>:<tenant>:feed` (about 1000 entries; a broadcast to
+`all` writes one per recipient). A record is `{ts, stream_id, correlation_id,
+in_reply_to, source, destination, context, text}` with `text` cut at 16384
+characters. Identity and routing (`stream_id`, `correlation_id`, `source`) come
+from the fixed header, never the body, and a non-text `in_reply_to` is stored as
+`null`. Other kinds are not recorded. This is the one place the switch
+reads a frame's body; it is best effort and any failure is swallowed, so a
+feed failure never undoes admission or prevents the kick. The writes are
+synchronous and precede the kick, so a broadcast pays one `XADD` per recipient
+before delivery starts. `GET /messages` in `modules/api`
+serves it.
+
 ## Delivery trace
 
 `receipts.trace()` reports where one `stream_id` is by scanning egress, ingress,

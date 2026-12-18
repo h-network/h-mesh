@@ -67,6 +67,98 @@ scope rules as `GET /agents/{agent}/contexts` (requires the office-wide
 receive `404`, and malformed or over-length (>62 chars) context names receive
 `400`).
 
+## Web UI and operator endpoints
+
+All require the office-wide `API_TOKEN`; cooperation tokens receive `403`.
+
+- `GET /agents` keeps `{"agents": [...]}` and adds `"agent_details"`: one
+  `{agent, port_type, cli, provider}` per agent. `cli` and `provider` are set
+  only for colleague agents (`tmux`, `headless`, `openshell`) that have them;
+  `provider` is the provider's name, never its URL or token.
+- `POST /agents` hires an agent: it queues the same `StartAgent` for the host
+  that `h-mesh-office hire` does and returns `202 {agent, port_type, cli,
+  stream_id}`. Body: `name` (required), `cli` (`claude`|`codex`|`agy`|`grok`,
+  default `claude`), `port_type` (`headless`|`tmux`|`openshell`, default
+  `headless`), and optional `provider`, `profile`, `model`, `effort`
+  (`low`|`medium`|`high`) and `cwd` (headless only); a `tmux` hire always sends `resume: false`, like the CLI. `model`/`effort` need
+  `headless` or `openshell`. A bad or unknown field, or a reserved name
+  (`host`, `api`, `relay`, `all`, `switch`, `watchdog`, `office`), is `400`; an
+  already-enrolled name is `409`. The host performs the start, so `202` means
+  queued, not running.
+- `DELETE /agents/{agent}` queues a `StopAgent` (as `h-mesh-office let-go`) and
+  returns `202 {agent, stream_id}`. `host`, `api` and `relay` are `403`, an
+  unknown agent `404`, a participant that is not a colleague agent `400`.
+- `GET /providers` returns `{"providers": [{name, url, model, small_model,
+  has_token}]}` from `lib/provider_config.py`. A token value is never
+  returned; an unreadable provider store is a generic `500`.
+- `GET /agents/{agent}/contexts/{context}` returns `{agent, context, turns}`
+  (`ChatMemory.read_turns`). Same scope and `400`/`404` rules as the delete.
+- `GET /messages?after=<cursor>&limit=<1-1000, default 100>` reads the office
+  message feed, oldest first: `{"messages": [...], "next_cursor": ...}`. Each
+  record has `ts`, `stream_id`, `correlation_id`, `in_reply_to`, `source`,
+  `destination`, `context` and `text` (cut at 16384 characters), plus `cursor`.
+  `GET /messages/stream` is the same feed as SSE (`event: message`, resumable
+  with `after` or `Last-Event-ID`). The feed is written by the switch
+  (`core/README.md`), so it shows what was forwarded, not what was read.
+
+### Contexts, providers, deliveries, dead letters, usage
+
+All operator-token only (cooperation tokens receive `403`):
+
+- `GET /agents/{agent}/contexts` returns `{agent, contexts, context_details}`.
+  `contexts` is unchanged (names, sorted); `context_details` has one
+  `{context, turn_count, updated_at, ttl_seconds}` per live context
+  (`ChatMemory.list_chat_summaries`, computed from the existing keys). A context
+  whose turns have all expired has `turn_count: 0` and `updated_at: null`.
+- `POST /providers` adds or updates a runtime provider (same store and rules as
+  `h-mesh-office provider-add`): body `{name, url, model, small_model?, token?}`.
+  `201` when created, `200` when updated; the body is the redacted provider plus
+  `existed`. The token is write-only; every `400` message names the field, never
+  the URL or token. The endpoint is never contacted (no probe, so no SSRF
+  surface). `DELETE /providers/{name}` removes it (`404` if none is configured,
+  `{"removed": name}` otherwise); agents bound to it dead-letter their next
+  message instead of falling back to the vendor. An unreadable provider store
+  is a generic `500`.
+- `GET /deliveries/{stream_id}` is `h-mesh-office delivery` over HTTP (read-only,
+  no waiting): `state` is queued, delivering, delivered, failed, unresolved,
+  partial (a broadcast whose copies are at different stages) or unknown, with `locations` and, when retained, `confirmation`. A `stream_id`
+  that is not 32 lowercase hex characters is `400`.
+- `GET /agents/{agent}/dead?limit=` (1-200, default 50) returns the newest
+  dead-lettered envelopes first, summarised (`valid`, `stream_id`, `kind`,
+  `source`, `destination`, `text` cut at 500 characters). The queue stores the
+  frame only, not why it was rejected, so there is no reason field; an entry
+  that does not parse comes back as `valid: false` with the parse error and a
+  200-character preview.
+- `GET /usage?since=<ISO-8601>` is the data of `h-mesh-office usage --json`
+  (`modules/office/usage_report.py` serves both): priced `rows`, headless
+  native-counter rows, `total_usd` and a `by_agent` summary. An unparseable
+  `since` is `400`. `GET /agents/{agent}/usage?limit=` (1-500, default 50)
+  returns that agent's raw `headless.usage` runs, newest first, with counters
+  summed over the returned runs; an agent with no runs returns an empty list.
+
+Malformed stored data never fails a listing: a dead-letter entry, feed record
+or usage record that cannot be read is reported as `valid: false`, nulled field
+by field, or skipped, while its neighbours are still returned. Identity and
+routing fields in the feed and in dead-letter summaries come from the switch's
+fixed header (`parse_for_switch`), never from the body, which `parse()` merges
+over it. `NaN`/`Infinity`/`1e999`, a counter beyond +-2^53 (including a
+400-digit integer) and a record that is not valid UTF-8 are treated as
+malformed; a malformed optional `rate_limits` is dropped while the row keeps
+its counts. The stream reader (`/messages`, `/messages/stream`, mailboxes,
+activity, alerts) skips an entry that is undecodable, not JSON or not a JSON
+object, and the cursor (`next_cursor`, SSE `id`) still advances past it, so a
+page of bad entries cannot stall a client.
+
+### Typed OpenAPI
+
+`/openapi.json` is OpenAPI 3.1 with named Pydantic v2 models
+(`modules/api/schemas.py`) for the routes above and for `/health`, `/whoami`,
+`/agents`, `/agents/{agent}`, `/providers`, `/messages`, `/deliveries/{stream_id}`
+and `/usage`. The JSON on the wire is unchanged (additive fields only). The two
+request bodies that are validated by hand to give `400`s without echoing secrets
+(`HireRequest`, `ProviderWriteRequest`) are advertised as components rather than
+validated by FastAPI.
+
 ## Authentication: office-wide token and cooperation tokens
 
 Two kinds of bearer token are accepted (`authorize` in `server.py`):
