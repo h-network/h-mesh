@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from datetime import datetime, timezone
 
 from core.keys import prefix
 
@@ -325,6 +326,38 @@ class ChatMemory:
             if isinstance(turn, dict):
                 turns.append(turn)
         return turns
+
+    def list_chat_summaries(self) -> list[dict]:
+        """One metadata record per live chat_id, sorted by context.
+
+        ``{"context", "turn_count", "updated_at", "ttl_seconds"}``: the number of
+        live turns, the newest turn's UTC time (``None`` when no live turn is
+        left), and the seconds before the chat's index key expires (``None``
+        when Redis reports it persistent or already gone). Computed from the
+        existing keys; nothing is stored for it and the schema is unchanged.
+        A chat_id whose index expires mid-scan simply reads as it would from
+        ``read_turns``: zero turns.
+        """
+        summaries = []
+        for chat_id in self.list_chat_ids():
+            turns = self.read_turns(chat_id)
+            newest = max((t["ts"] for t in turns if isinstance(t.get("ts"), (int, float))), default=None)
+            updated_at = (
+                datetime.fromtimestamp(newest, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+                if newest is not None
+                else None
+            )
+            try:
+                ttl = self._client.ttl(self._index_key(chat_id))
+            except Exception:
+                ttl = None
+            summaries.append({
+                "context": chat_id,
+                "turn_count": len(turns),
+                "updated_at": updated_at,
+                "ttl_seconds": ttl if isinstance(ttl, int) and ttl >= 0 else None,
+            })
+        return summaries
 
     def list_chat_ids(self) -> list[str]:
         """Every chat_id this agent currently has a live index for, sorted.

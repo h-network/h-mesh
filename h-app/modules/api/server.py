@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import redis
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
@@ -22,12 +22,15 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
 from core.channels import DeadLetter, send
-from core.envelope import EnvelopeError, resolve_destination
+from core.envelope import EnvelopeError, parse, resolve_destination
 from core.keys import ingress_stalled_key, prefix, validate_segment
 from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, is_member, members, port_type
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib import provider_config
+from core.receipts import trace as trace_delivery
+from modules.office.usage_report import collect_usage, parse_timestamp
+from . import schemas
 from lib import audit as audit_store
 from lib.coop_tokens import TOKEN_PREFIX as COOP_TOKEN_PREFIX
 from lib.coop_tokens import diagnose as diagnose_coop_token
@@ -378,8 +381,28 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents',
         },
         "/providers": {
-            "desc": "The configured local model providers (name, url, model, small_model, has_token). Never a token value; an inherited URL that is not a valid endpoint reads `(invalid)`. Operator token only.",
-            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/providers',
+            "desc": "GET: the configured local model providers (name, url, model, small_model, has_token). Never a token value; an inherited URL that is not a valid endpoint reads `(invalid)`. POST: add or update a runtime provider `{name, url, model, small_model?, token?}` (the token is write-only; errors never echo the URL or token) -> `201` created / `200` updated, body is the redacted provider plus `existed`. No endpoint probe is made. Operator token only.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"name":"local","url":"http://10.0.0.5:8000","model":"qwen"}\' http://localhost:8080/providers',
+        },
+        "/providers/{name}": {
+            "desc": "DELETE: remove a runtime provider (an inherited one is hidden) -> `{removed}`; `404` if none is configured. Agents bound to it dead-letter their next message rather than fall back to the vendor. Operator token only.",
+            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/providers/local',
+        },
+        "/deliveries/{stream_id}": {
+            "desc": "Where a sent message is, read-only (`h-mesh-office delivery`): `{stream_id, state, locations[], confirmation?}` with `state` one of queued, delivering, delivered, failed, unresolved, unknown. `stream_id` is the 32-character lowercase hex id a POST returned; anything else is `400`. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/deliveries/0123456789abcdef0123456789abcdef',
+        },
+        "/agents/{agent}/dead": {
+            "desc": "The agent's most recent dead-lettered envelopes, newest first, each summarised (`valid`, `stream_id`, `kind`, `source`, `destination`, `text` cut at 500 characters); an entry that does not parse is reported with `valid: false`, its error and a short preview instead of failing the call. `limit` 1-200 (default 50); `depth` is the full queue length. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/dead?limit=20"',
+        },
+        "/usage": {
+            "desc": "Token usage across the office, the data of `h-mesh-office usage --json`: `rows` (tmux agents, priced when a rate is known), `headless` (native counters per agent/cli/model, never priced), `total_usd` and a per-agent `by_agent` summary. `since=<ISO-8601>` drops older records (`400` if unparseable). Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/usage?since=2026-06-01T00:00:00Z"',
+        },
+        "/agents/{agent}/usage": {
+            "desc": "An agent's recent raw `headless.usage` runs, newest first, with summed native counters over the returned runs (`limit` 1-500, default 50). An agent with no recorded runs (including tmux agents) returns an empty list. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/usage?limit=10"',
         },
         "/messages": {
             "desc": "The office-wide message feed: every Message the switch forwarded, one entry per concrete destination, newest last (`{ts, stream_id, correlation_id, in_reply_to, source, destination, context, text}`), capped at about 1000 entries. Cursor catch-up with `?after=<cursor>` and `limit`. Operator token only.",
@@ -394,7 +417,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
-            "desc": "List the hot-tier memory contexts a context-memory agent (headless or openshell) currently has live turns for (see the `context` field on a Message payload).",
+            "desc": "List the hot-tier memory contexts a context-memory agent (headless or openshell) currently has live turns for (see the `context` field on a Message payload): `contexts` (names) and `context_details` (`context`, `turn_count`, `updated_at`, `ttl_seconds`).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts',
         },
         "/agents/{agent}/contexts/{context}": {
@@ -900,6 +923,42 @@ def _enforce_coop_post(client: Any, settings: "ApiSettings", coop: dict[str, Any
         deny("envelope kind not permitted for a cooperation token")
 
 
+async def _json_object_body(request: Request) -> dict[str, Any]:
+    """The request's JSON object. Declared as a dependency, not a body parameter,
+    so OpenAPI shows the named request model the route advertises instead of a
+    generic object; a body that is not a JSON object is a 422 as before."""
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="body must be a JSON object") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="body must be a JSON object")
+    return body
+
+
+def _dead_summary(position: int, raw: Any) -> dict[str, Any]:
+    """One dead-letter list entry as JSON; a malformed entry never raises."""
+    data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", "replace")
+    entry: dict[str, Any] = {"position": position, "size_bytes": len(data)}
+    try:
+        frame = parse(data)
+    except Exception as exc:  # EnvelopeError, or anything a hostile entry provokes
+        entry.update(
+            valid=False, error=str(exc)[:200] or type(exc).__name__,
+            preview=data[:200].decode("utf-8", "replace"),
+        )
+        return entry
+    payload = frame.get("payload")
+    text = payload.get("text") if isinstance(payload, dict) else None
+    entry.update(
+        valid=True, stream_id=frame.get("stream_id"), kind=frame.get("kind"),
+        source=frame["l2"]["source"], destination=frame["l2"]["destination"],
+        correlation_id=frame.get("correlation_id"), in_reply_to=frame.get("in_reply_to"),
+        text=text[:500] if isinstance(text, str) else None,
+    )
+    return entry
+
+
 def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None) -> FastAPI:
     settings = settings or ApiSettings.from_env()
     settings.validate()
@@ -974,7 +1033,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
 
     @app.get("/openapi.json", include_in_schema=False)
     def openapi() -> Any:
-        return get_openapi(title=app.title, version="0.1.0", routes=app.routes)
+        return schemas.add_request_components(get_openapi(title=app.title, version="0.1.0", routes=app.routes))
 
     @app.get("/docs", include_in_schema=False)
     def docs() -> Any:
@@ -988,11 +1047,11 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     def restdoc() -> HTMLResponse:
         return HTMLResponse(content=_render_restdoc_html(app))
 
-    @app.get("/health")
+    @app.get("/health", response_model=schemas.HealthResponse)
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get(WHOAMI_PATH)
+    @app.get(WHOAMI_PATH, response_model=schemas.WhoamiResponse)
     def whoami(request: Request) -> dict[str, Any]:
         coop = getattr(request.state, "coop", None)
         if coop is None:
@@ -1023,7 +1082,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         value = _decode(raw).strip() if raw else ""
         return value or None
 
-    @app.get("/agents")
+    @app.get("/agents", response_model=schemas.AgentsResponse)
     def agents() -> dict[str, Any]:
         names = sorted(_decode(agent) for agent in members(client, pod=settings.pod, tenant=settings.tenant))
         details = []
@@ -1062,8 +1121,11 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raise _hire_error(f"{field} must be a non-empty single-line string")
         return value
 
-    @app.post("/agents", status_code=status.HTTP_202_ACCEPTED)
-    def hire_agent(body: dict[str, Any]) -> dict[str, Any]:
+    @app.post(
+        "/agents", status_code=status.HTTP_202_ACCEPTED, response_model=schemas.HireResponse,
+        openapi_extra=schemas.request_body(schemas.HireRequest),
+    )
+    def hire_agent(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
         """Queue a StartAgent for the host: the same request `h-mesh-office hire` makes."""
         unknown = sorted(set(body) - _HIRE_KEYS)
         if unknown:
@@ -1114,7 +1176,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"agent": name, "port_type": kind, "cli": cli, "stream_id": stream_id}
 
-    @app.delete("/agents/{agent}", status_code=status.HTTP_202_ACCEPTED)
+    @app.delete("/agents/{agent}", status_code=status.HTTP_202_ACCEPTED, response_model=schemas.RetireResponse)
     def retire_agent(agent: str) -> dict[str, Any]:
         """Queue a StopAgent for the host: the same request `h-mesh-office let-go` makes."""
         try:
@@ -1136,7 +1198,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"agent": agent, "stream_id": stream_id}
 
-    @app.get("/providers")
+    @app.get("/providers", response_model=schemas.ProvidersResponse)
     def providers() -> dict[str, Any]:
         try:
             listed = provider_config.list_providers(settings.tenant)
@@ -1145,7 +1207,154 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store unreadable") from None
         return {"providers": listed}
 
-    @app.get("/messages")
+    def _provider_text(body: dict[str, Any], field: str, *, required: bool) -> str | None:
+        value = body.get(field)
+        if value is None:
+            if required:
+                raise _hire_error(f"{field} is required")
+            return None
+        # The message names the field, never the value: it may be a credential.
+        if not isinstance(value, str) or not value.strip() or any(
+            c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value.strip()
+        ):
+            raise _hire_error(f"{field} must be a non-empty single-line string without spaces")
+        return value.strip()
+
+    def _provider_info(name: str, url: str, model: str | None, small_model: str | None, token: str | None) -> dict[str, Any]:
+        return {"name": name, "url": url, "model": model, "small_model": small_model, "has_token": bool(token)}
+
+    @app.post(
+        "/providers", response_model=schemas.ProviderWriteResponse,
+        responses={201: {"model": schemas.ProviderWriteResponse, "description": "provider created"}},
+        openapi_extra=schemas.request_body(schemas.ProviderWriteRequest),
+    )
+    def add_provider(response: Response, body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Add or update a runtime provider (the same store as `h-mesh-office provider-add`)."""
+        unknown = sorted(set(body) - {"name", "url", "model", "small_model", "token"})
+        if unknown:
+            raise _hire_error(f"unknown field {unknown[0]!r}")
+        try:
+            name = provider_config.validate_name(body.get("name") if isinstance(body.get("name"), str) else "")
+            url = provider_config.normalize_url(body.get("url"))
+        except provider_config.ProviderConfigError as exc:
+            raise _hire_error(str(exc)) from None
+        model = _provider_text(body, "model", required=True)
+        small_model = _provider_text(body, "small_model", required=False)
+        token = _provider_text(body, "token", required=False)
+        try:
+            existed = provider_config.add_provider(settings.tenant, name, url, model, small_model, token)
+        except provider_config.ProviderConfigError:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store unusable") from None
+        except OSError:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store not writable") from None
+        response.status_code = status.HTTP_200_OK if existed else status.HTTP_201_CREATED
+        return {**_provider_info(name, url, model, small_model, token), "existed": existed}
+
+    @app.delete("/providers/{name}", response_model=schemas.ProviderRemoveResponse)
+    def remove_provider(name: str) -> dict[str, str]:
+        """Remove a provider; an inherited one is hidden. Agents bound to it fail closed afterwards."""
+        try:
+            slug = provider_config.validate_name(name)
+        except provider_config.ProviderConfigError as exc:
+            raise _hire_error(str(exc)) from None
+        try:
+            provider_config.remove_provider(settings.tenant, slug)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="unknown provider") from None
+        except provider_config.ProviderConfigError:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store unusable") from None
+        except OSError:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store not writable") from None
+        return {"removed": slug}
+
+    @app.get("/deliveries/{stream_id}", response_model=schemas.DeliveryResponse)
+    def delivery_status(stream_id: str) -> dict[str, Any]:
+        """Where a sent message is, read-only: the same answer as `h-mesh-office delivery`."""
+        if not re.fullmatch(r"[0-9a-f]{32}", stream_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="stream_id must be 32 lowercase hex characters")
+        try:
+            return trace_delivery(client, pod=settings.pod, tenant=settings.tenant, stream_id=stream_id)
+        except redis.exceptions.RedisError as exc:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="delivery lookup failed") from exc
+
+    def _colleague_or_member(agent: str) -> None:
+        try:
+            prefix(settings.pod, settings.tenant, agent)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="invalid agent") from exc
+        if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
+            raise HTTPException(status_code=404, detail="unknown agent")
+
+    @app.get("/agents/{agent}/dead", response_model=schemas.DeadLettersResponse)
+    def agent_dead_letters(agent: str, limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+        """Recent dead-lettered envelopes for an agent, newest first, summarised."""
+        _colleague_or_member(agent)
+        key = prefix(settings.pod, settings.tenant, agent, "dead")
+        depth = client.llen(key)
+        # Entries are appended at the tail, so the newest are the last `limit`.
+        raw_entries = list(reversed(client.lrange(key, -limit, -1)))
+        return {
+            "agent": agent,
+            "depth": depth,
+            "dead": [_dead_summary(position, raw) for position, raw in enumerate(raw_entries)],
+        }
+
+    def _since(value: str | None):
+        if value is None:
+            return None
+        parsed = parse_timestamp(value)
+        if parsed is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="since must be an ISO-8601 timestamp")
+        return parsed
+
+    @app.get("/usage", response_model=schemas.UsageResponse)
+    def office_usage(since: str | None = None) -> dict[str, Any]:
+        """Token usage across the office: the data of `h-mesh-office usage --json`."""
+        report = collect_usage(client, settings.pod, settings.tenant, since_dt=_since(since))
+        by_agent: dict[str, dict[str, Any]] = {}
+        for row in report["rows"]:
+            entry = by_agent.setdefault(row["agent"], {"agent": row["agent"], "usd": 0.0, "headless_runs": 0})
+            entry["usd"] += row["usd"] or 0.0
+        for row in report["headless"]:
+            entry = by_agent.setdefault(row["agent"], {"agent": row["agent"], "usd": 0.0, "headless_runs": 0})
+            entry["headless_runs"] += row["runs"]
+        return {
+            "rows": report["rows"],
+            "total_usd": round(report["total_usd"], 2),
+            "headless": report["headless"],
+            "by_agent": [{**v, "usd": round(v["usd"], 4)} for _, v in sorted(by_agent.items())],
+        }
+
+    @app.get("/agents/{agent}/usage", response_model=schemas.AgentUsageResponse)
+    def agent_usage(agent: str, limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
+        """Recent raw `headless.usage` runs for an agent (newest first) and their totals."""
+        _colleague_or_member(agent)
+        key = prefix(settings.pod, settings.tenant, agent=agent, resource="headless.usage")
+        runs: list[dict[str, Any]] = []
+        for raw in client.lrange(key, 0, limit - 1):
+            try:
+                record = json.loads(_decode(raw))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(record, dict):
+                runs.append(record)
+        totals: dict[str, float] = {}
+        incomplete = False
+        for record in runs:
+            if record.get("usage_is_incomplete") is True:
+                incomplete = True
+            usage = record.get("usage")
+            if isinstance(usage, dict):
+                for name, value in usage.items():
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        totals[name] = totals.get(name, 0) + value
+        return {
+            "agent": agent,
+            "runs": runs,
+            "summary": {"runs": len(runs), "usage": totals, "usage_is_incomplete": incomplete},
+        }
+
+    @app.get("/messages", response_model=schemas.MessagesResponse)
     def office_messages(
         after: str | None = None,
         limit: int = Query(default=100, ge=1, le=1000),
@@ -1159,7 +1368,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         feed_key = prefix(settings.pod, settings.tenant, resource="feed")
         return _stream_response(request, client, feed_key, "message", after, "message")
 
-    @app.get("/agents/{agent}")
+    @app.get("/agents/{agent}", response_model=schemas.AgentStatusResponse)
     def agent_queues(agent: str) -> dict[str, Any]:
         try:
             ingress = prefix(settings.pod, settings.tenant, agent, "ingress")
@@ -1475,7 +1684,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raise HTTPException(status_code=404, detail="agent has no memory contexts")
         return ChatMemory(client, settings.pod, settings.tenant, agent, ttl_seconds_max=CHAT_MEMORY_TTL_SECONDS)
 
-    @app.get("/agents/{agent}/contexts")
+    @app.get("/agents/{agent}/contexts", response_model=schemas.ContextsResponse)
     def agent_contexts(agent: str) -> dict[str, Any]:
         # Same shape as get_messages's own two-step check (existence via
         # a KeyError-raising helper, then port_type) -- direct Redis read,
@@ -1483,7 +1692,12 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         # ListContexts envelope: this door reads the same underlying
         # lib/chat_memory.py store directly.
         memory = _context_memory_agent(agent)
-        return {"agent": agent, "contexts": memory.list_chat_ids()}
+        summaries = memory.list_chat_summaries()
+        return {
+            "agent": agent,
+            "contexts": [item["context"] for item in summaries],
+            "context_details": summaries,
+        }
 
     def _checked_context(context: str) -> str:
         try:
@@ -1500,13 +1714,13 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             ) from exc
         return context
 
-    @app.get("/agents/{agent}/contexts/{context}")
+    @app.get("/agents/{agent}/contexts/{context}", response_model=schemas.ContextTurnsResponse)
     def get_agent_context(agent: str, context: str) -> dict[str, Any]:
         memory = _context_memory_agent(agent)
         _checked_context(context)
         return {"agent": agent, "context": context, "turns": memory.read_turns(context)}
 
-    @app.delete("/agents/{agent}/contexts/{context}")
+    @app.delete("/agents/{agent}/contexts/{context}", response_model=schemas.ContextRemovedResponse)
     def delete_agent_context(agent: str, context: str) -> dict[str, Any]:
         memory = _context_memory_agent(agent)
         try:

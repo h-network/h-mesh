@@ -1321,7 +1321,7 @@ class AgentContextsRealRedisTests(unittest.TestCase):
     def test_headless_agent_with_no_contexts_yet(self):
         status, body = request(self.app, "GET", "/agents/bob/contexts", token="secret")
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"agent": "bob", "contexts": []})
+        self.assertEqual({k: body[k] for k in ("agent", "contexts")}, {"agent": "bob", "contexts": []})  # context_details is additive
 
     def test_lists_live_contexts_for_the_agent(self):
         memory = ChatMemory(self.r, self.pod, self.tenant, "bob", ttl_seconds_max=3600)
@@ -1330,7 +1330,7 @@ class AgentContextsRealRedisTests(unittest.TestCase):
 
         status, body = request(self.app, "GET", "/agents/bob/contexts", token="secret")
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"agent": "bob", "contexts": ["bgp-65001", "ospf-area0"]})
+        self.assertEqual({k: body[k] for k in ("agent", "contexts")}, {"agent": "bob", "contexts": ["bgp-65001", "ospf-area0"]})  # context_details is additive
 
     def test_headless_agent_lists_live_contexts(self):
         memory = ChatMemory(self.r, self.pod, self.tenant, "research", ttl_seconds_max=3600)
@@ -1338,7 +1338,7 @@ class AgentContextsRealRedisTests(unittest.TestCase):
 
         status, body = request(self.app, "GET", "/agents/research/contexts", token="secret")
         self.assertEqual(status, 200)
-        self.assertEqual(body, {"agent": "research", "contexts": ["sprint-1"]})
+        self.assertEqual({k: body[k] for k in ("agent", "contexts")}, {"agent": "research", "contexts": ["sprint-1"]})  # context_details is additive
 
     def test_delete_context_forgets_and_enforces_scope(self):
         memory = ChatMemory(self.r, self.pod, self.tenant, "research", ttl_seconds_max=3600)
@@ -1353,10 +1353,9 @@ class AgentContextsRealRedisTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body, {"agent": "research", "context": "sprint-1", "removed": 4})
         self.assertEqual(memory.read_turns("sprint-1"), [])
-        self.assertEqual(
-            request(self.app, "GET", "/agents/research/contexts", token="secret"),
-            (200, {"agent": "research", "contexts": ["keep-me"]}),
-        )
+        status, listed = request(self.app, "GET", "/agents/research/contexts", token="secret")
+        self.assertEqual(status, 200)
+        self.assertEqual({k: listed[k] for k in ("agent", "contexts")}, {"agent": "research", "contexts": ["keep-me"]})
         # Idempotent on an already-forgotten context, and dedup key was deleted.
         self.assertEqual(
             request(self.app, "DELETE", "/agents/research/contexts/sprint-1", token="secret"),

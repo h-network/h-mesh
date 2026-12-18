@@ -67,7 +67,7 @@ scope rules as `GET /agents/{agent}/contexts` (requires the office-wide
 receive `404`, and malformed or over-length (>62 chars) context names receive
 `400`).
 
-## Web UI endpoints
+## Web UI and operator endpoints
 
 All require the office-wide `API_TOKEN`; cooperation tokens receive `403`.
 
@@ -100,6 +100,51 @@ All require the office-wide `API_TOKEN`; cooperation tokens receive `403`.
   `GET /messages/stream` is the same feed as SSE (`event: message`, resumable
   with `after` or `Last-Event-ID`). The feed is written by the switch
   (`core/README.md`), so it shows what was forwarded, not what was read.
+
+### Contexts, providers, deliveries, dead letters, usage
+
+All operator-token only (cooperation tokens receive `403`):
+
+- `GET /agents/{agent}/contexts` returns `{agent, contexts, context_details}`.
+  `contexts` is unchanged (names, sorted); `context_details` has one
+  `{context, turn_count, updated_at, ttl_seconds}` per live context
+  (`ChatMemory.list_chat_summaries`, computed from the existing keys). A context
+  whose turns have all expired has `turn_count: 0` and `updated_at: null`.
+- `POST /providers` adds or updates a runtime provider (same store and rules as
+  `h-mesh-office provider-add`): body `{name, url, model, small_model?, token?}`.
+  `201` when created, `200` when updated; the body is the redacted provider plus
+  `existed`. The token is write-only; every `400` message names the field, never
+  the URL or token. The endpoint is never contacted (no probe, so no SSRF
+  surface). `DELETE /providers/{name}` removes it (`404` if none is configured,
+  `{"removed": name}` otherwise); agents bound to it dead-letter their next
+  message instead of falling back to the vendor. An unreadable provider store
+  is a generic `500`.
+- `GET /deliveries/{stream_id}` is `h-mesh-office delivery` over HTTP (read-only,
+  no waiting): `state` is queued, delivering, delivered, failed, unresolved or
+  unknown, with `locations` and, when retained, `confirmation`. A `stream_id`
+  that is not 32 lowercase hex characters is `400`.
+- `GET /agents/{agent}/dead?limit=` (1-200, default 50) returns the newest
+  dead-lettered envelopes first, summarised (`valid`, `stream_id`, `kind`,
+  `source`, `destination`, `text` cut at 500 characters). The queue stores the
+  frame only, not why it was rejected, so there is no reason field; an entry
+  that does not parse comes back as `valid: false` with the parse error and a
+  200-character preview.
+- `GET /usage?since=<ISO-8601>` is the data of `h-mesh-office usage --json`
+  (`modules/office/usage_report.py` serves both): priced `rows`, headless
+  native-counter rows, `total_usd` and a `by_agent` summary. An unparseable
+  `since` is `400`. `GET /agents/{agent}/usage?limit=` (1-500, default 50)
+  returns that agent's raw `headless.usage` runs, newest first, with counters
+  summed over the returned runs; an agent with no runs returns an empty list.
+
+### Typed OpenAPI
+
+`/openapi.json` is OpenAPI 3.1 with named Pydantic v2 models
+(`modules/api/schemas.py`) for the routes above and for `/health`, `/whoami`,
+`/agents`, `/agents/{agent}`, `/providers`, `/messages`, `/deliveries/{stream_id}`
+and `/usage`. The JSON on the wire is unchanged (additive fields only). The two
+request bodies that are validated by hand to give `400`s without echoing secrets
+(`HireRequest`, `ProviderWriteRequest`) are advertised as components rather than
+validated by FastAPI.
 
 ## Authentication: office-wide token and cooperation tokens
 

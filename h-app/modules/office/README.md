@@ -644,3 +644,7 @@ created workspace parent back to the unprivileged workspace user
 (`lib.paths.ensure_workdir_ownership`, using `os.lchown` without following
 symlinks) so agents do not hit git's `detected dubious ownership` check or
 permission errors when creating `.venv` or editing files in-repo (#28).
+
+## Usage report
+
+`usage_report.py` holds the data side of `office usage`: `collect_usage(r, pod, tenant, agent=None, since_dt=None)` returns `{rows, total_usd, headless}` and `headless_usage_rows` the native-counter rows. The CLI prints it; `GET /usage` in `modules/api` serves the same data, so the two cannot drift.
