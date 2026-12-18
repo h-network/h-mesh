@@ -445,13 +445,18 @@ packages.
   `X-Accel-Buffering: no`) with periodic `: keepalive\n\n` comments:
   - `RUN_STARTED` (emitted once, first, with `protocolVersion: "1.0"`)
   - `TEXT_MESSAGE_START` -> `TEXT_MESSAGE_CONTENT` -> `TEXT_MESSAGE_END`
-    (deduplicates `assistant.message` repeats and `live_event`-truncated
-    prefixes after `assistant.delta`; on `run.completed`, performs a bounded
-    wait (`AGUI_REPLY_WAIT_S`, default `2.0`s) for the provenance-checked
-    `api:inbox` reply matching BOTH `l2.source == agent` and
-    `in_reply_to == stream_id`, delivering terminal-only replies and recovering
-    any tail truncated past `live_event`'s 8192-char cap without exposing final
-    responses on shared run streams)
+    (deduplicates exact `assistant.message` repeats and `live_event`-truncated
+    8192-char prefixes after `assistant.delta`; on `run.completed`, performs a
+    bounded wait (`AGUI_REPLY_WAIT_S`, default `2.0`s) for the
+    provenance-checked `api:inbox` reply matching BOTH `l2.source == agent` and
+    `in_reply_to == stream_id`, materializing terminal-only, mismatched, and
+    post-tool replies and recovering any tail truncated past `live_event`'s
+    8192-char cap without exposing final responses on shared run streams; emits
+    a fixed `RUN_ERROR` (`reply_unavailable` / `stream_read_error`, never
+    retrying the model automatically) if the authoritative reply cannot be read
+    or does not arrive within the bounded wait — including when
+    `headless/port.py` intentionally omits an inbox reply for a whitespace-only
+    completion)
   - `TOOL_CALL_START` -> `TOOL_CALL_END` -> `TOOL_CALL_RESULT` (omits optional
     `parentMessageId` on tool-first calls; emits a schema-valid redacted
     `TOOL_CALL_RESULT` with a unique `messageId`, `role: "tool"`, and

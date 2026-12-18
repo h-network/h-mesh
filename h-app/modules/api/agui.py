@@ -16,7 +16,7 @@ import hashlib
 import json
 from typing import Any
 
-from lib.h_agent_contract import safe_error
+from lib.h_agent_contract import _LIVE_TEXT_MAX, safe_error
 
 AGUI_PROTOCOL_VERSION = "1.0"
 MAX_ID_CHARS = 512
@@ -227,7 +227,6 @@ class AgUiEventTranslator:
         self._last_message_id: str | None = None
         self._open_message_text = ""
         self._last_closed_message_text: str | None = None
-        self._emitted_messages: list[str] = []
         self._has_emitted_text = False
 
         # Ordered list of currently open toolCallIds so they close deterministically.
@@ -296,10 +295,7 @@ class AgUiEventTranslator:
     def _close_open_message(self, out: list[dict[str, Any]]) -> None:
         if self._open_message_id is not None:
             msg_id = self._open_message_id
-            closed_text = self._open_message_text
-            self._last_closed_message_text = closed_text
-            if closed_text:
-                self._emitted_messages.append(closed_text)
+            self._last_closed_message_text = self._open_message_text
             self._open_message_id = None
             self._open_message_text = ""
             out.append({"type": "TEXT_MESSAGE_END", "messageId": msg_id})
@@ -346,15 +342,18 @@ class AgUiEventTranslator:
         self,
         *,
         final_reply: str | None = None,
-        response_fallback: Any = None,
     ) -> list[dict[str, Any]]:
-        """Finalize a completed run, reconciling any authoritative final reply before ``RUN_FINISHED``.
+        """Finalize a completed run against the attested authoritative final reply.
 
         Handles:
         - Terminal-only runs (no prior deltas/messages) by emitting ``final_reply``.
         - ``live_event``-truncated drafts (>8192 chars) by appending only the missing
           suffix on the same ``messageId`` before closing.
         - Exact repeats of streamed deltas/messages with zero duplication.
+        - Mismatched drafts (including when ``final_reply`` is a strict prefix of a
+          longer draft) and post-tool runs where no post-tool draft arrived (even if
+          ``final_reply`` equals pre-tool text) by materializing ``final_reply`` as
+          the final assistant message before ``RUN_FINISHED``.
         """
         if self._finished:
             return []
@@ -362,15 +361,11 @@ class AgUiEventTranslator:
         self._ensure_started(out)
         self._close_all_tool_calls(out)
 
-        authoritative: str | None = None
-        if isinstance(final_reply, str) and final_reply:
-            authoritative = final_reply
-        elif isinstance(response_fallback, str) and response_fallback:
-            authoritative = response_fallback
+        authoritative = final_reply if isinstance(final_reply, str) and final_reply else None
 
         if authoritative is not None:
             if self._open_message_id is not None:
-                if authoritative == self._open_message_text or self._open_message_text.startswith(authoritative):
+                if authoritative == self._open_message_text:
                     self._close_open_message(out)
                 elif authoritative.startswith(self._open_message_text):
                     tail = authoritative[len(self._open_message_text) :]
@@ -378,11 +373,10 @@ class AgUiEventTranslator:
                     self._close_open_message(out)
                 else:
                     self._close_open_message(out)
-                    if authoritative not in self._emitted_messages:
-                        self._emit_whole_message(authoritative, out)
-            else:
-                if not self._has_emitted_text:
                     self._emit_whole_message(authoritative, out)
+            else:
+                if self._last_closed_message_text is not None and authoritative == self._last_closed_message_text:
+                    pass
                 elif (
                     self._last_closed_message_text is not None
                     and authoritative.startswith(self._last_closed_message_text)
@@ -390,7 +384,7 @@ class AgUiEventTranslator:
                 ):
                     tail = authoritative[len(self._last_closed_message_text) :]
                     self._emit_whole_message(tail, out)
-                elif authoritative != self._last_closed_message_text and authoritative not in self._emitted_messages:
+                else:
                     self._emit_whole_message(authoritative, out)
         else:
             self._close_open_message(out)
@@ -435,8 +429,10 @@ class AgUiEventTranslator:
                 return []
             self._ensure_started(out)
             if self._open_message_id is not None:
-                if text == self._open_message_text or self._open_message_text.startswith(text):
-                    # Exact repeat or live_event-truncated prefix of streamed deltas: no duplicate.
+                if text == self._open_message_text or (
+                    len(text) == _LIVE_TEXT_MAX and self._open_message_text.startswith(text)
+                ):
+                    # Exact repeat or live_event-truncated 8192-char prefix of streamed deltas: no duplicate.
                     return out
                 if text.startswith(self._open_message_text):
                     tail = text[len(self._open_message_text) :]
@@ -447,7 +443,8 @@ class AgUiEventTranslator:
                 return out
 
             if self._last_closed_message_text is not None and (
-                text == self._last_closed_message_text or self._last_closed_message_text.startswith(text)
+                text == self._last_closed_message_text
+                or (len(text) == _LIVE_TEXT_MAX and self._last_closed_message_text.startswith(text))
             ):
                 return out
 
@@ -509,7 +506,7 @@ class AgUiEventTranslator:
             return out
 
         if kind == "run.completed":
-            return self.complete_run(response_fallback=event.get("response"))
+            return self.complete_run()
 
         if kind == "run.cancelled":
             self._ensure_started(out)

@@ -1652,11 +1652,11 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                     return entry
                 return None
 
-            async def _wait_for_correlated_reply(wait_until: float) -> tuple[str | None, bool]:
+            async def _wait_for_correlated_reply(wait_until: float) -> tuple[str | None, str | None]:
                 nonlocal inbox_cursor
                 while True:
                     if await request.is_disconnected():
-                        return None, False
+                        return None, None
                     try:
                         reply_entries, last_inbox_id = await asyncio.to_thread(
                             _read_stream_page,
@@ -1668,32 +1668,31 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                             only_correlated_reply,
                         )
                     except Exception:
-                        return None, True
+                        return None, "stream_read_error"
                     if last_inbox_id is not None:
                         inbox_cursor = last_inbox_id
                     if reply_entries:
-                        return reply_entries[-1]["payload"]["text"], False
+                        return reply_entries[-1]["payload"]["text"], None
+                    now_inbox = time.monotonic()
+                    if now_inbox >= wait_until:
+                        return None, "reply_unavailable"
                     if last_inbox_id is not None:
                         await asyncio.sleep(0)
                         continue
-                    remaining = wait_until - time.monotonic()
-                    if remaining <= 0:
-                        return None, False
-                    await asyncio.sleep(min(SSE_POLL_INTERVAL_S, remaining))
+                    await asyncio.sleep(min(SSE_POLL_INTERVAL_S, max(0.0, wait_until - now_inbox)))
 
-            async def _finish_completed(entry: dict[str, Any]):
+            async def _finish_completed():
                 nonlocal run_completed_seen
                 run_completed_seen = True
                 wait_until = min(deadline, time.monotonic() + AGUI_REPLY_WAIT_S)
-                reply_text, read_failed = await _wait_for_correlated_reply(wait_until)
+                reply_text, error_code = await _wait_for_correlated_reply(wait_until)
                 if await request.is_disconnected():
                     return []
-                if read_failed and not translator.has_emitted_text:
+                if error_code == "stream_read_error":
                     return translator.error_events("stream read failed", "stream_read_error")
-                return translator.complete_run(
-                    final_reply=reply_text,
-                    response_fallback=entry.get("response"),
-                )
+                if error_code is not None or not isinstance(reply_text, str) or not reply_text.strip():
+                    return translator.error_events("authoritative final reply unavailable", "reply_unavailable")
+                return translator.complete_run(final_reply=reply_text)
 
             try:
                 for ev in translator.start_events():
@@ -1725,7 +1724,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                     if entries:
                         for entry in entries:
                             if entry.get("type") == "run.completed":
-                                for ev in await _finish_completed(entry):
+                                for ev in await _finish_completed():
                                     yield format_agui_sse(ev)
                                 break
                             for ev in translator.translate(entry):
@@ -1782,7 +1781,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                                 cursor = tail_id
                                 for entry in tail_entries:
                                     if entry.get("type") == "run.completed":
-                                        for ev in await _finish_completed(entry):
+                                        for ev in await _finish_completed():
                                             yield format_agui_sse(ev)
                                         break
                                     for ev in translator.translate(entry):

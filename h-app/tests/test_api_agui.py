@@ -77,6 +77,7 @@ def run_agui_post(
     token: str = TOKEN,
     background=None,
     disconnect_after_chunks: int | None = None,
+    reply_wait_s: float = 0.15,
     timeout: float = 3.0,
 ) -> tuple[int, dict[str, str], str]:
     """Execute POST /agents/{agent}/ag-ui over ASGI with optional concurrent producer."""
@@ -144,7 +145,7 @@ def run_agui_post(
 
     with (
         patch.object(server_module, "SSE_POLL_INTERVAL_S", 0.005),
-        patch.object(server_module, "AGUI_REPLY_WAIT_S", 0.15),
+        patch.object(server_module, "AGUI_REPLY_WAIT_S", reply_wait_s),
     ):
         asyncio.run(driver())
     return status_code, resp_headers, b"".join(chunks).decode("utf-8")
@@ -517,6 +518,70 @@ class AgUiTranslatorTests(unittest.TestCase):
         decoded = json.loads(encoded.decode("utf-8").removeprefix("data: ").strip())
         self.assertEqual(decoded["delta"], "hi \ufffd there")
 
+    def test_attested_final_reply_materializes_on_prefix_mismatch_and_across_tool_boundaries(self):
+        # Case A: Attested final reply is a strict prefix of a longer draft ("OK draft only" vs "OK").
+        # Must NOT suppress "OK"; must close the draft and materialize "OK" as the last assistant message.
+        tr_prefix = agui.AgUiEventTranslator("t1", "r1", "bob")
+        out_p = []
+        out_p.extend(tr_prefix.translate({"type": "assistant.delta", "text": "OK draft only"}))
+        out_p.extend(tr_prefix.complete_run(final_reply="OK"))
+        self.assertEqual(
+            [e["type"] for e in out_p],
+            [
+                "RUN_STARTED",
+                "TEXT_MESSAGE_START",
+                "TEXT_MESSAGE_CONTENT",
+                "TEXT_MESSAGE_END",
+                "TEXT_MESSAGE_START",
+                "TEXT_MESSAGE_CONTENT",
+                "TEXT_MESSAGE_END",
+                "RUN_FINISHED",
+            ],
+        )
+        contents_p = [e for e in out_p if e["type"] == "TEXT_MESSAGE_CONTENT"]
+        self.assertEqual([e["delta"] for e in contents_p], ["OK draft only", "OK"])
+        self.assertNotEqual(contents_p[0]["messageId"], contents_p[1]["messageId"])
+
+        # Case B: Pre-tool draft "OK" -> tool -> NO post-tool draft -> attested final "OK".
+        # Must materialize "OK" AFTER TOOL_CALL_RESULT as the last assistant answer.
+        tr_tool = agui.AgUiEventTranslator("t2", "r2", "bob")
+        out_t = []
+        out_t.extend(tr_tool.translate({"type": "assistant.delta", "text": "OK"}))
+        out_t.extend(tr_tool.translate({"type": "tool.started", "call_id": "c1", "tool": "check"}))
+        out_t.extend(tr_tool.translate({"type": "tool.completed", "call_id": "c1"}))
+        out_t.extend(tr_tool.complete_run(final_reply="OK"))
+        self.assertEqual(
+            [e["type"] for e in out_t],
+            [
+                "RUN_STARTED",
+                "TEXT_MESSAGE_START",
+                "TEXT_MESSAGE_CONTENT",
+                "TEXT_MESSAGE_END",
+                "TOOL_CALL_START",
+                "TOOL_CALL_END",
+                "TOOL_CALL_RESULT",
+                "TEXT_MESSAGE_START",
+                "TEXT_MESSAGE_CONTENT",
+                "TEXT_MESSAGE_END",
+                "RUN_FINISHED",
+            ],
+        )
+        contents_t = [e for e in out_t if e["type"] == "TEXT_MESSAGE_CONTENT"]
+        self.assertEqual([e["delta"] for e in contents_t], ["OK", "OK"])
+        self.assertNotEqual(contents_t[0]["messageId"], contents_t[1]["messageId"])
+
+        # Case C: Pre-tool draft "OK" -> tool -> post-tool draft "OK" -> attested final "OK".
+        # Post-tool true repeat must NOT be duplicated.
+        tr_repeat = agui.AgUiEventTranslator("t3", "r3", "bob")
+        out_r = []
+        out_r.extend(tr_repeat.translate({"type": "assistant.delta", "text": "OK"}))
+        out_r.extend(tr_repeat.translate({"type": "tool.started", "call_id": "c1", "tool": "check"}))
+        out_r.extend(tr_repeat.translate({"type": "tool.completed", "call_id": "c1"}))
+        out_r.extend(tr_repeat.translate({"type": "assistant.delta", "text": "OK"}))
+        out_r.extend(tr_repeat.complete_run(final_reply="OK"))
+        contents_r = [e for e in out_r if e["type"] == "TEXT_MESSAGE_CONTENT"]
+        self.assertEqual([e["delta"] for e in contents_r], ["OK", "OK"])
+
 
 class AgUiEndpointTests(unittest.TestCase):
     def setUp(self):
@@ -826,10 +891,16 @@ class AgUiEndpointTests(unittest.TestCase):
             while not self.redis.lists.get(self.egress_key):
                 await asyncio.sleep(0.002)
             sid = parse(self.redis.lists[self.egress_key][0])["stream_id"]
-            # Raw JSON with escaped lone surrogate simulating stored data.
+            # Raw JSON with escaped lone surrogate in both runs.stream and api:inbox.
             raw_delta = f'{{"stream_id":"{sid}","type":"assistant.delta","text":"ok \\ud800 end"}}'
             self.redis.xadd(self.runs_key, {"event": raw_delta})
             self._push_live_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 2})
+            raw_inbox = (
+                f'{{"kind":"Message","in_reply_to":"{sid}",'
+                f'"l2":{{"source":"bob","destination":"api"}},'
+                f'"payload":{{"text":"ok \\ud800 end"}}}}'
+            )
+            self.redis.xadd(self.inbox_key, {"envelope": raw_inbox})
 
         code, _, raw_sse = run_agui_post(self.app, "/agents/bob/ag-ui", self._valid_body(), background=producer)
         self.assertEqual(code, 200)
@@ -837,6 +908,93 @@ class AgUiEndpointTests(unittest.TestCase):
         content = next(e for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
         self.assertEqual(content["delta"], "ok \ufffd end")
         self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+
+    def test_continuous_unrelated_inbox_traffic_still_enforces_reply_deadline_and_errors(self):
+        async def producer():
+            while not self.redis.lists.get(self.egress_key):
+                await asyncio.sleep(0.002)
+            sid = parse(self.redis.lists[self.egress_key][0])["stream_id"]
+            # Even if runs.stream carries an untrusted response field, server must NOT rely on it.
+            self.redis.xadd(
+                self.runs_key,
+                {
+                    "event": json.dumps(
+                        {
+                            "stream_id": sid,
+                            "type": "run.completed",
+                            "status": "completed",
+                            "response": "UNTRUSTED_RUNS_STREAM_RESPONSE",
+                        }
+                    )
+                },
+            )
+            # Continuously append unrelated inbox entries so last_inbox_id keeps advancing every page.
+            for idx in range(200):
+                self._push_inbox_reply(stream_id="8" * 32, text=f"unrelated-{idx}", source="bob")
+                await asyncio.sleep(0.002)
+
+        code, _, raw_sse = run_agui_post(
+            self.app, "/agents/bob/ag-ui", self._valid_body(), background=producer, reply_wait_s=0.05
+        )
+
+        self.assertEqual(code, 200)
+        events = parse_agui_sse(raw_sse)
+        self.assertEqual([e["type"] for e in events], ["RUN_STARTED", "RUN_ERROR"])
+        self.assertEqual(events[-1]["code"], "reply_unavailable")
+        self.assertEqual(events[-1]["message"], "authoritative final reply unavailable")
+        self.assertNotIn("UNTRUSTED_RUNS_STREAM_RESPONSE", raw_sse)
+
+    def test_absent_reply_and_inbox_read_failure_after_draft_emit_fixed_run_error(self):
+        # Case 1: Draft emitted + run.completed, but authoritative api:inbox reply never arrives.
+        async def producer_absent():
+            while not self.redis.lists.get(self.egress_key):
+                await asyncio.sleep(0.002)
+            sid = parse(self.redis.lists[self.egress_key][0])["stream_id"]
+            self._push_live_run_event(sid, {"type": "assistant.delta", "text": "draft only", "sequence": 1})
+            self._push_live_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 2})
+
+        code, _, raw_sse = run_agui_post(
+            self.app, "/agents/bob/ag-ui", self._valid_body(), background=producer_absent, reply_wait_s=0.04
+        )
+
+        self.assertEqual(code, 200)
+        events = parse_agui_sse(raw_sse)
+        self.assertEqual(
+            [e["type"] for e in events],
+            ["RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "RUN_ERROR"],
+        )
+        self.assertEqual(events[-1]["code"], "reply_unavailable")
+        self.assertEqual(events[-1]["message"], "authoritative final reply unavailable")
+
+        # Case 2: Draft emitted + run.completed, then Redis read fails ONLY on api:inbox.
+        self.redis.lists.clear()
+        orig_xrange = self.redis.xrange
+
+        def fail_inbox_only(key, *args, **kwargs):
+            if key == self.inbox_key:
+                raise redis.exceptions.ConnectionError("redis://user:secret-inbox-pass@internal-box:6379/0 down")
+            return orig_xrange(key, *args, **kwargs)
+
+        async def producer_inbox_err():
+            while not self.redis.lists.get(self.egress_key):
+                await asyncio.sleep(0.002)
+            sid = parse(self.redis.lists[self.egress_key][0])["stream_id"]
+            self._push_live_run_event(sid, {"type": "assistant.delta", "text": "draft before error", "sequence": 1})
+            self._push_live_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 2})
+
+        with patch.object(self.redis, "xrange", side_effect=fail_inbox_only):
+            code2, _, raw_sse2 = run_agui_post(self.app, "/agents/bob/ag-ui", self._valid_body(), background=producer_inbox_err)
+
+        self.assertEqual(code2, 200)
+        events2 = parse_agui_sse(raw_sse2)
+        self.assertEqual(
+            [e["type"] for e in events2],
+            ["RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "RUN_ERROR"],
+        )
+        self.assertEqual(events2[-1]["code"], "stream_read_error")
+        self.assertEqual(events2[-1]["message"], "stream read failed")
+        self.assertNotIn("secret-inbox-pass", raw_sse2)
+        self.assertNotIn("internal-box", raw_sse2)
 
     def test_external_run_cancelled_emits_run_finished_cancelled(self):
         captured: dict[str, str] = {}
