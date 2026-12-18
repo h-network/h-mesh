@@ -700,11 +700,11 @@ def _timestamp(value) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(_text(value).replace("Z", "+00:00"))
-    except (AttributeError, TypeError, ValueError):
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _age(value, *, now: datetime) -> str | None:

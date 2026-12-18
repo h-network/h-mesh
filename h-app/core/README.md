@@ -133,7 +133,9 @@ After forwarding a `Message` frame the switch appends one record per recipient
 to the capped stream `<pod>:<tenant>:feed` (about 1000 entries; a broadcast to
 `all` writes one per recipient). A record is `{ts, stream_id, correlation_id,
 in_reply_to, source, destination, context, text}` with `text` cut at 16384
-characters. Other kinds are not recorded. This is the one place the switch
+characters. Identity and routing (`stream_id`, `correlation_id`, `source`) come
+from the fixed header, never the body, and a non-text `in_reply_to` is stored as
+`null`. Other kinds are not recorded. This is the one place the switch
 reads a frame's body; it is best effort and any failure is swallowed, so a
 feed failure never undoes admission or prevents the kick. The writes are
 synchronous and precede the kick, so a broadcast pays one `XADD` per recipient

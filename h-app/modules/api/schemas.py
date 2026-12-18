@@ -203,7 +203,9 @@ class DeliveryLocation(BaseModel):
 
 class DeliveryResponse(_Open):
     stream_id: str
-    state: Literal["queued", "delivering", "delivered", "failed", "unresolved", "unknown"]
+    state: Literal["queued", "delivering", "delivered", "failed", "unresolved", "partial", "unknown"] = Field(
+        description="`partial`: a broadcast whose copies are at different stages"
+    )
     locations: list[DeliveryLocation]
     confirmation: Any | None = None
 

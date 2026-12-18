@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import sys
@@ -13,12 +14,13 @@ if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
 from core.channels import send
-from core.envelope import build, encode
+from core.envelope import HEADER_WIDTH, build, encode
 from core.keys import prefix
 from lib.chat_memory import ChatMemory
 from lib.coop_tokens import grant
 from modules.api.server import ApiSettings, create_app
 from tests.test_api import FakeRedis, request
+from tests.test_api_webui import StreamRedis
 
 TOKEN = "secret"
 SECRET_URL_PW = "hunter2-url-password"
@@ -82,6 +84,7 @@ class ProvidersApiTests(unittest.TestCase):
             {"token": f"{SECRET_TOKEN}\nx"},
             {"token": 5},
             {"surprise": 1},
+            {f"http://u:{SECRET_URL_PW}@h/{SECRET_TOKEN}": 1},
         ]
         for overrides in bad:
             with self.subTest(overrides={k: type(v).__name__ for k, v in overrides.items()}):
@@ -182,6 +185,15 @@ class DeliveryAndDeadTests(RealRedisCase):
         for bad in ("short", "A" * 32, "g" * 32, "0" * 31, "0" * 33):
             self.assertEqual(self.call("GET", f"/deliveries/{bad}")[0], 400, bad)
 
+    def test_a_broadcast_with_copies_at_different_stages_is_partial(self):
+        frame = build("Message", "alice", "bob", {"text": "all hands"}, pod=self.pod, tenant=self.tenant)
+        raw = encode(frame)
+        self.r.rpush(prefix(self.pod, self.tenant, "bob", "ingress"), raw)
+        self.r.rpush(prefix(self.pod, self.tenant, "alice", "dead"), raw)
+        status, body = self.call("GET", f"/deliveries/{frame['stream_id']}")
+        self.assertEqual((status, body["state"]), (200, "partial"))
+        self.assertEqual(sorted(loc["stage"] for loc in body["locations"]), ["dead", "ingress"])
+
     def seed_dead(self):
         key = prefix(self.pod, self.tenant, "bob", "dead")
         frames = [
@@ -216,6 +228,65 @@ class DeliveryAndDeadTests(RealRedisCase):
         self.assertEqual(self.call("GET", "/agents/nobody/dead")[0], 404)
         self.assertEqual(self.call("GET", "/agents/BAD_NAME/dead")[0], 404)
         self.assertEqual(self.call("GET", "/agents/alice/dead")[1], {"agent": "alice", "depth": 0, "dead": []})
+
+
+def _tamper(frame_text: str, **body_changes) -> str:
+    """The same frame with its JSON body rewritten (the header bytes stay as the switch stamped them)."""
+    body = json.loads(frame_text[HEADER_WIDTH:])
+    body.update(body_changes)
+    return frame_text[:HEADER_WIDTH] + json.dumps(body, separators=(",", ":"))
+
+
+class MalformedRecordTests(RealRedisCase):
+    def frame(self, text="ok"):
+        return build("Message", "alice", "bob", {"text": text}, pod=self.pod, tenant=self.tenant)
+
+    def test_one_malformed_dead_letter_does_not_hide_its_neighbours(self):
+        good = self.frame("good")
+        raws = [
+            encode(good),
+            _tamper(encode(self.frame("odd reply")), in_reply_to=5),
+            _tamper(encode(self.frame("spoof")), stream_id=7, correlation_id=[1], l2={"source": 3, "destination": None}),
+            _tamper(encode(self.frame("kindless")), kind=["x"]),
+            b"\xff\xfe",
+            encode(self.frame("last")),
+        ]
+        self.r.rpush(prefix(self.pod, self.tenant, "bob", "dead"), *raws)
+        status, body = self.call("GET", "/agents/bob/dead")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["dead"]), 6)
+        by_text = {d["text"]: d for d in body["dead"] if d.get("text")}
+        self.assertEqual(by_text["good"]["stream_id"], good["stream_id"])
+        self.assertEqual(by_text["odd reply"]["in_reply_to"], None)
+        spoof = by_text["spoof"]
+        self.assertTrue(spoof["valid"])
+        self.assertEqual((spoof["source"], spoof["destination"]), ("alice", "bob"))
+        self.assertRegex(spoof["stream_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(sum(1 for d in body["dead"] if not d["valid"]), 2)  # kindless + bytes
+        self.assertEqual(by_text["last"]["position"], 0)
+
+    def test_a_feed_record_with_non_text_fields_is_nulled_not_fatal(self):
+        key = prefix(self.pod, self.tenant, resource="feed")
+        self.r.xadd(key, {"message": json.dumps({"ts": "t", "source": "alice", "destination": "bob", "text": "fine"})})
+        self.r.xadd(key, {"message": json.dumps({"ts": 1, "stream_id": 5, "in_reply_to": [1], "text": {"x": 1}, "source": "alice"})})
+        status, body = self.call("GET", "/messages")
+        self.assertEqual(status, 200)
+        self.assertEqual([m["text"] for m in body["messages"]], ["fine", None])
+        self.assertEqual(body["messages"][1]["in_reply_to"], None)
+
+    def test_the_switch_feed_reads_identity_from_the_header_and_nulls_a_bad_reply_id(self):
+        from core.service import Switch
+
+        r = StreamRedis()
+        frame = self.frame("hello")
+        raw = _tamper(encode(frame), in_reply_to=5, stream_id=7, l2={"source": "mallory", "destination": "x"})
+        switch = Switch(r, pod=self.pod, tenant=self.tenant, poll_seconds=1, kick=lambda *a: None)
+        switch._record_feed(raw, ["bob"])
+        (record,) = [json.loads(f["message"]) for _id, f in r.streams[prefix(self.pod, self.tenant, resource="feed")]]
+        self.assertEqual(
+            (record["stream_id"], record["source"], record["in_reply_to"], record["destination"]),
+            (frame["stream_id"], "alice", None, "bob"),
+        )
 
 
 class UsageTests(RealRedisCase):
@@ -260,6 +331,76 @@ class UsageTests(RealRedisCase):
         self.assertEqual(body["headless"][0]["runs"], 1)
         for bad in ("yesterday", "2026-13-45", "x" * 40):
             self.assertEqual(self.call("GET", f"/usage?since={bad}")[0], 400, bad)
+
+    def test_malformed_usage_records_are_skipped_beside_valid_ones(self):
+        stream = prefix(self.pod, self.tenant, resource="usage")
+        good = {"agent": "alice", "cli": "claude", "model": "unpriced-model", "ts": "2026-06-01T00:00:00Z",
+                "input": 7, "cache_read": 0, "cache_write": 0, "output": 1}
+        bad_records = [
+            b"{\"agent\": \"alice\", \"model\": \"\xff\xfe\"}",
+            json.dumps({**good, "model": ["unhashable"]}),
+            json.dumps({**good, "agent": {"x": 1}}),
+            json.dumps({**good, "input": "abc"}),
+            json.dumps({**good, "output": [1]}),
+            json.dumps({**good, "rate_limits": "oops"}),  # valid; the odd rate_limits is ignored
+            '{"agent": "alice", "cli": "claude", "model": "m", "input": NaN}',
+            "[1, 2]",
+            "not json",
+        ]
+        self.r.xadd(stream, {"usage": json.dumps(good)})
+        for raw in bad_records:
+            self.r.xadd(stream, {"usage": raw})
+        self.r.xadd(stream, {"usage": json.dumps(good)})
+        key = prefix(self.pod, self.tenant, agent="bob", resource="headless.usage")
+        self.r.rpush(
+            key,
+            json.dumps({"cli": "claude", "model": ["x"], "usage": {"input_tokens": 100}}),
+            '{"cli": "claude", "model": "m", "usage": {"input_tokens": NaN}}',
+            json.dumps({"cli": ["claude"], "model": "m", "usage": {"input_tokens": 100}}),
+            json.dumps({"cli": "claude", "model": "m", "usage": {"input_tokens": 4, "bad": "x", "worse": None}}),
+            b"\xff",
+        )
+        status, body = self.call("GET", "/usage")
+        self.assertEqual(status, 200)
+        (row,) = body["rows"]  # the undecodable record is skipped, not lossily decoded
+        self.assertEqual((row["input"], row["output"]), (21, 3))  # two good + the one with odd rate_limits
+        self.assertNotIn("rate_limits", row)
+        (headless,) = body["headless"]
+        self.assertEqual((headless["runs"], headless["usage"]), (1, {"input_tokens": 4}))
+
+    def test_the_cli_prints_the_same_report_without_crashing(self):
+        from contextlib import redirect_stdout
+        from modules.office import cli
+
+        self.seed()
+        self.r.xadd(prefix(self.pod, self.tenant, resource="usage"), {"usage": json.dumps({"agent": "alice", "model": ["x"], "input": "q"})})
+        for argv in ([], ["--json"]):
+            out = io.StringIO()
+            with patch.object(cli, "_context", return_value=(self.r, self.pod, self.tenant, "alice")), redirect_stdout(out):
+                cli._usage_command(argv)
+            self.assertIn("alice", out.getvalue())
+            self.assertIn("bob", out.getvalue())
+
+    def test_since_near_the_datetime_bounds_is_400_not_500(self):
+        self.seed()
+        for bad in ("0001-01-01T00:00:00%2B23:59", "9999-12-31T23:59:59-23:59"):
+            self.assertEqual(self.call("GET", f"/usage?since={bad}")[0], 400, bad)
+        # a record stamped near the bound is kept, not fatal
+        stream = prefix(self.pod, self.tenant, resource="usage")
+        self.r.xadd(stream, {"usage": json.dumps({"agent": "alice", "cli": "c", "model": "m", "ts": "0001-01-01T00:00:00+23:59", "input": 1})})
+        self.assertEqual(self.call("GET", "/usage?since=2026-01-01T00:00:00Z")[0], 200)
+
+    def test_agent_usage_skips_nan_and_unreadable_runs(self):
+        key = prefix(self.pod, self.tenant, agent="bob", resource="headless.usage")
+        self.r.rpush(
+            key, '{"run_id": "bad", "usage": {"input_tokens": NaN}}', b"\xff",
+            '{"run_id": "huge", "usage": {"input_tokens": 1e999}}',
+            json.dumps({"run_id": "ok", "usage": {"input_tokens": 2, "weird": [1], "text": "x"}}),
+        )
+        status, body = self.call("GET", "/agents/bob/usage")
+        self.assertEqual(status, 200)
+        self.assertEqual([run["run_id"] for run in body["runs"]], ["ok"])
+        self.assertEqual(body["summary"]["usage"], {"input_tokens": 2})
 
     def test_agent_usage_lists_raw_runs_newest_first_with_summary(self):
         self.seed()

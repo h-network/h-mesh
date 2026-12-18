@@ -2489,3 +2489,11 @@ h-app/tests/test_api_v2.py::CoopAndOpenApiTests::test_every_new_route_is_403_for
 h-app/tests/test_api_v2.py::CoopAndOpenApiTests::test_openapi_is_3_1_with_typed_schemas_for_the_wave_1_routes
 h-app/tests/test_api_v2.py::CoopAndOpenApiTests::test_existing_json_shapes_are_unchanged
 h-app/tests/test_api_v2.py::CoopAndOpenApiTests::test_restdoc_documents_every_new_route
+h-app/tests/test_api_v2.py::DeliveryAndDeadTests::test_a_broadcast_with_copies_at_different_stages_is_partial
+h-app/tests/test_api_v2.py::MalformedRecordTests::test_one_malformed_dead_letter_does_not_hide_its_neighbours
+h-app/tests/test_api_v2.py::MalformedRecordTests::test_a_feed_record_with_non_text_fields_is_nulled_not_fatal
+h-app/tests/test_api_v2.py::MalformedRecordTests::test_the_switch_feed_reads_identity_from_the_header_and_nulls_a_bad_reply_id
+h-app/tests/test_api_v2.py::UsageTests::test_malformed_usage_records_are_skipped_beside_valid_ones
+h-app/tests/test_api_v2.py::UsageTests::test_the_cli_prints_the_same_report_without_crashing
+h-app/tests/test_api_v2.py::UsageTests::test_since_near_the_datetime_bounds_is_400_not_500
+h-app/tests/test_api_v2.py::UsageTests::test_agent_usage_skips_nan_and_unreadable_runs

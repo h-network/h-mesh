@@ -492,21 +492,27 @@ class Switch:
             frame = parse(raw)
             if frame.get("kind") != "Message":
                 return
+            # parse() merges the body over the header, so identity and routing
+            # come from the fixed header alone; the body is only trusted for
+            # what it owns (payload, in_reply_to), and only when it is text.
+            header = parse_for_switch(raw)
             payload = frame.get("payload")
             payload = payload if isinstance(payload, dict) else {}
             text = payload.get("text")
             text = text[: self.FEED_TEXT_MAX] if isinstance(text, str) else ""
             context = payload.get("context")
             context = context if isinstance(context, str) and context else None
+            in_reply_to = frame.get("in_reply_to")
+            in_reply_to = in_reply_to if isinstance(in_reply_to, str) and in_reply_to else None
             key = prefix(self.pod, self.tenant, resource="feed")
             ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             for destination in destinations:
                 record = {
                     "ts": ts,
-                    "stream_id": frame["stream_id"],
-                    "correlation_id": frame.get("correlation_id"),
-                    "in_reply_to": frame.get("in_reply_to"),
-                    "source": frame["l2"]["source"],
+                    "stream_id": header["stream_id"],
+                    "correlation_id": header.get("correlation_id"),
+                    "in_reply_to": in_reply_to,
+                    "source": header["l2"]["source"],
                     "destination": destination,
                     "context": context,
                     "text": text,

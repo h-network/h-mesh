@@ -22,14 +22,14 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
 from core.channels import DeadLetter, send
-from core.envelope import EnvelopeError, parse, resolve_destination
+from core.envelope import EnvelopeError, parse, parse_for_switch, resolve_destination
 from core.keys import ingress_stalled_key, prefix, validate_segment
 from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, is_member, members, port_type
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib import provider_config
 from core.receipts import trace as trace_delivery
-from modules.office.usage_report import collect_usage, parse_timestamp
+from modules.office.usage_report import collect_usage, load_record as _json_record, parse_timestamp
 from . import schemas
 from lib import audit as audit_store
 from lib.coop_tokens import TOKEN_PREFIX as COOP_TOKEN_PREFIX
@@ -389,7 +389,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/providers/local',
         },
         "/deliveries/{stream_id}": {
-            "desc": "Where a sent message is, read-only (`h-mesh-office delivery`): `{stream_id, state, locations[], confirmation?}` with `state` one of queued, delivering, delivered, failed, unresolved, unknown. `stream_id` is the 32-character lowercase hex id a POST returned; anything else is `400`. Operator token only.",
+            "desc": "Where a sent message is, read-only (`h-mesh-office delivery`): `{stream_id, state, locations[], confirmation?}` with `state` one of queued, delivering, delivered, failed, unresolved, partial (a broadcast whose copies are at different stages), unknown. `stream_id` is the 32-character lowercase hex id a POST returned; anything else is `400`. Operator token only.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/deliveries/0123456789abcdef0123456789abcdef',
         },
         "/agents/{agent}/dead": {
@@ -936,27 +936,50 @@ async def _json_object_body(request: Request) -> dict[str, Any]:
     return body
 
 
+def _str_or_none(value: Any, limit: int | None = None) -> str | None:
+    """A non-empty string (cut to `limit`), else None: parse() tolerates other types in optional fields."""
+    if isinstance(value, str) and value:
+        return value[:limit] if limit else value
+    return None
+
+
 def _dead_summary(position: int, raw: Any) -> dict[str, Any]:
     """One dead-letter list entry as JSON; a malformed entry never raises."""
-    data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", "replace")
+    try:
+        data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", "replace")
+    except Exception:
+        data = b""
     entry: dict[str, Any] = {"position": position, "size_bytes": len(data)}
     try:
         frame = parse(data)
-    except Exception as exc:  # EnvelopeError, or anything a hostile entry provokes
+        # The body is merged over the header by parse(); identity and routing
+        # are read from the fixed header only.
+        header = parse_for_switch(data)
+        payload = frame.get("payload")
+        text = payload.get("text") if isinstance(payload, dict) else None
         entry.update(
-            valid=False, error=str(exc)[:200] or type(exc).__name__,
+            valid=True, stream_id=_str_or_none(header.get("stream_id")), kind=_str_or_none(frame.get("kind")),
+            source=_str_or_none(header["l2"]["source"]), destination=_str_or_none(header["l2"]["destination"]),
+            correlation_id=_str_or_none(header.get("correlation_id")),
+            in_reply_to=_str_or_none(frame.get("in_reply_to")), text=_str_or_none(text, 500),
+        )
+    except Exception as exc:  # EnvelopeError, or anything a hostile entry provokes
+        entry.clear()
+        entry.update(
+            position=position, size_bytes=len(data), valid=False,
+            error=(str(exc)[:200] or type(exc).__name__),
             preview=data[:200].decode("utf-8", "replace"),
         )
-        return entry
-    payload = frame.get("payload")
-    text = payload.get("text") if isinstance(payload, dict) else None
-    entry.update(
-        valid=True, stream_id=frame.get("stream_id"), kind=frame.get("kind"),
-        source=frame["l2"]["source"], destination=frame["l2"]["destination"],
-        correlation_id=frame.get("correlation_id"), in_reply_to=frame.get("in_reply_to"),
-        text=text[:500] if isinstance(text, str) else None,
-    )
     return entry
+
+
+def _clean_feed_message(message: dict[str, Any]) -> dict[str, Any]:
+    """A feed record whose text fields are text or null, whatever an older or foreign writer stored."""
+    cleaned = dict(message)
+    for field in ("ts", "stream_id", "correlation_id", "in_reply_to", "source", "destination", "context", "text"):
+        if field in cleaned and not isinstance(cleaned[field], str):
+            cleaned[field] = None
+    return cleaned
 
 
 def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None) -> FastAPI:
@@ -1230,9 +1253,9 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     )
     def add_provider(response: Response, body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
         """Add or update a runtime provider (the same store as `h-mesh-office provider-add`)."""
-        unknown = sorted(set(body) - {"name", "url", "model", "small_model", "token"})
-        if unknown:
-            raise _hire_error(f"unknown field {unknown[0]!r}")
+        if set(body) - {"name", "url", "model", "small_model", "token"}:
+            # A fixed message: a misplaced URL or token can land in a key.
+            raise _hire_error("unknown field in provider payload")
         try:
             name = provider_config.validate_name(body.get("name") if isinstance(body.get("name"), str) else "")
             url = provider_config.normalize_url(body.get("url"))
@@ -1330,14 +1353,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         """Recent raw `headless.usage` runs for an agent (newest first) and their totals."""
         _colleague_or_member(agent)
         key = prefix(settings.pod, settings.tenant, agent=agent, resource="headless.usage")
-        runs: list[dict[str, Any]] = []
-        for raw in client.lrange(key, 0, limit - 1):
-            try:
-                record = json.loads(_decode(raw))
-            except (TypeError, ValueError):
-                continue
-            if isinstance(record, dict):
-                runs.append(record)
+        runs = [r for r in (_json_record(raw) for raw in client.lrange(key, 0, limit - 1)) if r is not None]
         totals: dict[str, float] = {}
         incomplete = False
         for record in runs:
@@ -1346,8 +1362,8 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             usage = record.get("usage")
             if isinstance(usage, dict):
                 for name, value in usage.items():
-                    if isinstance(value, (int, float)) and not isinstance(value, bool):
-                        totals[name] = totals.get(name, 0) + value
+                    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                        totals[str(name)] = totals.get(str(name), 0) + value
         return {
             "agent": agent,
             "runs": runs,
@@ -1360,7 +1376,10 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         limit: int = Query(default=100, ge=1, le=1000),
     ) -> dict[str, Any]:
         feed_key = prefix(settings.pod, settings.tenant, resource="feed")
-        messages = _read_stream_entries(client, feed_key, after=after, limit=limit, preferred_field="message")
+        messages = [
+            _clean_feed_message(m)
+            for m in _read_stream_entries(client, feed_key, after=after, limit=limit, preferred_field="message")
+        ]
         return {"messages": messages, "next_cursor": messages[-1]["cursor"] if messages else after}
 
     @app.get("/messages/stream", include_in_schema=False)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 from datetime import datetime, timezone
 
 from core.keys import prefix
@@ -18,23 +19,50 @@ from .pricing import calculate_cost, load_pricing
 
 
 def _text(value) -> str:
-    return value.decode() if isinstance(value, bytes) else str(value)
+    # Strict: undecodable bytes raise UnicodeDecodeError (a ValueError); every
+    # caller treats that as "this record is unreadable" and skips it.
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
 
 def parse_timestamp(value) -> datetime | None:
+    """A UTC datetime, or None when unreadable (including near the datetime bounds)."""
     if not value:
         return None
     try:
         parsed = datetime.fromisoformat(_text(value).replace("Z", "+00:00"))
-    except (AttributeError, TypeError, ValueError):
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _fields(raw: dict) -> dict[str, str]:
     return {_text(key): _text(value) for key, value in raw.items()}
+
+
+def _refuse_constant(token: str):
+    raise ValueError(token)
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # 1e999 parses to inf; JSON clients cannot read it
+        raise ValueError(text)
+    return value
+
+
+def load_record(raw) -> dict | None:
+    """A JSON object, or None. NaN/Infinity/1e999 parse in Python but are not JSON."""
+    try:
+        record = json.loads(_text(raw), parse_constant=_refuse_constant, parse_float=_finite_float)
+    except (TypeError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def headless_usage_rows(r, pod: str, tenant: str, agent_filter: str | None, since_dt) -> list[dict]:
@@ -57,17 +85,23 @@ def headless_usage_rows(r, pod: str, tenant: str, agent_filter: str | None, sinc
         if port_type(r, pod=pod, tenant=tenant, agent=agent) not in ("headless", "openshell"):
             continue
         for raw in r.lrange(prefix(pod, tenant, agent=agent, resource="headless.usage"), 0, -1):
-            try:
-                rec = json.loads(raw)
-            except (TypeError, json.JSONDecodeError):
+            rec = load_record(raw)
+            if rec is None or not isinstance(rec.get("usage"), dict):
                 continue
-            if not isinstance(rec, dict) or not isinstance(rec.get("usage"), dict):
+            # Validate the whole record first: nothing is aggregated from one
+            # that is only partly usable.
+            cli = rec.get("cli") or "unknown"
+            model = rec.get("model")
+            if not isinstance(cli, str) or not (model is None or isinstance(model, str)):
                 continue
             if since_dt is not None:
                 ts = parse_timestamp(rec.get("ts"))
                 if ts is not None and ts < since_dt:
                     continue
-            key = (agent, rec.get("cli") or "unknown", rec.get("model"))
+            counters = {
+                str(name): value for name, value in rec["usage"].items() if _finite_number(value)
+            }
+            key = (agent, cli, model)
             row = grouped.setdefault(
                 key, {"agent": key[0], "cli": key[1], "model": key[2], "runs": 0,
                       "usage": {}, "usage_is_incomplete": False},
@@ -75,9 +109,8 @@ def headless_usage_rows(r, pod: str, tenant: str, agent_filter: str | None, sinc
             row["runs"] += 1
             if rec.get("usage_is_incomplete") is True:
                 row["usage_is_incomplete"] = True
-            for name, value in rec["usage"].items():
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    row["usage"][name] = row["usage"].get(name, 0) + value
+            for name, value in counters.items():
+                row["usage"][name] = row["usage"].get(name, 0) + value
     return [grouped[k] for k in sorted(grouped, key=lambda k: (k[0], k[1], k[2] or ""))]
 
 
@@ -96,19 +129,36 @@ def collect_usage(r, pod: str, tenant: str, *, agent: str | None = None, since_d
     latest_rate_limits = {}
 
     for item in entries:
-        raw_fields = item[1] if isinstance(item, tuple) and len(item) == 2 else item
-        fields = _fields(raw_fields) if hasattr(raw_fields, "items") else {}
+        try:
+            raw_fields = item[1] if isinstance(item, tuple) and len(item) == 2 else item
+            fields = _fields(raw_fields) if hasattr(raw_fields, "items") else {}
+        except Exception:
+            continue
         raw_usage = fields.get("usage")
         if not raw_usage:
             continue
-        try:
-            rec = json.loads(raw_usage)
-        except (TypeError, json.JSONDecodeError):
-            continue
-        if not isinstance(rec, dict):
+        rec = load_record(raw_usage)
+        if rec is None:
             continue
 
+        # Validate the whole record before touching any aggregate: one bad
+        # field (an unhashable model, a counter that is not a number) skips
+        # that record only.
         rec_agent = rec.get("agent", "unknown")
+        cli = rec.get("cli", "unknown")
+        model = rec.get("model", "unknown")
+        if not all(isinstance(value, str) for value in (rec_agent, cli, model)):
+            continue
+        try:
+            counts = {
+                name: int(rec.get(name, 0) or 0) for name in ("input", "cache_read", "cache_write", "output")
+            }
+        except (TypeError, ValueError, OverflowError):
+            continue
+        rate_limits = rec.get("rate_limits")
+        if rate_limits is not None and not isinstance(rate_limits, dict):
+            rate_limits = None
+
         if agent is not None and rec_agent != agent:
             continue
 
@@ -117,15 +167,11 @@ def collect_usage(r, pod: str, tenant: str, *, agent: str | None = None, since_d
             if ts is not None and ts < since_dt:
                 continue
 
-        cli = rec.get("cli", "unknown")
-        model = rec.get("model", "unknown")
         key = (rec_agent, cli, model)
-        aggregates[key]["input"] += int(rec.get("input", 0) or 0)
-        aggregates[key]["cache_read"] += int(rec.get("cache_read", 0) or 0)
-        aggregates[key]["cache_write"] += int(rec.get("cache_write", 0) or 0)
-        aggregates[key]["output"] += int(rec.get("output", 0) or 0)
-        if rec.get("rate_limits"):
-            latest_rate_limits[key] = rec["rate_limits"]
+        for name, value in counts.items():
+            aggregates[key][name] += value
+        if rate_limits:
+            latest_rate_limits[key] = rate_limits
 
     # Check for enrolled agents running unmeasurable CLIs (agy)
     try:

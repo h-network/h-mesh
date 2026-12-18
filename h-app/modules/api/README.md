@@ -120,8 +120,8 @@ All operator-token only (cooperation tokens receive `403`):
   message instead of falling back to the vendor. An unreadable provider store
   is a generic `500`.
 - `GET /deliveries/{stream_id}` is `h-mesh-office delivery` over HTTP (read-only,
-  no waiting): `state` is queued, delivering, delivered, failed, unresolved or
-  unknown, with `locations` and, when retained, `confirmation`. A `stream_id`
+  no waiting): `state` is queued, delivering, delivered, failed, unresolved,
+  partial (a broadcast whose copies are at different stages) or unknown, with `locations` and, when retained, `confirmation`. A `stream_id`
   that is not 32 lowercase hex characters is `400`.
 - `GET /agents/{agent}/dead?limit=` (1-200, default 50) returns the newest
   dead-lettered envelopes first, summarised (`valid`, `stream_id`, `kind`,
@@ -135,6 +135,13 @@ All operator-token only (cooperation tokens receive `403`):
   `since` is `400`. `GET /agents/{agent}/usage?limit=` (1-500, default 50)
   returns that agent's raw `headless.usage` runs, newest first, with counters
   summed over the returned runs; an agent with no runs returns an empty list.
+
+Malformed stored data never fails a listing: a dead-letter entry, feed record
+or usage record that cannot be read is reported as `valid: false`, nulled field
+by field, or skipped, while its neighbours are still returned. Identity and
+routing fields in the feed and in dead-letter summaries come from the switch's
+fixed header (`parse_for_switch`), never from the body, which `parse()` merges
+over it. `NaN`/`Infinity` in a stored usage record is treated as malformed.
 
 ### Typed OpenAPI
 
