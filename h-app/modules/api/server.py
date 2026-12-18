@@ -484,7 +484,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/board',
         },
         "/agents/{agent}/board/{ticket_id}": {
-            "desc": "PATCH: mutate a ticket on a colleague agent's board with explicit `{action}` (`retitle` with `title`, `note` with `text`, `hold` with optional `reason`, `cancel` with optional `reason`, `reopen` with optional `todo: bool`) using atomic Redis updates -> `200 {agent, state, ticket}`. DELETE: remove a ticket from the agent's board -> `200 {agent, id, state, deleted}`. Operator token only.",
+            "desc": "PATCH: mutate a ticket on a colleague agent's board with explicit `{action}` (`retitle` with `title`, `note` with `text`, `hold` with optional `reason`, `cancel` with optional `reason`, `reopen` with optional `todo: bool`) using atomic Redis updates -> `200 {agent, state, ticket}`. Intentional REST differences from `office` CLI: `hold` does not require a `reason`, and `cancel` is allowed from `hold` as well as `todo`/`doing`. DELETE: remove a ticket from the agent's board -> `200 {agent, id, state, deleted}`. Operator token only.",
             "curl": 'curl -X PATCH -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"action":"note","text":"verified"}\' http://localhost:8080/agents/sme-2/board/01234567',
         },
         "/documents": {
@@ -2230,6 +2230,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
 
     @app.get(
         "/documents/{ref}/raw",
+        response_class=Response,
         responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
     )
     def get_document_raw(ref: str) -> Response:

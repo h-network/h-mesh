@@ -233,6 +233,58 @@ class Wave3DocumentsTests(Wave3RealRedisCase):
         self.assertEqual(self.call("GET", "/documents/abcdef01")[0], 400)
         self.assertEqual(self.call("GET", "/documents/abcdef01/raw")[0], 400)
 
+    def test_document_invalid_name_redacts_sensitive_input(self):
+        for bad_name in (f"../{SECRET_PW}", f"bad!{SECRET_COOP}", "0123456789abcdef"):
+            code, err = self.call("POST", "/documents", {"name": bad_name, "text": "hello"})
+            self.assertEqual(code, 400, bad_name)
+            err_text = json.dumps(err)
+            self.assertNotIn(bad_name, err_text)
+            self.assertNotIn(SECRET_PW, err_text)
+            self.assertNotIn(SECRET_COOP, err_text)
+
+    def test_stored_surrogates_malformed_author_duplicate_preflight_and_non_utf8_sibling_prefix(self):
+        code, ok_doc = self.call("POST", "/documents", {"name": "ok.txt", "text": "clean content"})
+        self.assertEqual(code, 201)
+
+        docs_key, metas_key, names_key = doc_store._keys(self.pod, self.tenant)
+        # Non-UTF8 sibling key in docs must not break valid prefix resolution
+        self.r.hset(docs_key, b"\xff\xfe", b"garbage")
+        code, detail = self.call("GET", f"/documents/{ok_doc['short']}")
+        self.assertEqual(code, 200)
+        self.assertEqual(detail["hash"], ok_doc["hash"])
+        code, _, raw_body = raw_request(self.app, "GET", f"/documents/{ok_doc['short']}/raw")
+        self.assertEqual(code, 200)
+        self.assertEqual(raw_body, b"clean content")
+
+        # JSON-escaped lone surrogate in stored filename is isolated in GET /documents
+        bad_fn_hash = "aa" * 32
+        self.r.hset(docs_key, bad_fn_hash, b"surr-fn")
+        self.r.hset(
+            metas_key,
+            bad_fn_hash,
+            b'{"filename":"bad\\ud800.txt","size":7,"author":"api","created":"2026-12-18T00:00:00Z"}',
+        )
+        code, listed = self.call("GET", "/documents")
+        self.assertEqual(code, 200)
+        self.assertEqual([d["hash"] for d in listed["documents"]], [ok_doc["hash"]])
+        self.assertEqual(self.call("GET", f"/documents/{bad_fn_hash}")[0], 409)
+
+        # Invalid stored author (wrong type or lone surrogate) fails detail & duplicate upload
+        # cleanly with 409 WITHOUT writing any alias to docs.names
+        for idx, (payload, raw_meta) in enumerate((
+            (b"dup-bad-author-type", b'{"filename":"a.txt","size":19,"author":123,"created":"2026-12-18T00:00:00Z"}'),
+            (b"dup-bad-author-surr", b'{"filename":"b.txt","size":19,"author":"bad\\ud800","created":"2026-12-18T00:00:00Z"}'),
+        )):
+            import hashlib
+            h = hashlib.sha256(payload).hexdigest()
+            self.r.hset(docs_key, h, payload)
+            self.r.hset(metas_key, h, raw_meta)
+            self.assertEqual(self.call("GET", f"/documents/{h}")[0], 409)
+            alias = f"no-partial-alias-{idx}.txt"
+            code, _ = self.call("POST", "/documents", {"name": alias, "text": payload.decode("ascii")})
+            self.assertEqual(code, 409)
+            self.assertIsNone(self.r.hget(names_key, alias))
+
 
 class Wave3FederationTests(Wave3RealRedisCase):
     def test_coops_grant_list_revoke_enrollment_and_redaction(self):
@@ -388,6 +440,98 @@ class Wave3FederationTests(Wave3RealRedisCase):
         self.assertEqual(self.call("DELETE", "/offices/office-b")[0], 404)
         self.assertEqual(self.call("DELETE", "/offices/Bad_Name")[0], 400)
 
+    def test_offices_rejects_malformed_coop_token_without_overwriting_existing(self):
+        with patch("urllib.request.urlopen", side_effect=AssertionError("no outbound calls allowed")):
+            code, _ = self.call("POST", "/offices", {
+                "name": "office-keep",
+                "url": "https://keep.example:8443",
+                "participant": "office-a",
+                "token": SECRET_COOP,
+            })
+            self.assertEqual(code, 201)
+            orig_meta = self.r.hget(offices_key(self.pod, self.tenant), "office-keep")
+            orig_tok = self.r.hget(office_tokens_key(self.pod, self.tenant), "office-keep")
+            self.assertIsNotNone(orig_meta)
+            self.assertEqual(orig_tok, SECRET_COOP.encode("ascii"))
+
+            bad_tokens = (
+                f"not-a-coop-token-{SECRET_PW}",
+                "coop.0123456789abcdef.too-short",
+                "coop.ZZZZZZZZZZZZZZZZ." + "A" * 43,
+                "coop.0123456789abcdef." + "A" * 44,
+                f"{SECRET_COOP}\n",
+            )
+            for bad_tok in bad_tokens:
+                code, err = self.call("POST", "/offices", {
+                    "name": "office-keep",
+                    "url": "https://evil.example:8443",
+                    "participant": "office-evil",
+                    "token": bad_tok,
+                })
+                self.assertEqual(code, 400, bad_tok)
+                err_text = json.dumps(err)
+                self.assertNotIn(bad_tok, err_text)
+                self.assertNotIn(SECRET_PW, err_text)
+                self.assertEqual(self.r.hget(offices_key(self.pod, self.tenant), "office-keep"), orig_meta)
+                self.assertEqual(self.r.hget(office_tokens_key(self.pod, self.tenant), "office-keep"), orig_tok)
+
+    def test_stored_surrogates_and_huge_numbers_isolated_in_coops_and_offices(self):
+        code, good_coop = self.call("POST", "/coops", {"participant": "good-peer"})
+        self.assertEqual(code, 201)
+        ct_key = coop_tokens_key(self.pod, self.tenant)
+        self.r.hset(ct_key, b"\xff\xfe", b'{"participant":"x","kinds":["Message"],"revoked":false}')
+        self.r.hset(
+            ct_key,
+            "1111111111111111",
+            b'{"participant":"bad\\ud800","kinds":["Message"],"created_ts":1700000000,"revoked":false}',
+        )
+        self.r.hset(
+            ct_key,
+            "2222222222222222",
+            b'{"participant":"ok-kinds","kinds":["bad\\ud800"],"created_ts":1700000000,"revoked":false}',
+        )
+        # 400-digit int triggers OverflowError in float() / math.isfinite()
+        self.r.hset(
+            ct_key,
+            "3333333333333333",
+            b'{"participant":"huge-ts","kinds":["Message"],"created_ts":' + (b"9" * 400) + b',"revoked":false}',
+        )
+        # 5000-digit int triggers Python int_max_str_digits ValueError in json.loads()
+        self.r.hset(
+            ct_key,
+            "4444444444444444",
+            b'{"participant":"giant-ts","kinds":["Message"],"created_ts":' + (b"9" * 5000) + b',"revoked":false}',
+        )
+        code, listed_coops = self.call("GET", "/coops")
+        self.assertEqual(code, 200)
+        by_id = {row["id"]: row for row in listed_coops["coops"]}
+        self.assertIn(good_coop["id"], by_id)
+        self.assertIn("3333333333333333", by_id)
+        self.assertIsNone(by_id["3333333333333333"]["created_ts"])
+        self.assertIsNone(by_id["3333333333333333"]["created_at"])
+        for bad_id in ("1111111111111111", "2222222222222222", "4444444444444444"):
+            self.assertNotIn(bad_id, by_id)
+
+        code, _ = self.call("POST", "/offices", {
+            "name": "good-office", "url": "https://good.example:8443", "participant": "p1", "token": SECRET_COOP,
+        })
+        self.assertEqual(code, 201)
+        off_key = offices_key(self.pod, self.tenant)
+        self.r.hset(off_key, b"\xff\xfe", b'{"url":"https://x.example","participant":"p"}')
+        self.r.hset(
+            off_key,
+            "bad-added-by",
+            b'{"url":"https://s.example:8443","participant":"p","added_by":"bad\\ud800","added_ts":"2026-12-18T00:00:00Z"}',
+        )
+        self.r.hset(
+            off_key,
+            "bad-participant",
+            b'{"url":"https://s.example:8443","participant":"bad\\ud800","added_by":"pm"}',
+        )
+        code, listed_offices = self.call("GET", "/offices")
+        self.assertEqual(code, 200)
+        self.assertEqual([o["name"] for o in listed_offices["offices"]], ["good-office"])
+
 
 class Wave3BoardWritesTests(Wave3RealRedisCase):
     def _deliver_queued_add_ticket(self, agent: str):
@@ -517,6 +661,112 @@ class Wave3BoardWritesTests(Wave3RealRedisCase):
         self.assertEqual(self.call("PATCH", f"/agents/bob/board/{tid}", {"action": "bogus"})[0], 400)
         self.assertEqual(self.call("PATCH", f"/agents/bob/board/{tid}", {"action": "note", "text": "x\ud800"})[0], 400)
 
+    def test_patch_pre_mutation_surrogate_rejection_and_malformed_sibling_safety(self):
+        todo_key = prefix(self.pod, self.tenant, "bob", "tasks.todo")
+        hold_key = prefix(self.pod, self.tenant, "bob", "tasks.hold")
+        done_key = prefix(self.pod, self.tenant, "bob", "tasks.done")
+        doing_key = prefix(self.pod, self.tenant, "bob", "tasks.doing")
+
+        # Malformed siblings (4500-digit integer + non-UTF8) must not break POST duplicate-id,
+        # PATCH, or DELETE scans on valid tickets
+        good_tid = "44" * 16
+        good_raw = json.dumps({
+            "v": 1, "id": good_tid, "title": "Valid", "description": "OK",
+            "created_by": "api", "status": "todo", "created_ts": "2026-12-18T16:00:00Z",
+        }, separators=(",", ":")).encode("utf-8")
+        huge_sibling = b'{"v":1,"id":"9999","title":"Huge","ext":' + (b"9" * 4500) + b"}"
+        self.r.rpush(todo_key, huge_sibling, b"\xff\xfe", good_raw)
+
+        # POST duplicate-id scan must survive the 4500-digit sibling and still detect good_tid (409)
+        self.assertEqual(
+            self.call("POST", "/agents/bob/board", {"id": good_tid, "title": "Dup", "description": "D"})[0],
+            409,
+        )
+        code, queued = self.call("POST", "/agents/bob/board", {"id": "55" * 16, "title": "New", "description": "D"})
+        self.assertEqual(code, 202)
+        self.assertEqual(queued["id"], "55" * 16)
+        code, patched = self.call("PATCH", f"/agents/bob/board/{good_tid}", {"action": "retitle", "title": "Still OK"})
+        self.assertEqual(code, 200)
+        self.assertEqual(patched["ticket"]["title"], "Still OK")
+        self.assertEqual(self.call("DELETE", f"/agents/bob/board/{good_tid}")[0], 200)
+
+        # Stored lone surrogate in description: every PATCH action must 409 BEFORE mutating Redis
+        bad_tid = "66" * 16
+        bad_todo_raw = (
+            b'{"v":1,"id":"' + bad_tid.encode("ascii")
+            + b'","title":"Bad","description":"bad \\ud800","created_by":"api",'
+            + b'"status":"todo","created_ts":"2026-12-18T16:00:00Z"}'
+        )
+        self.r.delete(todo_key, hold_key, done_key, doing_key)
+        self.r.rpush(todo_key, bad_todo_raw)
+        for body in (
+            {"action": "retitle", "title": "Fixed"},
+            {"action": "note", "text": "a note"},
+            {"action": "hold", "reason": "blocked"},
+            {"action": "cancel", "reason": "nope"},
+        ):
+            code, _ = self.call("PATCH", f"/agents/bob/board/{bad_tid}", body)
+            self.assertEqual(code, 409, body)
+            self.assertEqual(self.r.lrange(todo_key, 0, -1), [bad_todo_raw], body)
+            self.assertEqual(self.r.llen(hold_key), 0, body)
+            self.assertEqual(self.r.llen(done_key), 0, body)
+
+        bad_done_raw = (
+            b'{"v":1,"id":"' + bad_tid.encode("ascii")
+            + b'","title":"Bad","description":"bad \\ud800","created_by":"api",'
+            + b'"status":"cancelled","created_ts":"2026-12-18T16:00:00Z","done_ts":"2026-12-18T16:01:00Z"}'
+        )
+        self.r.delete(todo_key)
+        self.r.rpush(done_key, bad_done_raw)
+        code, _ = self.call("PATCH", f"/agents/bob/board/{bad_tid}", {"action": "reopen", "todo": True})
+        self.assertEqual(code, 409)
+        self.assertEqual(self.r.lrange(done_key, 0, -1), [bad_done_raw])
+        self.assertEqual(self.r.llen(todo_key), 0)
+        self.assertEqual(self.r.llen(doing_key), 0)
+
+    def test_patch_retitle_and_note_cli_preservation_and_duplicate_key_parity(self):
+        todo_key = prefix(self.pod, self.tenant, "bob", "tasks.todo")
+
+        # 1. retitle uses title-token rewrite, preserving unrelated high-precision numeric extensions byte-for-byte
+        prec_tid = "77" * 16
+        precise_num = b"12345678901234567890.12345678901234567890"
+        prec_raw = (
+            b'{"v":1,"id":"' + prec_tid.encode("ascii")
+            + b'","title":"Before","description":"D","created_by":"api","status":"todo",'
+            + b'"created_ts":"2026-12-18T16:00:00Z","metric":' + precise_num + b"}"
+        )
+        self.r.rpush(todo_key, prec_raw)
+        code, res = self.call("PATCH", f"/agents/bob/board/{prec_tid}", {"action": "retitle", "title": "After"})
+        self.assertEqual(code, 200)
+        self.assertEqual(res["ticket"]["title"], "After")
+        updated_raw = self.r.lindex(todo_key, 0)
+        self.assertIn(b'"metric":' + precise_num, updated_raw)
+        self.assertIn(b'"title":"After"', updated_raw)
+
+        # 2. retitle and note both refuse duplicate top-level titles without mutating Redis
+        dup_title_tid = "88" * 16
+        dup_title_raw = (
+            b'{"v":1,"id":"' + dup_title_tid.encode("ascii")
+            + b'","title":"First","title":"Second","description":"D","status":"todo"}'
+        )
+        self.r.delete(todo_key)
+        self.r.rpush(todo_key, dup_title_raw)
+        self.assertEqual(self.call("PATCH", f"/agents/bob/board/{dup_title_tid}", {"action": "retitle", "title": "New"})[0], 409)
+        self.assertEqual(self.r.lrange(todo_key, 0, -1), [dup_title_raw])
+        self.assertEqual(self.call("PATCH", f"/agents/bob/board/{dup_title_tid}", {"action": "note", "text": "n"})[0], 409)
+        self.assertEqual(self.r.lrange(todo_key, 0, -1), [dup_title_raw])
+
+        # 3. note refuses duplicate non-title fields (matching office note) without mutating Redis
+        dup_field_tid = "99" * 16
+        dup_field_raw = (
+            b'{"v":1,"id":"' + dup_field_tid.encode("ascii")
+            + b'","title":"One","description":"D","status":"todo","ext":1,"ext":2}'
+        )
+        self.r.delete(todo_key)
+        self.r.rpush(todo_key, dup_field_raw)
+        self.assertEqual(self.call("PATCH", f"/agents/bob/board/{dup_field_tid}", {"action": "note", "text": "n"})[0], 409)
+        self.assertEqual(self.r.lrange(todo_key, 0, -1), [dup_field_raw])
+
 
 class Wave3AuthAndOpenApiTests(Wave3RealRedisCase):
     def test_coop_token_gets_403_on_every_wave3_route(self):
@@ -574,6 +824,12 @@ class Wave3AuthAndOpenApiTests(Wave3RealRedisCase):
         text = html.decode("utf-8")
         for needle in ("/documents", "/coops", "/offices", "/agents/{agent}/board/{ticket_id}"):
             self.assertIn(needle, text)
+
+    def test_openapi_document_raw_advertises_octet_stream_only(self):
+        code, spec = self.call("GET", "/openapi.json")
+        self.assertEqual(code, 200)
+        raw_200 = spec["paths"]["/documents/{ref}/raw"]["get"]["responses"]["200"]
+        self.assertEqual(set(raw_200["content"].keys()), {"application/octet-stream"})
 
 
 if __name__ == "__main__":

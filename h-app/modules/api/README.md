@@ -523,7 +523,7 @@ that never echo tokens, URLs, or unknown keys, and never make outbound requests:
 | `POST /coops` | `201`: `{participant, kinds?}` (default `["Message"]`). Marks `interoffice-participants`, queues `StartAgent` (`port_type="api"`) if unenrolled (`409` if already enrolled as non-api), mints via `lib.coop_tokens.grant`, and returns `{id, participant, kinds, token}` ONCE. |
 | `DELETE /coops/{token_id}` | `200`: revokes via `lib.coop_tokens.revoke` -> `{id, revoked: true}` (`400` invalid 16-hex id, `404` unknown/already revoked). |
 | `GET /offices` | `200`: `{offices: [...]}` metadata only (`name`, `url`, `participant`, `added_by`, `added_ts`, `has_ca_cert`); never returns tokens or host `ca_cert` paths. |
-| `POST /offices` | `201`: `{name, url, participant, token, allow_http?}` (write-only token; rejects arbitrary `ca_cert` paths and non-loopback plaintext `http://` unless `allow_http=true` or `H_MESH_ALLOW_PLAINTEXT=1`; zero remote probing). Writes `offices.tokens` first then `offices`, marks `relay` interoffice and queues `StartAgent` for `relay` if absent, and returns redacted metadata only. |
+| `POST /offices` | `201`: `{name, url, participant, token, allow_http?}` (write-only `coop.<16 hex>.<43 chars>` cooperation token validated locally before any write; rejects arbitrary `ca_cert` paths and non-loopback plaintext `http://` unless `allow_http=true` or `H_MESH_ALLOW_PLAINTEXT=1`; zero remote probing). Writes `offices.tokens` first then `offices`, marks `relay` interoffice and queues `StartAgent` for `relay` if absent, and returns redacted metadata only. |
 | `DELETE /offices/{name}` | `200`: deletes from both `offices` and `offices.tokens` -> `{removed}` (`400` invalid name, `404` unknown). |
 
 ### Task board writes (`/agents/{agent}/board`)
@@ -534,5 +534,10 @@ colleague agents (`tmux`, `headless`, `openshell`; `404` unknown, `400` non-coll
 | route | behavior |
 |---|---|
 | `POST /agents/{agent}/board` | `202`: `{title, description, priority?, related?, id?, authority?}` (checks duplicate `id` across board states -> `409`; allocates 32-hex `id` if omitted) and dispatches an `AddTicket` envelope via `core.channels.send` -> `{id, agent, title, stream_id, correlation_id, status: "queued"}`. |
-| `PATCH /agents/{agent}/board/{ticket_id}` | `200`: explicit `{action}` mutations matching `office` CLI semantics with atomic Redis updates: `retitle` (`title`), `note` (`text`), `hold` (optional `reason`), `cancel` (optional `reason`), `reopen` (optional `todo: bool`) -> `{agent, state, ticket}` (`404` missing, `409` invalid state transition or busy `doing` slot). |
+| `PATCH /agents/{agent}/board/{ticket_id}` | `200`: explicit `{action}` mutations matching `office` CLI semantics with atomic Redis updates: `retitle` (`title`), `note` (`text`), `hold` (optional `reason`), `cancel` (optional `reason`), `reopen` (optional `todo: bool`) -> `{agent, state, ticket}` (`404` missing, `409` invalid state transition, malformed stored target, or busy `doing` slot). |
 | `DELETE /agents/{agent}/board/{ticket_id}` | `200`: removes ticket from `agent`'s board -> `{agent, id, state, deleted: true}` (`404` missing, `400` invalid id/non-colleague). |
+
+Intentional REST differences from the `office` CLI on `PATCH /agents/{agent}/board/{ticket_id}`:
+
+- **REST `hold` does not require a `reason`** (`reason` is optional, whereas `office hold` requires a reason).
+- **REST `cancel` is allowed from `hold`** (as well as `todo` and `doing`), so operators can cancel a parked ticket in one step without unholding it first.

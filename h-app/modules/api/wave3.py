@@ -7,6 +7,7 @@ outbound network calls.
 from __future__ import annotations
 
 import base64
+import hashlib
 import ipaddress
 import json
 import math
@@ -45,12 +46,15 @@ from lib.board_interaction import (
     BoardError,
     authority_block,
     normalize_ticket,
+    reject_duplicate_keys,
+    replace_top_level_title,
     serialize_ticket,
     valid_notes,
 )
 from lib.reply_correlation import is_valid_reply_id
 
 _COOP_TOKEN_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_COOP_TOKEN_RE = re.compile(r"^coop\.[0-9a-f]{16}\.[A-Za-z0-9_-]{43}$")
 _TICKET_REF_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _RESERVED_COOP_PARTICIPANTS = frozenset({"api", "host", RELAY_PARTICIPANT})
@@ -124,6 +128,40 @@ def _safe_decode(value: Any) -> str | None:
     return None
 
 
+def _safe_json_loads(raw: Any, *, object_pairs_hook=None) -> Any:
+    text = _safe_decode(raw)
+    if text is None:
+        return None
+    try:
+        return json.loads(text, object_pairs_hook=object_pairs_hook)
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _clean_str(value: Any) -> str | None:
+    if not isinstance(value, str) or has_lone_surrogate(value):
+        return None
+    return value
+
+
+def _clean_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _clean_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0 or value > 10**18:
+        return None
+    return value
+
+
 def _bad_request(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
@@ -162,14 +200,56 @@ def _validate_office_url_redacted(raw: Any, *, allow_http: bool) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _parse_stored_doc_meta(raw_meta: Any, *, strict: bool) -> dict[str, Any] | None:
+    """Validate stored ``docs.meta`` JSON and its projected fields."""
+    if raw_meta is None:
+        return {}
+    parsed = _safe_json_loads(raw_meta)
+    if not isinstance(parsed, dict):
+        if strict:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="stored document metadata is malformed",
+            )
+        return None
+    clean: dict[str, Any] = {}
+    for field in ("filename", "mime_type", "author", "created"):
+        val = parsed.get(field)
+        if val is None:
+            clean[field] = None
+        else:
+            checked = _clean_str(val)
+            if checked is None:
+                if strict:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="stored document metadata is malformed",
+                    )
+                return None
+            clean[field] = checked
+    raw_size = parsed.get("size")
+    if raw_size is None:
+        clean["size"] = None
+    else:
+        checked_size = _clean_nonneg_int(raw_size)
+        if checked_size is None:
+            if strict:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="stored document metadata is malformed",
+                )
+            return None
+        clean["size"] = checked_size
+    return clean
+
+
 def _normalize_doc_row(doc_hash: str, meta: dict[str, Any], names: list[str]) -> dict[str, Any]:
-    filename = meta.get("filename") if isinstance(meta.get("filename"), str) else None
-    mime_type = meta.get("mime_type") if isinstance(meta.get("mime_type"), str) else None
-    raw_size = meta.get("size")
-    size = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0 else None
-    author = meta.get("author") if isinstance(meta.get("author"), str) else None
-    created = meta.get("created") if isinstance(meta.get("created"), str) else None
-    clean_names = sorted(n for n in names if isinstance(n, str) and n)
+    filename = _clean_str(meta.get("filename"))
+    mime_type = _clean_str(meta.get("mime_type"))
+    size = _clean_nonneg_int(meta.get("size"))
+    author = _clean_str(meta.get("author"))
+    created = _clean_str(meta.get("created"))
+    clean_names = sorted(n for n in names if _clean_str(n))
     return {
         "hash": doc_hash,
         "short": doc_store.short(doc_hash),
@@ -195,8 +275,11 @@ def create_document(client: Any, *, pod: str, tenant: str, body: dict[str, Any])
         raise _bad_request("name must be a string")
     try:
         name = doc_store.validate_name(raw_name)
-    except doc_store.DocError as exc:
-        raise _bad_request(str(exc)) from None
+    except doc_store.DocError:
+        raise _bad_request(
+            "invalid document name: must be 1-128 chars of letters, digits, '.', '_' or '-', "
+            "starting with a letter or digit, and not a hex hash prefix"
+        ) from None
 
     has_b64 = "content_base64" in body and body["content_base64"] is not None
     has_text = "text" in body and body["text"] is not None
@@ -229,8 +312,17 @@ def create_document(client: Any, *, pod: str, tenant: str, body: dict[str, Any])
         guessed, _ = mimetypes.guess_type(name)
         mime_type = guessed or "application/octet-stream"
 
+    # Preflight existing duplicate metadata BEFORE doc_store.put so a corrupt
+    # stored record fails cleanly without creating a partial alias in docs.names.
+    docs_key, metas_key, _ = doc_store._keys(pod, tenant)
+    candidate_hash = hashlib.sha256(data).hexdigest()
+    existing_meta: dict[str, Any] | None = None
+    if client.hexists(docs_key, candidate_hash):
+        raw_existing_meta = client.hget(metas_key, candidate_hash)
+        existing_meta = _parse_stored_doc_meta(raw_existing_meta, strict=True)
+
     try:
-        doc_hash, _created = doc_store.put(
+        doc_hash, created = doc_store.put(
             client,
             pod=pod,
             tenant=tenant,
@@ -240,25 +332,14 @@ def create_document(client: Any, *, pod: str, tenant: str, body: dict[str, Any])
             mime_type=mime_type,
             name=name,
         )
-    except doc_store.DocError as exc:
-        raise _bad_request(str(exc)) from None
+    except doc_store.DocError:
+        raise _bad_request("invalid document payload") from None
 
-    _, metas_key, _ = doc_store._keys(pod, tenant)
-    by = "api"
-    ts = _now_iso_utc()
-    raw_meta = client.hget(metas_key, doc_hash)
-    if raw_meta is not None:
-        meta_text = _safe_decode(raw_meta)
-        if meta_text is not None:
-            try:
-                parsed_meta = json.loads(meta_text)
-                if isinstance(parsed_meta, dict):
-                    if isinstance(parsed_meta.get("author"), str):
-                        by = parsed_meta["author"]
-                    if isinstance(parsed_meta.get("created"), str):
-                        ts = parsed_meta["created"]
-            except json.JSONDecodeError:
-                pass
+    meta_for_resp = existing_meta if (not created and existing_meta) else _parse_stored_doc_meta(
+        client.hget(metas_key, doc_hash), strict=True
+    )
+    by = (meta_for_resp or {}).get("author") or "api"
+    ts = (meta_for_resp or {}).get("created") or _now_iso_utc()
 
     return {
         "hash": doc_hash,
@@ -272,21 +353,6 @@ def create_document(client: Any, *, pod: str, tenant: str, body: dict[str, Any])
 
 
 def list_documents(client: Any, *, pod: str, tenant: str) -> list[dict[str, Any]]:
-    try:
-        rows = doc_store.listing(client, pod=pod, tenant=tenant)
-        return [
-            _normalize_doc_row(
-                row["hash"],
-                row,
-                row.get("names", []) if isinstance(row.get("names"), list) else [],
-            )
-            for row in rows
-            if isinstance(row, dict) and isinstance(row.get("hash"), str)
-        ]
-    except (ValueError, TypeError, KeyError, UnicodeDecodeError):
-        pass
-
-    # Fallback when Redis holds a malformed docs.meta / docs.names record.
     _, metas_key, names_key = doc_store._keys(pod, tenant)
     by_hash: dict[str, list[str]] = {}
     for raw_name, raw_hash in (client.hgetall(names_key) or {}).items():
@@ -298,14 +364,10 @@ def list_documents(client: Any, *, pod: str, tenant: str) -> list[dict[str, Any]
     results: list[dict[str, Any]] = []
     for raw_hash, raw_meta in (client.hgetall(metas_key) or {}).items():
         hash_str = _safe_decode(raw_hash)
-        meta_str = _safe_decode(raw_meta)
-        if not hash_str or meta_str is None:
+        if not hash_str:
             continue
-        try:
-            meta = json.loads(meta_str)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(meta, dict):
+        meta = _parse_stored_doc_meta(raw_meta, strict=False)
+        if meta is None:
             continue
         results.append(_normalize_doc_row(hash_str, meta, by_hash.get(hash_str, [])))
     return sorted(results, key=lambda row: (row.get("ts") or "", row["hash"]))
@@ -324,41 +386,47 @@ def _resolve_document_ref(client: Any, *, pod: str, tenant: str, ref: str) -> tu
     if has_scheme and (len(bare) < doc_store.MIN_PREFIX or not doc_store._HEX.fullmatch(bare.lower())):
         raise _bad_request("invalid document reference")
 
-    try:
-        doc_hash = doc_store.resolve(client, pod=pod, tenant=tenant, ref=stripped)
-    except doc_store.DocError as exc:
-        msg = str(exc)
-        if "ambiguous" in msg:
-            raise _bad_request("ambiguous document reference") from None
-        if "empty" in msg:
-            raise _bad_request("invalid document reference") from None
-        if "no document matches" in msg:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="document not found") from None
-        if "no document named" in msg:
-            try:
-                doc_store.validate_name(bare)
-            except doc_store.DocError:
-                raise _bad_request("invalid document reference") from None
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="document not found") from None
-        raise _bad_request("invalid document reference") from None
-
     docs_key, metas_key, names_key = doc_store._keys(pod, tenant)
+    doc_hash: str | None = None
+    if not has_scheme:
+        raw_named = client.hget(names_key, stripped)
+        if raw_named is not None:
+            doc_hash = _safe_decode(raw_named)
+            if not doc_hash:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="stored document reference is malformed",
+                )
+
+    if doc_hash is None:
+        lower = bare.lower()
+        if len(lower) < doc_store.MIN_PREFIX or not doc_store._HEX.fullmatch(lower):
+            if not has_scheme:
+                try:
+                    doc_store.validate_name(bare)
+                except doc_store.DocError:
+                    raise _bad_request("invalid document reference") from None
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="document not found")
+            raise _bad_request("invalid document reference")
+        # Isolate non-UTF8 or surrogate sibling keys in docs while matching prefixes.
+        matches: list[str] = []
+        for raw_key in client.hkeys(docs_key) or []:
+            key_str = _safe_decode(raw_key)
+            if key_str is not None and key_str.startswith(lower):
+                matches.append(key_str)
+        matches.sort()
+        if not matches:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="document not found")
+        if len(matches) > 1:
+            raise _bad_request("ambiguous document reference")
+        doc_hash = matches[0]
+
     raw_data = client.hget(docs_key, doc_hash)
     if raw_data is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="document not found")
     data = bytes(raw_data) if isinstance(raw_data, (bytes, bytearray)) else str(raw_data).encode("utf-8")
 
-    meta: dict[str, Any] = {}
-    raw_meta = client.hget(metas_key, doc_hash)
-    if raw_meta is not None:
-        meta_str = _safe_decode(raw_meta)
-        if meta_str is not None:
-            try:
-                parsed = json.loads(meta_str)
-                if isinstance(parsed, dict):
-                    meta = parsed
-            except json.JSONDecodeError:
-                meta = {}
+    meta = _parse_stored_doc_meta(client.hget(metas_key, doc_hash), strict=True) or {}
 
     names: list[str] = []
     for raw_name, raw_target in (client.hgetall(names_key) or {}).items():
@@ -397,25 +465,34 @@ def get_document_raw(client: Any, *, pod: str, tenant: str, ref: str) -> tuple[b
 # ---------------------------------------------------------------------------
 
 
-def _format_coop_row(token_id: str, record: dict[str, Any]) -> dict[str, Any] | None:
+def _format_coop_row(token_id: Any, record: dict[str, Any]) -> dict[str, Any] | None:
     if record.get("revoked"):
         return None
-    participant = record.get("participant")
-    if not isinstance(token_id, str) or not token_id or not isinstance(participant, str) or not participant:
+    clean_id = _clean_str(token_id)
+    participant = _clean_str(record.get("participant"))
+    if not clean_id or not participant:
         return None
     raw_kinds = record.get("kinds")
-    kinds = [k for k in raw_kinds if isinstance(k, str)] if isinstance(raw_kinds, list) else []
-    raw_ts = record.get("created_ts")
-    created_ts: float | None = None
+    if raw_kinds is None:
+        kinds: list[str] = []
+    elif isinstance(raw_kinds, list):
+        kinds = []
+        for item in raw_kinds:
+            cleaned_kind = _clean_str(item)
+            if cleaned_kind is None:
+                return None
+            kinds.append(cleaned_kind)
+    else:
+        kinds = []
+    created_ts = _clean_finite_float(record.get("created_ts"))
     created_at: str | None = None
-    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts):
-        created_ts = float(raw_ts)
+    if created_ts is not None:
         try:
             created_at = datetime.fromtimestamp(created_ts, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
         except (OverflowError, OSError, ValueError):
             created_at = None
     return {
-        "id": token_id,
+        "id": clean_id,
         "participant": participant,
         "kinds": kinds,
         "created_at": created_at,
@@ -424,30 +501,12 @@ def _format_coop_row(token_id: str, record: dict[str, Any]) -> dict[str, Any] | 
 
 
 def list_active_coops(client: Any, *, pod: str, tenant: str) -> list[dict[str, Any]]:
-    try:
-        raw_rows = coop_tokens.list_tokens(client, pod, tenant)
-        rows: list[dict[str, Any]] = []
-        for raw_row in raw_rows:
-            if not isinstance(raw_row, dict):
-                continue
-            formatted = _format_coop_row(raw_row.get("token_id"), raw_row)
-            if formatted is not None:
-                rows.append(formatted)
-        return rows
-    except (TypeError, ValueError, UnicodeDecodeError):
-        pass
-
-    # Fallback when a stored coop-tokens entry has malformed field types (e.g. non-list kinds or string created_ts).
-    rows = []
+    rows: list[dict[str, Any]] = []
     for raw_id, raw_val in (client.hgetall(coop_tokens.coop_tokens_key(pod, tenant)) or {}).items():
         token_id = _safe_decode(raw_id)
-        val_str = _safe_decode(raw_val)
-        if not token_id or val_str is None:
+        if not token_id:
             continue
-        try:
-            record = json.loads(val_str)
-        except json.JSONDecodeError:
-            continue
+        record = _safe_json_loads(raw_val)
         if not isinstance(record, dict):
             continue
         formatted = _format_coop_row(token_id, record)
@@ -543,26 +602,34 @@ def list_offices(client: Any, *, pod: str, tenant: str) -> list[dict[str, Any]]:
         if name:
             decoded_items.append((name, raw_val))
     for name, raw_val in sorted(decoded_items, key=lambda pair: pair[0]):
-        val_str = _safe_decode(raw_val)
-        if val_str is None:
-            continue
-        try:
-            rec = json.loads(val_str)
-        except json.JSONDecodeError:
-            continue
+        rec = _safe_json_loads(raw_val)
         if not isinstance(rec, dict):
             continue
-        url = rec.get("url")
-        participant = rec.get("participant")
-        if not isinstance(url, str) or not url or not isinstance(participant, str) or not participant:
+        url = _clean_str(rec.get("url"))
+        participant = _clean_str(rec.get("participant"))
+        if not url or not participant:
             continue
+        raw_added_by = rec.get("added_by")
+        if raw_added_by is None:
+            added_by = None
+        else:
+            added_by = _clean_str(raw_added_by)
+            if added_by is None:
+                continue
+        raw_added_ts = rec.get("added_ts")
+        if raw_added_ts is None:
+            added_ts = None
+        else:
+            added_ts = _clean_str(raw_added_ts)
+            if added_ts is None:
+                continue
         rows.append(
             {
                 "name": name,
                 "url": url,
                 "participant": participant,
-                "added_by": rec["added_by"] if isinstance(rec.get("added_by"), str) else None,
-                "added_ts": rec["added_ts"] if isinstance(rec.get("added_ts"), str) else None,
+                "added_by": added_by,
+                "added_ts": added_ts,
                 "has_ca_cert": isinstance(rec.get("ca_cert"), str) and bool(rec["ca_cert"]),
             }
         )
@@ -605,10 +672,8 @@ def add_office(client: Any, *, pod: str, tenant: str, body: dict[str, Any]) -> d
     url = _validate_office_url_redacted(body.get("url"), allow_http=allow_http)
 
     raw_token = body.get("token")
-    if not isinstance(raw_token, str) or not raw_token or any(
-        c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw_token
-    ):
-        raise _bad_request("token must be a non-empty single-line string without spaces")
+    if not isinstance(raw_token, str) or not _COOP_TOKEN_RE.fullmatch(raw_token):
+        raise _bad_request("token must be a cooperation token of the form coop.<16 hex>.<43 chars>")
     token = raw_token
 
     relay_enrolled = is_member(client, pod=pod, tenant=tenant, agent=RELAY_PARTICIPANT)
@@ -697,14 +762,35 @@ def _require_colleague_board(client: Any, *, pod: str, tenant: str, agent: str) 
     return keys
 
 
+def _safe_normalize_ticket(raw: Any, *, state: str) -> dict[str, Any] | None:
+    try:
+        return normalize_ticket(raw, state=state)
+    except (BoardError, ValueError, TypeError, RecursionError, OverflowError, UnicodeError):
+        return None
+
+
+def _assert_serializable_ticket(ticket: dict[str, Any]) -> None:
+    """Validate projected ticket BEFORE mutating Redis so malformed targets never partially commit."""
+    if has_lone_surrogate(ticket):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="stored ticket is malformed and cannot be updated",
+        )
+    try:
+        json.dumps(ticket, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError, UnicodeEncodeError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="stored ticket is malformed and cannot be updated",
+        ) from None
+
+
 def _board_state_holding(client: Any, keys: dict[str, str], ticket_id: str) -> str | None:
     for state in ("todo", "doing", "hold", "done"):
         for raw in client.lrange(keys[state], 0, -1) or []:
-            try:
-                if normalize_ticket(raw, state=state)["id"] == ticket_id:
-                    return state
-            except BoardError:
-                continue
+            ticket = _safe_normalize_ticket(raw, state=state)
+            if ticket is not None and ticket["id"] == ticket_id:
+                return state
     return None
 
 
@@ -712,11 +798,8 @@ def _find_ticket(client: Any, keys: dict[str, str], reference: str) -> tuple[str
     matches: list[tuple[str, Any, dict[str, Any]]] = []
     for state in ("todo", "doing", "hold", "done"):
         for raw in client.lrange(keys[state], 0, -1) or []:
-            try:
-                ticket = normalize_ticket(raw, state=state)
-            except BoardError:
-                continue
-            if ticket["id"].startswith(reference):
+            ticket = _safe_normalize_ticket(raw, state=state)
+            if ticket is not None and ticket["id"].startswith(reference):
                 matches.append((state, raw, ticket))
     if not matches:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ticket not found")
@@ -728,7 +811,7 @@ def _find_ticket(client: Any, keys: dict[str, str], reference: str) -> tuple[str
     return matches[0]
 
 
-def _atomic_rewrite_ticket(client: Any, *, key: str, raw: Any, replacement: str) -> None:
+def _atomic_rewrite_ticket(client: Any, *, key: str, raw: Any, replacement: str | bytes) -> None:
     if hasattr(client, "eval"):
         try:
             ok = client.eval(_ATOMIC_REWRITE, 1, key, raw, replacement)
@@ -810,16 +893,27 @@ def _atomic_transition_ticket(
     client.rpush(destination_key, replacement)
 
 
-def _stored_ticket_dict(raw: Any, normalized: dict[str, Any]) -> dict[str, Any]:
+def _parse_stored_ticket_strict(raw: Any) -> dict[str, Any]:
+    """Parse stored ticket JSON refusing duplicate keys at any object level (matching office note)."""
     text = _safe_decode(raw)
-    if text is not None:
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-    return dict(normalized)
+    if text is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="stored ticket is malformed and cannot be updated",
+        )
+    try:
+        parsed = json.loads(text, object_pairs_hook=reject_duplicate_keys)
+    except (BoardError, ValueError, TypeError, RecursionError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="stored ticket is malformed and cannot be updated",
+        ) from None
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="stored ticket is malformed and cannot be updated",
+        )
+    return parsed
 
 
 def enqueue_board_ticket(
@@ -980,9 +1074,20 @@ def patch_board_ticket(
                 detail="cannot retitle a finished ticket",
             )
         old_title = normalized["title"]
-        stored = _stored_ticket_dict(raw, normalized)
-        stored["title"] = new_title
-        replacement = serialize_ticket(stored)
+        try:
+            replacement = replace_top_level_title(raw, new_title)
+        except BoardError:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="stored ticket is malformed and cannot be updated",
+            ) from None
+        projected = _safe_normalize_ticket(replacement, state=state)
+        if projected is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="stored ticket is malformed and cannot be updated",
+            )
+        _assert_serializable_ticket(projected)
         _atomic_rewrite_ticket(client, key=keys[state], raw=raw, replacement=replacement)
         try:
             record_task_event(
@@ -992,7 +1097,7 @@ def patch_board_ticket(
             log_record("api", "task_retitled", destination=agent, task_id=normalized["id"], title=new_title, old_title=old_title)
         except Exception:
             pass
-        return {"agent": agent, "state": state, "ticket": normalize_ticket(stored, state=state)}
+        return {"agent": agent, "state": state, "ticket": projected}
 
     if action == "note":
         if state not in ("todo", "doing", "hold"):
@@ -1000,7 +1105,12 @@ def patch_board_ticket(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="cannot note a finished ticket; reopen it first",
             )
-        stored = _stored_ticket_dict(raw, normalized)
+        stored = _parse_stored_ticket_strict(raw)
+        if has_lone_surrogate(stored):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="stored ticket is malformed and cannot be updated",
+            )
         notes = stored.get("notes", [])
         if not isinstance(notes, list):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="stored ticket has malformed notes")
@@ -1012,6 +1122,13 @@ def patch_board_ticket(
         notes = list(notes)
         notes.append({"ts": now, "by": "api", "text": note_text})
         stored["notes"] = notes
+        projected = _safe_normalize_ticket(stored, state=state)
+        if projected is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="stored ticket is malformed and cannot be updated",
+            )
+        _assert_serializable_ticket(projected)
         replacement = serialize_ticket(stored)
         _atomic_rewrite_ticket(client, key=keys[state], raw=raw, replacement=replacement)
         try:
@@ -1019,7 +1136,7 @@ def patch_board_ticket(
             log_record("api", "task_noted", destination=agent, task_id=normalized["id"], title=normalized["title"])
         except Exception:
             pass
-        return {"agent": agent, "state": state, "ticket": normalize_ticket(stored, state=state)}
+        return {"agent": agent, "state": state, "ticket": projected}
 
     if action == "hold":
         if state not in ("doing", "todo"):
@@ -1032,6 +1149,7 @@ def patch_board_ticket(
         ticket["held_ts"] = now
         if reason is not None:
             ticket["hold_reason"] = reason
+        _assert_serializable_ticket(ticket)
         _atomic_transition_ticket(
             client,
             source_key=keys[state],
@@ -1060,6 +1178,7 @@ def patch_board_ticket(
             if len(notes) < NOTES_MAX:
                 notes.append({"ts": now, "by": "api", "text": f"cancelled: {reason}"})
                 ticket["notes"] = notes
+        _assert_serializable_ticket(ticket)
         _atomic_transition_ticket(
             client,
             source_key=keys[state],
@@ -1101,6 +1220,7 @@ def patch_board_ticket(
         ticket["status"] = "doing"
         ticket["started_ts"] = now
         dest_state = "doing"
+    _assert_serializable_ticket(ticket)
     _atomic_transition_ticket(
         client,
         source_key=keys["done"],
@@ -1124,6 +1244,11 @@ def delete_board_ticket(
     if not isinstance(ticket_id, str) or has_lone_surrogate(ticket_id) or not _TICKET_REF_RE.fullmatch(ticket_id):
         raise _bad_request("invalid ticket id")
     state, raw, ticket = _find_ticket(client, keys, ticket_id)
+    if has_lone_surrogate(ticket.get("id")):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="stored ticket is malformed and cannot be updated",
+        )
     if not client.lrem(keys[state], 1, raw):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
