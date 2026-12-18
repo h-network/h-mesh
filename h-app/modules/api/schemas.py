@@ -202,6 +202,36 @@ class RunCancelResponse(BaseModel):
     status: Literal["cancel_requested"]
 
 
+class AgUiMessage(_Open):
+    """One AG-UI 1.0 message entry inside ``RunAgentInput.messages``."""
+
+    id: str = Field(description="non-empty message identifier required by AG-UI 1.0")
+    role: Literal["user", "assistant", "system", "developer", "tool", "activity", "reasoning"] = Field(
+        description="AG-UI 1.0 message role"
+    )
+    content: Any = Field(
+        default=None,
+        description="message content (for `user`, a string or list of AG-UI content parts such as `[{'type':'text','text':'...'}]`)",
+    )
+
+
+class RunAgentInput(_Open):
+    """AG-UI 1.0 ``RunAgentInput`` request payload for ``POST /agents/{agent}/ag-ui``."""
+
+    threadId: str = Field(description="conversation thread id; hashed to an isolated ChatMemory context (`agui-<24 hex>`)")
+    runId: str = Field(description="caller-chosen AG-UI run identifier echoed in RUN_STARTED and RUN_FINISHED")
+    messages: list[AgUiMessage] = Field(
+        description="AG-UI 1.0 conversation messages; h-mesh manages per-thread history in ChatMemory, so the final entry must have `role == 'user'` (trailing tool/assistant continuations are rejected with 400)"
+    )
+    protocolVersion: str | None = Field(default=None, description="optional AG-UI protocol version (e.g. `1.0`)")
+    parentRunId: str | None = None
+    state: Any = None
+    tools: list[dict[str, Any]] | None = None
+    context: list[dict[str, Any]] | None = None
+    forwardedProps: dict[str, Any] | None = None
+    resume: Any = None
+
+
 # --- deliveries and dead letters ---------------------------------------------
 
 class DeliveryLocation(BaseModel):
@@ -287,4 +317,4 @@ class AgentUsageResponse(BaseModel):
     summary: AgentUsageSummary
 
 
-REQUEST_MODELS = (HireRequest, ProviderWriteRequest)
+REQUEST_MODELS = (HireRequest, ProviderWriteRequest, AgUiMessage, RunAgentInput)
