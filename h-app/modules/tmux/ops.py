@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -21,12 +22,25 @@ from lib.profile_env import resolve_claude_profile_env
 from services.claude_statusline import install_statusline
 
 
-# Seconds between the paste and the Enter. `paste-buffer -p` only emits the
-# bracket markers when the application has asked for bracketed paste mode; a
-# CLI that never does gets the old behaviour, and this delay is what that case
-# still relies on. 0.5 is the margin decision across CLIs (Claude Code Ink,
-# codex, agy) to ensure Enter keystrokes are never swallowed into input boxes.
-ENTER_DELAY = float(os.environ.get("PASTE_ENTER_DELAY", "0.5"))
+# Optional override for a delay (in seconds) between paste-buffer and Enter.
+# Default is 0: `submit_text` sanitizes bracketed-paste escapes, strips
+# trailing CR/LF, preserves internal newlines (`-r`), and chains
+# `paste-buffer -p -r -d ; send-keys Enter` in one single tmux invocation so
+# Enter is emitted immediately outside ESC[201~ without a separate sleep or
+# subprocess round-trip. Operators can still set `PASTE_ENTER_DELAY > 0` as a
+# fallback for a non-standard CLI if ever needed.
+def _parse_enter_delay(raw: str | None) -> float:
+    if not raw:
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    return value if math.isfinite(value) and value > 0 else 0.0
+
+
+ENTER_DELAY = _parse_enter_delay(os.environ.get("PASTE_ENTER_DELAY"))
+_BRACKETED_PASTE_SEQUENCES = ("\x1b[200~", "\x1b[201~", "\x9b200~", "\x9b201~")
 OFFICE_TOOLS_CMD = os.environ.get("OFFICE_TOOLS", "h-mesh-office")
 OFFICE_TOOLS_ENV = f"OFFICE_TOOLS={OFFICE_TOOLS_CMD}"
 
@@ -1437,6 +1451,27 @@ def create_run_window(
     return window_name
 
 
+def _prepare_paste_text(text: str) -> str:
+    """Sanitize and normalize text before loading into a tmux paste buffer.
+
+    tmux ``paste-buffer -p`` wraps the buffer in ``ESC[200~`` / ``ESC[201~``
+    when the pane enabled bracketed paste, but does not sanitize those markers
+    out of the buffer itself. Removing them in a fixpoint loop prevents embedded
+    or nested markers (such as ``ESC[ESC[201~201~``) from breaking out of
+    bracketed paste mid-message. Trailing CR/LF is stripped afterward so a
+    single-line message does not pick up a trailing blank line before Enter.
+    """
+    cleaned = text
+    while True:
+        updated = cleaned
+        for seq in _BRACKETED_PASTE_SEQUENCES:
+            updated = updated.replace(seq, "")
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned.rstrip("\r\n")
+
+
 def submit_text(
     session_name: str,
     agent_name: str,
@@ -1450,23 +1485,45 @@ def submit_text(
     nonce = os.urandom(8).hex()
     sid_part = f"_{stream_id}" if stream_id else ""
     buf_name = f"hmesh_{agent_name}{sid_part}_{nonce}"
+    payload = _prepare_paste_text(text)
 
     def checked(command: str, result: tuple[int, str, str]) -> None:
         code, _, stderr = result
         if code != 0:
             raise TmuxCommandError(command, code, stderr)
 
+    buffer_loaded = False
     try:
+        if not payload:
+            # tmux `load-buffer -` with 0 bytes exits 0 without creating a
+            # buffer, so skip paste-buffer and submit Enter directly.
+            checked("send-keys", run_tmux("send-keys", "-t", target, "Enter", socket=socket))
+            return
         checked(
             "load-buffer",
-            run_tmux("load-buffer", "-b", buf_name, "-", socket=socket, input_data=text),
+            run_tmux("load-buffer", "-b", buf_name, "-", socket=socket, input_data=payload),
         )
-        checked(
-            "paste-buffer",
-            run_tmux("paste-buffer", "-b", buf_name, "-p", "-d", "-t", target, socket=socket),
-        )
-        time.sleep(ENTER_DELAY)
-        checked("send-keys", run_tmux("send-keys", "-t", target, "Enter", socket=socket))
+        buffer_loaded = True
+        if ENTER_DELAY > 0:
+            checked(
+                "paste-buffer",
+                run_tmux("paste-buffer", "-b", buf_name, "-p", "-r", "-d", "-t", target, socket=socket),
+            )
+            time.sleep(ENTER_DELAY)
+            checked("send-keys", run_tmux("send-keys", "-t", target, "Enter", socket=socket))
+        else:
+            checked(
+                "paste-buffer",
+                run_tmux(
+                    "paste-buffer", "-b", buf_name, "-p", "-r", "-d", "-t", target,
+                    ";", "send-keys", "-t", target, "Enter",
+                    socket=socket,
+                ),
+            )
     except Exception:
-        run_tmux("delete-buffer", "-b", buf_name, socket=socket)
+        if buffer_loaded:
+            try:
+                run_tmux("delete-buffer", "-b", buf_name, socket=socket)
+            except Exception:
+                pass
         raise
