@@ -144,10 +144,13 @@ fixed header (`parse_for_switch`), never from the body, which `parse()` merges
 over it. `NaN`/`Infinity`/`1e999`, a counter beyond +-2^53 (including a
 400-digit integer) and a record that is not valid UTF-8 are treated as
 malformed; a malformed optional `rate_limits` is dropped while the row keeps
-its counts. The stream reader (`/messages`, `/messages/stream`, mailboxes,
-activity, alerts) skips an entry that is undecodable, not JSON or not a JSON
-object, and the cursor (`next_cursor`, SSE `id`) still advances past it, so a
-page of bad entries cannot stall a client.
+its counts. The shared stream reader skips an entry that is undecodable, not
+JSON or not a JSON object. Only the office feed's `GET /messages` uses the last
+raw id for `next_cursor`, and SSE streams advance their own read position past
+skipped entries (they still emit `id:` only for entries they send), so a page of
+bad entries cannot stall those two. The mailbox, activity and alerts REST
+endpoints still derive `next_cursor` from the entries they return, so a page made
+only of bad entries there can repeat.
 
 ### Typed OpenAPI
 
