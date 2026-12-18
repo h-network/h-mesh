@@ -1360,6 +1360,111 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual([p.name for p in outside_dir.iterdir()], ["victim.txt"])
         self.assertEqual(self.calls(), [])
 
+    def test_pre_cancelled_attachment_writes_no_file_spawns_nothing_and_emits_cancelled(self):
+        from lib.reply_correlation import was_delivered
+        from modules.headless import port
+
+        self.redis.set(incarnation_key(POD, self.tenant, "bob"), "4" * 32)
+        payload = {
+            "filename": "report.txt",
+            "mime_type": "text/plain",
+            "content_base64": base64.b64encode(b"do-not-write").decode("ascii"),
+            "caption": "cancelled before start",
+        }
+        stream_id = self.queue(kind="Attachment", payload=payload)
+        self.redis.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+
+        with patch.object(port.subprocess, "Popen", side_effect=AssertionError("must not spawn")):
+            self.deliver()
+
+        self.assertFalse((self.workdir / "attachments").exists())
+        self.assertFalse(self.workdir.exists())
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.dead(), 1)
+        self.assert_only_failure_notice()
+        self.assertEqual([e["type"] for e in self.runs_events()], ["run.cancelled"])
+        self.assertEqual([e["type"] for e in self.office_events()], ["run.cancelled"])
+        self.assertFalse(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=stream_id, source="alice")
+        )
+
+        # Also cover a cancel marker arriving during setup, immediately before Popen.
+        stream_2 = self.queue(payload={"text": "race before popen"})
+        real_seed = port._seed_guide
+
+        def seed_then_cancel(*args, **kwargs):
+            real_seed(*args, **kwargs)
+            self.redis.set(cancel_key(POD, self.tenant, "bob", stream_2), "1", ex=60)
+
+        with patch.object(port, "_seed_guide", seed_then_cancel), \
+                patch.object(port.subprocess, "Popen", side_effect=AssertionError("must not spawn")):
+            self.deliver()
+
+        self.assertEqual(self.dead(), 2)
+        self.assertEqual(self.calls(), [])
+        self.assert_only_failure_notice()
+        self.assertEqual(
+            [e["type"] for e in self.runs_events() if e["stream_id"] == stream_2],
+            ["run.cancelled"],
+        )
+        self.assertFalse(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=stream_2, source="alice")
+        )
+
+    def test_attachment_temp_name_collision_preserves_preexisting_file(self):
+        payload = {
+            "filename": "note.txt",
+            "mime_type": "text/plain",
+            "content_base64": base64.b64encode(b"new-bytes").decode("ascii"),
+        }
+        stream_id = self.queue(kind="Attachment", payload=payload)
+        stream_dir = self.workdir / "attachments" / stream_id
+        stream_dir.mkdir(parents=True)
+        fixed_bytes = bytes.fromhex("0123456789abcdef")
+        preexisting = stream_dir / ".tmp.0123456789abcdef"
+        preexisting.write_bytes(b"precious-preexisting")
+
+        with patch("modules.headless.port.os.urandom", return_value=fixed_bytes):
+            self.deliver()
+
+        self.assertEqual(self.dead(), 1)
+        self.assertEqual(self.calls(), [])
+        self.assertTrue(preexisting.is_file())
+        self.assertEqual(preexisting.read_bytes(), b"precious-preexisting")
+        self.assertFalse((stream_dir / "note.txt").exists())
+
+    def test_non_directory_cwd_dead_letters_cleanly_pre_write(self):
+        from core.keys import receive_unresolved_key
+        from lib.reply_correlation import was_delivered
+
+        self.redis.set(incarnation_key(POD, self.tenant, "bob"), "5" * 32)
+        not_a_dir = Path(self.tmp.name) / "not-a-dir"
+        not_a_dir.write_bytes(b"file-content")
+        self.set_config("cwd", str(not_a_dir))
+
+        att_id = self.queue(
+            kind="Attachment",
+            payload={
+                "filename": "note.txt",
+                "mime_type": "text/plain",
+                "content_base64": base64.b64encode(b"hello").decode("ascii"),
+            },
+        )
+        msg_id = self.queue(payload={"text": "hello"})
+        self.deliver()
+
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.dead(), 2)
+        self.assertEqual(self.redis.llen(receive_unresolved_key(POD, self.tenant)), 0)
+        self.assertTrue(not_a_dir.is_file())
+        self.assertEqual(not_a_dir.read_bytes(), b"file-content")
+        self.assertFalse(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=att_id, source="alice")
+        )
+        self.assertFalse(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=msg_id, source="alice")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

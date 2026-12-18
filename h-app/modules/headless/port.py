@@ -168,10 +168,19 @@ def _build_env(
 
 
 def _agent_cwd(r, pod: str, tenant: str, agent: str) -> tuple[str, bool]:
-    """The workspace and whether the operator chose it, from ONE read of ``cwd``."""
+    """The workspace and whether the operator chose it, from ONE read of ``cwd``.
+
+    A workspace that cannot be prepared (for instance a non-directory path or
+    permission error) is a provable pre-effect failure and dead-letters cleanly.
+    """
     custom = _agent_setting(r, pod, tenant, agent, "cwd") or None
     workdir = get_agent_workdir(agent, custom)
-    os.makedirs(workdir, exist_ok=True)
+    try:
+        os.makedirs(workdir, exist_ok=True)
+        if not os.path.isdir(workdir):
+            raise NotADirectoryError(f"workspace is not a directory: {workdir!r}")
+    except OSError as exc:
+        raise DeadLetter(f"workspace unavailable: {exc}") from exc
     ensure_workdir_ownership(workdir)
     return workdir, custom is not None
 
@@ -331,7 +340,9 @@ def _drive_h_agent(proc: subprocess.Popen, pending: bytes, cli: str, on_event, c
     skipping = False
     deadline = time.monotonic() + RUN_TIMEOUT_SECONDS
     term_deadline = None
-    last_cancel_check = 0.0
+    # The caller already checked ``cancelled`` immediately before ``Popen``,
+    # so start the periodic poll window from now.
+    last_cancel_check = time.monotonic()
 
     def close_stdin() -> None:
         nonlocal pending
@@ -475,6 +486,16 @@ def _run_h_agent(
     descendant outlives the run.
     """
     pending = _encode_stdin(stdin)  # before the spawn: nothing to clean up if it fails
+    if cancelled is not None:
+        try:
+            pre_cancelled = bool(cancelled(None))
+        except Exception:
+            pre_cancelled = False
+        if pre_cancelled:
+            return HeadlessResult(
+                returncode=0, status="cancelled", run_id=None, provider=cli,
+                error={"code": "cancelled", "message": "cancelled by request"}, stderr="",
+            )
     try:
         proc = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -576,6 +597,57 @@ def _prepare_run_config(
     return cli, profile, provider, command
 
 
+def _is_cancelled(r, pod: str, tenant: str, agent: str, *idents) -> bool:
+    for ident in idents:
+        if not isinstance(ident, str) or not ident:
+            continue
+        try:
+            key = cancel_key(pod, tenant, agent, ident)
+        except ValueError:
+            continue
+        try:
+            if r.exists(key):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _abort_if_pre_cancelled(
+    r,
+    pod: str,
+    tenant: str,
+    agent: str,
+    *,
+    stream_id: str | None,
+    correlation_id: str | None,
+    source: str,
+    cli: str,
+    context: str | None = None,
+) -> None:
+    """If ``stream_id`` is already marked cancelled, emit one ``run.cancelled`` and DeadLetter pre-effect."""
+    if not _is_cancelled(r, pod, tenant, agent, stream_id):
+        return
+    result = HeadlessResult(
+        returncode=0,
+        status="cancelled",
+        run_id=None,
+        provider=cli,
+        error={"code": "cancelled", "message": "cancelled by request"},
+    )
+    events = _RunEvents(
+        r, pod, tenant, agent,
+        stream_id=stream_id, correlation_id=correlation_id, context=context,
+    )
+    events.finish(result)
+    log_record(
+        MODULE, "headless_run_finished", stream_id=stream_id, correlation_id=correlation_id,
+        source=source, destination=agent, evidence=result.status,
+        reason="exit=0 run_id=None error=cancelled",
+    )
+    raise DeadLetter("h-agent run cancelled by request; no reply was produced")
+
+
 def _run_headless_turn(
     r,
     pod: str,
@@ -613,16 +685,7 @@ def _run_headless_turn(
     events = _RunEvents(r, pod, tenant, agent, stream_id=stream_id, correlation_id=correlation_id, context=context)
 
     def cancel_requested(run_id) -> bool:
-        for ident in (stream_id, run_id):
-            if not isinstance(ident, str) or not ident:
-                continue
-            try:
-                key = cancel_key(pod, tenant, agent, ident)
-            except ValueError:
-                continue
-            if r.exists(key):
-                return True
-        return False
+        return _is_cancelled(r, pod, tenant, agent, stream_id, run_id)
 
     _set_presence(r, pod, tenant, agent, "working")
     try:
@@ -683,6 +746,11 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
 
     cli, profile, provider, command = _prepare_run_config(
         r, pod, tenant, agent, has_context=context is not None
+    )
+    _abort_if_pre_cancelled(
+        r, pod, tenant, agent,
+        stream_id=stream_id, correlation_id=correlation_id,
+        source=source, cli=cli, context=context,
     )
     prompt = f"[message from {source}] {text}"
     _run_headless_turn(
@@ -748,18 +816,19 @@ def _write_attachment_file(cwd: str, stream_id: str, filename: str, data: bytes)
     existing file nor an existing symlink is ever clobbered.
     """
     cwd_fd = attachments_fd = target_dir_fd = -1
-    tmp_name: str | None = None
+    created_tmp_name: str | None = None
     try:
         cwd_fd = os.open(cwd, os.O_RDONLY | os.O_DIRECTORY)
         attachments_fd = _open_sub_dir_nofollow(cwd_fd, "attachments")
         target_dir_fd = _open_sub_dir_nofollow(attachments_fd, stream_id)
-        tmp_name = f".tmp.{os.urandom(8).hex()}"
+        candidate_tmp = f".tmp.{os.urandom(8).hex()}"
         file_fd = os.open(
-            tmp_name,
+            candidate_tmp,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
             0o644,
             dir_fd=target_dir_fd,
         )
+        created_tmp_name = candidate_tmp
         try:
             handle = os.fdopen(file_fd, "wb")
         except BaseException:
@@ -770,7 +839,7 @@ def _write_attachment_file(cwd: str, stream_id: str, filename: str, data: bytes)
             handle.flush()
             os.fsync(handle.fileno())
         os.link(
-            tmp_name,
+            created_tmp_name,
             filename,
             src_dir_fd=target_dir_fd,
             dst_dir_fd=target_dir_fd,
@@ -780,13 +849,14 @@ def _write_attachment_file(cwd: str, stream_id: str, filename: str, data: bytes)
         except OSError:
             pass
     except FileExistsError as exc:
-        raise DeadLetter(f"attachment target already exists: {filename!r}") from exc
+        what = filename if created_tmp_name is not None else "temp file"
+        raise DeadLetter(f"attachment target already exists: {what!r}") from exc
     except OSError as exc:
         raise DeadLetter(f"attachment file write failed: {exc}") from exc
     finally:
-        if tmp_name is not None and target_dir_fd >= 0:
+        if created_tmp_name is not None and target_dir_fd >= 0:
             try:
-                os.unlink(tmp_name, dir_fd=target_dir_fd)
+                os.unlink(created_tmp_name, dir_fd=target_dir_fd)
             except OSError:
                 pass
         for fd in (target_dir_fd, attachments_fd, cwd_fd):
@@ -812,6 +882,12 @@ def _deliver_attachment(r, pod: str, tenant: str, agent: str, envelope: dict) ->
     l2 = envelope.get("l2") if isinstance(envelope.get("l2"), dict) else {}
     source = l2.get("source", "unknown")
     correlation_id = envelope.get("correlation_id") or l2.get("correlation_id")
+
+    _abort_if_pre_cancelled(
+        r, pod, tenant, agent,
+        stream_id=stream_id, correlation_id=correlation_id,
+        source=source, cli=cli, context=context,
+    )
 
     cwd, custom_cwd = _agent_cwd(r, pod, tenant, agent)
     final_path = _write_attachment_file(cwd, stream_id, validated.filename, validated.data)
