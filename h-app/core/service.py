@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 
 import redis
 
@@ -17,6 +18,7 @@ from .envelope import (
     build,
     encode,
     header_record_fields,
+    parse,
     parse_for_switch,
     stamp_source,
 )
@@ -474,6 +476,63 @@ class Switch:
             _emit_observation("dead_lettered", envelope, reason)
             return True
 
+    FEED_MAXLEN = 1000
+    FEED_TEXT_MAX = 16384
+
+    def _record_feed(self, raw, destinations: list[str]) -> None:
+        """Best-effort tenant message feed: one capped stream entry per concrete hop.
+
+        ⚠ Never allowed to affect forwarding. The envelope has already been
+        admitted and observed by the time this runs, and every failure here --
+        a body that does not parse, Redis refusing the write -- is swallowed:
+        the feed is a convenience for the Web UI, not part of delivery.
+        Only `Message` envelopes are recorded.
+        """
+        try:
+            frame = parse(raw)
+            if frame.get("kind") != "Message":
+                return
+            # parse() merges the body over the header, so identity and routing
+            # come from the fixed header alone; the body is only trusted for
+            # what it owns (payload, in_reply_to), and only when it is text.
+            header = parse_for_switch(raw)
+            payload = frame.get("payload")
+            payload = payload if isinstance(payload, dict) else {}
+            text = payload.get("text")
+            text = text[: self.FEED_TEXT_MAX] if isinstance(text, str) else ""
+            context = payload.get("context")
+            context = context if isinstance(context, str) and context else None
+            in_reply_to = frame.get("in_reply_to")
+            in_reply_to = in_reply_to if isinstance(in_reply_to, str) and in_reply_to else None
+            key = prefix(self.pod, self.tenant, resource="feed")
+            ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            for destination in destinations:
+                record = {
+                    "ts": ts,
+                    "stream_id": header["stream_id"],
+                    "correlation_id": header.get("correlation_id"),
+                    "in_reply_to": in_reply_to,
+                    "source": header["l2"]["source"],
+                    "destination": destination,
+                    "context": context,
+                    "text": text,
+                }
+                self.r.xadd(
+                    key, {"message": json.dumps(record, separators=(",", ":"))},
+                    maxlen=self.FEED_MAXLEN, approximate=True,
+                )
+                try:
+                    # The office-wide event stream (`GET /events/stream`) carries the same record.
+                    self.r.xadd(
+                        prefix(self.pod, self.tenant, resource="events"),
+                        {"data": json.dumps({"event": "message", **record}, separators=(",", ":"))},
+                        maxlen=self.FEED_MAXLEN, approximate=True,
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def _forward(self, sender: str, raw) -> bool:
         try:
             envelope = parse_for_switch(raw)
@@ -534,6 +593,7 @@ class Switch:
                 self._dead_letter_full(sender, "all", raw, envelope, depth)
                 return True
             _emit_observation("forwarded", envelope, count=len(recipients))
+            self._record_feed(raw, recipients)
             skipped = []
             for agent in recipients:
                 if not self._kick(agent, recipient_types[agent] or None, envelope):
@@ -571,6 +631,7 @@ class Switch:
             self._dead_letter_full(sender, destination, raw, envelope, depth)
             return True
         _emit_observation("forwarded", envelope)
+        self._record_feed(raw, [destination])
         self._kick(destination, destination_type, envelope)
         return True
 

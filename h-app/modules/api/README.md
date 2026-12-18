@@ -67,6 +67,129 @@ scope rules as `GET /agents/{agent}/contexts` (requires the office-wide
 receive `404`, and malformed or over-length (>62 chars) context names receive
 `400`).
 
+## Web UI and operator endpoints
+
+All require the office-wide `API_TOKEN`; cooperation tokens receive `403`.
+
+- `GET /agents` keeps `{"agents": [...]}` and adds `"agent_details"`: one
+  `{agent, port_type, cli, provider}` per agent. `cli` and `provider` are set
+  only for colleague agents (`tmux`, `headless`, `openshell`) that have them;
+  `provider` is the provider's name, never its URL or token.
+- `POST /agents` hires an agent: it queues the same `StartAgent` for the host
+  that `h-mesh-office hire` does and returns `202 {agent, port_type, cli,
+  stream_id}`. Body: `name` (required), `cli` (`claude`|`codex`|`agy`|`grok`,
+  default `claude`), `port_type` (`headless`|`tmux`|`openshell`, default
+  `headless`), and optional `provider`, `profile`, `model`, `effort`
+  (`low`|`medium`|`high`) and `cwd` (headless only); a `tmux` hire always sends `resume: false`, like the CLI. `model`/`effort` need
+  `headless` or `openshell`. A bad or unknown field, or a reserved name
+  (`host`, `api`, `relay`, `all`, `switch`, `watchdog`, `office`), is `400`; an
+  already-enrolled name is `409`. The host performs the start, so `202` means
+  queued, not running.
+- `DELETE /agents/{agent}` queues a `StopAgent` (as `h-mesh-office let-go`) and
+  returns `202 {agent, stream_id}`. `host`, `api` and `relay` are `403`, an
+  unknown agent `404`, a participant that is not a colleague agent `400`.
+- `GET /providers` returns `{"providers": [{name, url, model, small_model,
+  has_token}]}` from `lib/provider_config.py`. A token value is never
+  returned; an unreadable provider store is a generic `500`.
+- `GET /agents/{agent}/contexts/{context}` returns `{agent, context, turns}`
+  (`ChatMemory.read_turns`). Same scope and `400`/`404` rules as the delete.
+- `GET /messages?after=<cursor>&limit=<1-1000, default 100>` reads the office
+  message feed, oldest first: `{"messages": [...], "next_cursor": ...}`. Each
+  record has `ts`, `stream_id`, `correlation_id`, `in_reply_to`, `source`,
+  `destination`, `context` and `text` (cut at 16384 characters), plus `cursor`.
+  `GET /messages/stream` is the same feed as SSE (`event: message`, resumable
+  with `after` or `Last-Event-ID`). The feed is written by the switch
+  (`core/README.md`), so it shows what was forwarded, not what was read.
+
+### Contexts, providers, deliveries, dead letters, usage
+
+All operator-token only (cooperation tokens receive `403`):
+
+- `GET /agents/{agent}/contexts` returns `{agent, contexts, context_details}`.
+  `contexts` is unchanged (names, sorted); `context_details` has one
+  `{context, turn_count, updated_at, ttl_seconds}` per live context
+  (`ChatMemory.list_chat_summaries`, computed from the existing keys). A context
+  whose turns have all expired has `turn_count: 0` and `updated_at: null`.
+- `POST /providers` adds or updates a runtime provider (same store and rules as
+  `h-mesh-office provider-add`): body `{name, url, model, small_model?, token?}`.
+  `201` when created, `200` when updated; the body is the redacted provider plus
+  `existed`. The token is write-only; every `400` message names the field, never
+  the URL or token. The endpoint is never contacted (no probe, so no SSRF
+  surface). `DELETE /providers/{name}` removes it (`404` if none is configured,
+  `{"removed": name}` otherwise); agents bound to it dead-letter their next
+  message instead of falling back to the vendor. An unreadable provider store
+  is a generic `500`.
+- `GET /deliveries/{stream_id}` is `h-mesh-office delivery` over HTTP (read-only,
+  no waiting): `state` is queued, delivering, delivered, failed, unresolved,
+  partial (a broadcast whose copies are at different stages) or unknown, with `locations` and, when retained, `confirmation`. A `stream_id`
+  that is not 32 lowercase hex characters is `400`.
+- `GET /agents/{agent}/dead?limit=` (1-200, default 50) returns the newest
+  dead-lettered envelopes first, summarised (`valid`, `stream_id`, `kind`,
+  `source`, `destination`, `text` cut at 500 characters). The queue stores the
+  frame only, not why it was rejected, so there is no reason field; an entry
+  that does not parse comes back as `valid: false` with the parse error and a
+  200-character preview.
+- `GET /usage?since=<ISO-8601>` is the data of `h-mesh-office usage --json`
+  (`modules/office/usage_report.py` serves both): priced `rows`, headless
+  native-counter rows, `total_usd` and a `by_agent` summary. An unparseable
+  `since` is `400`. `GET /agents/{agent}/usage?limit=` (1-500, default 50)
+  returns that agent's raw `headless.usage` runs, newest first, with counters
+  summed over the returned runs; an agent with no runs returns an empty list.
+
+Malformed stored data never fails a listing: a dead-letter entry, feed record
+or usage record that cannot be read is reported as `valid: false`, nulled field
+by field, or skipped, while its neighbours are still returned. Identity and
+routing fields in the feed and in dead-letter summaries come from the switch's
+fixed header (`parse_for_switch`), never from the body, which `parse()` merges
+over it. `NaN`/`Infinity`/`1e999`, a counter beyond +-2^53 (including a
+400-digit integer) and a record that is not valid UTF-8 are treated as
+malformed; a malformed optional `rate_limits` is dropped while the row keeps
+its counts. The shared stream reader skips an entry that is undecodable, not
+JSON or not a JSON object. Only the office feed's `GET /messages` uses the last
+raw id for `next_cursor`, and SSE streams advance their own read position past
+skipped entries (they still emit `id:` only for entries they send), so a page of
+bad entries cannot stall those two. The mailbox, activity and alerts REST
+endpoints still derive `next_cursor` from the entries they return, so a page made
+only of bad entries there can repeat.
+
+### Live runs and the unified event stream
+
+Operator token only (cooperation tokens receive `403`):
+
+- `GET /agents/{agent}/runs/stream?after=&stream_id=` is SSE (`event: run`) of a
+  headless or openshell agent's live run events (`modules/headless/README.md`
+  lists the fields and what is never published; the OpenShell port publishes
+  the same events from `h-agent run --stream`). `stream_id` (32 lowercase hex,
+  else `400`) narrows it to one message; `after` or `Last-Event-ID` resumes.
+  `404` for an unknown agent, `400` for one whose port is not `headless` or
+  `openshell` (`tmux`, `api` and `host` publish no run events).
+- `POST /agents/{agent}/runs/{run_id}/cancel` returns `202 {agent, run_id,
+  status: "cancel_requested"}` and sets a 300-second marker the port polls; the
+  run is then stopped and the message dead-lettered as cancelled: a headless
+  run's process group is terminated; an openshell run's `ExecSandbox` RPC is
+  cancelled (the gateway decides what happens to the sandbox process, so
+  `run.cancelled` carries no usage unless `h-agent` reported it first). Nothing
+  is committed to memory and no reply is sent. `400` for a non-`headless` /
+  non-`openshell` agent. `run_id` is an h-agent run id or the message's `stream_id`
+  (lowercase letters, digits and hyphens, at most 62; an all-digit 32-hex id is
+  fine; else `400`).
+- `GET /events/stream?after=` multiplexes the office onto ONE SSE connection:
+  `event: message` (the same records as `/messages`), `event: run` and `event:
+  alert` (watchdog alerts), from the capped `events` stream the switch, the
+  headless port and the watchdog each write best effort. Unknown or unreadable
+  entries are skipped and the cursor still advances. `/messages/stream` and
+  `/alerts/stream` are unchanged.
+
+### Typed OpenAPI
+
+`/openapi.json` is OpenAPI 3.1 with named Pydantic v2 models
+(`modules/api/schemas.py`) for the routes above and for `/health`, `/whoami`,
+`/agents`, `/agents/{agent}`, `/providers`, `/messages`, `/deliveries/{stream_id}`
+and `/usage`. The JSON on the wire is unchanged (additive fields only). The two
+request bodies that are validated by hand to give `400`s without echoing secrets
+(`HireRequest`, `ProviderWriteRequest`) are advertised as components rather than
+validated by FastAPI.
+
 ## Authentication: office-wide token and cooperation tokens
 
 Two kinds of bearer token are accepted (`authorize` in `server.py`):
@@ -289,3 +412,132 @@ fix that only narrows a bug without resolving the case that prompted it is
 worse than an honestly absent field. `office send --reply-to` is exact
 because the replying agent (or OpenShell's automatic reply path) states
 which envelope it means, rather than something else guessing.
+
+## AG-UI 1.0 streaming endpoint (`POST /agents/{agent}/ag-ui`)
+
+`modules/api/agui.py` exposes a zero-dependency **AG-UI 1.0** (`RunAgentInput`)
+HTTP/SSE adapter at `POST /agents/{agent}/ag-ui` so headless and openshell h-mesh agents plug
+directly into OpenBot, CopilotKit, and any AG-UI 1.0 client without extra
+packages.
+
+- **Auth & eligibility:** operator token only (`403` for `coop.*` tokens),
+  enrolled agent (`404` otherwise), and `port_type` of `headless` or `openshell` (`400` for
+  `tmux`, `api`, or `host`).
+- **Input validation & server-managed history scope (`400` before any envelope
+  is sent):** follows frozen AG-UI 1.0 `RunAgentInput`: requires non-empty
+  `threadId`, `runId`, and non-empty `messages` where each entry carries a
+  non-empty string `id` and a valid AG-UI 1.0 `role` (`user`, `assistant`,
+  `system`, `developer`, `tool`, `activity`, `reasoning`). Because h-mesh owns
+  per-thread conversation history in `ChatMemory`, earlier client-supplied turns
+  are validated but not re-appended into `ChatMemory`, and the **final entry in
+  `messages` MUST have `role == "user"`** with non-empty text (either a plain
+  string or an AG-UI content-part list `[{"type": "text", "text": "..."}]`,
+  skipping unsupported media parts when text parts are present). Trailing
+  `tool`, `assistant`, or other non-user continuations are rejected with `400`
+  instead of replaying a stale earlier user turn. Malformed parts and lone
+  UTF-8 surrogates anywhere in the request are rejected with `400` without
+  echoing raw secrets. Optional AG-UI 1.0 fields (`protocolVersion`,
+  `parentRunId`, `state`, `tools`, `context`, `forwardedProps`, `resume`) are
+  accepted and tolerated.
+- **Deterministic thread memory:** `agui_thread_context(threadId)` hashes
+  `threadId` to `agui-<24 hex>` (29 chars, `[a-z0-9-]`), isolating AG-UI
+  threads in `ChatMemory` from raw user context names.
+- **Race-free streaming & authoritative reply reconciliation:** snapshots the
+  newest `runs.stream` and `api:inbox` cursors **before** calling `send()`,
+  then streams compact UTF-8-safe AG-UI 1.0 SSE frames (`data: <json>\n\n`,
+  `Content-Type: text/event-stream`, `Cache-Control: no-cache`,
+  `X-Accel-Buffering: no`) with periodic `: keepalive\n\n` comments:
+  - `RUN_STARTED` (emitted once, first, with `protocolVersion: "1.0"`)
+  - `TEXT_MESSAGE_START` -> `TEXT_MESSAGE_CONTENT` -> `TEXT_MESSAGE_END`
+    (deduplicates exact `assistant.message` repeats and `live_event`-truncated
+    8192-char prefixes after `assistant.delta`; on `run.completed`, performs a
+    bounded wait (`AGUI_REPLY_WAIT_S`, default `2.0`s) for the
+    provenance-checked `api:inbox` reply matching BOTH `l2.source == agent` and
+    `in_reply_to == stream_id`, materializing terminal-only, mismatched, and
+    post-tool replies and recovering any tail truncated past `live_event`'s
+    8192-char cap without exposing final responses on shared run streams; emits
+    a fixed `RUN_ERROR` (`reply_unavailable` / `stream_read_error`, never
+    retrying the model automatically) if the authoritative reply cannot be read
+    or does not arrive within the bounded wait — including when
+    `headless/port.py` and `openshell/port.py` intentionally omit an inbox reply for a whitespace-only
+    completion)
+  - `TOOL_CALL_START` -> `TOOL_CALL_END` -> `TOOL_CALL_RESULT` (omits optional
+    `parentMessageId` on tool-first calls; emits a schema-valid redacted
+    `TOOL_CALL_RESULT` with a unique `messageId`, `role: "tool"`, and
+    `content: "completed"` for finished backend tools, or closes any still-open
+    tool call with `TOOL_CALL_END` + `TOOL_CALL_RESULT` (`content: "interrupted"`)
+    before terminal events so AG-UI clients never misclassify backend tools as
+    unanswered frontend tools; never exposes tool arguments or raw outputs)
+  - `RUN_FINISHED` (`outcome: {"type": "success"}` or `{"type": "cancelled"}`)
+    or `RUN_ERROR` (`message`, `code`)
+- **Failure, timeout, and disconnect safety:** checks delivery receipts /
+  dead-letter queues so pre-spawn failures emit `RUN_ERROR` instead of hanging;
+  emits a fixed diagnostic (`stream read failed`) and cancels the run on stream
+  read failures without leaking Redis errors; enforces `AGUI_RUN_TIMEOUT_S`
+  (default `3600`s); and if the HTTP client disconnects before a terminal
+  event, writes the TTL-bounded `lib.run_control.cancel_key` for `stream_id`
+  (best-effort) so the headless or openshell run terminates cleanly.
+
+Example (OpenBot / CopilotKit / curl):
+
+```sh
+curl -N -X POST \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "threadId": "thread-123",
+    "runId": "run-001",
+    "protocolVersion": "1.0",
+    "messages": [{"id": "msg-1", "role": "user", "content": "Summarize today'\''s status"}]
+  }' \
+  http://127.0.0.1:8080/agents/analyst/ag-ui
+```
+
+## Wave 3 REST routes (`/documents`, `/coops`, `/offices`, task board writes)
+
+All Wave 3 routes (`modules/api/wave3.py`) are **operator-only** (`403 Forbidden`
+for any `coop.*` token), perform **zero outbound network calls**, reject lone
+UTF-16 surrogates before any Redis write, tolerate malformed existing Redis
+entries on list reads, and advertise typed Pydantic OpenAPI 3.1 models in
+`modules/api/schemas.py`.
+
+### Documents (`/documents`, distinct from Swagger `/docs`)
+
+Backed by `lib/doc_store.py` (10 MiB cap, SHA-256 content-addressed):
+
+| route | behavior |
+|---|---|
+| `POST /documents` | `201`: `{name, text}` or `{name, content_base64}` (exactly one; strict padded RFC 4648 base64, `doc_store.validate_name`, rejects unknown fields/surrogates/oversize with `400`). Stores with `author="api"` and returns `{hash, short, ref, name, size, by, ts}`. |
+| `GET /documents` | `200`: `{documents: [...]}` metadata only (no bodies); malformed `docs.meta` entries are skipped cleanly. |
+| `GET /documents/{ref}` | `200`: resolves full hash, unique prefix (>=8 hex), `doc:<hash>`, or name -> metadata + `content_base64` (`404` unknown, `400` invalid/ambiguous). |
+| `GET /documents/{ref}/raw` | `200`: raw bytes (`application/octet-stream`) with ASCII-sanitized `Content-Disposition: attachment; filename="..."` and `X-Content-Type-Options: nosniff`. |
+
+### Inter-office federation (`/coops` & `/offices`)
+
+Secret-bearing endpoints validate by hand with fixed redacted `400` messages
+that never echo tokens, URLs, or unknown keys, and never make outbound requests:
+
+| route | behavior |
+|---|---|
+| `GET /coops` | `200`: `{coops: [...]}` active cooperation tokens (`id`, `participant`, `kinds`, `created_at`, `created_ts`), never hashes or secrets. |
+| `POST /coops` | `201`: `{participant, kinds?}` (default `["Message"]`). Marks `interoffice-participants`, queues `StartAgent` (`port_type="api"`) if unenrolled (`409` if already enrolled as non-api), mints via `lib.coop_tokens.grant`, and returns `{id, participant, kinds, token}` ONCE. |
+| `DELETE /coops/{token_id}` | `200`: revokes via `lib.coop_tokens.revoke` -> `{id, revoked: true}` (`400` invalid 16-hex id, `404` unknown/already revoked). |
+| `GET /offices` | `200`: `{offices: [...]}` metadata only (`name`, `url`, `participant`, `added_by`, `added_ts`, `has_ca_cert`); never returns tokens or host `ca_cert` paths. |
+| `POST /offices` | `201`: `{name, url, participant, token, allow_http?}` (write-only `coop.<16 hex>.<43 chars>` cooperation token validated locally before any write; rejects arbitrary `ca_cert` paths and non-loopback plaintext `http://` unless `allow_http=true` or `H_MESH_ALLOW_PLAINTEXT=1`; zero remote probing). Writes `offices.tokens` first then `offices`, marks `relay` interoffice and queues `StartAgent` for `relay` if absent, and returns redacted metadata only. |
+| `DELETE /offices/{name}` | `200`: deletes from both `offices` and `offices.tokens` -> `{removed}` (`400` invalid name, `404` unknown). |
+
+### Task board writes (`/agents/{agent}/board`)
+
+Extending read-only `GET /agents/{agent}/board` and `GET /board` for enrolled
+colleague agents (`tmux`, `headless`, `openshell`; `404` unknown, `400` non-colleague):
+
+| route | behavior |
+|---|---|
+| `POST /agents/{agent}/board` | `202`: `{title, description, priority?, related?, id?, authority?}` (checks duplicate `id` across board states -> `409`; allocates 32-hex `id` if omitted) and dispatches an `AddTicket` envelope via `core.channels.send` -> `{id, agent, title, stream_id, correlation_id, status: "queued"}`. |
+| `PATCH /agents/{agent}/board/{ticket_id}` | `200`: explicit `{action}` mutations matching `office` CLI semantics with atomic Redis updates: `retitle` (`title`), `note` (`text`), `hold` (optional `reason`), `cancel` (optional `reason`), `reopen` (optional `todo: bool`) -> `{agent, state, ticket}` (`404` missing, `409` invalid state transition, malformed stored target, or busy `doing` slot). |
+| `DELETE /agents/{agent}/board/{ticket_id}` | `200`: removes ticket from `agent`'s board -> `{agent, id, state, deleted: true}` (`404` missing, `400` invalid id/non-colleague). |
+
+Intentional REST differences from the `office` CLI on `PATCH /agents/{agent}/board/{ticket_id}`:
+
+- **REST `hold` does not require a `reason`** (`reason` is optional, whereas `office hold` requires a reason).
+- **REST `cancel` is allowed from `hold`** (as well as `todo` and `doing`), so operators can cancel a parked ticket in one step without unholding it first.

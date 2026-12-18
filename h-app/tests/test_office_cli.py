@@ -2778,15 +2778,89 @@ def test_broadcast_excludes_headless_by_default_and_includes_with_flag(mock_send
 
 
 @patch("modules.office.cli.send")
-def test_add_refuses_headless_target(mock_send, monkeypatch, capsys):
+def test_add_accepts_headless_and_openshell_targets(mock_send, monkeypatch, capsys):
     _env(monkeypatch)
-    r = FakeRedis(registry={"architect": "tmux", "backend": "tmux", "research": "headless"})
+    mock_send.return_value = "stream-1"
+    r = FakeRedis(registry={
+        "architect": "tmux",
+        "backend": "tmux",
+        "research": "headless",
+        "sandbox": "openshell",
+    })
     with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
-        with pytest.raises(SystemExit) as exc:
-            office_main(["add", "-a", "backend,research", "-t", "Work", "-d", "Details"])
-    assert exc.value.code == 1
-    assert "headless" in capsys.readouterr().err
+        office_main(["add", "-a", "backend,research,sandbox", "-t", "Work", "-d", "Details", "--no-notify"])
+    ticket_id = capsys.readouterr().out.strip()
+    assert len(ticket_id) == 32
+    assert [c.kwargs["destination"] for c in mock_send.call_args_list] == ["backend", "research", "sandbox"]
+    assert {c.kwargs["kind"] for c in mock_send.call_args_list} == {"AddTicket"}
+    assert {c.kwargs["payload"]["id"] for c in mock_send.call_args_list} == {ticket_id}
+
+
+@patch("modules.office.cli.send")
+def test_add_refuses_non_colleague_targets(mock_send, monkeypatch, capsys):
+    _env(monkeypatch)
+    r = FakeRedis(registry={
+        "architect": "tmux",
+        "research": "headless",
+        "api": "api",
+        "relay": "api",
+        "host": "office",
+    })
+    for bad_target in ("api", "relay", "host"):
+        with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+            with pytest.raises(SystemExit) as exc:
+                office_main(["add", "-a", f"research,{bad_target}", "-t", "Work", "-d", "Details"])
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert bad_target in err and "colleague" in err
     mock_send.assert_not_called()
+
+
+def test_headless_board_lifecycle_add_list_show_take_note_done(monkeypatch, capsys):
+    _env(monkeypatch)
+    r = FakeRedis(registry={
+        "architect": "tmux",
+        "research": "headless",
+        "api": "api",
+    })
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        office_main(["add", "-a", "research", "-t", "Headless task", "-d", "Run analysis", "--no-notify"])
+    ticket_id = capsys.readouterr().out.strip()
+    envelope = parse(r.lists[prefix(POD, TENANT, "architect", "egress")].pop(0))
+    assert envelope["kind"] == "AddTicket"
+    add_ticket(r, pod=POD, tenant=TENANT, agent="research", envelope=envelope)
+
+    # list --all includes headless boards and excludes non-colleague api
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        office_main(["list", "--all"])
+    all_out = capsys.readouterr().out
+    assert "research:" in all_out
+    assert "Headless task" in all_out
+    assert "api:" not in all_out
+
+    # show works for headless board
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
+        office_main(["show", ticket_id[:8], "-a", "research"])
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["id"] == ticket_id
+
+    # headless agent runs list / take / note / done on its own board
+    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "research")):
+        office_main(["list"])
+        assert "Headless task" in capsys.readouterr().out
+        office_main(["take", ticket_id[:8]])
+        taken = json.loads(capsys.readouterr().out)
+        assert taken["status"] == "doing"
+        office_main(["note", "checked results"])
+        assert "noted" in capsys.readouterr().out
+        office_main(["done", "--outcome", "completed", "--no-notify"])
+        assert "done " in capsys.readouterr().out
+
+    done_entries = [json.loads(raw) for raw in r.lists[prefix(POD, TENANT, "research", "tasks.done")]]
+    assert len(done_entries) == 1
+    assert done_entries[0]["id"] == ticket_id
+    assert done_entries[0]["outcome"] == "completed"
+    assert [n["text"] for n in done_entries[0]["notes"]] == ["checked results"]
 
 
 @patch("modules.office.cli.send")

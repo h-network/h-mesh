@@ -57,12 +57,17 @@ ALLOWED_POLICY_KEYS = frozenset(
     }
 )
 
-_STOPPED_PHASE_INTS = frozenset(
-    {
-        openshell_pb2.SANDBOX_PHASE_STOPPED,
-        openshell_pb2.SANDBOX_PHASE_SUSPENDED,
-    }
-)
+def _stopped_phase_ints(pb2=openshell_pb2) -> frozenset[int]:
+    """Phase numbers that mean "stopped", for whichever openshell proto is installed.
+
+    ``SANDBOX_PHASE_SUSPENDED`` does not exist on openshell 0.0.116; a phase
+    the installed proto lacks is skipped, never an import error.
+    """
+    phases = (getattr(pb2, name, None) for name in ("SANDBOX_PHASE_STOPPED", "SANDBOX_PHASE_SUSPENDED"))
+    return frozenset(phase for phase in phases if phase is not None)
+
+
+_STOPPED_PHASE_INTS = _stopped_phase_ints()
 _STOPPED_PHASE_STRINGS = frozenset(
     {
         "stopped",

@@ -175,8 +175,10 @@ asynchronous envelope, includes that id in the payload, and prints it—not the
 transport stream id—after the envelope is admitted. This is the allocated
 identity the board will use if downstream creation succeeds, not proof that a
 ticket was created. Transport and custody logs establish later delivery states.
-`office add` refuses targets whose `port_type` is `headless` (headless agents
-have no task board; send a `Message` instead).
+`office add` accepts any enrolled colleague agent
+(`core.registry.COLLEAGUE_PORT_TYPES`: `tmux`, `headless`, `openshell`) and
+refuses non-colleague participants (such as `api` or `office` interfaces).
+`office list --all` likewise lists every colleague agent's board.
 
 One piece of work keeps one ticket id across boards. `office add -a A,B,...`
 allocates the id once and sends the same id to every listed board (all
@@ -644,3 +646,7 @@ created workspace parent back to the unprivileged workspace user
 (`lib.paths.ensure_workdir_ownership`, using `os.lchown` without following
 symlinks) so agents do not hit git's `detected dubious ownership` check or
 permission errors when creating `.venv` or editing files in-repo (#28).
+
+## Usage report
+
+`usage_report.py` holds the data side of `office usage`: `collect_usage(r, pod, tenant, agent=None, since_dt=None)` returns `{rows, total_usd, headless}` and `headless_usage_rows` the native-counter rows. The CLI prints it; `GET /usage` in `modules/api` serves the same data, so the two cannot drift.

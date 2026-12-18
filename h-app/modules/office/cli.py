@@ -50,7 +50,7 @@ from core.registry import (
 from lib.attachment_schema import ATTACHMENT_MAX_BYTES, MIME_TYPE_REGEX
 from lib.board_interaction import (
     AUTHORITY_MAX_CHARS, NOTE_MAX_CHARS, NOTES_MAX, BoardError, authority_block, normalize_ticket,
-    serialize_ticket, valid_notes,
+    reject_duplicate_keys, replace_top_level_title, serialize_ticket, valid_notes,
 )
 from lib.chat_memory import TTL_SECONDS_MAX as _CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
@@ -61,7 +61,8 @@ from lib.paths import get_workdir_root
 from lib.tls_context import TlsConfigError, build_context, check_ca_file, resolve_ca_file
 from lib.reply_correlation import is_valid_reply_id
 
-from .pricing import calculate_cost, load_pricing
+from .pricing import calculate_cost, load_pricing  # noqa: F401 -- re-exported for callers/tests
+from .usage_report import collect_usage, headless_usage_rows
 
 # ⚠ A tenant with a Redis password exports REDIS_URL carrying it. Without one
 # this is unchanged, and an agent window still has no REDIS_URL to find.
@@ -699,11 +700,11 @@ def _timestamp(value) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(_text(value).replace("Z", "+00:00"))
-    except (AttributeError, TypeError, ValueError):
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _age(value, *, now: datetime) -> str | None:
@@ -1496,65 +1497,10 @@ def _rewrite_selected(r, *, key: str, raw, replacement) -> None:
 
 def _replace_top_level_title(raw, title: str):
     """Replace exactly one top-level title token, preserving every other byte."""
-    was_bytes = isinstance(raw, bytes)
-    text = raw.decode() if was_bytes else raw
-    decoder = json.JSONDecoder()
-
-    def skip_space(position: int) -> int:
-        while position < len(text) and text[position].isspace():
-            position += 1
-        return position
-
-    position = skip_space(0)
-    if position >= len(text) or text[position] != "{":
-        raise OfficeError("stored ticket is not a JSON object")
-    position += 1
-    title_spans = []
-    while True:
-        position = skip_space(position)
-        if position < len(text) and text[position] == "}":
-            position += 1
-            break
-        try:
-            key, position = decoder.raw_decode(text, position)
-        except json.JSONDecodeError as exc:
-            raise OfficeError("cannot safely locate stored ticket title") from exc
-        if not isinstance(key, str):
-            raise OfficeError("cannot safely locate stored ticket title")
-        position = skip_space(position)
-        if position >= len(text) or text[position] != ":":
-            raise OfficeError("cannot safely locate stored ticket title")
-        value_start = skip_space(position + 1)
-        try:
-            value, value_end = decoder.raw_decode(text, value_start)
-        except json.JSONDecodeError as exc:
-            raise OfficeError("cannot safely locate stored ticket title") from exc
-        if key == "title":
-            title_spans.append((value_start, value_end, value))
-        position = skip_space(value_end)
-        if position < len(text) and text[position] == ",":
-            position += 1
-            continue
-        if position < len(text) and text[position] == "}":
-            position += 1
-            break
-        raise OfficeError("cannot safely locate stored ticket title")
-
-    if skip_space(position) != len(text) or len(title_spans) != 1:
-        raise OfficeError("stored ticket must contain exactly one top-level title")
-    value_start, value_end, old_title = title_spans[0]
-    if not isinstance(old_title, str):
-        raise OfficeError("stored ticket title is not text")
-    replacement_token = json.dumps(title, ensure_ascii=False)
-    rewritten = text[:value_start] + replacement_token + text[value_end:]
-
-    expected = json.loads(text)
-    expected["title"] = title
-    if json.loads(rewritten) != expected:
-        # Refusal is the safety behavior. Never fall back to re-serializing a
-        # document whose one-field edit could not be proved.
-        raise OfficeError("could not verify title-only ticket rewrite")
-    return rewritten.encode() if was_bytes else rewritten
+    try:
+        return replace_top_level_title(raw, title)
+    except BoardError as exc:
+        raise OfficeError(str(exc)) from exc
 
 
 def _entries(r, keys: dict[str, str], states: Sequence[str]):
@@ -1680,7 +1626,7 @@ def _list_command(argv: list[str]) -> None:
         agents = sorted(
             agent
             for agent in members(r, pod=pod, tenant=tenant)
-            if port_type(r, pod=pod, tenant=tenant, agent=agent) in TUI_PORT_TYPES
+            if port_type(r, pod=pod, tenant=tenant, agent=agent) in COLLEAGUE_PORT_TYPES
         )
     else:
         agents = [args.agent or source]
@@ -2112,10 +2058,10 @@ def _retitle_command(argv: list[str]) -> None:
 
 
 def _reject_duplicate_keys(pairs):
-    keys = [key for key, _ in pairs]
-    if len(keys) != len(set(keys)):
-        raise OfficeError("stored ticket has duplicate fields; refusing to rewrite it")
-    return dict(pairs)
+    try:
+        return reject_duplicate_keys(pairs)
+    except BoardError as exc:
+        raise OfficeError(str(exc)) from exc
 
 
 def _note_command(argv: list[str]) -> None:
@@ -2408,10 +2354,11 @@ def _add_command(argv: list[str]) -> None:
     for target in targets:
         if not is_member(r, pod=pod, tenant=tenant, agent=target):
             raise OfficeError(f"unknown destination agent {target!r}")
-        if port_type(r, pod=pod, tenant=tenant, agent=target) == "headless":
+        target_port_type = port_type(r, pod=pod, tenant=tenant, agent=target)
+        if target_port_type not in COLLEAGUE_PORT_TYPES:
             raise OfficeError(
-                f"cannot add a ticket to headless agent {target!r}: "
-                "headless agents have no task board (send a Message instead)"
+                f"cannot add a ticket to {target!r} (port_type={target_port_type!r}): "
+                "only colleague agents (tmux, headless, openshell) have a task board"
             )
     # Allocate the established 32-lowercase-hex identity locally (or reuse the
     # caller's canonical one). This state is ALLOCATED; send returning below
@@ -2614,48 +2561,7 @@ def _format_token_count(n: int) -> str:
     return f"{val:.2f}M"
 
 
-def _headless_usage_rows(r, pod: str, tenant: str, agent_filter: str | None, since_dt) -> list[dict]:
-    """Native-counter rows for headless agents, from each one's raw run records.
-
-    modules/headless/port.py appends one record per `h-agent run` that
-    reported usage. Counters keep the vendor's own names and are only summed
-    per (agent, cli, model); nothing is translated, zero-filled or priced,
-    and a run that reported no usage adds no counters. `usage_is_incomplete`
-    is sticky: one incomplete run marks the whole row.
-    """
-    try:
-        agents = sorted(members(r, pod=pod, tenant=tenant))
-    except Exception:
-        return []
-    grouped: dict[tuple, dict] = {}
-    for agent in agents:
-        if agent_filter is not None and agent != agent_filter:
-            continue
-        if port_type(r, pod=pod, tenant=tenant, agent=agent) not in ("headless", "openshell"):
-            continue
-        for raw in r.lrange(prefix(pod, tenant, agent=agent, resource="headless.usage"), 0, -1):
-            try:
-                rec = json.loads(raw)
-            except (TypeError, json.JSONDecodeError):
-                continue
-            if not isinstance(rec, dict) or not isinstance(rec.get("usage"), dict):
-                continue
-            if since_dt is not None:
-                ts = _timestamp(rec.get("ts"))
-                if ts is not None and ts < since_dt:
-                    continue
-            key = (agent, rec.get("cli") or "unknown", rec.get("model"))
-            row = grouped.setdefault(
-                key, {"agent": key[0], "cli": key[1], "model": key[2], "runs": 0,
-                      "usage": {}, "usage_is_incomplete": False},
-            )
-            row["runs"] += 1
-            if rec.get("usage_is_incomplete") is True:
-                row["usage_is_incomplete"] = True
-            for name, value in rec["usage"].items():
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    row["usage"][name] = row["usage"].get(name, 0) + value
-    return [grouped[k] for k in sorted(grouped, key=lambda k: (k[0], k[1], k[2] or ""))]
+_headless_usage_rows = headless_usage_rows
 
 
 def _usage_command(argv: list[str]) -> None:
@@ -2666,109 +2572,11 @@ def _usage_command(argv: list[str]) -> None:
     args = parser.parse_args(argv)
 
     r, pod, tenant, _ = _context()
-    usage_key = prefix(pod, tenant, resource="usage")
-    entries = r.xrange(usage_key, min="-", max="+")
-
     since_dt = _timestamp(args.since) if args.since else None
-
-    import collections
-    aggregates = collections.defaultdict(lambda: {"input": 0, "cache_read": 0, "cache_write": 0, "output": 0})
-    latest_rate_limits = {}
-
-    for item in entries:
-        raw_fields = item[1] if isinstance(item, tuple) and len(item) == 2 else item
-        fields = _fields(raw_fields) if hasattr(raw_fields, "items") else {}
-        raw_usage = fields.get("usage")
-        if not raw_usage:
-            continue
-        try:
-            rec = json.loads(raw_usage)
-        except (TypeError, json.JSONDecodeError):
-            continue
-        if not isinstance(rec, dict):
-            continue
-
-        agent = rec.get("agent", "unknown")
-        if args.agent is not None and agent != args.agent:
-            continue
-
-        if since_dt is not None:
-            ts = _timestamp(rec.get("ts"))
-            if ts is not None and ts < since_dt:
-                continue
-
-        cli = rec.get("cli", "unknown")
-        model = rec.get("model", "unknown")
-        key = (agent, cli, model)
-        aggregates[key]["input"] += int(rec.get("input", 0) or 0)
-        aggregates[key]["cache_read"] += int(rec.get("cache_read", 0) or 0)
-        aggregates[key]["cache_write"] += int(rec.get("cache_write", 0) or 0)
-        aggregates[key]["output"] += int(rec.get("output", 0) or 0)
-        if rec.get("rate_limits"):
-            latest_rate_limits[key] = rec["rate_limits"]
-
-    # Check for enrolled agents running unmeasurable CLIs (agy)
-    try:
-        all_members = sorted(members(r, pod=pod, tenant=tenant))
-    except Exception:
-        all_members = []
-    agy_agents = set()
-    for ag in all_members:
-        if args.agent is not None and ag != args.agent:
-            continue
-        # Only tmux agents are unmeasurable: a headless agy agent reports
-        # native counters through modules/headless/port.py instead.
-        if port_type(r, pod=pod, tenant=tenant, agent=ag) not in TUI_PORT_TYPES:
-            continue
-        launch_val = _text(r.get(prefix(pod, tenant, agent=ag, resource="launch")))
-        if launch_val == "agy":
-            agy_agents.add(ag)
-
-    pricing = load_pricing()
-    rows = []
-    total_usd = 0.0
-
-    for (agent, cli, model), counts in sorted(aggregates.items()):
-        cost, is_priced = calculate_cost(
-            model,
-            input_tokens=counts["input"],
-            cache_read=counts["cache_read"],
-            cache_write=counts["cache_write"],
-            output_tokens=counts["output"],
-            pricing=pricing,
-        )
-        if is_priced and cost is not None:
-            total_usd += cost
-        row_dict = {
-            "agent": agent,
-            "cli": cli,
-            "model": model,
-            "input": counts["input"],
-            "cache_read": counts["cache_read"],
-            "cache_write": counts["cache_write"],
-            "output": counts["output"],
-            "usd": round(cost, 4) if (is_priced and cost is not None) else None,
-            "unpriced": not is_priced,
-        }
-        if (agent, cli, model) in latest_rate_limits:
-            row_dict["rate_limits"] = latest_rate_limits[(agent, cli, model)]
-        rows.append(row_dict)
-
-    for ag in sorted(agy_agents):
-        rows.append({
-            "agent": ag,
-            "cli": "agy",
-            "model": "not collected",
-            "input": 0,
-            "cache_read": 0,
-            "cache_write": 0,
-            "output": 0,
-            "usd": None,
-            "unpriced": True,
-            "collected": False,
-        })
-
-    headless_rows = _headless_usage_rows(r, pod, tenant, args.agent, since_dt)
+    report = collect_usage(r, pod, tenant, agent=args.agent, since_dt=since_dt)
+    rows = report["rows"]
+    total_usd = report["total_usd"]
+    headless_rows = report["headless"]
 
     if args.json:
         payload = {"rows": rows, "total_usd": round(total_usd, 2)}
@@ -2794,12 +2602,16 @@ def _usage_command(argv: list[str]) -> None:
             f"{in_str:>7}{cr_str:>10}{cw_str:>9}{out_str:>9}{usd_str:>10}"
         )
         if has_rate_limits:
-            rl = row.get("rate_limits") or {}
-            prim = rl.get("primary") or {}
+            rl = row.get("rate_limits") if isinstance(row.get("rate_limits"), dict) else {}
+            prim = rl.get("primary") if isinstance(rl.get("primary"), dict) else {}
             used_pct = prim.get("used_percent")
-            plan = rl.get("plan_type")
-            if used_pct is not None:
-                rl_str = f"{int(used_pct)}% ({plan})" if plan else f"{int(used_pct)}%"
+            plan = rl.get("plan_type") if isinstance(rl.get("plan_type"), str) else None
+            try:
+                shown = int(used_pct) if used_pct is not None else None
+            except (TypeError, ValueError, OverflowError):
+                shown = None
+            if shown is not None:
+                rl_str = f"{shown}% ({plan})" if plan else f"{shown}%"
             else:
                 rl_str = "-"
             line += f"{rl_str:>15}"

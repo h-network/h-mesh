@@ -10,10 +10,11 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import redis
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
@@ -22,11 +23,28 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 
 from core.channels import DeadLetter, send
-from core.envelope import EnvelopeError, resolve_destination
-from core.keys import ingress_stalled_key, prefix, validate_segment
-from core.registry import CONTEXT_MEMORY_PORT_TYPES, is_member, members, port_type
+from core.envelope import EnvelopeError, parse, parse_for_switch, resolve_destination
+from core.keys import (
+    ingress_stalled_key,
+    prefix,
+    receive_undeliverable_key,
+    receive_unresolved_key,
+    validate_segment,
+)
+from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, is_member, members, port_type
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
+from lib import provider_config
+from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
+from core.receipts import trace as trace_delivery
+from modules.office.usage_report import collect_usage, finite_number, load_record as _json_record, parse_timestamp
+from . import schemas, wave3
+from .agui import (
+    AgUiEventTranslator,
+    AgUiInputError,
+    format_agui_sse,
+    parse_run_agent_input,
+)
 from lib import audit as audit_store
 from lib.coop_tokens import TOKEN_PREFIX as COOP_TOKEN_PREFIX
 from lib.coop_tokens import diagnose as diagnose_coop_token
@@ -76,6 +94,9 @@ SSE_KEEPALIVE_INTERVAL_S = 3.0
 # at; it stays linear,
 # which is not the same thing.
 SSE_POLL_INTERVAL_S = 0.1
+AGUI_RUN_TIMEOUT_S = float(os.getenv("AGUI_RUN_TIMEOUT_S", "3600"))
+AGUI_FAILURE_CHECK_INTERVAL_S = 0.5
+AGUI_REPLY_WAIT_S = float(os.getenv("AGUI_REPLY_WAIT_S", "2.0"))
 # A cooperation token (lib/coop_tokens.py) may send only to a concrete agent,
 # never to these fixed doors or to a broadcast, and never to an api client's
 # mailbox or the lifecycle "host" port (port_type "office").
@@ -83,6 +104,17 @@ COOP_FORBIDDEN_DESTINATIONS = frozenset({"all", "host", "api"})
 COOP_FORBIDDEN_DESTINATION_TYPES = frozenset({"api", "office"})
 # Cooperation tokens re-check revocation on open streams at this interval.
 COOP_STREAM_RECHECK_INTERVAL_S = 1.0
+# Names POST /agents (the Web UI's hire) refuses: the fixed participants and
+# the daemons' own addresses. They are not agents a person can enrol, whatever
+# the segment rule says.
+RESERVED_AGENT_NAMES = frozenset({"host", "api", "relay", "all", "switch", "watchdog", "office"})
+FIXED_PARTICIPANTS = frozenset({"host", "api", "relay"})
+HIRE_CLIS = ("claude", "codex", "agy", "grok")
+HIRE_PORT_TYPES = ("headless", "tmux", "openshell")
+# Ports that publish live run events (`runs.stream`) and poll `lib.run_control` cancel markers.
+LIVE_RUN_PORT_TYPES = ("headless", "openshell")
+HIRE_EFFORTS = ("low", "medium", "high")
+_HIRE_KEYS = frozenset({"name", "cli", "port_type", "provider", "profile", "model", "effort", "cwd"})
 _COOP_POST_RE = re.compile(r"^/agents/([^/]+)/envelopes$")
 _COOP_READ_RE = re.compile(r"^/agents/([^/]+)/messages(?:/stream)?$")
 WHOAMI_PATH = "/whoami"
@@ -364,20 +396,68 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -d \'{"tool":"Bash","args":"ls","exit":0}\' http://localhost:8080/agents/sme-2/audit',
         },
         "/agents": {
-            "desc": "List all enrolled agents from the tenant registry.",
+            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent -- never a provider URL or token). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents',
         },
+        "/providers": {
+            "desc": "GET: the configured local model providers (name, url, model, small_model, has_token). Never a token value; an inherited URL that is not a valid endpoint reads `(invalid)`. POST: add or update a runtime provider `{name, url, model, small_model?, token?}` (the token is write-only; errors never echo the URL or token) -> `201` created / `200` updated, body is the redacted provider plus `existed`. No endpoint probe is made. Operator token only.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"name":"local","url":"http://10.0.0.5:8000","model":"qwen"}\' http://localhost:8080/providers',
+        },
+        "/providers/{name}": {
+            "desc": "DELETE: remove a runtime provider (an inherited one is hidden) -> `{removed}`; `404` if none is configured. Agents bound to it dead-letter their next message rather than fall back to the vendor. Operator token only.",
+            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/providers/local',
+        },
+        "/deliveries/{stream_id}": {
+            "desc": "Where a sent message is, read-only (`h-mesh-office delivery`): `{stream_id, state, locations[], confirmation?}` with `state` one of queued, delivering, delivered, failed, unresolved, partial (a broadcast whose copies are at different stages), unknown. `stream_id` is the 32-character lowercase hex id a POST returned; anything else is `400`. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/deliveries/0123456789abcdef0123456789abcdef',
+        },
+        "/agents/{agent}/dead": {
+            "desc": "The agent's most recent dead-lettered envelopes, newest first, each summarised (`valid`, `stream_id`, `kind`, `source`, `destination`, `text` cut at 500 characters); an entry that does not parse is reported with `valid: false`, its error and a short preview instead of failing the call. `limit` 1-200 (default 50); `depth` is the full queue length. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/dead?limit=20"',
+        },
+        "/usage": {
+            "desc": "Token usage across the office, the data of `h-mesh-office usage --json`: `rows` (tmux agents, priced when a rate is known), `headless` (native counters per agent/cli/model, never priced), `total_usd` and a per-agent `by_agent` summary. `since=<ISO-8601>` drops older records (`400` if unparseable). Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/usage?since=2026-06-01T00:00:00Z"',
+        },
+        "/agents/{agent}/usage": {
+            "desc": "An agent's recent raw `headless.usage` runs, newest first, with summed native counters over the returned runs (`limit` 1-500, default 50). An agent with no recorded runs (including tmux agents) returns an empty list. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/usage?limit=10"',
+        },
+        "/messages": {
+            "desc": "The office-wide message feed: every Message the switch forwarded, one entry per concrete destination, newest last (`{ts, stream_id, correlation_id, in_reply_to, source, destination, context, text}`), capped at about 1000 entries. Cursor catch-up with `?after=<cursor>` and `limit`. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages?after=1723150000000-0&limit=50"',
+        },
+        "/agents/{agent}/runs/stream": {
+            "desc": "SSE of a headless or openshell agent's live run events (`event: run`; `run.started`, `assistant.delta`, `assistant.message`, `tool.started`, `tool.completed` and one terminal `run.completed` / `run.failed` / `run.cancelled`), each `{ts, agent, stream_id, correlation_id, context, run_id, sequence, type, text?, tool?, call_id?, status?, duration_ms?, usage?, error?}`; never tool arguments, raw output or the final response. `after=<cursor>` or `Last-Event-ID` resumes, `stream_id=<32 hex>` narrows it to one message. Operator token only; `400` for an agent that is not headless or openshell.",
+            "curl": 'curl -N -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/runs/stream?stream_id=0123456789abcdef0123456789abcdef"',
+        },
+        "/agents/{agent}/runs/{run_id}/cancel": {
+            "desc": "POST: ask the headless or openshell port to stop a live run, by h-agent `run_id` or the message's `stream_id`. `202 {agent, run_id, status: \"cancel_requested\"}`; the request is a 300-second marker the port polls, then it terminates the run (headless: its process group; openshell: the exec RPC is cancelled), publishes `run.cancelled`, commits no memory and dead-letters the message as cancelled (the sender gets the usual failure notice, never a fabricated reply). Headless and openshell agents only (`400` otherwise). Operator token only.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/runs/0123456789abcdef0123456789abcdef/cancel',
+        },
+        "/agents/{agent}/ag-ui": {
+            "desc": "POST: zero-dependency AG-UI 1.0 (`RunAgentInput`) HTTP/SSE adapter for headless and openshell agents (OpenBot, CopilotKit, AG-UI 1.0 clients). Maps `threadId` deterministically to server-managed ChatMemory (`agui-<24 hex>`); requires the final entry in `messages` to have `role == 'user'` (rejects trailing `tool`/`assistant`/non-user continuations with `400` instead of replaying stale user turns). Snapshots `runs.stream` and `api:inbox` before sending, streams AG-UI 1.0 `data: <json>\\n\\n` events (`RUN_STARTED`, `TEXT_MESSAGE_*`, `TOOL_CALL_START`/`TOOL_CALL_END`/`TOOL_CALL_RESULT`, `RUN_FINISHED` / `RUN_ERROR`), reconciles the final reply via the provenance-checked `api:inbox` message (`source == agent` and `in_reply_to == stream_id`), detects pre-run dead-letter failures, and cancels the live run on disconnect or stream read failure. Headless and openshell agents only (`400` otherwise). Operator token only (`403` for cooperation tokens).",
+            "curl": 'curl -N -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"threadId":"t-1","runId":"r-1","messages":[{"id":"m1","role":"user","content":"hello"}]}\' http://localhost:8080/agents/sme-2/ag-ui',
+        },
+        "/events/stream": {
+            "desc": "One SSE connection for the whole office: `event: message` (every forwarded Message, as in `/messages`), `event: run` (live headless run events) and `event: alert` (watchdog alerts). `after=<cursor>` or `Last-Event-ID` resumes. Best effort and capped at about 1000 entries; `/messages/stream`, `/alerts/stream` and the per-agent run stream are unchanged. Operator token only.",
+            "curl": 'curl -N -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/events/stream',
+        },
+        "/messages/stream": {
+            "desc": "Live Server-Sent Events (SSE) stream of the office-wide message feed. Supports cursor (`?after=<cursor>`). Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages/stream"',
+        },
         "/agents/{agent}": {
-            "desc": "Get queue depths, activity-derived presence, and any separate unverified-delivery marker for an agent.",
+            "desc": "GET: queue depths, activity-derived presence, and any separate unverified-delivery marker for an agent. DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
-            "desc": "List the hot-tier memory contexts a context-memory agent (headless or openshell) currently has live turns for (see the `context` field on a Message payload).",
+            "desc": "List the hot-tier memory contexts a context-memory agent (headless or openshell) currently has live turns for (see the `context` field on a Message payload): `contexts` (names) and `context_details` (`context`, `turn_count`, `updated_at`, `ttl_seconds`).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts',
         },
         "/agents/{agent}/contexts/{context}": {
-            "desc": "Forget one hot-tier memory context for a context-memory agent (headless or openshell), removing its turns, index, and dedup markers.",
-            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts/bgp-65001',
+            "desc": "GET: the turns (oldest first) of one hot-tier memory context, `{agent, context, turns}`. DELETE: forget that context for a context-memory agent (headless or openshell), removing its turns, index, and dedup markers.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts/bgp-65001',
         },
         "/agents/{agent}/envelopes": {
             "desc": "Post an envelope of any kind to a specific agent or broadcast to 'all'. Accepts standard envelope shape, sugar `{\"text\": \"...\"}` for Message, and optional `\"as\"` for api client source identity.",
@@ -400,8 +480,40 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/activity/stream"',
         },
         "/agents/{agent}/board": {
-            "desc": "Get task board lists (todo, doing, hold, done) for a specific agent.",
+            "desc": "GET: task board lists (todo, doing, hold, done) for a specific agent. POST: queue an AddTicket envelope for an enrolled colleague agent (`tmux`, `headless`, `openshell`) with `{title, description, priority?, related?, id?, authority?}` -> `202 {id, agent, title, stream_id, correlation_id, status: \"queued\"}`. Operator token only.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/board',
+        },
+        "/agents/{agent}/board/{ticket_id}": {
+            "desc": "PATCH: mutate a ticket on a colleague agent's board with explicit `{action}` (`retitle` with `title`, `note` with `text`, `hold` with optional `reason`, `cancel` with optional `reason`, `reopen` with optional `todo: bool`) using atomic Redis updates -> `200 {agent, state, ticket}`. Intentional REST differences from `office` CLI: `hold` does not require a `reason`, and `cancel` is allowed from `hold` as well as `todo`/`doing`. DELETE: remove a ticket from the agent's board -> `200 {agent, id, state, deleted}`. Operator token only.",
+            "curl": 'curl -X PATCH -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"action":"note","text":"verified"}\' http://localhost:8080/agents/sme-2/board/01234567',
+        },
+        "/documents": {
+            "desc": "Content-addressed document store (`lib/doc_store.py`; under `/documents`, not Swagger `/docs`). POST: upload `{name, text}` or `{name, content_base64}` (exactly one; 10 MiB cap) -> `201 {hash, short, ref, name, size, by, ts}`. GET: list stored document metadata -> `200 {documents}`. Operator token only.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"name":"spec.md","text":"# Spec"}\' http://localhost:8080/documents',
+        },
+        "/documents/{ref}": {
+            "desc": "GET: resolve a document by full hash, unique prefix (>=8 hex), `doc:<hash>`, or name and return metadata plus `content_base64`. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/documents/spec.md',
+        },
+        "/documents/{ref}/raw": {
+            "desc": "GET: download raw document bytes (`application/octet-stream`) with safe `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/documents/spec.md/raw',
+        },
+        "/coops": {
+            "desc": "Inter-office cooperation tokens (`lib/coop_tokens.py`). GET: list active tokens (metadata only; never hashes or secrets). POST: grant a new token `{participant, kinds?}` (marks interoffice + enrols `port_type=api` participant if needed) and return `{id, participant, kinds, token}` ONCE. Operator token only.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"participant":"office-b"}\' http://localhost:8080/coops',
+        },
+        "/coops/{token_id}": {
+            "desc": "DELETE: immediately revoke a cooperation token by its 16-hex `token_id` -> `200 {id, revoked: true}`. Operator token only.",
+            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/coops/0123456789abcdef',
+        },
+        "/offices": {
+            "desc": "Remote offices address book (`offices` / `offices.tokens`, zero outbound probing). GET: list configured offices (`name`, `url`, `participant`, `added_by`, `added_ts`, `has_ca_cert`; never tokens). POST: add or update `{name, url, participant, token, allow_http?}` (write-only token; no host `ca_cert` path; enrols `relay` if needed) -> `201` redacted metadata. Operator token only.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"name":"office-b","url":"https://office-b.example:8080","participant":"office-a","token":"coop..."}\' http://localhost:8080/offices',
+        },
+        "/offices/{name}": {
+            "desc": "DELETE: remove a remote office and its stored token from the address book -> `200 {removed}`. Operator token only.",
+            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/offices/office-b',
         },
         "/alerts": {
             "desc": "Get stored watchdog alert events across the tenant. Supports cursor catch-up (`?after=<cursor>`) and limit.",
@@ -454,6 +566,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
         badge_class = (
             "badge-get" if method == "GET"
             else "badge-delete" if method == "DELETE"
+            else "badge-patch" if method == "PATCH"
             else "badge-post"
         )
         routes_html.append(
@@ -488,6 +601,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
       --code-bg: #090d16;
       --method-get: #16a34a;
       --method-post: #2563eb;
+      --method-patch: #d97706;
       --method-delete: #dc2626;
       --warning-bg: #451a03;
       --warning-border: #b45309;
@@ -559,6 +673,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
     }}
     .badge-get {{ background: var(--method-get); }}
     .badge-post {{ background: var(--method-post); }}
+    .badge-patch {{ background: var(--method-patch); }}
     .badge-delete {{ background: var(--method-delete); }}
     pre, code {{
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -720,6 +835,60 @@ def _render_restdoc_html(app: FastAPI) -> str:
 </html>"""
 
 
+def _read_stream_page(
+    client: Any,
+    key: str,
+    after: str | None,
+    limit: int,
+    preferred_field: str = "envelope",
+    normalize: Any = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """One XRANGE page as JSON objects, plus the id of the last RAW entry read.
+
+    An entry that cannot be used (undecodable bytes, not JSON, JSON that is not
+    an object, an empty field) is skipped, never fatal. The returned cursor
+    still advances past it, so a page made only of bad entries cannot stall a
+    reader that resumes from the cursor of what it received.
+    """
+    min_id = f"({after}" if after else "-"
+    try:
+        raw_entries = client.xrange(key, min=min_id, max="+", count=limit)
+    except Exception as exc:
+        if isinstance(exc, redis.exceptions.RedisError):
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+        return [], None
+
+    entries: list[dict[str, Any]] = []
+    last_id: str | None = None
+    b_pref = preferred_field.encode()
+    s_pref = preferred_field
+
+    for entry_id, fields in raw_entries:
+        cid = entry_id.decode() if isinstance(entry_id, bytes) else str(entry_id)
+        last_id = cid
+        try:
+            raw_val = None
+            if b_pref in fields:
+                raw_val = fields[b_pref]
+            elif s_pref in fields:
+                raw_val = fields[s_pref]
+            elif fields:
+                raw_val = next(iter(fields.values()))
+            if not raw_val:
+                continue
+            val_str = raw_val.decode() if isinstance(raw_val, bytes) else str(raw_val)
+            val_dict = json.loads(val_str)
+            if not isinstance(val_dict, dict):
+                continue
+            val_dict["cursor"] = cid
+            cleaned = normalize(val_dict) if normalize is not None else val_dict
+            if cleaned is not None:  # normalize may reject an entry
+                entries.append(cleaned)
+        except (ValueError, TypeError, AttributeError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+            continue
+    return entries, last_id
+
+
 def _read_stream_entries(
     client: Any,
     key: str,
@@ -727,47 +896,18 @@ def _read_stream_entries(
     limit: int,
     preferred_field: str = "envelope",
 ) -> list[dict[str, Any]]:
-    min_id = f"({after}" if after else "-"
-    try:
-        raw_entries = client.xrange(key, min=min_id, max="+", count=limit)
-    except Exception as exc:
-        if isinstance(exc, redis.exceptions.RedisError):
-            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
-        return []
-
-    entries = []
-    b_pref = preferred_field.encode()
-    s_pref = preferred_field
-
-    for entry_id, fields in raw_entries:
-        cid = entry_id.decode() if isinstance(entry_id, bytes) else str(entry_id)
-        raw_val = None
-        if b_pref in fields:
-            raw_val = fields[b_pref]
-        elif s_pref in fields:
-            raw_val = fields[s_pref]
-        elif fields:
-            raw_val = next(iter(fields.values()))
-        if not raw_val:
-            continue
-        val_str = raw_val.decode() if isinstance(raw_val, bytes) else str(raw_val)
-        try:
-            val_dict = json.loads(val_str)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        val_dict["cursor"] = cid
-        entries.append(val_dict)
-    return entries
+    return _read_stream_page(client, key, after, limit, preferred_field)[0]
 
 
 def _stream_response(
     request: Request,
     client: Any,
     key: str,
-    event_name: str,
+    event_name: Any,
     after: str | None,
     preferred_field: str,
     still_authorized: Any = None,
+    normalize: Any = None,
 ) -> StreamingResponse:
     header_last_id = request.headers.get("last-event-id")
     cursor = after or header_last_id
@@ -789,22 +929,26 @@ def _stream_response(
                     yield 'event: error\ndata: {"error": "token revoked"}\n\n'
                     break
             try:
-                entries = await asyncio.to_thread(
-                    _read_stream_entries,
-                    client, key, cursor, 100, preferred_field
+                entries, last_id = await asyncio.to_thread(
+                    _read_stream_page,
+                    client, key, cursor, 100, preferred_field, normalize
                 )
             except Exception as exc:
                 err_detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
                 err_payload = json.dumps({"error": err_detail})
                 yield f"event: error\ndata: {err_payload}\n\n"
                 break
+            if last_id is not None:
+                cursor = last_id  # past skipped entries too
             if entries:
                 for entry in entries:
                     cid = entry["cursor"]
-                    cursor = cid
                     data_json = json.dumps(entry)
-                    yield f"id: {cid}\nevent: {event_name}\ndata: {data_json}\n\n"
+                    name = event_name(entry) if callable(event_name) else event_name
+                    yield f"id: {cid}\nevent: {name}\ndata: {data_json}\n\n"
                 last_sent = time.monotonic()
+            elif last_id is not None:
+                continue  # a page of unusable entries: read on from the advanced cursor
             else:
                 now = time.monotonic()
                 if now - last_sent >= SSE_KEEPALIVE_INTERVAL_S:
@@ -878,6 +1022,151 @@ def _enforce_coop_post(client: Any, settings: "ApiSettings", coop: dict[str, Any
         deny("envelope kind not permitted for a cooperation token")
 
 
+async def _json_object_body(request: Request) -> dict[str, Any]:
+    """The request's JSON object. Declared as a dependency, not a body parameter,
+    so OpenAPI shows the named request model the route advertises instead of a
+    generic object; a body that is not a JSON object is a 422 as before."""
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="body must be a JSON object") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="body must be a JSON object")
+    return body
+
+
+def _str_or_none(value: Any, limit: int | None = None) -> str | None:
+    """A non-empty string (cut to `limit`), else None: parse() tolerates other types in optional fields."""
+    if isinstance(value, str) and value:
+        return value[:limit] if limit else value
+    return None
+
+
+_STREAM_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def _now_iso_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _dead_summary(position: int, raw: Any) -> dict[str, Any]:
+    """One dead-letter list entry as JSON; a malformed entry never raises."""
+    try:
+        data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", "replace")
+    except Exception:
+        data = b""
+    entry: dict[str, Any] = {"position": position, "size_bytes": len(data)}
+    try:
+        frame = parse(data)
+        # The body is merged over the header by parse(); identity and routing
+        # are read from the fixed header only.
+        header = parse_for_switch(data)
+        payload = frame.get("payload")
+        text = payload.get("text") if isinstance(payload, dict) else None
+        entry.update(
+            valid=True, stream_id=_str_or_none(header.get("stream_id")), kind=_str_or_none(frame.get("kind")),
+            source=_str_or_none(header["l2"]["source"]), destination=_str_or_none(header["l2"]["destination"]),
+            correlation_id=_str_or_none(header.get("correlation_id")),
+            in_reply_to=_str_or_none(frame.get("in_reply_to")), text=_str_or_none(text, 500),
+        )
+    except Exception as exc:  # EnvelopeError, or anything a hostile entry provokes
+        entry.clear()
+        entry.update(
+            position=position, size_bytes=len(data), valid=False,
+            error=(str(exc)[:200] or type(exc).__name__),
+            preview=data[:200].decode("utf-8", "replace"),
+        )
+    return entry
+
+
+def _latest_stream_id(client: Any, key: str) -> str | None:
+    """Return the newest Redis stream entry id for ``key`` (or None when empty)."""
+    if hasattr(client, "xrevrange"):
+        try:
+            tail = client.xrevrange(key, max="+", min="-", count=1)
+            if tail:
+                eid = tail[0][0]
+                return eid.decode() if isinstance(eid, bytes) else str(eid)
+            return None
+        except Exception:
+            pass
+    try:
+        entries = client.xrange(key, min="-", max="+")
+        if entries:
+            eid = entries[-1][0]
+            return eid.decode() if isinstance(eid, bytes) else str(eid)
+    except Exception:
+        pass
+    return None
+
+
+def _list_contains_stream_id(raw_items: list[Any], stream_id: str, *, json_wrapped: bool = False) -> bool:
+    for raw in raw_items:
+        try:
+            if json_wrapped:
+                text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+                record = json.loads(text)
+                if not isinstance(record, dict):
+                    continue
+                env = record.get("envelope")
+                if isinstance(env, str):
+                    if record.get("encoding") == "hex":
+                        env_bytes = bytes.fromhex(env[:66])
+                    else:
+                        env_bytes = env.encode("utf-8", "replace")
+                    if env_bytes[1:33].decode("ascii", "ignore") == stream_id:
+                        return True
+            else:
+                data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", "replace")
+                if data[1:33].decode("ascii", "ignore") == stream_id:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+def _check_agui_delivery_failure(
+    client: Any, pod: str, tenant: str, agent: str, stream_id: str
+) -> tuple[str, str] | None:
+    """Detect pre-spawn dead-letter / undeliverable / unresolved failure for ``stream_id``."""
+    try:
+        receipt = trace_delivery(client, pod=pod, tenant=tenant, stream_id=stream_id, extra_agents=(agent,))
+        state = receipt.get("state")
+        stages = {loc.get("stage") for loc in receipt.get("locations", []) if isinstance(loc, dict)}
+        if state == "failed" or "dead" in stages or "undeliverable" in stages:
+            return ("delivery_failed", "envelope was dead-lettered or destination retired before run completed")
+        if state == "unresolved" or "unresolved" in stages:
+            return ("delivery_unresolved", "envelope delivery outcome is unresolved")
+        return None
+    except Exception:
+        pass
+
+    # Fallback for test fakes without Lua eval().
+    try:
+        for dead_owner in (agent, "api"):
+            dead_items = client.lrange(prefix(pod, tenant, dead_owner, "dead"), 0, -1) or []
+            if _list_contains_stream_id(dead_items, stream_id, json_wrapped=False):
+                return ("delivery_failed", "envelope was dead-lettered before run completed")
+        undeliv_items = client.lrange(receive_undeliverable_key(pod, tenant), 0, -1) or []
+        if _list_contains_stream_id(undeliv_items, stream_id, json_wrapped=True):
+            return ("delivery_failed", "destination retired before opening envelope")
+        unres_items = client.lrange(receive_unresolved_key(pod, tenant), 0, -1) or []
+        if _list_contains_stream_id(unres_items, stream_id, json_wrapped=True):
+            return ("delivery_unresolved", "envelope delivery outcome is unresolved")
+    except Exception:
+        pass
+    return None
+
+
+def _clean_feed_message(message: dict[str, Any]) -> dict[str, Any]:
+    """A feed record whose text fields are text or null, whatever an older or foreign writer stored."""
+    cleaned = dict(message)
+    for field in ("ts", "stream_id", "correlation_id", "in_reply_to", "source", "destination", "context", "text"):
+        if field in cleaned and not isinstance(cleaned[field], str):
+            cleaned[field] = None
+    return cleaned
+
+
 def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None) -> FastAPI:
     settings = settings or ApiSettings.from_env()
     settings.validate()
@@ -946,13 +1235,13 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(settings.api_cors_origins),
-            allow_methods=["GET", "POST", "DELETE"],
+            allow_methods=["GET", "POST", "PATCH", "DELETE"],
             allow_headers=["Authorization", "Content-Type"],
         )
 
     @app.get("/openapi.json", include_in_schema=False)
     def openapi() -> Any:
-        return get_openapi(title=app.title, version="0.1.0", routes=app.routes)
+        return schemas.add_request_components(get_openapi(title=app.title, version="0.1.0", routes=app.routes))
 
     @app.get("/docs", include_in_schema=False)
     def docs() -> Any:
@@ -966,11 +1255,11 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     def restdoc() -> HTMLResponse:
         return HTMLResponse(content=_render_restdoc_html(app))
 
-    @app.get("/health")
+    @app.get("/health", response_model=schemas.HealthResponse)
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get(WHOAMI_PATH)
+    @app.get(WHOAMI_PATH, response_model=schemas.WhoamiResponse)
     def whoami(request: Request) -> dict[str, Any]:
         coop = getattr(request.state, "coop", None)
         if coop is None:
@@ -993,11 +1282,594 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             "api": WHOAMI_API_VERSION,
         }
 
-    @app.get("/agents")
-    def agents() -> dict[str, list[str]]:
-        return {"agents": sorted(_decode(agent) for agent in members(client, pod=settings.pod, tenant=settings.tenant))}
+    def _agent_setting(agent: str, resource: str) -> str | None:
+        try:
+            raw = client.get(prefix(settings.pod, settings.tenant, agent=agent, resource=resource))
+        except Exception:
+            return None
+        value = _decode(raw).strip() if raw else ""
+        return value or None
 
-    @app.get("/agents/{agent}")
+    @app.get("/agents", response_model=schemas.AgentsResponse)
+    def agents() -> dict[str, Any]:
+        names = sorted(_decode(agent) for agent in members(client, pod=settings.pod, tenant=settings.tenant))
+        details = []
+        for name in names:
+            kind = port_type(client, pod=settings.pod, tenant=settings.tenant, agent=name)
+            colleague = kind in COLLEAGUE_PORT_TYPES
+            details.append({
+                "agent": name,
+                "port_type": kind,
+                # The provider's NAME only: its address and token never leave the host.
+                "cli": _agent_setting(name, "launch") if colleague else None,
+                "provider": _agent_setting(name, "provider") if colleague else None,
+            })
+        return {"agents": names, "agent_details": details}
+
+    def _hire_error(detail: str) -> HTTPException:
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+    def _optional_segment(body: dict[str, Any], field: str) -> str | None:
+        value = body.get(field)
+        if value is None:
+            return None
+        try:
+            if not isinstance(value, str) or not value:
+                raise KeyError(value)
+            prefix("check", "check", agent=value, resource="provider")
+        except KeyError:
+            raise _hire_error(f"{field} must be a lowercase name (letters, digits, hyphens)") from None
+        return value
+
+    def _optional_text(body: dict[str, Any], field: str) -> str | None:
+        value = body.get(field)
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise _hire_error(f"{field} must be a non-empty single-line string")
+        return value
+
+    @app.post(
+        "/agents", status_code=status.HTTP_202_ACCEPTED, response_model=schemas.HireResponse,
+        openapi_extra=schemas.request_body(schemas.HireRequest),
+    )
+    def hire_agent(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Queue a StartAgent for the host: the same request `h-mesh-office hire` makes."""
+        unknown = sorted(set(body) - _HIRE_KEYS)
+        if unknown:
+            raise _hire_error(f"unknown field {unknown[0]!r}")
+        name = body.get("name")
+        try:
+            if not isinstance(name, str):
+                raise KeyError(name)
+            validate_segment(name)
+            prefix(settings.pod, settings.tenant, agent=name)
+        except KeyError:
+            raise _hire_error("name must be a lowercase name (letters, digits, hyphens; not all digits)") from None
+        if name in RESERVED_AGENT_NAMES:
+            raise _hire_error(f"{name!r} is a reserved name")
+        cli = body.get("cli", "claude")
+        if cli not in HIRE_CLIS:
+            raise _hire_error(f"cli must be one of: {', '.join(HIRE_CLIS)}")
+        kind = body.get("port_type", "headless")
+        if kind not in HIRE_PORT_TYPES:
+            raise _hire_error(f"port_type must be one of: {', '.join(HIRE_PORT_TYPES)}")
+        provider = _optional_segment(body, "provider")
+        profile = _optional_segment(body, "profile")
+        model = _optional_text(body, "model")
+        effort = body.get("effort")
+        if effort is not None and effort not in HIRE_EFFORTS:
+            raise _hire_error(f"effort must be one of: {', '.join(HIRE_EFFORTS)}")
+        cwd = _optional_text(body, "cwd")
+        if kind not in ("headless", "openshell") and (model is not None or effort is not None):
+            raise _hire_error("model and effort only apply to headless or openshell agents")
+        if cwd is not None and kind != "headless":
+            raise _hire_error("cwd only applies to headless agents")
+        if is_member(client, pod=settings.pod, tenant=settings.tenant, agent=name):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"agent {name!r} is already enrolled")
+        payload: dict[str, Any] = {"agent": name, "port_type": kind, "cli": cli}
+        for field, value in (("provider", provider), ("profile", profile), ("model", model),
+                             ("effort", effort), ("cwd", cwd)):
+            if value is not None:
+                payload[field] = value
+        if kind == "tmux":
+            # As `h-mesh-office hire` does: without it a rehired name resumes old session history.
+            payload["resume"] = False
+        try:
+            stream_id = send(
+                client, pod=settings.pod, tenant=settings.tenant, source="api", destination="host",
+                payload=payload, kind="StartAgent", module="api",
+            )
+        except EnvelopeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"agent": name, "port_type": kind, "cli": cli, "stream_id": stream_id}
+
+    @app.delete("/agents/{agent}", status_code=status.HTTP_202_ACCEPTED, response_model=schemas.RetireResponse)
+    def retire_agent(agent: str) -> dict[str, Any]:
+        """Queue a StopAgent for the host: the same request `h-mesh-office let-go` makes."""
+        try:
+            prefix(settings.pod, settings.tenant, agent=agent)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid agent") from exc
+        if agent in FIXED_PARTICIPANTS:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"{agent!r} is a system participant")
+        if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
+            raise HTTPException(status_code=404, detail="unknown agent")
+        if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) not in COLLEAGUE_PORT_TYPES:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="not a colleague agent")
+        try:
+            stream_id = send(
+                client, pod=settings.pod, tenant=settings.tenant, source="api", destination="host",
+                payload={"agent": agent}, kind="StopAgent", module="api",
+            )
+        except EnvelopeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"agent": agent, "stream_id": stream_id}
+
+    @app.get("/providers", response_model=schemas.ProvidersResponse)
+    def providers() -> dict[str, Any]:
+        try:
+            listed = provider_config.list_providers(settings.tenant)
+        except provider_config.ProviderConfigError:
+            # The store itself is unreadable; nothing in the body can be trusted or safely echoed.
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store unreadable") from None
+        return {"providers": listed}
+
+    def _provider_text(body: dict[str, Any], field: str, *, required: bool) -> str | None:
+        value = body.get(field)
+        if value is None:
+            if required:
+                raise _hire_error(f"{field} is required")
+            return None
+        # The message names the field, never the value: it may be a credential.
+        if not isinstance(value, str) or not value.strip() or any(
+            c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value.strip()
+        ):
+            raise _hire_error(f"{field} must be a non-empty single-line string without spaces")
+        return value.strip()
+
+    def _provider_info(name: str, url: str, model: str | None, small_model: str | None, token: str | None) -> dict[str, Any]:
+        return {"name": name, "url": url, "model": model, "small_model": small_model, "has_token": bool(token)}
+
+    @app.post(
+        "/providers", response_model=schemas.ProviderWriteResponse,
+        responses={201: {"model": schemas.ProviderWriteResponse, "description": "provider created"}},
+        openapi_extra=schemas.request_body(schemas.ProviderWriteRequest),
+    )
+    def add_provider(response: Response, body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Add or update a runtime provider (the same store as `h-mesh-office provider-add`)."""
+        if set(body) - {"name", "url", "model", "small_model", "token"}:
+            # A fixed message: a misplaced URL or token can land in a key.
+            raise _hire_error("unknown field in provider payload")
+        try:
+            name = provider_config.validate_name(body.get("name") if isinstance(body.get("name"), str) else "")
+            url = provider_config.normalize_url(body.get("url"))
+        except provider_config.ProviderConfigError as exc:
+            raise _hire_error(str(exc)) from None
+        model = _provider_text(body, "model", required=True)
+        small_model = _provider_text(body, "small_model", required=False)
+        token = _provider_text(body, "token", required=False)
+        try:
+            existed = provider_config.add_provider(settings.tenant, name, url, model, small_model, token)
+        except provider_config.ProviderConfigError:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store unusable") from None
+        except OSError:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store not writable") from None
+        response.status_code = status.HTTP_200_OK if existed else status.HTTP_201_CREATED
+        return {**_provider_info(name, url, model, small_model, token), "existed": existed}
+
+    @app.delete("/providers/{name}", response_model=schemas.ProviderRemoveResponse)
+    def remove_provider(name: str) -> dict[str, str]:
+        """Remove a provider; an inherited one is hidden. Agents bound to it fail closed afterwards."""
+        try:
+            slug = provider_config.validate_name(name)
+        except provider_config.ProviderConfigError as exc:
+            raise _hire_error(str(exc)) from None
+        try:
+            provider_config.remove_provider(settings.tenant, slug)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="unknown provider") from None
+        except provider_config.ProviderConfigError:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store unusable") from None
+        except OSError:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="provider store not writable") from None
+        return {"removed": slug}
+
+    @app.get("/deliveries/{stream_id}", response_model=schemas.DeliveryResponse)
+    def delivery_status(stream_id: str) -> dict[str, Any]:
+        """Where a sent message is, read-only: the same answer as `h-mesh-office delivery`."""
+        if not _STREAM_ID_RE.fullmatch(stream_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="stream_id must be 32 lowercase hex characters")
+        try:
+            return trace_delivery(client, pod=settings.pod, tenant=settings.tenant, stream_id=stream_id)
+        except redis.exceptions.RedisError as exc:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="delivery lookup failed") from exc
+
+    def _colleague_or_member(agent: str) -> None:
+        try:
+            prefix(settings.pod, settings.tenant, agent)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="invalid agent") from exc
+        if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
+            raise HTTPException(status_code=404, detail="unknown agent")
+
+    @app.get("/agents/{agent}/dead", response_model=schemas.DeadLettersResponse)
+    def agent_dead_letters(agent: str, limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+        """Recent dead-lettered envelopes for an agent, newest first, summarised."""
+        _colleague_or_member(agent)
+        key = prefix(settings.pod, settings.tenant, agent, "dead")
+        depth = client.llen(key)
+        # Entries are appended at the tail, so the newest are the last `limit`.
+        raw_entries = list(reversed(client.lrange(key, -limit, -1)))
+        return {
+            "agent": agent,
+            "depth": depth,
+            "dead": [_dead_summary(position, raw) for position, raw in enumerate(raw_entries)],
+        }
+
+    def _since(value: str | None):
+        if value is None:
+            return None
+        parsed = parse_timestamp(value)
+        if parsed is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="since must be an ISO-8601 timestamp")
+        return parsed
+
+    @app.get("/usage", response_model=schemas.UsageResponse)
+    def office_usage(since: str | None = None) -> dict[str, Any]:
+        """Token usage across the office: the data of `h-mesh-office usage --json`."""
+        report = collect_usage(client, settings.pod, settings.tenant, since_dt=_since(since))
+        by_agent: dict[str, dict[str, Any]] = {}
+        for row in report["rows"]:
+            entry = by_agent.setdefault(row["agent"], {"agent": row["agent"], "usd": 0.0, "headless_runs": 0})
+            entry["usd"] += row["usd"] or 0.0
+        for row in report["headless"]:
+            entry = by_agent.setdefault(row["agent"], {"agent": row["agent"], "usd": 0.0, "headless_runs": 0})
+            entry["headless_runs"] += row["runs"]
+        return {
+            "rows": report["rows"],
+            "total_usd": round(report["total_usd"], 2),
+            "headless": report["headless"],
+            "by_agent": [{**v, "usd": round(v["usd"], 4)} for _, v in sorted(by_agent.items())],
+        }
+
+    @app.get("/agents/{agent}/usage", response_model=schemas.AgentUsageResponse)
+    def agent_usage(agent: str, limit: int = Query(default=50, ge=1, le=500)) -> dict[str, Any]:
+        """Recent raw `headless.usage` runs for an agent (newest first) and their totals."""
+        _colleague_or_member(agent)
+        key = prefix(settings.pod, settings.tenant, agent=agent, resource="headless.usage")
+        runs = [r for r in (_json_record(raw) for raw in client.lrange(key, 0, limit - 1)) if r is not None]
+        totals: dict[str, float] = {}
+        incomplete = False
+        for record in runs:
+            if record.get("usage_is_incomplete") is True:
+                incomplete = True
+            usage = record.get("usage")
+            if isinstance(usage, dict):
+                for name, value in usage.items():
+                    if finite_number(value):
+                        totals[str(name)] = totals.get(str(name), 0) + value
+        return {
+            "agent": agent,
+            "runs": runs,
+            "summary": {"runs": len(runs), "usage": totals, "usage_is_incomplete": incomplete},
+        }
+
+    @app.get("/messages", response_model=schemas.MessagesResponse)
+    def office_messages(
+        after: str | None = None,
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        feed_key = prefix(settings.pod, settings.tenant, resource="feed")
+        messages, last_id = _read_stream_page(
+            client, feed_key, after, limit, "message", normalize=_clean_feed_message
+        )
+        return {"messages": messages, "next_cursor": last_id or after}
+
+    @app.get("/messages/stream", include_in_schema=False)
+    async def office_messages_stream(request: Request, after: str | None = None) -> StreamingResponse:
+        feed_key = prefix(settings.pod, settings.tenant, resource="feed")
+        return _stream_response(request, client, feed_key, "message", after, "message", normalize=_clean_feed_message)
+
+    def _live_run_agent(agent: str) -> None:
+        # Only the headless and openshell ports publish run events and poll for cancellation.
+        _colleague_or_member(agent)
+        if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) not in LIVE_RUN_PORT_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="agent is not a headless or openshell agent"
+            )
+
+    @app.get("/agents/{agent}/runs/stream", include_in_schema=False)
+    async def agent_runs_stream(
+        agent: str, request: Request, after: str | None = None, stream_id: str | None = None,
+    ) -> StreamingResponse:
+        """Live events of a headless or openshell agent's runs (SSE `event: run`); `stream_id` narrows it to one message."""
+        _live_run_agent(agent)
+        if stream_id is not None and not _STREAM_ID_RE.fullmatch(stream_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="stream_id must be 32 lowercase hex characters")
+
+        def only(entry: dict[str, Any]) -> dict[str, Any] | None:
+            return entry if stream_id is None or entry.get("stream_id") == stream_id else None
+
+        key = prefix(settings.pod, settings.tenant, agent=agent, resource="runs.stream")
+        return _stream_response(request, client, key, "run", after, "event", normalize=only)
+
+    @app.post(
+        "/agents/{agent}/runs/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED,
+        response_model=schemas.RunCancelResponse,
+    )
+    def cancel_run(agent: str, run_id: str) -> dict[str, str]:
+        """Ask the headless or openshell port to stop a live run (by its h-agent run_id or the message's stream_id)."""
+        _live_run_agent(agent)
+        try:
+            key = cancel_key(settings.pod, settings.tenant, agent, run_id)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid run_id") from None
+        client.set(key, _now_iso_utc(), ex=CANCEL_TTL_SECONDS)
+        return {"agent": agent, "run_id": run_id, "status": "cancel_requested"}
+
+    @app.post(
+        "/agents/{agent}/ag-ui",
+        openapi_extra={
+            **schemas.request_body(schemas.RunAgentInput),
+            "responses": {
+                "200": {
+                    "description": "AG-UI 1.0 Server-Sent Events stream (`data: <compact-json>\\n\\n`)",
+                    "content": {"text/event-stream": {"schema": {"type": "string"}}},
+                }
+            },
+        },
+    )
+    async def agent_agui(agent: str, request: Request) -> StreamingResponse:
+        """Zero-dependency AG-UI 1.0 HTTP/SSE endpoint backed by a headless or openshell agent."""
+        _live_run_agent(agent)
+        try:
+            raw_body = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="request body must be valid JSON",
+            ) from None
+        try:
+            parsed = parse_run_agent_input(raw_body)
+        except AgUiInputError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
+        runs_key = prefix(settings.pod, settings.tenant, agent=agent, resource="runs.stream")
+        inbox_key = prefix(settings.pod, settings.tenant, agent="api", resource="inbox")
+        # Race-free cursor snapshots BEFORE sending so even an instant run or reply is never missed.
+        initial_cursor = await asyncio.to_thread(_latest_stream_id, client, runs_key)
+        initial_inbox_cursor = await asyncio.to_thread(_latest_stream_id, client, inbox_key)
+
+        correlation_id = uuid.uuid4().hex
+        try:
+            stream_id = await asyncio.to_thread(
+                send,
+                client,
+                pod=settings.pod,
+                tenant=settings.tenant,
+                source="api",
+                destination=agent,
+                kind="Message",
+                payload={"text": parsed.prompt, "context": parsed.context},
+                correlation_id=correlation_id,
+                module="api",
+            )
+        except EnvelopeError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
+        translator = AgUiEventTranslator(parsed.thread_id, parsed.run_id, agent)
+
+        def _request_cancel() -> None:
+            try:
+                key = cancel_key(settings.pod, settings.tenant, agent, stream_id)
+                client.set(key, _now_iso_utc(), ex=CANCEL_TTL_SECONDS)
+            except Exception:
+                pass
+
+        async def event_generator():
+            cursor = initial_cursor
+            inbox_cursor = initial_inbox_cursor
+            run_completed_seen = False
+            now = time.monotonic()
+            last_sent = now
+            last_failure_check = now
+            deadline = now + AGUI_RUN_TIMEOUT_S
+
+            def only_this_run(entry: dict[str, Any]) -> dict[str, Any] | None:
+                return entry if entry.get("stream_id") == stream_id else None
+
+            def only_correlated_reply(entry: dict[str, Any]) -> dict[str, Any] | None:
+                if (
+                    entry.get("kind") == "Message"
+                    and entry.get("in_reply_to") == stream_id
+                    and isinstance(entry.get("l2"), dict)
+                    and entry["l2"].get("source") == agent
+                    and isinstance(entry.get("payload"), dict)
+                    and isinstance(entry["payload"].get("text"), str)
+                ):
+                    return entry
+                return None
+
+            async def _wait_for_correlated_reply(wait_until: float) -> tuple[str | None, str | None]:
+                nonlocal inbox_cursor
+                while True:
+                    if await request.is_disconnected():
+                        return None, None
+                    try:
+                        reply_entries, last_inbox_id = await asyncio.to_thread(
+                            _read_stream_page,
+                            client,
+                            inbox_key,
+                            inbox_cursor,
+                            100,
+                            "envelope",
+                            only_correlated_reply,
+                        )
+                    except Exception:
+                        return None, "stream_read_error"
+                    if last_inbox_id is not None:
+                        inbox_cursor = last_inbox_id
+                    if reply_entries:
+                        return reply_entries[-1]["payload"]["text"], None
+                    now_inbox = time.monotonic()
+                    if now_inbox >= wait_until:
+                        return None, "reply_unavailable"
+                    if last_inbox_id is not None:
+                        await asyncio.sleep(0)
+                        continue
+                    await asyncio.sleep(min(SSE_POLL_INTERVAL_S, max(0.0, wait_until - now_inbox)))
+
+            async def _finish_completed():
+                nonlocal run_completed_seen
+                run_completed_seen = True
+                wait_until = min(deadline, time.monotonic() + AGUI_REPLY_WAIT_S)
+                reply_text, error_code = await _wait_for_correlated_reply(wait_until)
+                if await request.is_disconnected():
+                    return []
+                if error_code == "stream_read_error":
+                    return translator.error_events("stream read failed", "stream_read_error")
+                if error_code is not None or not isinstance(reply_text, str) or not reply_text.strip():
+                    return translator.error_events("authoritative final reply unavailable", "reply_unavailable")
+                return translator.complete_run(final_reply=reply_text)
+
+            try:
+                for ev in translator.start_events():
+                    yield format_agui_sse(ev)
+                last_sent = time.monotonic()
+
+                while not translator.finished:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        entries, last_id = await asyncio.to_thread(
+                            _read_stream_page,
+                            client,
+                            runs_key,
+                            cursor,
+                            100,
+                            "event",
+                            only_this_run,
+                        )
+                    except Exception:
+                        await asyncio.to_thread(_request_cancel)
+                        for ev in translator.error_events("stream read failed", "stream_read_error"):
+                            yield format_agui_sse(ev)
+                        break
+
+                    if last_id is not None:
+                        cursor = last_id
+
+                    if entries:
+                        for entry in entries:
+                            if entry.get("type") == "run.completed":
+                                for ev in await _finish_completed():
+                                    yield format_agui_sse(ev)
+                                break
+                            for ev in translator.translate(entry):
+                                yield format_agui_sse(ev)
+                            if translator.finished:
+                                break
+                        last_sent = time.monotonic()
+                        if translator.finished or run_completed_seen:
+                            break
+                        if last_sent >= deadline:
+                            await asyncio.to_thread(_request_cancel)
+                            for ev in translator.error_events("agent run timed out", "run_timeout"):
+                                yield format_agui_sse(ev)
+                            break
+                        continue
+
+                    now = time.monotonic()
+                    if now >= deadline:
+                        await asyncio.to_thread(_request_cancel)
+                        for ev in translator.error_events("agent run timed out", "run_timeout"):
+                            yield format_agui_sse(ev)
+                        break
+
+                    if now - last_failure_check >= AGUI_FAILURE_CHECK_INTERVAL_S:
+                        last_failure_check = now
+                        failure = await asyncio.to_thread(
+                            _check_agui_delivery_failure,
+                            client,
+                            settings.pod,
+                            settings.tenant,
+                            agent,
+                            stream_id,
+                        )
+                        if failure is not None:
+                            # Final drain of runs.stream first so a real run.failed / run.cancelled
+                            # terminal event wins over a generic dead-letter notice.
+                            for _ in range(20):
+                                if translator.finished or run_completed_seen:
+                                    break
+                                try:
+                                    tail_entries, tail_id = await asyncio.to_thread(
+                                        _read_stream_page,
+                                        client,
+                                        runs_key,
+                                        cursor,
+                                        100,
+                                        "event",
+                                        only_this_run,
+                                    )
+                                except Exception:
+                                    break
+                                if tail_id is None:
+                                    break
+                                cursor = tail_id
+                                for entry in tail_entries:
+                                    if entry.get("type") == "run.completed":
+                                        for ev in await _finish_completed():
+                                            yield format_agui_sse(ev)
+                                        break
+                                    for ev in translator.translate(entry):
+                                        yield format_agui_sse(ev)
+                                    if translator.finished:
+                                        break
+                            if not translator.finished and not run_completed_seen:
+                                fail_code, fail_msg = failure
+                                for ev in translator.error_events(fail_msg, fail_code):
+                                    yield format_agui_sse(ev)
+                            break
+
+                    if now - last_sent >= SSE_KEEPALIVE_INTERVAL_S:
+                        yield ": keepalive\n\n"
+                        last_sent = now
+
+                    if last_id is not None:
+                        # Advance immediately past skipped/other-run pages without sleeping.
+                        await asyncio.sleep(0)
+                        continue
+
+                    await asyncio.sleep(SSE_POLL_INTERVAL_S)
+            finally:
+                if not translator.finished and not run_completed_seen:
+                    _request_cancel()
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    def _event_name(entry: dict[str, Any]) -> str:
+        return entry["event"]
+
+    def _office_event(entry: dict[str, Any]) -> dict[str, Any] | None:
+        return entry if entry.get("event") in ("message", "run", "alert") else None
+
+    @app.get("/events/stream", include_in_schema=False)
+    async def office_events_stream(request: Request, after: str | None = None) -> StreamingResponse:
+        """One SSE connection for the office: `event: message`, `event: run` and `event: alert` frames."""
+        key = prefix(settings.pod, settings.tenant, resource="events")
+        return _stream_response(request, client, key, _event_name, after, "data", normalize=_office_event)
+
+    @app.get("/agents/{agent}", response_model=schemas.AgentStatusResponse)
     def agent_queues(agent: str) -> dict[str, Any]:
         try:
             ingress = prefix(settings.pod, settings.tenant, agent, "ingress")
@@ -1302,6 +2174,117 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raise HTTPException(status_code=404, detail="unknown agent")
         return board_response(agent, [client.lrange(key, 0, -1) for key in keys])
 
+    @app.post(
+        "/agents/{agent}/board",
+        status_code=status.HTTP_202_ACCEPTED,
+        response_model=schemas.BoardTicketQueuedResponse,
+        openapi_extra=schemas.request_body(schemas.BoardTicketCreateRequest),
+    )
+    def create_board_ticket(agent: str, body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Queue an AddTicket envelope for an enrolled colleague agent."""
+        return wave3.enqueue_board_ticket(
+            client, pod=settings.pod, tenant=settings.tenant, agent=agent, body=body
+        )
+
+    @app.patch(
+        "/agents/{agent}/board/{ticket_id}",
+        response_model=schemas.BoardTicketMutationResponse,
+        openapi_extra=schemas.request_body(schemas.BoardTicketPatchRequest),
+    )
+    def update_board_ticket(
+        agent: str, ticket_id: str, body: dict[str, Any] = Depends(_json_object_body)
+    ) -> dict[str, Any]:
+        """Mutate one ticket on a colleague agent's board (retitle, note, hold, cancel, reopen)."""
+        return wave3.patch_board_ticket(
+            client, pod=settings.pod, tenant=settings.tenant, agent=agent, ticket_id=ticket_id, body=body
+        )
+
+    @app.delete("/agents/{agent}/board/{ticket_id}", response_model=schemas.BoardTicketDeleteResponse)
+    def remove_board_ticket(agent: str, ticket_id: str) -> dict[str, Any]:
+        """Delete one ticket from a colleague agent's board."""
+        return wave3.delete_board_ticket(
+            client, pod=settings.pod, tenant=settings.tenant, agent=agent, ticket_id=ticket_id
+        )
+
+    # --- Wave 3: documents & inter-office federation -------------------------
+
+    @app.post(
+        "/documents",
+        status_code=status.HTTP_201_CREATED,
+        response_model=schemas.DocumentCreateResponse,
+        openapi_extra=schemas.request_body(schemas.DocumentCreateRequest),
+    )
+    def post_document(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Store a content-addressed document (under `/documents`, not Swagger `/docs`)."""
+        return wave3.create_document(client, pod=settings.pod, tenant=settings.tenant, body=body)
+
+    @app.get("/documents", response_model=schemas.DocumentsListResponse)
+    def get_documents() -> dict[str, Any]:
+        """List stored document metadata (no bodies)."""
+        return {"documents": wave3.list_documents(client, pod=settings.pod, tenant=settings.tenant)}
+
+    @app.get("/documents/{ref}", response_model=schemas.DocumentDetailResponse)
+    def get_document(ref: str) -> dict[str, Any]:
+        """Fetch one stored document's metadata and base64 body."""
+        return wave3.get_document_detail(client, pod=settings.pod, tenant=settings.tenant, ref=ref)
+
+    @app.get(
+        "/documents/{ref}/raw",
+        response_class=Response,
+        responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
+    )
+    def get_document_raw(ref: str) -> Response:
+        """Download raw bytes of one stored document."""
+        data, safe_name = wave3.get_document_raw(client, pod=settings.pod, tenant=settings.tenant, ref=ref)
+        return Response(
+            content=data,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_name}"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/coops", response_model=schemas.CoopsListResponse)
+    def get_coops() -> dict[str, Any]:
+        """List active cooperation tokens (metadata only; never hashes or secrets)."""
+        return {"coops": wave3.list_active_coops(client, pod=settings.pod, tenant=settings.tenant)}
+
+    @app.post(
+        "/coops",
+        status_code=status.HTTP_201_CREATED,
+        response_model=schemas.CoopGrantResponse,
+        openapi_extra=schemas.request_body(schemas.CoopGrantRequest),
+    )
+    def post_coop(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Grant a cooperation token (returned once) and enrol its api participant if needed."""
+        return wave3.grant_coop(client, pod=settings.pod, tenant=settings.tenant, body=body)
+
+    @app.delete("/coops/{token_id}", response_model=schemas.CoopRevokeResponse)
+    def delete_coop(token_id: str) -> dict[str, Any]:
+        """Revoke a cooperation token by its 16-hex token id."""
+        return wave3.revoke_coop(client, pod=settings.pod, tenant=settings.tenant, token_id=token_id)
+
+    @app.get("/offices", response_model=schemas.OfficesListResponse)
+    def get_offices() -> dict[str, Any]:
+        """List remote offices in the address book (metadata only; never tokens)."""
+        return {"offices": wave3.list_offices(client, pod=settings.pod, tenant=settings.tenant)}
+
+    @app.post(
+        "/offices",
+        status_code=status.HTTP_201_CREATED,
+        response_model=schemas.OfficeInfo,
+        openapi_extra=schemas.request_body(schemas.OfficeWriteRequest),
+    )
+    def post_office(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Add or update a remote office in the address book (write-only token; zero outbound probing)."""
+        return wave3.add_office(client, pod=settings.pod, tenant=settings.tenant, body=body)
+
+    @app.delete("/offices/{name}", response_model=schemas.OfficeRemoveResponse)
+    def delete_office(name: str) -> dict[str, Any]:
+        """Remove a remote office and its stored token from the address book."""
+        return wave3.remove_office(client, pod=settings.pod, tenant=settings.tenant, name=name)
+
     def _context_memory_agent(agent: str) -> ChatMemory:
         try:
             prefix(settings.pod, settings.tenant, agent)
@@ -1313,7 +2296,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raise HTTPException(status_code=404, detail="agent has no memory contexts")
         return ChatMemory(client, settings.pod, settings.tenant, agent, ttl_seconds_max=CHAT_MEMORY_TTL_SECONDS)
 
-    @app.get("/agents/{agent}/contexts")
+    @app.get("/agents/{agent}/contexts", response_model=schemas.ContextsResponse)
     def agent_contexts(agent: str) -> dict[str, Any]:
         # Same shape as get_messages's own two-step check (existence via
         # a KeyError-raising helper, then port_type) -- direct Redis read,
@@ -1321,9 +2304,35 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         # ListContexts envelope: this door reads the same underlying
         # lib/chat_memory.py store directly.
         memory = _context_memory_agent(agent)
-        return {"agent": agent, "contexts": memory.list_chat_ids()}
+        summaries = memory.list_chat_summaries()
+        return {
+            "agent": agent,
+            "contexts": [item["context"] for item in summaries],
+            "context_details": summaries,
+        }
 
-    @app.delete("/agents/{agent}/contexts/{context}")
+    def _checked_context(context: str) -> str:
+        try:
+            # ChatMemory prefixes the chat id with 'c' in `chat-index.c<id>`,
+            # allowing all-digit ids like '42' and reserved words like 'all',
+            # while disallowing dots, invalid segment chars, and >62 chars.
+            if not context or "." in context:
+                raise KeyError(context)
+            validate_segment(f"c{context}")
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid context name (must be 1-62 lowercase alphanumeric/hyphen chars with no dots)",
+            ) from exc
+        return context
+
+    @app.get("/agents/{agent}/contexts/{context}", response_model=schemas.ContextTurnsResponse)
+    def get_agent_context(agent: str, context: str) -> dict[str, Any]:
+        memory = _context_memory_agent(agent)
+        _checked_context(context)
+        return {"agent": agent, "context": context, "turns": memory.read_turns(context)}
+
+    @app.delete("/agents/{agent}/contexts/{context}", response_model=schemas.ContextRemovedResponse)
     def delete_agent_context(agent: str, context: str) -> dict[str, Any]:
         memory = _context_memory_agent(agent)
         try:

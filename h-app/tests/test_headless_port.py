@@ -1,5 +1,7 @@
+import base64
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,6 +25,7 @@ from core.envelope import parse
 from core.keys import incarnation_key, prefix
 from core.registry import port_type
 from lib.chat_memory import ChatMemory
+from lib.run_control import cancel_key
 from lib.h_agent_contract import (
     build_headless_command,
     build_json_stdin,
@@ -307,7 +310,7 @@ class HeadlessPortTests(unittest.TestCase):
         self.deliver()
 
         (call,) = self.calls()
-        self.assertEqual(call["argv"], ["run", "claude", "--json", "-"])
+        self.assertEqual(call["argv"], ["run", "claude", "--stream", "-"])
         self.assertEqual(call["stdin"], "[message from alice] what is 2+2")
         reply = self.reply()
         self.assertEqual(reply["payload"], {"text": "reply-1"})
@@ -336,7 +339,7 @@ class HeadlessPortTests(unittest.TestCase):
         self.deliver()
 
         first, second = self.calls()
-        self.assertEqual(first["argv"], ["run", "claude", "--input-format", "json", "--json", "-"])
+        self.assertEqual(first["argv"], ["run", "claude", "--input-format", "json", "--stream", "-"])
         self.assertEqual(json.loads(first["stdin"]), {"prompt": "[message from alice] first", "history": []})
         body = json.loads(second["stdin"])
         self.assertEqual(body["prompt"], "[message from alice] second")
@@ -393,10 +396,15 @@ class HeadlessPortTests(unittest.TestCase):
     def test_invalid_completions_commit_and_reply_nothing_but_record_usage(self):
         base = {"run_id": "r", "provider": "claude", "status": "completed", "duration_ms": 1,
                 "response": "answer", "usage": {"input_tokens": 6}}
-        variants = [{"error": {"code": "failed"}}, {"run_id": None}, {"provider": None},
-                    {"duration_ms": "1"}, {"provider": "codex"}, {"status": []}, {"status": {"a": 1}}]
+        variants = [{"error": {"code": "failed"}}, {"duration_ms": "1"}, {"duration_ms": -1},
+                    {"provider": "codex"}, {"response": 5}, {"response": None}]
         for change in variants:
-            fake_h_agent.configure(self.bin, stdout=json.dumps({**base, **change}))
+            lines = [
+                {"run_id": "r", "provider": base["provider"], "sequence": 1, "type": "run.started"},
+                {**base, "sequence": 2, "type": "run.completed", **change},
+            ]
+            lines[0]["provider"] = change.get("provider", base["provider"])
+            fake_h_agent.configure(self.bin, stdout="".join(json.dumps(line) + "\n" for line in lines))
             self.queue(payload={"text": "x", "context": "ctx-a"})
             self.deliver()
             self.assertEqual(self.memory().read_turns("ctx-a"), [], change)
@@ -478,7 +486,7 @@ class HeadlessPortTests(unittest.TestCase):
         self.queue()
         self.deliver()
         (call,) = self.calls()
-        self.assertEqual(call["argv"], ["run", "codex", "--model", "gpt-x", "--effort", "high", "--json", "-"])
+        self.assertEqual(call["argv"], ["run", "codex", "--model", "gpt-x", "--effort", "high", "--stream", "-"])
 
     def test_provider_wins_over_model_and_sets_agent_provider_env(self):
         self.set_config("model", "gpt-x")
@@ -567,7 +575,8 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertIn("You are **bob**, an agent in this office.", guide)
         self.assertIn("pm is the lead of this office", guide)
         self.assertIn("Do NOT also run", guide)
-        self.assertNotIn("## Task board", guide)
+        self.assertIn("## Task board", guide)
+        self.assertIn("no persistent session stays open", guide)
 
     def test_custom_cwd_keeps_a_project_agents_md_and_claude_md(self):
         self.workdir.mkdir()
@@ -630,6 +639,386 @@ class HeadlessPortTests(unittest.TestCase):
             self.deliver()
         self.assertEqual(reads, [str(self.workdir)])
         self.assertEqual((self.workdir / "AGENTS.md").read_text(), "project rules\n")
+
+    # --- live streaming, presence, cancellation -------------------------------
+
+    def runs_events(self):
+        key = prefix(POD, self.tenant, agent="bob", resource="runs.stream")
+        return [json.loads(f[b"event"]) for _id, f in self.redis.xrange(key)]
+
+    def office_events(self):
+        key = prefix(POD, self.tenant, resource="events")
+        return [json.loads(f[b"data"]) for _id, f in self.redis.xrange(key)]
+
+    def presence(self):
+        raw = self.redis.hgetall(prefix(POD, self.tenant, agent="bob", resource="presence"))
+        return {k.decode(): v.decode() for k, v in raw.items()}
+
+    def test_live_events_reach_both_streams_with_only_safe_fields(self):
+        fake_h_agent.configure(self.bin, events=[
+            {"type": "assistant.delta", "text": "dra"},
+            {"type": "tool.started", "tool": "Bash", "call_id": "c1", "args": {"cmd": "cat secret"}, "output": "tok"},
+            {"type": "tool.completed", "tool": "Bash", "call_id": "c1"},
+            {"type": "assistant.message", "text": "draft"},
+        ])
+        stream_id = self.queue(payload={"text": "go", "context": "ctx-a"})
+        self.deliver()
+        events = self.runs_events()
+        self.assertEqual([e["type"] for e in events],
+                         ["run.started", "assistant.delta", "tool.started", "tool.completed", "assistant.message", "run.completed"])
+        self.assertEqual([e["sequence"] for e in events], [1, 2, 3, 4, 5, 6])
+        for event in events:
+            self.assertEqual((event["agent"], event["stream_id"], event["context"], event["run_id"]), ("bob", stream_id, "ctx-a", "run-1"))
+            self.assertTrue(event["ts"].endswith("Z"))
+        dumped = json.dumps(events)
+        for secret in ("cat secret", '"output"', '"tok"', "reply-1"):
+            self.assertNotIn(secret, dumped)
+        self.assertEqual(events[2]["tool"], "Bash")
+        self.assertEqual(events[-1]["usage"], {"input_tokens": 3, "output_tokens": 2})
+        office = self.office_events()
+        self.assertEqual([e["event"] for e in office], ["run"] * 6)
+        self.assertEqual([e["type"] for e in office], [e["type"] for e in events])
+
+    def test_a_failed_run_publishes_run_failed_and_still_dead_letters(self):
+        fake_h_agent.configure(self.bin, exit=1, terminal="failed")
+        self.queue(payload={"text": "go", "context": "ctx-a"})
+        self.deliver()
+        self.assertEqual([e["type"] for e in self.runs_events()], ["run.started", "run.failed"])
+        self.assertEqual(self.runs_events()[-1]["error"], {"code": "vendor_error", "message": "boom", "exit_code": 1})
+        self.assertEqual(self.runs_events()[-1]["status"], "failed")
+        self.assert_only_failure_notice()
+        self.assertEqual(self.memory().read_turns("ctx-a"), [])
+
+    def test_a_stream_without_a_terminal_event_gets_a_synthesized_run_failed(self):
+        fake_h_agent.configure(self.bin, terminal="none")
+        self.queue()
+        self.deliver()
+        last = self.runs_events()[-1]
+        self.assertEqual((last["type"], last["error"]["code"]), ("run.failed", "incomplete_stream"))
+        self.assert_only_failure_notice()
+
+    def test_presence_is_working_during_the_run_and_idle_after(self):
+        from modules.headless import port
+
+        seen = []
+        real = port._run_h_agent
+
+        def spy(*args, **kwargs):
+            seen.append(self.presence())
+            return real(*args, **kwargs)
+
+        with patch.object(port, "_run_h_agent", spy):
+            self.queue()
+            self.deliver()
+        self.assertEqual(seen[0]["state"], "working")
+        after = self.presence()
+        self.assertEqual(after["state"], "idle")
+        self.assertTrue(after["since"].endswith("Z") and after["last_activity"].endswith("Z"))
+        self.assertEqual(self.reply()["payload"], {"text": "reply-1"})
+
+    def test_presence_is_idle_again_after_a_failed_run(self):
+        fake_h_agent.configure(self.bin, exit=1, terminal="failed")
+        self.queue()
+        self.deliver()
+        self.assertEqual(self.presence()["state"], "idle")
+
+    def test_presence_and_event_write_failures_never_fail_the_delivery(self):
+        from modules.headless import port
+
+        class Broken:
+            def hset(self, *a, **k):
+                raise redis.exceptions.ConnectionError("down")
+
+            def pipeline(self, *a, **k):
+                raise redis.exceptions.ConnectionError("down")
+
+        port._set_presence(Broken(), POD, self.tenant, "bob", "working")
+        events = port._RunEvents(Broken(), POD, self.tenant, "bob", stream_id="s", correlation_id="c", context=None)
+        events.publish({"run_id": "r", "provider": "claude", "sequence": 1, "type": "run.started"})
+        events.publish({"run_id": "r", "provider": "claude", "sequence": 2, "type": "run.completed", "status": "completed"})
+        events.finish(port.HeadlessResult(returncode=1, status="failed", error={"code": "x"}))
+        real_hset, real_pipeline = self.redis.hset, self.redis.pipeline
+
+        def hset(key, *args, **kwargs):
+            if str(key).endswith(":presence"):
+                raise redis.exceptions.ConnectionError("down")
+            return real_hset(key, *args, **kwargs)
+
+        def pipeline(transaction=True, *args, **kwargs):
+            if not transaction:  # the live-event publisher; usage and custody use transactions
+                raise redis.exceptions.ConnectionError("down")
+            return real_pipeline(transaction, *args, **kwargs)
+
+        self.redis.hset, self.redis.pipeline = hset, pipeline
+        try:
+            self.queue()
+            self.deliver()
+        finally:
+            del self.redis.hset, self.redis.pipeline
+        self.assertEqual(self.reply()["payload"], {"text": "reply-1"})
+        self.assertEqual(self.dead(), 0)
+
+    def _start_in_thread(self):
+        import threading
+
+        thread = threading.Thread(target=self.deliver, daemon=True)
+        thread.start()
+        starts = self.bin / "starts.jsonl"
+        import time
+
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not (starts.exists() and starts.read_text().strip()):
+            time.sleep(0.05)
+        self.assertTrue(starts.exists(), "the fake h-agent never started")
+        return thread, json.loads(starts.read_text().splitlines()[0])
+
+    @staticmethod
+    def _alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        try:  # a zombie is not alive
+            return Path(f"/proc/{pid}/stat").read_text().split(") ")[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def _assert_cancelled(self, started, stream_id, thread):
+        import time
+
+        began = time.monotonic()
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertLess(time.monotonic() - began, 20)
+        for pid in (started["pid"], started["child"]):
+            deadline = time.monotonic() + 5
+            while self._alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(self._alive(pid), f"process {pid} survived the cancel")
+        self.assertEqual(self.runs_events()[-1]["type"], "run.cancelled")
+        self.assertEqual(self.memory().read_turns("ctx-a"), [])
+        self.assertEqual(self.dead(), 1)
+        reply = self.reply()
+        self.assertIn("cancelled", reply["payload"]["text"])
+        self.assertIsNone(self.reply())
+        self.assertEqual(self.presence()["state"], "idle")
+
+    def test_cancelling_by_stream_id_kills_the_process_group_and_commits_nothing(self):
+        fake_h_agent.configure(self.bin, hang=60, spawn_child=True, events=[{"type": "assistant.delta", "text": "partial"}])
+        stream_id = self.queue(payload={"text": "slow", "context": "ctx-a"})
+        thread, started = self._start_in_thread()
+        self.assertEqual(self.presence()["state"], "working")
+        self.redis.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+        self._assert_cancelled(started, stream_id, thread)
+
+    def test_cancelling_by_run_id_works_too(self):
+        fake_h_agent.configure(self.bin, hang=60, spawn_child=True)
+        stream_id = self.queue(payload={"text": "slow", "context": "ctx-a"})
+        thread, started = self._start_in_thread()
+        import time
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not self.runs_events():
+            time.sleep(0.05)
+        self.redis.set(cancel_key(POD, self.tenant, "bob", started["run_id"]), "1", ex=60)
+        self._assert_cancelled(started, stream_id, thread)
+
+    def test_a_timeout_kills_the_group_and_publishes_run_failed(self):
+        fake_h_agent.configure(self.bin, hang=60, spawn_child=True)
+        with patch("modules.headless.port.RUN_TIMEOUT_SECONDS", 1):
+            self.queue(payload={"text": "slow", "context": "ctx-a"})
+            thread, started = self._start_in_thread()
+            thread.join(30)
+        self.assertFalse(thread.is_alive())
+        for pid in (started["pid"], started["child"]):
+            self.assertFalse(self._alive(pid))
+        self.assertEqual(self.runs_events()[-1]["type"], "run.failed")
+        self.assertEqual(self.dead(), 1)
+        self.assertEqual(self.memory().read_turns("ctx-a"), [])
+
+    # --- terminal accuracy, pipes, descendants, cancellation grace --------------
+
+    def terminals(self):
+        return [e for e in self.runs_events() if e["type"] in ("run.completed", "run.failed", "run.cancelled")]
+
+    def assert_failed_run(self, expected_terminal, *, code=None):
+        self.assertEqual([e["type"] for e in self.terminals()], [expected_terminal])
+        self.assertEqual([e["type"] for e in self.office_events() if e["type"] in ("run.completed", "run.failed", "run.cancelled")], [expected_terminal])
+        self.assertEqual(self.memory().read_turns("ctx-a"), [])
+        self.assert_only_failure_notice()
+        self.assertEqual(self.dead(), 1)
+        if code is not None:
+            self.assertEqual(self.terminals()[0]["error"]["code"], code)
+
+    def test_a_completed_line_followed_by_a_failing_exit_is_published_once_as_failed(self):
+        fake_h_agent.configure(self.bin, exit=1)
+        self.queue(payload={"text": "x", "context": "ctx-a"})
+        self.deliver()
+        self.assert_failed_run("run.failed", code="invalid_result")
+        self.assertEqual(self.usage_rows()[0]["usage"], {"input_tokens": 3, "output_tokens": 2})
+
+    def test_a_contradictory_terminal_is_rejected_keeps_usage_and_commits_nothing(self):
+        fake_h_agent.configure(self.bin, status_claim="cancelled")  # run.completed + status cancelled + a response, exit 0
+        self.queue(payload={"text": "x", "context": "ctx-a"})
+        self.deliver()
+        self.assert_failed_run("run.failed", code="invalid_result")
+        self.assertEqual(self.usage_rows()[0]["usage"], {"input_tokens": 3, "output_tokens": 2})
+
+    def test_a_timeout_after_a_completed_line_is_published_once_as_failed(self):
+        fake_h_agent.configure(self.bin, hang_after=60)
+        with patch("modules.headless.port.RUN_TIMEOUT_SECONDS", 1):
+            self.queue(payload={"text": "x", "context": "ctx-a"})
+            self.deliver()
+        self.assert_failed_run("run.failed")
+
+    def test_a_cancel_after_a_completed_line_is_published_once_as_cancelled(self):
+        fake_h_agent.configure(self.bin, hang_after=60)
+        stream_id = self.queue(payload={"text": "x", "context": "ctx-a"})
+        thread, _ = self._start_in_thread()
+        import time
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not any(e["type"] == "run.started" for e in self.runs_events()):
+            time.sleep(0.05)
+        self.redis.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assert_failed_run("run.cancelled")
+
+    def test_a_marker_that_arrives_between_polls_still_beats_a_fast_completion(self):
+        from modules.headless import port
+        from lib.h_agent_contract import build_headless_command
+
+        calls = []
+
+        def cancelled(run_id):
+            calls.append(run_id)
+            return len(calls) > 1  # quiet at the first poll, set by the time the run has finished
+
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"}
+        result = port._run_h_agent(build_headless_command("claude", stream=True), "x", env, str(self.tmp.name), "claude",
+                                   cancelled=cancelled)
+        self.assertGreater(len(calls), 1)
+        self.assertEqual((result.status, result.ok), ("cancelled", False))
+        self.assertEqual(result.usage, {"input_tokens": 3, "output_tokens": 2})  # accounting is kept
+
+    def test_the_leader_exiting_while_a_child_holds_stdout_and_stderr_neither_hangs_nor_leaks(self):
+        import time
+
+        fake_h_agent.configure(self.bin, spawn_child=True)
+        self.queue()
+        began = time.monotonic()
+        self.deliver()
+        self.assertLess(time.monotonic() - began, 15)
+        started = json.loads((self.bin / "starts.jsonl").read_text().splitlines()[0])
+        deadline = time.monotonic() + 5
+        while self._alive(started["child"]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(self._alive(started["child"]), "a descendant outlived the run")
+        self.assertEqual(self.reply()["payload"], {"text": "reply-1"})
+
+    def test_a_child_in_its_own_session_holding_the_pipes_cannot_hang_the_delivery(self):
+        import signal
+        import time
+
+        fake_h_agent.configure(self.bin, spawn_child="session")
+        self.queue()
+        began = time.monotonic()
+        try:
+            self.deliver()
+            elapsed = time.monotonic() - began
+        finally:
+            started = json.loads((self.bin / "starts.jsonl").read_text().splitlines()[0])
+            try:
+                os.killpg(started["child"], signal.SIGKILL)  # out of reach of the port, by design
+            except ProcessLookupError:
+                pass
+        self.assertLess(elapsed, 15)
+        self.assertEqual(self.reply()["payload"], {"text": "reply-1"})
+
+    def test_cancel_forwards_sigterm_so_the_vendor_session_dies_and_usage_survives(self):
+        fake_h_agent.configure(self.bin, hang=60, spawn_child="session", term="forward")
+        stream_id = self.queue(payload={"text": "slow", "context": "ctx-a"})
+        thread, started = self._start_in_thread()
+        self.redis.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+        self._assert_cancelled(started, stream_id, thread)
+        (terminal,) = self.terminals()
+        self.assertEqual((terminal["type"], terminal["usage"], terminal["duration_ms"]), ("run.cancelled", {"input_tokens": 7}, 9))
+
+    def test_output_keeps_draining_during_the_term_grace_so_a_full_pipe_cannot_block_exit(self):
+        fake_h_agent.configure(self.bin, hang=60, term="forward", flood=300)  # 1.2 MB before run.cancelled
+        stream_id = self.queue(payload={"text": "slow", "context": "ctx-a"})
+        thread, started = self._start_in_thread()
+        self.redis.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.terminals()[0]["usage"], {"input_tokens": 7})
+        self.assertEqual(self.terminals()[0]["type"], "run.cancelled")
+        self.assertEqual(self.memory().read_turns("ctx-a"), [])
+
+    def test_an_all_digit_32_hex_id_cancels_like_any_other(self):
+        digits = "7" * 32
+        fake_h_agent.configure(self.bin, hang=60, spawn_child=True, run_id=digits)
+        stream_id = self.queue(payload={"text": "slow", "context": "ctx-a"})
+        thread, started = self._start_in_thread()
+        self.assertEqual(started["run_id"], digits)
+        import time
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not self.runs_events():
+            time.sleep(0.05)
+        self.redis.set(cancel_key(POD, self.tenant, "bob", digits), "1", ex=60)
+        self._assert_cancelled(started, stream_id, thread)
+
+    # --- fail-closed edges ------------------------------------------------------
+
+    def test_invalid_unicode_in_the_message_dead_letters_before_anything_is_spawned(self):
+        self.queue(payload={"text": "bad \ud800 text", "context": "ctx-a"})
+        self.deliver()
+        self.assertFalse((self.bin / "starts.jsonl").exists())
+        self.assertEqual(self.calls(), [])
+        self.assert_only_failure_notice()
+        self.assertEqual((self.dead(), self.runs_events(), self.memory().read_turns("ctx-a")), (1, [], []))
+        self.assertNotEqual(self.presence().get("state"), "working")
+
+    def test_a_setup_failure_after_the_spawn_reaps_the_child_and_closes_its_pipes(self):
+        from modules.headless import port
+
+        created = []
+        real = subprocess.Popen
+
+        def spy(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            return proc
+
+        fake_h_agent.configure(self.bin, hang=60, spawn_child=True)
+        self.queue()
+        with patch.object(port.subprocess, "Popen", spy), \
+                patch.object(port, "_drive_h_agent", side_effect=OSError("setup failed")):
+            try:
+                self.deliver()
+            except Exception:
+                pass
+        (proc,) = created
+        self.assertIsNotNone(proc.poll(), "the child was left running")
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            self.assertTrue(pipe.closed)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(proc.pid, 0)
+
+    def test_a_hostile_error_code_never_reaches_the_notice_the_log_or_the_streams(self):
+        fake_h_agent.configure(self.bin, exit=1, result={
+            "status": "failed", "response": None,
+            "error": {"code": {"nested": ["TOPSECRET"]}, "message": ["TOPSECRET"], "exit_code": 1},
+        })
+        self.queue(payload={"text": "x", "context": "ctx-a"})
+        self.deliver()
+        notice = self.reply()["payload"]["text"]
+        self.assertIn("code=run_failed", notice)
+        self.assertNotIn("TOPSECRET", notice)
+        self.assertNotIn("TOPSECRET", json.dumps(self.runs_events() + self.office_events()))
+        self.assertEqual(self.terminals()[0]["error"], {"code": "run_failed", "exit_code": 1})
 
     def test_guide_failure_never_fails_the_delivery(self):
         with patch("modules.headless.port.write_agent_guide", side_effect=OSError("disk full")):
@@ -752,6 +1141,329 @@ class HeadlessPortTests(unittest.TestCase):
             self.deliver()
         self.assertEqual(self.dead(), 1)
         self.assert_only_failure_notice()
+
+    # --- AddTicket & Attachment port parity ------------------------------------
+
+    def test_add_ticket_writes_to_headless_board_without_spawning(self):
+        ticket_id = "ab" * 16
+        payload = {
+            "v": 1,
+            "id": ticket_id,
+            "title": "Audit headless board",
+            "description": "Verify AddTicket lands in tasks.todo",
+            "created_by": "alice",
+            "status": "todo",
+            "created_ts": "2026-12-18T16:00:00.000Z",
+            "started_ts": None,
+            "done_ts": None,
+            "held_ts": None,
+            "priority": "high",
+            "related": ["cd" * 16],
+            "authority": {"text": "Approved by alice", "by": "forged-sender"},
+        }
+        self.queue(kind="AddTicket", payload=payload)
+        self.deliver()
+
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.dead(), 0)
+        self.assertIsNone(self.reply())
+
+        todo_key = prefix(POD, self.tenant, agent="bob", resource="tasks.todo")
+        stored_raw = self.redis.lrange(todo_key, 0, -1)
+        self.assertEqual(len(stored_raw), 1)
+        stored = json.loads(stored_raw[0])
+        self.assertEqual(stored["id"], ticket_id)
+        self.assertEqual(stored["title"], "Audit headless board")
+        self.assertEqual(stored["description"], "Verify AddTicket lands in tasks.todo")
+        self.assertEqual(stored["related"], ["cd" * 16])
+        self.assertEqual(
+            stored["authority"],
+            {"text": "Approved by alice", "by": "alice", "ts": "2026-12-18T16:00:00.000Z"},
+        )
+
+    def test_attachment_delivery_writes_decoded_file_and_records_delivered(self):
+        from lib.reply_correlation import was_delivered
+
+        self.redis.set(incarnation_key(POD, self.tenant, "bob"), "2" * 32)
+        raw_bytes = b"hello headless attachment\x00\xff"
+        payload = {
+            "filename": "report.bin",
+            "mime_type": "application/octet-stream",
+            "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "caption": "binary report",
+        }
+        stream_id = self.queue(kind="Attachment", payload=payload)
+
+        with patch("modules.headless.port.ensure_workdir_ownership") as own_mock, \
+                patch("modules.headless.port.log_record") as log_mock:
+            self.deliver()
+
+        self.assertEqual(self.dead(), 0)
+        target_dir = self.workdir / "attachments" / stream_id
+        final_path = target_dir / "report.bin"
+        self.assertTrue(final_path.is_file())
+        self.assertFalse(final_path.is_symlink())
+        self.assertEqual(final_path.read_bytes(), raw_bytes)
+        self.assertEqual([p.name for p in target_dir.iterdir()], ["report.bin"])
+        own_mock.assert_any_call(str(target_dir))
+
+        (call,) = self.calls()
+        self.assertEqual(call["argv"], ["run", "claude", "--stream", "-"])
+        expected_notice = (
+            f"[attachment from alice] saved to {final_path} "
+            f"(application/octet-stream, {len(raw_bytes)} bytes)\n"
+            "[attachment caption] binary report"
+        )
+        self.assertEqual(call["stdin"], expected_notice)
+
+        reply = self.reply()
+        self.assertIsNotNone(reply)
+        self.assertEqual(reply["payload"], {"text": "reply-1"})
+        self.assertEqual((reply["correlation_id"], reply["in_reply_to"]), (stream_id, stream_id))
+        self.assertEqual((reply["l2"]["source"], reply["l2"]["destination"]), ("bob", "alice"))
+        self.assertTrue(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=stream_id, source="alice")
+        )
+        self.assertEqual([e["type"] for e in self.runs_events()], ["run.started", "run.completed"])
+        self.assertEqual(self.presence()["state"], "idle")
+
+        saved_logs = [
+            call for call in log_mock.call_args_list
+            if len(call.args) >= 2 and call.args[:2] == ("headless", "headless_attachment_saved")
+        ]
+        self.assertEqual(len(saved_logs), 1)
+        self.assertEqual(saved_logs[0].kwargs["byte_count"], len(raw_bytes))
+        self.assertEqual(saved_logs[0].kwargs["evidence"], "application/octet-stream")
+
+    def test_attachment_failed_run_dead_letters_without_recording_delivered(self):
+        from lib.reply_correlation import was_delivered
+
+        self.redis.set(incarnation_key(POD, self.tenant, "bob"), "3" * 32)
+        fake_h_agent.configure(self.bin, exit=1, terminal="failed")
+        raw_bytes = b"sample-attachment"
+        payload = {
+            "filename": "notes.txt",
+            "mime_type": "text/plain",
+            "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "caption": "please review",
+        }
+        stream_id = self.queue(kind="Attachment", payload=payload)
+        self.deliver()
+
+        final_path = self.workdir / "attachments" / stream_id / "notes.txt"
+        self.assertTrue(final_path.is_file())
+        self.assertEqual(final_path.read_bytes(), raw_bytes)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.dead(), 1)
+        self.assert_only_failure_notice()
+        self.assertFalse(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=stream_id, source="alice")
+        )
+        self.assertEqual([e["type"] for e in self.runs_events()], ["run.started", "run.failed"])
+        self.assertEqual(self.presence()["state"], "idle")
+        self.assertEqual(len(self.usage_rows()), 1)
+
+    def test_attachment_invalid_payloads_dead_letter_without_writing(self):
+        from core.channels import DeadLetter
+        from lib.attachment_schema import ATTACHMENT_MAX_BYTES
+        from modules.headless.port import _deliver_attachment
+
+        good_b64 = base64.b64encode(b"ok").decode("ascii")
+        oversize_b64 = base64.b64encode(b"x" * (ATTACHMENT_MAX_BYTES + 1)).decode("ascii")
+        bad_payloads = [
+            {"filename": "../escape.txt", "mime_type": "text/plain", "content_base64": good_b64},
+            {"filename": "nested/file.txt", "mime_type": "text/plain", "content_base64": good_b64},
+            {"filename": "..", "mime_type": "text/plain", "content_base64": good_b64},
+            {"filename": "bad.txt", "mime_type": "text/plain", "content_base64": "not!valid!b64="},
+            {"filename": "big.bin", "mime_type": "application/octet-stream", "content_base64": oversize_b64},
+            {"filename": "missing_b64.txt", "mime_type": "text/plain"},
+            {"filename": "extra.txt", "mime_type": "text/plain", "content_base64": good_b64, "extra": 1},
+        ]
+        for payload in bad_payloads:
+            self.queue(kind="Attachment", payload=payload)
+        self.deliver()
+
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.dead(), len(bad_payloads))
+        self.assertFalse((self.workdir / "attachments").exists())
+
+        # Direct opener check: traversal stream_id also dead-letters before any write.
+        with self.assertRaises(DeadLetter):
+            _deliver_attachment(
+                self.redis, POD, self.tenant, "bob",
+                {
+                    "stream_id": "../escape",
+                    "l2": {"source": "alice"},
+                    "payload": {"filename": "a.txt", "mime_type": "text/plain", "content_base64": good_b64},
+                },
+            )
+        self.assertFalse((self.workdir / "attachments").exists())
+
+    def test_attachment_refuses_symlinks_and_existing_targets_without_clobbering(self):
+        outside_dir = Path(self.tmp.name) / "outside"
+        outside_dir.mkdir()
+        victim = outside_dir / "victim.txt"
+        victim.write_bytes(b"original-secret")
+        self.workdir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Target filename is a symlink to victim.txt
+        payload = {
+            "filename": "note.txt",
+            "mime_type": "text/plain",
+            "content_base64": base64.b64encode(b"attacker-data").decode("ascii"),
+        }
+        stream_1 = self.queue(kind="Attachment", payload=payload)
+        stream_dir = self.workdir / "attachments" / stream_1
+        stream_dir.mkdir(parents=True)
+        link_file = stream_dir / "note.txt"
+        link_file.symlink_to(victim)
+        self.deliver()
+
+        self.assertEqual(self.dead(), 1)
+        self.assertTrue(link_file.is_symlink())
+        self.assertEqual(os.readlink(link_file), str(victim))
+        self.assertEqual(victim.read_bytes(), b"original-secret")
+        self.assertEqual([p.name for p in stream_dir.iterdir()], ["note.txt"])
+
+        # 2. Existing regular file at target is not clobbered either
+        stream_2 = self.queue(kind="Attachment", payload=payload)
+        stream_dir_2 = self.workdir / "attachments" / stream_2
+        stream_dir_2.mkdir(parents=True)
+        existing = stream_dir_2 / "note.txt"
+        existing.write_bytes(b"keep-me")
+        self.deliver()
+
+        self.assertEqual(self.dead(), 2)
+        self.assertEqual(existing.read_bytes(), b"keep-me")
+        self.assertEqual([p.name for p in stream_dir_2.iterdir()], ["note.txt"])
+
+        # 3. Pre-existing symlink at <workdir>/attachments/<stream_id>
+        stream_3 = self.queue(kind="Attachment", payload=payload)
+        link_stream_dir = self.workdir / "attachments" / stream_3
+        link_stream_dir.symlink_to(outside_dir)
+        self.deliver()
+
+        self.assertEqual(self.dead(), 3)
+        self.assertTrue(link_stream_dir.is_symlink())
+        self.assertFalse((outside_dir / "note.txt").exists())
+
+        # 4. Pre-existing symlink at <workdir>/attachments
+        alt_workdir = Path(self.tmp.name) / "work-symlink-attachments"
+        alt_workdir.mkdir()
+        (alt_workdir / "attachments").symlink_to(outside_dir)
+        self.set_config("cwd", str(alt_workdir))
+        self.queue(kind="Attachment", payload=payload)
+        self.deliver()
+
+        self.assertEqual(self.dead(), 4)
+        self.assertTrue((alt_workdir / "attachments").is_symlink())
+        self.assertEqual([p.name for p in outside_dir.iterdir()], ["victim.txt"])
+        self.assertEqual(self.calls(), [])
+
+    def test_pre_cancelled_attachment_writes_no_file_spawns_nothing_and_emits_cancelled(self):
+        from lib.reply_correlation import was_delivered
+        from modules.headless import port
+
+        self.redis.set(incarnation_key(POD, self.tenant, "bob"), "4" * 32)
+        payload = {
+            "filename": "report.txt",
+            "mime_type": "text/plain",
+            "content_base64": base64.b64encode(b"do-not-write").decode("ascii"),
+            "caption": "cancelled before start",
+        }
+        stream_id = self.queue(kind="Attachment", payload=payload)
+        self.redis.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+
+        with patch.object(port.subprocess, "Popen", side_effect=AssertionError("must not spawn")):
+            self.deliver()
+
+        self.assertFalse((self.workdir / "attachments").exists())
+        self.assertFalse(self.workdir.exists())
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.dead(), 1)
+        self.assert_only_failure_notice()
+        self.assertEqual([e["type"] for e in self.runs_events()], ["run.cancelled"])
+        self.assertEqual([e["type"] for e in self.office_events()], ["run.cancelled"])
+        self.assertFalse(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=stream_id, source="alice")
+        )
+
+        # Also cover a cancel marker arriving during setup, immediately before Popen.
+        stream_2 = self.queue(payload={"text": "race before popen"})
+        real_seed = port._seed_guide
+
+        def seed_then_cancel(*args, **kwargs):
+            real_seed(*args, **kwargs)
+            self.redis.set(cancel_key(POD, self.tenant, "bob", stream_2), "1", ex=60)
+
+        with patch.object(port, "_seed_guide", seed_then_cancel), \
+                patch.object(port.subprocess, "Popen", side_effect=AssertionError("must not spawn")):
+            self.deliver()
+
+        self.assertEqual(self.dead(), 2)
+        self.assertEqual(self.calls(), [])
+        self.assert_only_failure_notice()
+        self.assertEqual(
+            [e["type"] for e in self.runs_events() if e["stream_id"] == stream_2],
+            ["run.cancelled"],
+        )
+        self.assertFalse(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=stream_2, source="alice")
+        )
+
+    def test_attachment_temp_name_collision_preserves_preexisting_file(self):
+        payload = {
+            "filename": "note.txt",
+            "mime_type": "text/plain",
+            "content_base64": base64.b64encode(b"new-bytes").decode("ascii"),
+        }
+        stream_id = self.queue(kind="Attachment", payload=payload)
+        stream_dir = self.workdir / "attachments" / stream_id
+        stream_dir.mkdir(parents=True)
+        fixed_bytes = bytes.fromhex("0123456789abcdef")
+        preexisting = stream_dir / ".tmp.0123456789abcdef"
+        preexisting.write_bytes(b"precious-preexisting")
+
+        with patch("modules.headless.port.os.urandom", return_value=fixed_bytes):
+            self.deliver()
+
+        self.assertEqual(self.dead(), 1)
+        self.assertEqual(self.calls(), [])
+        self.assertTrue(preexisting.is_file())
+        self.assertEqual(preexisting.read_bytes(), b"precious-preexisting")
+        self.assertFalse((stream_dir / "note.txt").exists())
+
+    def test_non_directory_cwd_dead_letters_cleanly_pre_write(self):
+        from core.keys import receive_unresolved_key
+        from lib.reply_correlation import was_delivered
+
+        self.redis.set(incarnation_key(POD, self.tenant, "bob"), "5" * 32)
+        not_a_dir = Path(self.tmp.name) / "not-a-dir"
+        not_a_dir.write_bytes(b"file-content")
+        self.set_config("cwd", str(not_a_dir))
+
+        att_id = self.queue(
+            kind="Attachment",
+            payload={
+                "filename": "note.txt",
+                "mime_type": "text/plain",
+                "content_base64": base64.b64encode(b"hello").decode("ascii"),
+            },
+        )
+        msg_id = self.queue(payload={"text": "hello"})
+        self.deliver()
+
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.dead(), 2)
+        self.assertEqual(self.redis.llen(receive_unresolved_key(POD, self.tenant)), 0)
+        self.assertTrue(not_a_dir.is_file())
+        self.assertEqual(not_a_dir.read_bytes(), b"file-content")
+        self.assertFalse(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=att_id, source="alice")
+        )
+        self.assertFalse(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=msg_id, source="alice")
+        )
 
 
 if __name__ == "__main__":
