@@ -18,7 +18,7 @@ import pathlib
 from typing import Iterator, Mapping, Sequence
 
 import grpc
-from openshell import ExecResult, SandboxClient, SandboxError, SandboxRef, TlsConfig, WorkspaceClient
+from openshell import ExecChunk, ExecResult, SandboxClient, SandboxError, SandboxRef, TlsConfig, WorkspaceClient
 
 # `_proto` is underscore-private in the SDK's own naming, but it is the only
 # way to build a `SandboxSpec` carrying providers/environment — the SDK's
@@ -401,6 +401,50 @@ class OpenShellClient:
         except (grpc.RpcError, SandboxError) as exc:
             raise OpenShellUnavailable(f"exec_sandbox({sandbox_id!r}) failed: {exc}") from exc
 
+    def exec_sandbox_stream(
+        self,
+        sandbox_id: str,
+        command: Sequence[str],
+        *,
+        stdin: bytes | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout_seconds: int | None = None,
+    ) -> "ExecStream":
+        """Open the gateway's server-streaming ``ExecSandbox`` RPC and return its handle.
+
+        The RPC is natively streaming (``unary_stream``): the gateway sends
+        ``stdout`` / ``stderr`` events as the process produces them and one
+        final ``exit`` event. ``exec_sandbox`` hides that behind the SDK's
+        buffered ``exec``; this goes to the raw stub (``self._client._stub``)
+        instead so the caller keeps the grpc call object and can ``cancel()``
+        it from another thread -- the SDK's own ``exec_stream`` generator
+        cannot be interrupted while it is blocked on the next event.
+
+        Unlike the SDK's ``exec_stream`` the call is not pinned to the owner
+        replica (``x-openshell-replica``); the SDK documents that a live
+        non-owner replica relays the call, so routing is an optimisation only.
+        The submission itself is eager: the RPC is already started on return,
+        so a failure to open it is raised here, not at first iteration.
+        """
+        if not command:
+            raise ValueError("command must not be empty")
+        request = openshell_pb2.ExecSandboxRequest(
+            workspace_scope=datamodel_pb2.WorkspaceSelector(workspace=self.workspace),
+            sandbox=sandbox_id,
+            command=list(command),
+            environment=dict(env or {}),
+            stdin=stdin or b"",
+        )
+        deadline = self.timeout
+        if timeout_seconds:
+            request.execution_timeout.seconds = timeout_seconds
+            deadline = max(deadline, timeout_seconds + 10)
+        try:
+            call = self._client._stub.ExecSandbox(request, timeout=deadline)
+        except (grpc.RpcError, SandboxError) as exc:
+            raise OpenShellUnavailable(f"exec_sandbox_stream({sandbox_id!r}) failed: {exc}") from exc
+        return ExecStream(call, sandbox_id)
+
     # -- Service exposure -------------------------------------------------
     # No high-level SDK wrapper exists for any of these; the SDK only ships
     # convenience methods for the sandbox/workspace lifecycle and exec. All
@@ -597,3 +641,56 @@ class OpenShellClient:
             yield from stream
         except (grpc.RpcError, SandboxError) as exc:
             raise OpenShellUnavailable(f"watch_sandbox({sandbox_id!r}) failed: {exc}") from exc
+
+
+class ExecStream:
+    """An in-flight ``ExecSandbox`` call: iterate for output, ``cancel()`` to abort.
+
+    Iteration yields ``ExecChunk`` (``stream`` is ``"stdout"`` or ``"stderr"``)
+    as the gateway delivers them and then exactly one ``ExecResult`` carrying
+    the exit code and the accumulated text. A stream that ends without an
+    ``exit`` event, or a transport failure, raises ``OpenShellUnavailable``:
+    the process may still have run, so callers must treat that as an
+    unresolved outcome. ``cancel()`` is thread-safe and aborts the RPC; what
+    the gateway then does to the sandbox process is the gateway's business --
+    this class makes no claim that the remote process is signalled.
+    """
+
+    def __init__(self, call, sandbox_id: str = "") -> None:
+        self._call = call
+        self._sandbox_id = sandbox_id
+
+    def cancel(self) -> None:
+        try:
+            self._call.cancel()
+        except Exception:  # cancelling an already-finished call is not an error
+            pass
+
+    def __iter__(self) -> Iterator[ExecChunk | ExecResult]:
+        stdout: list[bytes] = []
+        stderr: list[bytes] = []
+        exit_code: int | None = None
+        try:
+            for event in self._call:
+                payload = event.WhichOneof("payload")
+                if payload == "stdout":
+                    data = bytes(event.stdout.data)
+                    stdout.append(data)
+                    yield ExecChunk(stream="stdout", data=data)
+                elif payload == "stderr":
+                    data = bytes(event.stderr.data)
+                    stderr.append(data)
+                    yield ExecChunk(stream="stderr", data=data)
+                elif payload == "exit":
+                    exit_code = int(event.exit.exit_code)
+        except (grpc.RpcError, SandboxError) as exc:
+            raise OpenShellUnavailable(f"exec_sandbox_stream({self._sandbox_id!r}) failed: {exc}") from exc
+        if exit_code is None:
+            raise OpenShellUnavailable(
+                f"exec_sandbox_stream({self._sandbox_id!r}) ended without an exit event"
+            )
+        yield ExecResult(
+            exit_code=exit_code,
+            stdout=b"".join(stdout).decode("utf-8", errors="replace"),
+            stderr=b"".join(stderr).decode("utf-8", errors="replace"),
+        )

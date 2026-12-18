@@ -8,7 +8,7 @@ Each delivery runs one headless `h-agent run` turn inside the agent's
 long-lived OpenShell sandbox via `ExecSandbox`:
 
 ```sh
-h-agent run <cli> [--model M] [--effort E] [--input-format json] --json -
+h-agent run <cli> [--model M] [--effort E] [--input-format json] --stream -
 ```
 
 Supported CLIs are `claude`, `codex`, `agy`, and `grok`. Native `--session`
@@ -30,7 +30,7 @@ needs `openshell>=0.0.116,<1` and `redis`.
 `modules/openshell/port.py` invokes `h-agent run` inside the sandbox. The
 sandbox base image configured via `OPENSHELL_SANDBOX_IMAGE` MUST have:
 
-- `h-agent` installed on `PATH` (supporting `h-agent run <cli> --json -` and
+- `h-agent` installed on `PATH` (supporting `h-agent run <cli> --stream -` and
   `--input-format json`).
 - The vendor CLIs you intend to run (`claude`, `codex`, `agy`, and/or `grok`)
   installed on `PATH`.
@@ -152,17 +152,58 @@ are scoped strictly to one `ExecSandbox` call:
   still override it), plus `AGENT_SKIP_PERMISSIONS` and `AGENT_CLAUDE_TOOLS`
   when configured in Redis.
 
+## Live runs: `--stream`, presence and cancellation
+
+Every turn (`Message`, `Command`, `Attachment`) runs `h-agent run --stream` and
+is driven over the gateway's server-streaming `ExecSandbox` RPC through
+`OpenShellClient.exec_sandbox_stream()`, which returns a cancellable
+`ExecStream` (the raw gRPC call; `exec_sandbox()` is unchanged and stays
+buffered for the small setup/credential/wipe execs). stdout is split into
+JSON Lines and folded by the shared `lib.h_agent_contract.StreamAccumulator`,
+so a `--stream` run is judged by the same rules as the headless port: only
+a terminal event whose declared `status` matches its type counts (a missing,
+null or contradictory status, a non-zero exit, a wrong provider or a stream
+with no terminal event is a failed run), partial drafts are never promoted, and
+`usage` is kept on failure and cancel.
+
+- **Live events:** accepted events are reduced with `live_event()` and published
+  to `runs.stream` (per agent) and the tenant `events` stream, the same as the
+  headless port, so `/agents/{agent}/runs/stream`, `/events/stream` and
+  `/agents/{agent}/ag-ui` work for `openshell` agents. The terminal event is held
+  until the final validation: `run.completed` is never emitted for a run that
+  later fails validation or is cancelled.
+- **Presence:** the agent's `presence` hash is `working` from just before the
+  stream opens and `idle` afterwards, on every outcome.
+- **Cancellation:** `POST /agents/{agent}/runs/{id}/cancel` sets the
+  `lib.run_control.cancel_key` marker (by `stream_id` or h-agent `run_id`). It is
+  checked before anything is executed, polled every 0.5s while the stream is
+  read, and checked once more after the stream ends and before `ChatMemory` is
+  committed or a reply is sent. On cancel the `ExecSandbox` RPC is cancelled;
+  the message is dead-lettered as cancelled and nothing is committed or sent.
+  **Boundary:** cancelling the RPC does not by itself signal the process inside
+  the sandbox (unlike headless, no `SIGTERM` reaches `h-agent`, so no
+  `run.cancelled` with usage arrives from it); what the gateway does to the
+  remote process is the gateway's behaviour.
+- **Failure model:** the prompt is UTF-8 encoded before any sandbox call, so a
+  lone surrogate is a clean pre-effect `DeadLetter`. A transport failure after
+  the stream opened publishes `run.failed` (`gateway_unavailable`) and stays an
+  unresolved delivery, since the command may have run. `exec_sandbox_stream`
+  is not pinned to the sandbox's owner replica (the SDK documents that a
+  non-owner replica relays the call).
+- **Timeout:** the gateway is asked for a 3600s execution timeout; the local
+  deadline adds 15s of headroom, then the RPC is cancelled.
+
 ## Conversation memory (`ChatMemory`), usage, and envelopes
 
 - **`Message` without `context`**: sends plain-text stdin to
-  `h-agent run <cli> --json -` with no memory read or write.
+  `h-agent run <cli> --stream -` with no memory read or write.
 - **`Message` with `context`**: validates `context` (`1..62` chars, no
   dots, `validate_segment(f"c{context}")`) and `stream_id` pre-exec, reads
   oldest-first turns from plain-Redis `ChatMemory`, formats strict complete
   `(user, assistant)` pairs via `lib/h_agent_contract.py` (converting finite
   numeric assistant `ts` to UTC `completed_at` and dropping unknown fields or
   orphan turns), pipes `{"prompt": ..., "history": [...]}` with
-  `--input-format json --json -`, and commits raw `(text, response)` via
+  `--input-format json --stream -`, and commits raw `(text, response)` via
   `ChatMemory.commit_exchange(..., stream_id=...)` ONLY on validated
   `completed` success (`HeadlessResult.ok`). Failed, cancelled, malformed, or
   contradictory runs preserve raw `usage` and dead-letter cleanly without
@@ -173,7 +214,7 @@ are scoped strictly to one `ExecSandbox` call:
   text without the `[message from ...]` prefix; `Attachment` writes atomically
   under `/sandbox/attachments/<stream_id>/<filename>` before running `h-agent`;
   `AddTicket` delegates to `lib.board_interaction.add_ticket`.
-- **Usage accounting**: whenever `h-agent run --json -` reports a `usage`
+- **Usage accounting**: whenever `h-agent run --stream -` reports a `usage`
   object (on completed, failed, or cancelled runs), the raw unmodified `usage`
   payload with ISO-8601 UTC `ts` is prepended (newest first, `LPUSH` + `LTRIM`)
   to `prefix(pod, tenant, agent=agent, resource="headless.usage")` capped at

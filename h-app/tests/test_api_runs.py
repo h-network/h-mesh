@@ -108,8 +108,18 @@ class RunStreamTests(base.RealRedisCase):
         self.assertEqual(self.call("GET", f"/agents/bob/runs/stream?stream_id={'A' * 32}")[0], 400)
         self.assertEqual(self.call("GET", "/agents/nobody/runs/stream")[0], 404)
         self.assertEqual(self.call("GET", "/agents/BAD_NAME/runs/stream")[0], 404)
-        self.assertEqual(self.call("GET", "/agents/alice/runs/stream")[0], 400)  # a tmux agent has no headless runs
-        self.assertEqual(self.call("GET", "/agents/shell/runs/stream")[0], 400)  # nor does openshell publish them
+        self.assertEqual(self.call("GET", "/agents/alice/runs/stream")[0], 400)  # a tmux agent has no live runs
+        self.assertEqual(self.call("GET", "/agents/api/runs/stream")[0], 400)  # nor does an api client
+
+    def test_an_openshell_agent_streams_its_own_run_events(self):
+        shell_key = prefix(self.pod, self.tenant, agent="shell", resource="runs.stream")
+        for seq, kind in ((1, "run.started"), (2, "run.completed")):
+            self.r.xadd(shell_key, {"event": json.dumps({
+                "ts": "t", "agent": "shell", "stream_id": A, "run_id": "r1", "sequence": seq, "type": kind})})
+        self.add(self.event(A, 1, "run.started"))  # bob's own stream never leaks into shell's
+        got = frames(sse(self.app, "/agents/shell/runs/stream", query=f"stream_id={A}"))
+        self.assertEqual([(e, d["agent"], d["type"]) for _, e, d in got],
+                         [("run", "shell", "run.started"), ("run", "shell", "run.completed")])
 
     def test_it_needs_the_operator_token(self):
         self.assertEqual(request(self.app, "GET", "/agents/bob/runs/stream")[0], 401)
@@ -124,6 +134,13 @@ class CancelRunTests(base.RealRedisCase):
         self.assertTrue(0 < self.r.ttl(key) <= 300)
         self.assertEqual(self.call("POST", f"/agents/bob/runs/{A}/cancel")[0], 202)  # a message's stream_id works too
 
+    def test_an_openshell_agent_cancel_writes_the_shared_marker_its_port_polls(self):
+        status, body = self.call("POST", f"/agents/shell/runs/{A}/cancel")
+        self.assertEqual((status, body), (202, {"agent": "shell", "run_id": A, "status": "cancel_requested"}))
+        key = cancel_key(self.pod, self.tenant, "shell", A)
+        self.assertTrue(0 < self.r.ttl(key) <= 300)
+        self.assertFalse(self.r.exists(cancel_key(self.pod, self.tenant, "bob", A)))
+
     def test_an_all_digit_32_hex_id_is_accepted_and_uses_the_shared_key(self):
         for ident in ("0" * 32, "1234567890" * 3 + "12"):
             with self.subTest(ident=ident):
@@ -133,13 +150,15 @@ class CancelRunTests(base.RealRedisCase):
     def test_cancel_validates_the_agent_and_the_id_and_writes_nothing_on_refusal(self):
         for path, expected in (
             ("/agents/nobody/runs/r1/cancel", 404), ("/agents/BAD_NAME/runs/r1/cancel", 404),
-            ("/agents/alice/runs/r1/cancel", 400), ("/agents/shell/runs/r1/cancel", 400), ("/agents/bob/runs/BAD/cancel", 400),
+            ("/agents/alice/runs/r1/cancel", 400), ("/agents/api/runs/r1/cancel", 400), ("/agents/bob/runs/BAD/cancel", 400),
+            ("/agents/shell/runs/BAD/cancel", 400),
             ("/agents/bob/runs/a.b/cancel", 400), ("/agents/bob/runs/a_b/cancel", 400),
             (f"/agents/bob/runs/{'x' * 70}/cancel", 400),
         ):
             with self.subTest(path=path):
                 self.assertEqual(self.call("POST", path)[0], expected)
-        self.assertEqual(self.r.keys(prefix(self.pod, self.tenant, agent="bob") + ":run.cancel.*"), [])
+        for agent in ("bob", "shell", "alice", "api"):
+            self.assertEqual(self.r.keys(prefix(self.pod, self.tenant, agent=agent) + ":run.cancel.*"), [])
 
     def test_only_post_is_allowed_and_the_token_is_required(self):
         self.assertEqual(self.call("GET", "/agents/bob/runs/r1/cancel")[0], 405)

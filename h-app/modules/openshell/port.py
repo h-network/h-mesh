@@ -2,18 +2,28 @@
 
 OpenShell exec starts a fresh process and returns when it exits; unlike tmux,
 there is no persistent pane into which a message can be pasted. Each delivery
-executes `h-agent run <cli> ... --json -` inside the agent's sandbox (assuming
+executes `h-agent run <cli> ... --stream -` inside the agent's sandbox (assuming
 `h-agent` is baked into the sandbox image), sharing the pure contract helpers
 in `lib/h_agent_contract.py` with `modules/headless/port.py`.
+
+The run is driven over the gateway's server-streaming `ExecSandbox` RPC
+(`OpenShellClient.exec_sandbox_stream`): stdout is split into `--stream` JSON
+Lines, folded by the shared `StreamAccumulator` into the one trustworthy
+`HeadlessResult`, and republished live (`runs.stream` + tenant `events`) with
+`working`/`idle` presence, exactly like the headless port. A cancel marker
+(`lib.run_control.cancel_key`) is polled while the stream is read and once
+more before anything is committed; on cancel the RPC is cancelled. Nothing is
+committed to `ChatMemory`, replied, or announced `run.completed` before the
+final post-exit validation.
 
 Conversation continuity is owned by h-mesh via plain-Redis `ChatMemory`
 (`lib/chat_memory.py`):
 - When a `Message` payload omits `context` (or `context` is null), the prompt
-  is sent as plain-text stdin to `h-agent run <cli> --json -` with no memory
+  is sent as plain-text stdin to `h-agent run <cli> --stream -` with no memory
   read or write.
 - When `context` is provided, recent turns are read from `ChatMemory`,
   formatted as oldest-first complete `(user, assistant)` pairs, and piped via
-  `--input-format json --json -`. Raw `(text, response)` is committed via
+  `--input-format json --stream -`. Raw `(text, response)` is committed via
   `ChatMemory.commit_exchange(..., stream_id=...)` ONLY on validated
   `completed` success (`HeadlessResult.ok`).
 - Native `--session` is never passed.
@@ -22,13 +32,18 @@ Conversation continuity is owned by h-mesh via plain-Redis `ChatMemory`
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import os
+import queue
 import signal
 import sys
+import threading
+import time
 
 import redis
+from openshell import ExecResult
 
 from core.channels import DeadLetter, receive, send
 from core.dispatch import delivery_lock
@@ -42,13 +57,18 @@ from lib.chat_memory import ChatMemory
 from lib.git_identity import sandbox_git_config_path, sandbox_git_identity_seed_command
 from lib.h_agent_contract import (
     HEADLESS_CLIS as SUPPORTED_CLIS,
+    STREAM_LINE_MAX_BYTES,
     HeadlessResult,
+    StreamAccumulator,
     build_headless_command,
     build_json_stdin,
+    live_event,
     parse_json_result,
+    safe_error,
 )
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.reply_correlation import record_delivered
+from lib.run_control import cancel_key
 
 from .client import OpenShellClient, OpenShellUnavailable
 from .naming import sandbox_name, workspace_name
@@ -56,6 +76,18 @@ from .naming import sandbox_name, workspace_name
 MODULE = "openshell"
 USAGE_RESOURCE = "headless.usage"
 USAGE_MAX_ENTRIES = 500
+
+# A hung run must not hold the delivery lock forever. The gateway is asked to
+# enforce RUN_TIMEOUT_SECONDS itself; the local deadline adds headroom so the
+# gateway's own verdict normally arrives first.
+RUN_TIMEOUT_SECONDS = 3600
+LOCAL_DEADLINE_HEADROOM_SECONDS = 15.0
+# Live run events, shared with modules/headless/port.py (see /events/stream).
+RUNS_STREAM_RESOURCE = "runs.stream"
+EVENTS_RESOURCE = "events"
+EVENTS_MAXLEN = 1000
+CANCEL_POLL_SECONDS = 0.5
+CANCEL_GRACE_SECONDS = 5.0
 
 _CODEX_AUTH_PATH = "/sandbox/.codex/auth.json"
 _AGY_AUTH_PATH = "/sandbox/.gemini/antigravity-cli/antigravity-oauth-token"
@@ -79,14 +111,20 @@ def build_h_agent_run_command(
     effort: str | None = None,
     input_format: str | None = None,
     provider: object | None = None,
+    stream: bool = True,
 ) -> list[str]:
-    """Build the `h-agent run` argv for one OpenShell ExecSandbox turn."""
+    """Build the `h-agent run` argv for one OpenShell ExecSandbox turn.
+
+    ``--stream`` (JSON Lines events) by default; ``stream=False`` yields the
+    single-object ``--json`` form.
+    """
     return build_headless_command(
         cli,
         input_json=(input_format == "json"),
         model=model,
         effort=effort,
         provider=provider,
+        stream=stream,
     )
 
 
@@ -357,6 +395,238 @@ def _build_exec_env(
     return env
 
 
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _set_presence(r, pod: str, tenant: str, agent: str, state: str) -> None:
+    """Best-effort live presence: ``working`` while a run is in flight, else ``idle``."""
+    now = _now_iso()
+    try:
+        r.hset(
+            prefix(pod, tenant, agent=agent, resource="presence"),
+            mapping={"state": state, "since": now, "last_activity": now},
+        )
+    except Exception as exc:  # presence is advisory; it must never fail a delivery
+        log_record(
+            MODULE, "warning", destination=agent,
+            reason=f"presence write failed: {type(exc).__name__}",
+        )
+
+
+class _RunEvents:
+    """Publishes a run's privacy-reduced events, best effort, to both live streams.
+
+    Same shape as the headless port's publisher. Non-terminal events go out as
+    they arrive; the terminal one is HELD, because a ``run.completed`` line can
+    still turn out wrong (non-zero exit, a result that does not validate, a
+    timeout, a cancel). ``finish`` publishes exactly one terminal event, built
+    from the final ``HeadlessResult``.
+    """
+
+    TERMINAL = ("run.completed", "run.failed", "run.cancelled")
+
+    def __init__(self, r, pod: str, tenant: str, agent: str, *, stream_id, correlation_id, context):
+        self.r, self.agent = r, agent
+        self.runs_key = prefix(pod, tenant, agent=agent, resource=RUNS_STREAM_RESOURCE)
+        self.events_key = prefix(pod, tenant, resource=EVENTS_RESOURCE)
+        self.base = {
+            "agent": agent, "stream_id": stream_id,
+            "correlation_id": correlation_id, "context": context,
+        }
+        self.last_sequence = 0
+        self.run_id: str | None = None
+        self.provider: str | None = None
+        self.held: dict | None = None
+        self.finished = False
+
+    def publish(self, event: dict) -> None:
+        """`event` is already `live_event`-reduced."""
+        self.last_sequence = max(self.last_sequence, event.get("sequence", 0))
+        self.run_id = self.run_id or event.get("run_id")
+        self.provider = self.provider or event.get("provider")
+        if event.get("type") in self.TERMINAL:
+            self.held = event
+            return
+        self._send(event)
+
+    def _send(self, event: dict) -> None:
+        record = {"ts": _now_iso(), **self.base, **event}
+        try:
+            pipe = self.r.pipeline(transaction=False)
+            pipe.xadd(
+                self.runs_key, {"event": json.dumps(record, separators=(",", ":"))},
+                maxlen=EVENTS_MAXLEN, approximate=True,
+            )
+            pipe.xadd(
+                self.events_key, {"data": json.dumps({"event": "run", **record}, separators=(",", ":"))},
+                maxlen=EVENTS_MAXLEN, approximate=True,
+            )
+            pipe.execute()
+        except Exception as exc:
+            log_record(
+                MODULE, "warning", destination=self.agent,
+                reason=f"run event publish failed: {type(exc).__name__}",
+            )
+
+    def finish(self, result: HeadlessResult) -> None:
+        """Publish the one terminal event that matches the final outcome."""
+        if self.finished:
+            return
+        self.finished = True
+        if result.ok:
+            kind = "run.completed"
+        elif result.status == "cancelled":
+            kind = "run.cancelled"
+        else:
+            kind = "run.failed"
+        held = self.held or {}
+        event = {
+            "run_id": result.run_id or self.run_id or "unknown",
+            "provider": result.provider or self.provider or "h-mesh",
+            "sequence": held.get("sequence", self.last_sequence + 1),
+            "type": kind, "status": kind.split(".", 1)[1],
+        }
+        duration = result.duration_ms
+        if isinstance(duration, int) and not isinstance(duration, bool) and duration >= 0:
+            event["duration_ms"] = duration
+        if isinstance(result.usage, dict):
+            event["usage"] = result.usage
+        if kind == "run.failed":
+            # result.error was already reduced to typed, bounded fields by safe_error.
+            event["error"] = safe_error(result.error) or {"code": "run_failed"}
+        self._send(event)
+
+
+def _encode_stdin(stdin_text: str) -> bytes:
+    """The prompt as UTF-8 bytes. A message may carry a JSON-escaped lone surrogate that
+    cannot be encoded: refuse it before anything is executed (a clean, pre-effect dead letter)."""
+    try:
+        return stdin_text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DeadLetter("message text is not valid Unicode and cannot be sent to h-agent") from None
+
+
+def _cancelled_result(acc: StreamAccumulator | None, returncode: int, stderr: str) -> HeadlessResult:
+    result = HeadlessResult(
+        returncode=returncode, status="cancelled",
+        run_id=acc.run_id if acc else None, provider=acc.provider if acc else None,
+        error={"code": "cancelled", "message": "cancelled by request"}, stderr=stderr,
+    )
+    return acc.keep_reported(result) if acc else result
+
+
+def _consume_stream(stream, cli: str, on_event, cancelled) -> HeadlessResult:
+    """Read one ``ExecSandbox`` stream to the end; the outcome is always a HeadlessResult.
+
+    A reader thread blocks on the RPC; this thread splits stdout into
+    ``--stream`` lines for the shared ``StreamAccumulator`` (each accepted
+    event goes to ``on_event``) and polls ``cancelled(run_id)`` while it waits.
+    On cancel or timeout the RPC itself is cancelled and the stream gets
+    ``CANCEL_GRACE_SECONDS`` to wind down. A transport failure with no cancel
+    in progress is re-raised: the process may have run, so it is unresolved.
+    A cancel marker that arrives after the stream ended still wins.
+    """
+    items: queue.Queue = queue.Queue()
+
+    def reader() -> None:
+        try:
+            for item in stream:
+                items.put(("item", item))
+            items.put(("end", None))
+        except BaseException as exc:  # handed to the consuming thread
+            items.put(("error", exc))
+
+    threading.Thread(target=reader, daemon=True, name="openshell-exec-reader").start()
+
+    acc = StreamAccumulator(expected_provider=cli)
+    stderr_parts: list[bytes] = []
+    exec_result = None
+    failure: BaseException | None = None
+    outcome = None  # "timeout" | "cancelled"
+    buf, skipping = b"", False
+    deadline = time.monotonic() + RUN_TIMEOUT_SECONDS + LOCAL_DEADLINE_HEADROOM_SECONDS
+    grace_deadline = None
+    last_cancel_check = 0.0
+
+    def handle(line: bytes) -> None:
+        event = acc.feed(line)
+        if event is not None and on_event is not None:
+            try:
+                on_event(event)
+            except Exception as exc:  # live view is advisory
+                log_record(MODULE, "warning", reason=f"run event handler failed: {type(exc).__name__}")
+
+    def check_cancel() -> bool:
+        if cancelled is None:
+            return False
+        try:
+            return bool(cancelled(acc.run_id))
+        except Exception:
+            return False
+
+    def feed_stdout(chunk: bytes) -> None:
+        nonlocal buf, skipping
+        buf += chunk
+        while True:
+            newline = buf.find(b"\n")
+            if newline < 0:
+                break
+            line, buf = buf[:newline], buf[newline + 1:]
+            if skipping:
+                skipping = False  # the tail of an oversized line
+            else:
+                handle(line)
+        if len(buf) > STREAM_LINE_MAX_BYTES:
+            buf, skipping = b"", True
+
+    while True:
+        now = time.monotonic()
+        if outcome is None:
+            if now >= deadline:
+                outcome, grace_deadline = "timeout", now + CANCEL_GRACE_SECONDS
+                stream.cancel()
+            elif cancelled is not None and now - last_cancel_check >= CANCEL_POLL_SECONDS:
+                last_cancel_check = now
+                if check_cancel():
+                    outcome, grace_deadline = "cancelled", now + CANCEL_GRACE_SECONDS
+                    stream.cancel()
+        elif now >= grace_deadline:
+            break
+        try:
+            kind, value = items.get(timeout=0.2)
+        except queue.Empty:
+            continue
+        if kind == "end":
+            break
+        if kind == "error":
+            failure = value
+            break
+        if isinstance(value, ExecResult):
+            exec_result = value
+        elif value.stream == "stdout":
+            feed_stdout(value.data)
+        else:
+            stderr_parts.append(value.data)
+    if buf and not skipping:
+        handle(buf)
+    if outcome is None and failure is None and exec_result is not None and check_cancel():
+        outcome = "cancelled"  # a marker that arrived between polls still wins
+
+    if failure is not None and outcome is None:
+        raise failure
+    stderr = exec_result.stderr if exec_result is not None else b"".join(stderr_parts).decode("utf-8", "replace")
+    returncode = exec_result.exit_code if exec_result is not None else 1
+    if outcome == "timeout":
+        return acc.keep_reported(parse_json_result("", 124, "timed out"))
+    if outcome == "cancelled":
+        return _cancelled_result(acc, returncode, stderr)
+    if exec_result is None:
+        # The stream closed without an exit event: nothing can be trusted.
+        raise OpenShellUnavailable("exec stream ended without an exit event")
+    return acc.finalize(returncode, stderr)
+
+
 def _exec_headless(
     client: OpenShellClient,
     sbx_name: str,
@@ -372,15 +642,26 @@ def _exec_headless(
     skip_permissions: bool | None = None,
     claude_tools: str | None = None,
     input_format: str | None = None,
-):
-    """Run one `h-agent run` invocation with credentials scoped to that exec.
+    on_start=None,
+    on_event=None,
+    cancelled=None,
+) -> HeadlessResult:
+    """Run one `h-agent run --stream` invocation with credentials scoped to that exec.
 
     Claude's token exists only in the process environment. Codex, agy, and
     grok have no per-invocation environment auth path, so their credential
     file is written immediately before exec and wiped in a `finally` block
     immediately after. Credentials must never be persisted in the sandbox
     creation environment.
+
+    Everything up to ``on_start`` is pre-effect and fails as a clean
+    ``DeadLetter``: stdin is UTF-8 encoded before the sandbox is touched at
+    all, and a cancel marker already set is honoured before anything runs.
+    ``on_start`` is called right before the stream is opened (the run is now
+    in flight); ``on_event`` receives each accepted ``--stream`` event and
+    ``cancelled(run_id)`` is the cancel poll (see ``_consume_stream``).
     """
+    stdin = _encode_stdin(stdin_text)
     provider_env = _resolve_provider_env(tenant, provider_name)
     try:
         command = build_h_agent_run_command(
@@ -393,7 +674,8 @@ def _exec_headless(
     except ValueError as exc:
         raise DeadLetter(str(exc)) from exc
     ref = _sandbox_before_effect(client, sbx_name)
-    stdin = stdin_text.encode("utf-8")
+    if cancelled is not None and cancelled(None):
+        return _cancelled_result(None, 1, "")
     effective_agent = agent or sbx_name
     git_seeded = _ensure_sandbox_git_identity(client, ref.id, effective_agent)
     env = _build_exec_env(
@@ -406,23 +688,133 @@ def _exec_headless(
         git_config_system=sandbox_git_config_path(effective_agent) if git_seeded else None,
     )
 
+    def run() -> HeadlessResult:
+        if on_start is not None:
+            on_start()
+        stream = client.exec_sandbox_stream(
+            ref.id, command, stdin=stdin, env=env, timeout_seconds=RUN_TIMEOUT_SECONDS
+        )
+        return _consume_stream(stream, cli, on_event, cancelled)
+
     if provider_env is not None or cli == "claude":
-        return client.exec_sandbox(ref.id, command, stdin=stdin, env=env)
+        return run()
 
     path = _CREDENTIAL_FILE_PATHS.get(cli)
     env_name = _CREDENTIAL_ENV_VARS.get(cli)
     if path is None or env_name is None:
-        return client.exec_sandbox(ref.id, command, stdin=stdin, env=env)
+        return run()
 
     credential = os.environ.get(f"{env_name}_{_profile_env_suffix(profile)}")
     if not credential:
-        return client.exec_sandbox(ref.id, command, stdin=stdin, env=env)
+        return run()
 
     try:
         _write_credential_file(client, ref.id, path, credential.encode("utf-8"))
-        return client.exec_sandbox(ref.id, command, stdin=stdin, env=env)
+        return run()
     finally:
         _wipe_credential_file(client, ref.id, path)
+
+
+def _run_turn(
+    r,
+    pod: str,
+    tenant: str,
+    agent: str,
+    envelope: dict,
+    client: OpenShellClient,
+    sbx_name: str,
+    config: dict,
+    stdin_text: str,
+    *,
+    context: str | None = None,
+    input_format: str | None = None,
+) -> HeadlessResult:
+    """One live run: `_exec_headless` plus run events, presence and cancellation.
+
+    Returns the final validated ``HeadlessResult`` (usage recorded, terminal
+    event published, presence back to ``idle``). A pre-effect failure raises
+    ``DeadLetter`` with nothing published; a transport failure after the run
+    started publishes ``run.failed`` and re-raises (unresolved, not dead).
+    """
+    stream_id = envelope.get("stream_id")
+    correlation_id = envelope.get("correlation_id")
+    source = envelope.get("l2", {}).get("source", "unknown")
+    cli = config["cli"]
+    events = _RunEvents(
+        r, pod, tenant, agent, stream_id=stream_id, correlation_id=correlation_id, context=context
+    )
+
+    def cancel_requested(run_id) -> bool:
+        # Advisory like the live view: a Redis fault never fails (or cancels) a run.
+        for ident in (stream_id, run_id):
+            if not isinstance(ident, str) or not ident:
+                continue
+            try:
+                if r.exists(cancel_key(pod, tenant, agent, ident)):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    started = False
+
+    def on_start() -> None:
+        nonlocal started
+        started = True
+        _set_presence(r, pod, tenant, agent, "working")
+
+    try:
+        try:
+            result = _exec_headless(
+                client,
+                sbx_name,
+                cli,
+                stdin_text,
+                profile=config["profile"],
+                agent=agent,
+                provider_name=config["provider"],
+                tenant=tenant,
+                model=config["model"],
+                effort=config["effort"],
+                skip_permissions=config["skip_permissions"],
+                claude_tools=config["claude_tools"],
+                input_format=input_format,
+                on_start=on_start,
+                on_event=lambda event: events.publish(live_event(event)),
+                cancelled=cancel_requested,
+            )
+        except OpenShellUnavailable as exc:
+            if started:
+                events.finish(HeadlessResult(
+                    returncode=1, status="failed", run_id=events.run_id, provider=events.provider,
+                    error={"code": "gateway_unavailable", "message": "the exec stream failed"},
+                ))
+                log_record(MODULE, "openshell_run_unresolved", stream_id=stream_id, destination=agent, reason=type(exc).__name__)
+            raise
+        if result.ok and cancel_requested(result.run_id):
+            # Final post-exit re-check: a cancel that raced the completion wins,
+            # so nothing below commits or announces a run the caller cancelled.
+            result = replace(
+                result, status="cancelled", response=None,
+                error={"code": "cancelled", "message": "cancelled by request"},
+            )
+        events.finish(result)
+    finally:
+        if started:
+            _set_presence(r, pod, tenant, agent, "idle")
+    _record_usage(r, pod, tenant, agent, cli=cli, stream_id=stream_id, result=result)
+    log_record(
+        MODULE,
+        "openshell_run_finished",
+        stream_id=stream_id,
+        correlation_id=correlation_id,
+        source=source,
+        destination=agent,
+        evidence=result.status,
+        reason=f"exit={result.returncode} run_id={result.run_id}"
+        + (f" error={result.error.get('code')}" if result.error else ""),
+    )
+    return result
 
 
 def _reply(
@@ -471,58 +863,32 @@ def _finish_delivery(
     destination: str,
     envelope: dict,
     *,
-    cli: str,
-    exec_result,
+    result: HeadlessResult,
     context: str | None = None,
     raw_text: str | None = None,
     memory: ChatMemory | None = None,
 ) -> None:
-    stream_id = envelope.get("stream_id")
-    correlation_id = envelope.get("correlation_id")
-    parsed = parse_json_result(
-        exec_result.stdout,
-        exec_result.exit_code,
-        exec_result.stderr,
-        expected_provider=cli,
-    )
-    _record_usage(
-        r,
-        pod,
-        tenant,
-        agent,
-        cli=cli,
-        stream_id=stream_id,
-        result=parsed,
-    )
-    log_record(
-        MODULE,
-        "openshell_run_finished",
-        stream_id=stream_id,
-        correlation_id=correlation_id,
-        source=destination,
-        destination=agent,
-        evidence=parsed.status,
-        reason=f"exit={parsed.returncode} run_id={parsed.run_id}"
-        + (f" error={parsed.error.get('code')}" if parsed.error else ""),
-    )
-    if not parsed.ok:
-        code = (parsed.error or {}).get("code", "run_failed")
+    """Commit and reply for a finished run; only a validated ``completed`` run gets here intact."""
+    if result.status == "cancelled":
+        raise DeadLetter("h-agent run cancelled by request; no reply was produced")
+    if not result.ok:
+        code = (result.error or {}).get("code", "run_failed")
         raise DeadLetter(
-            f"h-agent run did not complete: status={parsed.status} "
-            f"exit={parsed.returncode} code={code}"
+            f"h-agent run did not complete: status={result.status} "
+            f"exit={result.returncode} code={code}"
         )
 
     if context is not None and memory is not None and raw_text is not None:
         memory.commit_exchange(
             context,
             raw_text,
-            parsed.response,
-            stream_id=stream_id,
+            result.response,
+            stream_id=envelope.get("stream_id"),
             ttl_seconds=CHAT_MEMORY_TTL_SECONDS,
             hot_keep_count=CHAT_MEMORY_HOT_KEEP_COUNT,
         )
 
-    _reply(r, pod, tenant, agent, destination, envelope, parsed.response)
+    _reply(r, pod, tenant, agent, destination, envelope, result.response)
 
 
 def _deliver_text(
@@ -570,20 +936,9 @@ def _deliver_text(
         destination=agent,
         evidence=config["cli"],
     )
-    exec_result = _exec_headless(
-        client,
-        sbx_name,
-        config["cli"],
-        stdin_text,
-        profile=config["profile"],
-        agent=agent,
-        provider_name=config["provider"],
-        tenant=tenant,
-        model=config["model"],
-        effort=config["effort"],
-        skip_permissions=config["skip_permissions"],
-        claude_tools=config["claude_tools"],
-        input_format=input_format,
+    result = _run_turn(
+        r, pod, tenant, agent, envelope, client, sbx_name, config, stdin_text,
+        context=context, input_format=input_format,
     )
     _finish_delivery(
         r,
@@ -592,8 +947,7 @@ def _deliver_text(
         agent,
         source,
         envelope,
-        cli=config["cli"],
-        exec_result=exec_result,
+        result=result,
         context=context,
         raw_text=text,
         memory=memory,
@@ -656,30 +1010,17 @@ def _deliver_attachment(
     )
     if validated.caption:
         notice += f"\n[attachment caption] {validated.caption}"
-    exec_result = _exec_headless(
-        client,
-        sbx_name,
-        config["cli"],
-        notice,
-        profile=config["profile"],
-        agent=agent,
-        provider_name=config["provider"],
-        tenant=tenant,
-        model=config["model"],
-        effort=config["effort"],
-        skip_permissions=config["skip_permissions"],
-        claude_tools=config["claude_tools"],
+    log_record(
+        MODULE,
+        "openshell_run_started",
+        stream_id=envelope.get("stream_id"),
+        correlation_id=envelope.get("correlation_id"),
+        source=source,
+        destination=agent,
+        evidence=config["cli"],
     )
-    _finish_delivery(
-        r,
-        pod,
-        tenant,
-        agent,
-        source,
-        envelope,
-        cli=config["cli"],
-        exec_result=exec_result,
-    )
+    result = _run_turn(r, pod, tenant, agent, envelope, client, sbx_name, config, notice)
+    _finish_delivery(r, pod, tenant, agent, source, envelope, result=result)
 
 
 def _deliver_list_contexts(

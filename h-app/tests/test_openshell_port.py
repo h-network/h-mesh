@@ -3,6 +3,8 @@ import json
 import os
 import tempfile
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +12,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import redis
-from openshell import ExecResult
+from openshell import ExecChunk, ExecResult
 
 H_APP = Path(__file__).resolve().parents[1]
 if str(H_APP) not in sys.path:
@@ -25,6 +27,7 @@ from core.keys import incarnation_key, prefix
 from lib.chat_memory import ChatMemory
 from lib.h_agent_contract import format_history_pairs
 from lib.reply_correlation import was_delivered
+from lib.run_control import cancel_key
 from modules.openshell.client import OpenShellUnavailable
 from modules.openshell.naming import sandbox_name, short_name, workspace_name
 from modules.openshell.port import (
@@ -41,6 +44,9 @@ POD = "testpod"
 TENANT = "testtenant"
 
 
+_OMIT = object()
+
+
 def _json_result(
     response: str = "reply",
     *,
@@ -54,23 +60,79 @@ def _json_result(
     error: dict | None = None,
     model: str | None = None,
     stderr: str = "",
+    deltas: tuple[str, ...] = (),
+    terminal_type: str | None = None,
+    declared_status: object = ...,
 ) -> ExecResult:
-    payload: dict[str, object] = {
+    """What `h-agent run --stream` prints: run.started, deltas, one terminal event.
+
+    `terminal_type` / `declared_status` build contradictory terminals: the declared
+    status defaults to `status`, is omitted when it is `_OMIT` and is null when None.
+    """
+    lines = [{"run_id": run_id, "provider": provider, "sequence": 1, "type": "run.started"}]
+    for text in deltas:
+        lines.append({
+            "run_id": run_id, "provider": provider, "sequence": len(lines) + 1,
+            "type": "assistant.delta", "text": text,
+        })
+    terminal: dict[str, object] = {
         "run_id": run_id,
         "provider": provider,
+        "sequence": len(lines) + 1,
+        "type": terminal_type or f"run.{status}",
         "duration_ms": duration_ms,
-        "status": status,
         "response": response,
     }
+    if declared_status is ...:
+        terminal["status"] = status
+    elif declared_status is not _OMIT:
+        terminal["status"] = declared_status
     if usage is not None:
-        payload["usage"] = usage
+        terminal["usage"] = usage
     if usage_is_incomplete is not None:
-        payload["usage_is_incomplete"] = usage_is_incomplete
+        terminal["usage_is_incomplete"] = usage_is_incomplete
     if error is not None:
-        payload["error"] = error
+        terminal["error"] = error
     if model is not None:
-        payload["model"] = model
-    return ExecResult(exit_code, json.dumps(payload), stderr)
+        terminal["model"] = model
+    lines.append(terminal)
+    stdout = "".join(json.dumps(line) + "\n" for line in lines)
+    return ExecResult(exit_code, stdout, stderr)
+
+
+class _FakeStream:
+    """An ExecStream double: replays an ExecResult's stdout as chunks, then the result."""
+
+    def __init__(self, result: ExecResult, *, before_result=None):
+        self.result = result
+        self.before_result = before_result
+        self.cancelled = threading.Event()
+
+    def __iter__(self):
+        for line in self.result.stdout.splitlines(keepends=True):
+            yield ExecChunk(stream="stdout", data=line.encode())
+        if self.result.stderr:
+            yield ExecChunk(stream="stderr", data=self.result.stderr.encode())
+        if self.before_result is not None:
+            self.before_result(self)
+        yield self.result
+
+    def cancel(self):
+        self.cancelled.set()
+
+
+def _wire_stream(client) -> None:
+    """Route `exec_sandbox_stream` through `exec_sandbox`'s mock so one ordered call list
+    (git seed, credential write, run, wipe) and one side_effect script drive both."""
+    client.streams = []
+
+    def stream(sandbox_id, command, **kwargs):
+        result = client.exec_sandbox(sandbox_id, command, **kwargs)
+        fake = _FakeStream(result)
+        client.streams.append(fake)
+        return fake
+
+    client.exec_sandbox_stream.side_effect = stream
 
 
 class _FakePipeline:
@@ -150,6 +212,7 @@ class OpenShellPortTests(unittest.TestCase):
         self.client = MagicMock()
         self.client.get_sandbox.return_value = SimpleNamespace(id="sbx-1")
         self.client.exec_sandbox.return_value = _json_result("reply")
+        _wire_stream(self.client)
 
     def queue(self, kind="Message", payload=None):
         stream_id = send(
@@ -168,7 +231,7 @@ class OpenShellPortTests(unittest.TestCase):
     def test_headless_commands_and_names(self):
         for cli in sorted(SUPPORTED_CLIS):
             cmd = build_h_agent_run_command(cli)
-            self.assertEqual(cmd, ["h-agent", "run", cli, "--json", "-"])
+            self.assertEqual(cmd, ["h-agent", "run", cli, "--stream", "-"])
             self.assertNotIn("--session", cmd)
         self.assertEqual(
             build_h_agent_run_command(
@@ -184,9 +247,13 @@ class OpenShellPortTests(unittest.TestCase):
                 "gpt-5",
                 "--effort",
                 "high",
-                "--json",
+                "--stream",
                 "-",
             ],
+        )
+        self.assertEqual(
+            build_h_agent_run_command("claude", stream=False),
+            ["h-agent", "run", "claude", "--json", "-"],
         )
         with self.assertRaises(ValueError):
             build_h_agent_run_command("unknown-cli")
@@ -208,7 +275,7 @@ class OpenShellPortTests(unittest.TestCase):
         )
         self.assertEqual(
             calls[1].args,
-            ("sbx-1", ["h-agent", "run", "claude", "--json", "-"]),
+            ("sbx-1", ["h-agent", "run", "claude", "--stream", "-"]),
         )
         self.assertEqual(calls[1].kwargs["stdin"], b"[message from alice] hello")
         self.assertEqual(
@@ -373,7 +440,7 @@ class OpenShellPortTests(unittest.TestCase):
             base64.b64decode(calls[1].kwargs["stdin"]), b'{"token":"secret"}'
         )
         self.assertEqual(calls[1].args[1][-1], "/sandbox/.codex/auth.json")
-        self.assertEqual(calls[2].args[1], ["h-agent", "run", "codex", "--json", "-"])
+        self.assertEqual(calls[2].args[1], ["h-agent", "run", "codex", "--stream", "-"])
         self.assertEqual(
             calls[3].args[1][2],
             'shred -u "$1" 2>/dev/null || rm -f "$1" 2>/dev/null || true',
@@ -394,13 +461,14 @@ class OpenShellPortTests(unittest.TestCase):
             res = _exec_headless(
                 self.client, "bob", "grok", "hi", profile="team-a", agent="bob"
             )
-        self.assertEqual(res.exit_code, 0)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.response, "grok ok")
         calls = self.client.exec_sandbox.call_args_list
         self.assertEqual(len(calls), 4)
         self.assertEqual(calls[0].args[1][-1], "/sandbox/.h-mesh/git/bob.gitconfig")
         self.assertEqual(calls[1].args[1][-1], "/sandbox/.grok/auth.json")
         self.assertEqual(base64.b64decode(calls[1].kwargs["stdin"]), b'{"api_key":"g"}')
-        self.assertEqual(calls[2].args[1], ["h-agent", "run", "grok", "--json", "-"])
+        self.assertEqual(calls[2].args[1], ["h-agent", "run", "grok", "--stream", "-"])
         self.assertEqual(calls[3].args[1][-1], "/sandbox/.grok/auth.json")
 
         # Agy writes /sandbox/.gemini/antigravity-cli/antigravity-oauth-token and wipes.
@@ -439,7 +507,7 @@ class OpenShellPortTests(unittest.TestCase):
         calls = self.client.exec_sandbox.call_args_list
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0].args[1][-1], "/sandbox/.h-mesh/git/bob.gitconfig")
-        self.assertEqual(calls[1].args, ("sbx-1", ["h-agent", "run", "claude", "--json", "-"]))
+        self.assertEqual(calls[1].args, ("sbx-1", ["h-agent", "run", "claude", "--stream", "-"]))
         self.assertEqual(calls[1].kwargs["stdin"], b"hi")
         self.assertEqual(
             calls[1].kwargs["env"],
@@ -480,7 +548,7 @@ class OpenShellPortTests(unittest.TestCase):
                     "claude-sonnet-4-5",
                     "--effort",
                     "high",
-                    "--json",
+                    "--stream",
                     "-",
                 ],
             ),
@@ -524,7 +592,7 @@ class OpenShellPortTests(unittest.TestCase):
 
         call = self.client.exec_sandbox.call_args
         self.assertEqual(
-            call.args[1], ["h-agent", "run", "claude", "--effort", "medium", "--json", "-"]
+            call.args[1], ["h-agent", "run", "claude", "--effort", "medium", "--stream", "-"]
         )
         self.assertNotIn("--model", call.args[1])
         self.assertEqual(
@@ -840,6 +908,7 @@ class OpenShellChatMemoryTests(unittest.TestCase):
         self.r.set(incarnation_key(POD, self.tenant, "bob"), "inc-mem")
         self.client = MagicMock()
         self.client.get_sandbox.return_value = SimpleNamespace(id="sbx-mem")
+        _wire_stream(self.client)
         self.addCleanup(self._cleanup_redis)
 
     def _cleanup_redis(self):
@@ -882,7 +951,7 @@ class OpenShellChatMemoryTests(unittest.TestCase):
             _, first_call, _, second_call = self.client.exec_sandbox.call_args_list
             self.assertEqual(
                 first_call.args[1],
-                ["h-agent", "run", "claude", "--input-format", "json", "--json", "-"],
+                ["h-agent", "run", "claude", "--input-format", "json", "--stream", "-"],
             )
             first_req = json.loads(first_call.kwargs["stdin"].decode("utf-8"))
             self.assertEqual(
@@ -923,7 +992,7 @@ class OpenShellChatMemoryTests(unittest.TestCase):
         )
 
         call = self.client.exec_sandbox.call_args
-        self.assertEqual(call.args[1], ["h-agent", "run", "claude", "--json", "-"])
+        self.assertEqual(call.args[1], ["h-agent", "run", "claude", "--stream", "-"])
         self.assertEqual(call.kwargs["stdin"], b"[message from alice] stateless")
         memory = ChatMemory(self.r, POD, self.tenant, "bob", ttl_seconds_max=86400)
         self.assertEqual(memory.list_chat_ids(), [])
@@ -1013,6 +1082,309 @@ class OpenShellChatMemoryTests(unittest.TestCase):
         self.assertEqual(sorted(reply["payload"]["contexts"]), ["42", "alpha"])
         self.client.get_sandbox.assert_not_called()
         self.client.exec_sandbox.assert_not_called()
+
+
+class _HangingStream:
+    """A stream that emits its lines, then blocks like a long run until cancel() is called."""
+
+    def __init__(self, result: ExecResult):
+        self.result = result
+        self.started = threading.Event()
+        self.cancelled = threading.Event()
+
+    def __iter__(self):
+        for line in self.result.stdout.splitlines(keepends=True)[:-1]:  # everything but the terminal
+            yield ExecChunk(stream="stdout", data=line.encode())
+        self.started.set()
+        if not self.cancelled.wait(30):
+            raise OpenShellUnavailable("test stream was never cancelled")
+        raise OpenShellUnavailable("exec_sandbox_stream failed: CANCELLED")  # what a cancelled RPC surfaces as
+
+    def cancel(self):
+        self.cancelled.set()
+
+
+class OpenShellStreamTests(unittest.TestCase):
+    """`--stream` parity with the headless port: live events, presence, cancel, final validation."""
+
+    def setUp(self):
+        redis_url = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
+        self.r = redis.Redis.from_url(redis_url)
+        try:
+            self.r.ping()
+        except Exception:
+            self.skipTest("Redis server not available at REDIS_URL")
+        self.tenant = f"os-stream-{uuid4().hex[:12]}"
+        self.r.hset(prefix(POD, self.tenant, resource="registry"), "alice", "tmux")
+        self.r.hset(prefix(POD, self.tenant, resource="registry"), "bob", "openshell")
+        self.r.set(incarnation_key(POD, self.tenant, "bob"), "inc-stream")
+        self.client = MagicMock()
+        self.client.get_sandbox.return_value = SimpleNamespace(id="sbx-s")
+        self.client.exec_sandbox.return_value = ExecResult(0, "", "")
+        _wire_stream(self.client)
+        self.addCleanup(self._cleanup_redis)
+
+    def _cleanup_redis(self):
+        keys = self.r.keys(prefix(POD, self.tenant) + ":*")
+        if keys:
+            self.r.delete(*keys)
+
+    def queue(self, payload=None, kind="Message"):
+        stream_id = send(
+            self.r, pod=POD, tenant=self.tenant, source="alice", destination="bob",
+            kind=kind, payload=payload if payload is not None else {"text": "hello"},
+        )
+        raw = self.r.lpop(prefix(POD, self.tenant, "alice", "egress"))
+        self.r.rpush(prefix(POD, self.tenant, "bob", "ingress"), raw)
+        return stream_id
+
+    def deliver(self):
+        deliver_openshell(self.r, pod=POD, tenant=self.tenant, agent="bob", client=self.client)
+
+    def run_events(self):
+        key = prefix(POD, self.tenant, agent="bob", resource="runs.stream")
+        return [json.loads(f[b"event"]) for _id, f in self.r.xrange(key)]
+
+    def office_events(self):
+        key = prefix(POD, self.tenant, resource="events")
+        return [json.loads(f[b"data"]) for _id, f in self.r.xrange(key)]
+
+    def presence(self):
+        raw = self.r.hgetall(prefix(POD, self.tenant, agent="bob", resource="presence"))
+        return {k.decode(): v.decode() for k, v in raw.items()}
+
+    def memory(self):
+        return ChatMemory(self.r, POD, self.tenant, "bob", ttl_seconds_max=86400)
+
+    def egress(self):
+        out = []
+        while True:
+            raw = self.r.lpop(prefix(POD, self.tenant, "bob", "egress"))
+            if raw is None:
+                return out
+            out.append(parse(raw))
+
+    def dead(self):
+        return self.r.llen(prefix(POD, self.tenant, "bob", "dead"))
+
+    def use_stream(self, make):
+        """Replace the run's stream with `make(result)`; the exec call is still recorded."""
+        def stream(sandbox_id, command, **kwargs):
+            fake = make(self.client.exec_sandbox(sandbox_id, command, **kwargs))
+            self.client.streams.append(fake)
+            return fake
+        self.client.exec_sandbox_stream.side_effect = stream
+
+    def test_live_events_reach_both_streams_and_presence_brackets_the_run(self):
+        seen = []
+        self.client.exec_sandbox.return_value = _json_result(
+            "final", deltas=("dra", "ft"), usage={"input_tokens": 3, "output_tokens": 2}
+        )
+        self.use_stream(lambda result: _FakeStream(result, before_result=lambda _s: seen.append(self.presence())))
+        stream_id = self.queue({"text": "go", "context": "ctx-a"})
+        self.deliver()
+
+        self.assertEqual(seen[0]["state"], "working")
+        after = self.presence()
+        self.assertEqual(after["state"], "idle")
+        self.assertTrue(after["since"].endswith("Z") and after["last_activity"].endswith("Z"))
+        events = self.run_events()
+        self.assertEqual(
+            [e["type"] for e in events],
+            ["run.started", "assistant.delta", "assistant.delta", "run.completed"],
+        )
+        self.assertEqual([e["sequence"] for e in events], [1, 2, 3, 4])
+        for event in events:
+            self.assertEqual(
+                (event["agent"], event["stream_id"], event["context"], event["run_id"]),
+                ("bob", stream_id, "ctx-a", "run-1"),
+            )
+            self.assertTrue(event["ts"].endswith("Z"))
+        self.assertEqual(events[-1]["usage"], {"input_tokens": 3, "output_tokens": 2})
+        self.assertNotIn("final", json.dumps(events))  # the response never rides the live stream
+        office = self.office_events()
+        self.assertEqual([e["event"] for e in office], ["run"] * 4)
+        self.assertEqual([e["type"] for e in office], [e["type"] for e in events])
+        self.assertEqual([m["payload"] for m in self.egress()], [{"text": "final"}])
+        self.assertEqual([t["content"] for t in self.memory().read_turns("ctx-a")], ["go", "final"])
+
+    def test_a_failed_run_publishes_run_failed_keeps_usage_and_commits_nothing(self):
+        self.client.exec_sandbox.return_value = _json_result(
+            "", status="failed", exit_code=1, usage={"input_tokens": 5},
+            error={"code": "vendor_error", "message": "boom"},
+        )
+        self.queue({"text": "go", "context": "ctx-a"})
+        self.deliver()
+
+        events = self.run_events()
+        self.assertEqual([e["type"] for e in events], ["run.started", "run.failed"])
+        self.assertEqual(events[-1]["error"]["code"], "vendor_error")
+        self.assertEqual(events[-1]["usage"], {"input_tokens": 5})
+        self.assertEqual(self.presence()["state"], "idle")
+        self.assertEqual((self.dead(), self.memory().read_turns("ctx-a")), (1, []))
+        usage = [json.loads(x) for x in self.r.lrange(prefix(POD, self.tenant, agent="bob", resource="headless.usage"), 0, -1)]
+        self.assertEqual([u["usage"] for u in usage], [{"input_tokens": 5}])
+
+    def test_contradictory_or_missing_terminal_status_is_rejected_never_completed(self):
+        cases = {
+            "completed claiming cancelled": dict(terminal_type="run.completed", declared_status="cancelled"),
+            "null status": dict(declared_status=None),
+            "missing status": dict(declared_status=_OMIT),
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(label):
+                self.r.delete(prefix(POD, self.tenant, agent="bob", resource="runs.stream"))
+                self.client.exec_sandbox.return_value = _json_result(
+                    "claimed ok", usage={"input_tokens": 4}, **kwargs
+                )
+                dead_before = self.dead()
+                self.queue({"text": "go", "context": "ctx-a"})
+                self.deliver()
+                events = self.run_events()
+                self.assertEqual(events[-1]["type"], "run.failed")
+                self.assertEqual(events[-1]["error"]["code"], "invalid_result")
+                self.assertEqual(events[-1]["usage"], {"input_tokens": 4})
+                self.assertNotIn("run.completed", [e["type"] for e in events])
+                self.assertEqual(self.dead(), dead_before + 1)
+                self.assertEqual(self.memory().read_turns("ctx-a"), [])
+                for notice in self.egress():
+                    self.assertNotIn("claimed ok", notice["payload"]["text"])
+
+    def test_a_stream_without_a_terminal_event_is_failed_not_completed(self):
+        self.client.exec_sandbox.return_value = ExecResult(0, "not a stream event\n", "")
+        self.queue({"text": "go", "context": "ctx-a"})
+        self.deliver()
+        last = self.run_events()[-1]
+        self.assertEqual((last["type"], last["error"]["code"]), ("run.failed", "incomplete_stream"))
+        self.assertEqual((self.dead(), self.memory().read_turns("ctx-a")), (1, []))
+
+    def test_cancelling_by_stream_id_cancels_the_rpc_and_commits_nothing(self):
+        hanging = []
+
+        def make(result):
+            hanging.append(_HangingStream(result))
+            return hanging[0]
+
+        self.client.exec_sandbox.return_value = _json_result("partial", deltas=("par",))
+        self.use_stream(make)
+        stream_id = self.queue({"text": "slow", "context": "ctx-a"})
+        thread = threading.Thread(target=self.deliver, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not (hanging and hanging[0].started.is_set()):
+            time.sleep(0.02)
+        self.assertTrue(hanging and hanging[0].started.is_set(), "the stream never started")
+        self.assertEqual(self.presence()["state"], "working")
+        self.r.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+        thread.join(20)
+
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(hanging[0].cancelled.is_set())
+        events = self.run_events()
+        self.assertEqual(events[-1]["type"], "run.cancelled")
+        self.assertNotIn("run.completed", [e["type"] for e in events])
+        self.assertEqual(self.memory().read_turns("ctx-a"), [])
+        self.assertEqual(self.dead(), 1)
+        notices = self.egress()
+        self.assertEqual(len(notices), 1)
+        self.assertIn("cancelled", notices[0]["payload"]["text"])
+        self.assertNotIn("partial", notices[0]["payload"]["text"])
+        self.assertEqual(self.presence()["state"], "idle")
+
+    def test_a_cancel_marker_set_before_exec_runs_nothing(self):
+        stream_id = self.queue({"text": "never", "context": "ctx-a"})
+        self.r.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+        self.deliver()
+        self.client.exec_sandbox_stream.assert_not_called()
+        self.client.exec_sandbox.assert_not_called()
+        self.assertEqual([e["type"] for e in self.run_events()], ["run.cancelled"])
+        self.assertEqual((self.dead(), self.memory().read_turns("ctx-a")), (1, []))
+        self.assertNotEqual(self.presence().get("state"), "working")
+
+    def test_a_cancel_arriving_after_a_completed_stream_still_wins_before_any_commit(self):
+        stream_id = self.queue({"text": "race", "context": "ctx-a"})
+        marker = cancel_key(POD, self.tenant, "bob", stream_id)
+        self.client.exec_sandbox.return_value = _json_result("answer", usage={"input_tokens": 9})
+        self.use_stream(lambda result: _FakeStream(result, before_result=lambda _s: self.r.set(marker, "1", ex=60)))
+        self.deliver()
+
+        events = self.run_events()
+        self.assertEqual(events[-1]["type"], "run.cancelled")
+        self.assertEqual(events[-1]["usage"], {"input_tokens": 9})  # accounting survives the cancel
+        self.assertNotIn("run.completed", [e["type"] for e in events])
+        self.assertEqual((self.dead(), self.memory().read_turns("ctx-a")), (1, []))
+        for notice in self.egress():
+            self.assertNotIn("answer", notice["payload"]["text"])
+
+    def test_a_lone_surrogate_dead_letters_before_anything_executes(self):
+        for payload in ({"text": "bad \ud800 text"}, {"text": "bad \ud800 text", "context": "ctx-a"}):
+            with self.subTest(payload=payload):
+                dead_before = self.dead()
+                self.queue(payload)
+                self.deliver()
+                self.assertEqual(self.dead(), dead_before + 1)
+        self.client.get_sandbox.assert_not_called()
+        self.client.exec_sandbox.assert_not_called()
+        self.client.exec_sandbox_stream.assert_not_called()
+        self.assertEqual(self.run_events(), [])
+        self.assertNotEqual(self.presence().get("state"), "working")
+
+    def test_a_transport_failure_mid_run_publishes_run_failed_and_stays_unresolved(self):
+        class Broken:
+            def __iter__(self_inner):
+                yield ExecChunk(stream="stdout", data=b'{"run_id":"run-1","provider":"claude","sequence":1,"type":"run.started"}\n')
+                raise OpenShellUnavailable("connection reset")
+
+            def cancel(self_inner):
+                pass
+
+        self.use_stream(lambda result: Broken())
+        stream_id = self.queue({"text": "may have run"})
+        self.deliver()
+
+        events = self.run_events()
+        self.assertEqual([e["type"] for e in events], ["run.started", "run.failed"])
+        self.assertEqual(events[-1]["error"]["code"], "gateway_unavailable")
+        self.assertEqual(self.presence()["state"], "idle")
+        unresolved = self.r.lrange(prefix(POD, self.tenant, resource="unresolved"), 0, -1)
+        self.assertEqual([parse(json.loads(x)["envelope"])["stream_id"] for x in unresolved], [stream_id])
+        self.assertEqual(self.dead(), 0)
+
+    def test_presence_and_event_write_failures_never_fail_the_delivery(self):
+        from modules.openshell import port
+
+        class Brokenredis:
+            def hset(self, *a, **k):
+                raise redis.exceptions.ConnectionError("down")
+
+            def pipeline(self, *a, **k):
+                raise redis.exceptions.ConnectionError("down")
+
+        port._set_presence(Brokenredis(), POD, self.tenant, "bob", "working")
+        events = port._RunEvents(Brokenredis(), POD, self.tenant, "bob", stream_id="s", correlation_id="c", context=None)
+        events.publish({"run_id": "r", "provider": "claude", "sequence": 1, "type": "run.started"})
+        events.finish(port.HeadlessResult(returncode=1, status="failed", error={"code": "x"}))
+        real_hset, real_pipeline = self.r.hset, self.r.pipeline
+
+        def hset(key, *args, **kwargs):
+            if str(key).endswith(":presence"):
+                raise redis.exceptions.ConnectionError("down")
+            return real_hset(key, *args, **kwargs)
+
+        def pipeline(transaction=True, *args, **kwargs):
+            if not transaction:  # the live-event publisher; usage and custody use transactions
+                raise redis.exceptions.ConnectionError("down")
+            return real_pipeline(transaction, *args, **kwargs)
+
+        self.client.exec_sandbox.return_value = _json_result("reply")
+        self.r.hset, self.r.pipeline = hset, pipeline
+        try:
+            self.queue()
+            self.deliver()
+        finally:
+            del self.r.hset, self.r.pipeline
+        self.assertEqual([m["payload"] for m in self.egress()], [{"text": "reply"}])
+        self.assertEqual(self.dead(), 0)
 
 
 if __name__ == "__main__":

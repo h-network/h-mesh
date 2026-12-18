@@ -624,7 +624,7 @@ class AgUiEndpointTests(unittest.TestCase):
         self.assertEqual(request(self.app, "POST", "/agents/bob/ag-ui", token=coop, body=self._valid_body())[0], 403)
         self.assertEqual(request(self.app, "POST", "/agents/nobody/ag-ui", token=TOKEN, body=self._valid_body())[0], 404)
         self.assertEqual(request(self.app, "POST", "/agents/BAD_NAME/ag-ui", token=TOKEN, body=self._valid_body())[0], 404)
-        for non_headless in ("alice", "shell", "api"):
+        for non_headless in ("alice", "api"):
             with self.subTest(agent=non_headless):
                 self.assertEqual(
                     request(self.app, "POST", f"/agents/{non_headless}/ag-ui", token=TOKEN, body=self._valid_body())[0],
@@ -1016,6 +1016,33 @@ class AgUiEndpointTests(unittest.TestCase):
         )
         self.assertEqual(events[-1]["outcome"], {"type": "cancelled"})
         self.assertEqual(self.redis.exists(cancel_key(POD, TENANT, "bob", captured["stream_id"])), 0)
+
+    def test_openshell_agent_is_accepted_and_streams_its_own_runs(self):
+        shell_runs = prefix(POD, TENANT, agent="shell", resource="runs.stream")
+        shell_egress = self.egress_key
+        sent: dict[str, str] = {}
+
+        async def producer():
+            while not self.redis.lists.get(shell_egress):
+                await asyncio.sleep(0.002)
+            env = parse(self.redis.lists[shell_egress][0])
+            sent["stream_id"], sent["destination"] = env["stream_id"], env["l2"]["destination"]
+            for seq, ev in ((1, {"type": "assistant.delta", "text": "half"}), (2, {"type": "run.cancelled", "status": "cancelled"})):
+                reduced = live_event({"run_id": "sh-1", "provider": "claude", "sequence": seq, **ev})
+                record = {"ts": "2026-12-18T10:00:00.000Z", "agent": "shell", "stream_id": sent["stream_id"], **reduced}
+                self.redis.xadd(shell_runs, {"event": json.dumps(record, separators=(",", ":"))})
+
+        code, _, raw_sse = run_agui_post(self.app, "/agents/shell/ag-ui", self._valid_body(), background=producer)
+        self.assertEqual(code, 200)
+        self.assertEqual(sent["destination"], "shell")
+        events = parse_agui_sse(raw_sse)
+        self.assertEqual(events[0]["type"], "RUN_STARTED")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(events[-1]["outcome"], {"type": "cancelled"})
+        # The context is server-managed ChatMemory (openshell is a context-memory port).
+        payload = parse(self.redis.lists[shell_egress][0])["payload"]
+        self.assertEqual(payload["text"], "hello bob")
+        self.assertTrue(payload["context"].startswith("agui-"))
 
     def test_timeout_writes_cancel_key_and_emits_run_timeout_error(self):
         with patch.object(server_module, "AGUI_RUN_TIMEOUT_S", 0.04):
