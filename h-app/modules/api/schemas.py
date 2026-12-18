@@ -317,4 +317,155 @@ class AgentUsageResponse(BaseModel):
     summary: AgentUsageSummary
 
 
-REQUEST_MODELS = (HireRequest, ProviderWriteRequest, AgUiMessage, RunAgentInput)
+# --- documents ---------------------------------------------------------------
+
+class DocumentCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(description="1-128 chars of letters, digits, '.', '_' or '-', not a hex hash prefix")
+    content_base64: str | None = Field(default=None, description="strict RFC 4648 padded base64 body (mutually exclusive with text)")
+    text: str | None = Field(default=None, description="UTF-8 text body (mutually exclusive with content_base64)")
+
+
+class DocumentCreateResponse(BaseModel):
+    hash: str
+    short: str
+    ref: str
+    name: str
+    size: int
+    by: str
+    ts: str
+
+
+class DocumentSummary(BaseModel):
+    hash: str
+    short: str
+    ref: str
+    name: str | None = None
+    names: list[str] = Field(default_factory=list)
+    filename: str | None = None
+    mime_type: str | None = None
+    size: int | None = None
+    by: str | None = None
+    ts: str | None = None
+
+
+class DocumentsListResponse(BaseModel):
+    documents: list[DocumentSummary]
+
+
+class DocumentDetailResponse(DocumentSummary):
+    content_base64: str
+
+
+# --- inter-office federation (coops & offices) ------------------------------
+
+class CoopGrantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    participant: str = Field(description="local api participant name bound to this cooperation token")
+    kinds: list[str] | None = Field(default=None, description="allowed envelope kinds (default: ['Message'])")
+
+
+class CoopTokenSummary(BaseModel):
+    id: str
+    participant: str
+    kinds: list[str]
+    created_at: str | None = None
+    created_ts: float | None = None
+
+
+class CoopsListResponse(BaseModel):
+    coops: list[CoopTokenSummary]
+
+
+class CoopGrantResponse(BaseModel):
+    id: str
+    participant: str
+    kinds: list[str]
+    token: str = Field(description="returned once at creation; never stored in clear or returned again")
+
+
+class CoopRevokeResponse(BaseModel):
+    id: str
+    revoked: bool
+
+
+class OfficeWriteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(description="local segment name for the remote office")
+    url: str = Field(description="https://host[:port][/prefix] (http:// to non-loopback requires allow_http=true)")
+    participant: str = Field(description="remote cooperation participant name")
+    token: str = Field(description="write-only cooperation token; never echoed or logged")
+    allow_http: bool = Field(default=False, description="explicit opt-in for plaintext http:// to a non-loopback host")
+
+
+class OfficeInfo(BaseModel):
+    name: str
+    url: str
+    participant: str
+    added_by: str | None = None
+    added_ts: str | None = None
+    has_ca_cert: bool
+
+
+class OfficesListResponse(BaseModel):
+    offices: list[OfficeInfo]
+
+
+class OfficeRemoveResponse(BaseModel):
+    removed: str
+
+
+# --- task board writes ------------------------------------------------------
+
+class BoardTicketCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str
+    description: str
+    priority: str | None = None
+    related: list[str] | None = None
+    id: str | None = Field(default=None, description="optional canonical 32-character lowercase hex ticket id")
+    authority: str | None = Field(default=None, description="optional authoritative directive (max 2000 chars)")
+
+
+class BoardTicketQueuedResponse(BaseModel):
+    id: str
+    agent: str
+    title: str
+    stream_id: str
+    correlation_id: str
+    status: Literal["queued"]
+
+
+class BoardTicketPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["retitle", "note", "hold", "cancel", "reopen"]
+    title: str | None = Field(default=None, description="replacement title for action='retitle'")
+    text: str | None = Field(default=None, description="progress note body for action='note'")
+    reason: str | None = Field(default=None, description="optional blocking/cancellation reason for action='hold' or 'cancel'")
+    todo: bool | None = Field(default=None, description="when true on action='reopen', queue into todo instead of doing")
+
+
+class BoardTicketMutationResponse(BaseModel):
+    agent: str
+    state: str
+    ticket: dict[str, Any]
+
+
+class BoardTicketDeleteResponse(BaseModel):
+    agent: str
+    id: str
+    state: str
+    deleted: bool
+
+
+REQUEST_MODELS = (
+    HireRequest,
+    ProviderWriteRequest,
+    AgUiMessage,
+    RunAgentInput,
+    DocumentCreateRequest,
+    CoopGrantRequest,
+    OfficeWriteRequest,
+    BoardTicketCreateRequest,
+    BoardTicketPatchRequest,
+)

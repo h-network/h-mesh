@@ -133,6 +133,85 @@ def serialize_ticket(ticket: dict) -> str:
     return json.dumps(ticket, separators=(",", ":"))
 
 
+def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+    """``json.loads`` ``object_pairs_hook`` refusing duplicate keys at any object level."""
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise BoardError("stored ticket has duplicate fields; refusing to rewrite it")
+    return dict(pairs)
+
+
+def replace_top_level_title(raw, title: str):
+    """Replace exactly one top-level ``title`` token, preserving every other byte."""
+    was_bytes = isinstance(raw, bytes)
+    try:
+        text = raw.decode() if was_bytes else raw
+    except UnicodeDecodeError as exc:
+        raise BoardError("stored ticket is not valid UTF-8") from exc
+    if not isinstance(text, str):
+        raise BoardError("stored ticket is not text")
+    decoder = json.JSONDecoder()
+
+    def skip_space(position: int) -> int:
+        while position < len(text) and text[position].isspace():
+            position += 1
+        return position
+
+    position = skip_space(0)
+    if position >= len(text) or text[position] != "{":
+        raise BoardError("stored ticket is not a JSON object")
+    position += 1
+    title_spans = []
+    while True:
+        position = skip_space(position)
+        if position < len(text) and text[position] == "}":
+            position += 1
+            break
+        try:
+            key, position = decoder.raw_decode(text, position)
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+            raise BoardError("cannot safely locate stored ticket title") from exc
+        if not isinstance(key, str):
+            raise BoardError("cannot safely locate stored ticket title")
+        position = skip_space(position)
+        if position >= len(text) or text[position] != ":":
+            raise BoardError("cannot safely locate stored ticket title")
+        value_start = skip_space(position + 1)
+        try:
+            value, value_end = decoder.raw_decode(text, value_start)
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+            raise BoardError("cannot safely locate stored ticket title") from exc
+        if key == "title":
+            title_spans.append((value_start, value_end, value))
+        position = skip_space(value_end)
+        if position < len(text) and text[position] == ",":
+            position += 1
+            continue
+        if position < len(text) and text[position] == "}":
+            position += 1
+            break
+        raise BoardError("cannot safely locate stored ticket title")
+
+    if skip_space(position) != len(text) or len(title_spans) != 1:
+        raise BoardError("stored ticket must contain exactly one top-level title")
+    value_start, value_end, old_title = title_spans[0]
+    if not isinstance(old_title, str):
+        raise BoardError("stored ticket title is not text")
+    replacement_token = json.dumps(title, ensure_ascii=False)
+    rewritten = text[:value_start] + replacement_token + text[value_end:]
+
+    try:
+        expected = json.loads(text)
+        expected["title"] = title
+        if json.loads(rewritten) != expected:
+            # Refusal is the safety behavior. Never fall back to re-serializing a
+            # document whose one-field edit could not be proved.
+            raise BoardError("could not verify title-only ticket rewrite")
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise BoardError("could not verify title-only ticket rewrite") from exc
+    return rewritten.encode() if was_bytes else rewritten
+
+
 def add_ticket(r, *, pod: str, tenant: str, agent: str, envelope: dict) -> None:
     """Write an AddTicket envelope to the recipient's board.
 

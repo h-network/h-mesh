@@ -492,3 +492,52 @@ curl -N -X POST \
   }' \
   http://127.0.0.1:8080/agents/analyst/ag-ui
 ```
+
+## Wave 3 REST routes (`/documents`, `/coops`, `/offices`, task board writes)
+
+All Wave 3 routes (`modules/api/wave3.py`) are **operator-only** (`403 Forbidden`
+for any `coop.*` token), perform **zero outbound network calls**, reject lone
+UTF-16 surrogates before any Redis write, tolerate malformed existing Redis
+entries on list reads, and advertise typed Pydantic OpenAPI 3.1 models in
+`modules/api/schemas.py`.
+
+### Documents (`/documents`, distinct from Swagger `/docs`)
+
+Backed by `lib/doc_store.py` (10 MiB cap, SHA-256 content-addressed):
+
+| route | behavior |
+|---|---|
+| `POST /documents` | `201`: `{name, text}` or `{name, content_base64}` (exactly one; strict padded RFC 4648 base64, `doc_store.validate_name`, rejects unknown fields/surrogates/oversize with `400`). Stores with `author="api"` and returns `{hash, short, ref, name, size, by, ts}`. |
+| `GET /documents` | `200`: `{documents: [...]}` metadata only (no bodies); malformed `docs.meta` entries are skipped cleanly. |
+| `GET /documents/{ref}` | `200`: resolves full hash, unique prefix (>=8 hex), `doc:<hash>`, or name -> metadata + `content_base64` (`404` unknown, `400` invalid/ambiguous). |
+| `GET /documents/{ref}/raw` | `200`: raw bytes (`application/octet-stream`) with ASCII-sanitized `Content-Disposition: attachment; filename="..."` and `X-Content-Type-Options: nosniff`. |
+
+### Inter-office federation (`/coops` & `/offices`)
+
+Secret-bearing endpoints validate by hand with fixed redacted `400` messages
+that never echo tokens, URLs, or unknown keys, and never make outbound requests:
+
+| route | behavior |
+|---|---|
+| `GET /coops` | `200`: `{coops: [...]}` active cooperation tokens (`id`, `participant`, `kinds`, `created_at`, `created_ts`), never hashes or secrets. |
+| `POST /coops` | `201`: `{participant, kinds?}` (default `["Message"]`). Marks `interoffice-participants`, queues `StartAgent` (`port_type="api"`) if unenrolled (`409` if already enrolled as non-api), mints via `lib.coop_tokens.grant`, and returns `{id, participant, kinds, token}` ONCE. |
+| `DELETE /coops/{token_id}` | `200`: revokes via `lib.coop_tokens.revoke` -> `{id, revoked: true}` (`400` invalid 16-hex id, `404` unknown/already revoked). |
+| `GET /offices` | `200`: `{offices: [...]}` metadata only (`name`, `url`, `participant`, `added_by`, `added_ts`, `has_ca_cert`); never returns tokens or host `ca_cert` paths. |
+| `POST /offices` | `201`: `{name, url, participant, token, allow_http?}` (write-only `coop.<16 hex>.<43 chars>` cooperation token validated locally before any write; rejects arbitrary `ca_cert` paths and non-loopback plaintext `http://` unless `allow_http=true` or `H_MESH_ALLOW_PLAINTEXT=1`; zero remote probing). Writes `offices.tokens` first then `offices`, marks `relay` interoffice and queues `StartAgent` for `relay` if absent, and returns redacted metadata only. |
+| `DELETE /offices/{name}` | `200`: deletes from both `offices` and `offices.tokens` -> `{removed}` (`400` invalid name, `404` unknown). |
+
+### Task board writes (`/agents/{agent}/board`)
+
+Extending read-only `GET /agents/{agent}/board` and `GET /board` for enrolled
+colleague agents (`tmux`, `headless`, `openshell`; `404` unknown, `400` non-colleague):
+
+| route | behavior |
+|---|---|
+| `POST /agents/{agent}/board` | `202`: `{title, description, priority?, related?, id?, authority?}` (checks duplicate `id` across board states -> `409`; allocates 32-hex `id` if omitted) and dispatches an `AddTicket` envelope via `core.channels.send` -> `{id, agent, title, stream_id, correlation_id, status: "queued"}`. |
+| `PATCH /agents/{agent}/board/{ticket_id}` | `200`: explicit `{action}` mutations matching `office` CLI semantics with atomic Redis updates: `retitle` (`title`), `note` (`text`), `hold` (optional `reason`), `cancel` (optional `reason`), `reopen` (optional `todo: bool`) -> `{agent, state, ticket}` (`404` missing, `409` invalid state transition, malformed stored target, or busy `doing` slot). |
+| `DELETE /agents/{agent}/board/{ticket_id}` | `200`: removes ticket from `agent`'s board -> `{agent, id, state, deleted: true}` (`404` missing, `400` invalid id/non-colleague). |
+
+Intentional REST differences from the `office` CLI on `PATCH /agents/{agent}/board/{ticket_id}`:
+
+- **REST `hold` does not require a `reason`** (`reason` is optional, whereas `office hold` requires a reason).
+- **REST `cancel` is allowed from `hold`** (as well as `todo` and `doing`), so operators can cancel a parked ticket in one step without unholding it first.
