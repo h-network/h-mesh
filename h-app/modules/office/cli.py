@@ -1681,7 +1681,7 @@ def _list_command(argv: list[str]) -> None:
         agents = sorted(
             agent
             for agent in members(r, pod=pod, tenant=tenant)
-            if port_type(r, pod=pod, tenant=tenant, agent=agent) in TUI_PORT_TYPES
+            if port_type(r, pod=pod, tenant=tenant, agent=agent) in COLLEAGUE_PORT_TYPES
         )
     else:
         agents = [args.agent or source]
@@ -2409,10 +2409,11 @@ def _add_command(argv: list[str]) -> None:
     for target in targets:
         if not is_member(r, pod=pod, tenant=tenant, agent=target):
             raise OfficeError(f"unknown destination agent {target!r}")
-        if port_type(r, pod=pod, tenant=tenant, agent=target) == "headless":
+        target_port_type = port_type(r, pod=pod, tenant=tenant, agent=target)
+        if target_port_type not in COLLEAGUE_PORT_TYPES:
             raise OfficeError(
-                f"cannot add a ticket to headless agent {target!r}: "
-                "headless agents have no task board (send a Message instead)"
+                f"cannot add a ticket to {target!r} (port_type={target_port_type!r}): "
+                "only colleague agents (tmux, headless, openshell) have a task board"
             )
     # Allocate the established 32-lowercase-hex identity locally (or reuse the
     # caller's canonical one). This state is ALLOCATED; send returning below

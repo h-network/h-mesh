@@ -211,7 +211,20 @@ def generate_agents_md(
             f"Do NOT also run `{cmd} send` to repeat it to them. Use `send` only to message\n"
             "OTHER colleagues or the lead, by name, whether or not `peers` lists them:\n\n"
         )
-        task_block_text = ""
+        task_block_text = f"""## Task board
+
+You have a task board you can update during a run:
+
+    {cmd} list                                 queued tickets
+    {cmd} take                                 take next ticket (prints in full)
+    {cmd} done --outcome completed|passed|failed
+    {cmd} note "TEXT"                          record progress on your open ticket
+    {cmd} return                               return open ticket to todo
+    {cmd} show ID                              read a ticket without changing it
+
+Update or finish board state (`note`, `done`, or `return`) before returning — no persistent session stays open after this turn.
+
+"""
         reply_rule = (
             "- Answer the sender with your final response: it is delivered automatically, so do not `send` it again. "
             f"Use `{cmd} send` only for other colleagues or the lead. Once an exchange is down to pure closing acknowledgments "
