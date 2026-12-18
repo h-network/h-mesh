@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -966,6 +967,56 @@ class HeadlessPortTests(unittest.TestCase):
             time.sleep(0.05)
         self.redis.set(cancel_key(POD, self.tenant, "bob", digits), "1", ex=60)
         self._assert_cancelled(started, stream_id, thread)
+
+    # --- fail-closed edges ------------------------------------------------------
+
+    def test_invalid_unicode_in_the_message_dead_letters_before_anything_is_spawned(self):
+        self.queue(payload={"text": "bad \ud800 text", "context": "ctx-a"})
+        self.deliver()
+        self.assertFalse((self.bin / "starts.jsonl").exists())
+        self.assertEqual(self.calls(), [])
+        self.assert_only_failure_notice()
+        self.assertEqual((self.dead(), self.runs_events(), self.memory().read_turns("ctx-a")), (1, [], []))
+        self.assertNotEqual(self.presence().get("state"), "working")
+
+    def test_a_setup_failure_after_the_spawn_reaps_the_child_and_closes_its_pipes(self):
+        from modules.headless import port
+
+        created = []
+        real = subprocess.Popen
+
+        def spy(*args, **kwargs):
+            proc = real(*args, **kwargs)
+            created.append(proc)
+            return proc
+
+        fake_h_agent.configure(self.bin, hang=60, spawn_child=True)
+        self.queue()
+        with patch.object(port.subprocess, "Popen", spy), \
+                patch.object(port, "_drive_h_agent", side_effect=OSError("setup failed")):
+            try:
+                self.deliver()
+            except Exception:
+                pass
+        (proc,) = created
+        self.assertIsNotNone(proc.poll(), "the child was left running")
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            self.assertTrue(pipe.closed)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(proc.pid, 0)
+
+    def test_a_hostile_error_code_never_reaches_the_notice_the_log_or_the_streams(self):
+        fake_h_agent.configure(self.bin, exit=1, result={
+            "status": "failed", "response": None,
+            "error": {"code": {"nested": ["TOPSECRET"]}, "message": ["TOPSECRET"], "exit_code": 1},
+        })
+        self.queue(payload={"text": "x", "context": "ctx-a"})
+        self.deliver()
+        notice = self.reply()["payload"]["text"]
+        self.assertIn("code=run_failed", notice)
+        self.assertNotIn("TOPSECRET", notice)
+        self.assertNotIn("TOPSECRET", json.dumps(self.runs_events() + self.office_events()))
+        self.assertEqual(self.terminals()[0]["error"], {"code": "run_failed", "exit_code": 1})
 
     def test_guide_failure_never_fails_the_delivery(self):
         with patch("modules.headless.port.write_agent_guide", side_effect=OSError("disk full")):

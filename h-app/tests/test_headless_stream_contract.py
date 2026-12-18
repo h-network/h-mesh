@@ -9,7 +9,9 @@ if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
 from lib import h_agent_contract as contract
-from lib.h_agent_contract import StreamAccumulator, build_headless_command, live_event, parse_stream_event
+from lib.h_agent_contract import (
+    StreamAccumulator, build_headless_command, live_event, parse_json_result, parse_stream_event, safe_error,
+)
 
 
 def line(seq, kind, run_id="r1", provider="claude", **fields):
@@ -141,6 +143,17 @@ class StreamAccumulatorTests(unittest.TestCase):
                 self.assertEqual((result.status, result.response, result.ok), ("failed", None, False))
                 self.assertEqual((result.error["code"], result.usage, result.duration_ms), ("invalid_result", {"input_tokens": 8}, 4))
 
+    def test_a_missing_or_null_status_is_rejected_with_usage_kept_and_fixed_text(self):
+        base = {"response": "an answer", "duration_ms": 4, "usage": {"input_tokens": 8}}
+        for label, extra in (("missing", {}), ("null", {"status": None}), ("odd", {"status": "SECRET-xyz"}),
+                             ("list", {"status": ["completed"]})):
+            with self.subTest(label):
+                _, _, result = fold([line(1, "run.started"), line(2, "run.completed", **base, **extra)])
+                self.assertEqual((result.status, result.response, result.ok), ("failed", None, False))
+                self.assertEqual((result.error["code"], result.usage), ("invalid_result", {"input_tokens": 8}))
+                self.assertNotIn("SECRET", json.dumps(result.error))
+                self.assertNotIn("completed", result.error["message"])
+
     def test_no_terminal_event_is_an_incomplete_failure(self):
         for lines in ([], [line(1, "run.started"), line(2, "assistant.delta", text="cut off")]):
             _, _, result = fold(lines)
@@ -151,6 +164,29 @@ class StreamAccumulatorTests(unittest.TestCase):
             _, _, result = fold([line(1, "run.started"), line(2, "assistant.delta", text="x" * 11), completed(3)])
         self.assertEqual((result.ok, result.error["code"]), (False, "output_limit"))
         self.assertEqual((result.usage, result.run_id), ({"input_tokens": 5}, "r1"))  # what was reported is kept
+
+
+class SafeErrorTests(unittest.TestCase):
+    def test_only_typed_bounded_printable_fields_survive(self):
+        self.assertIsNone(safe_error(None))
+        self.assertIsNone(safe_error("boom"))
+        self.assertIsNone(safe_error([1]))
+        self.assertEqual(safe_error({"code": "c", "message": "m", "exit_code": 2, "stderr": "tok", "x": {}}),
+                         {"code": "c", "message": "m", "exit_code": 2})
+        for bad in ({"a": 1}, ["x"], 5, True, None, "", "\x00\x1b"):
+            self.assertEqual(safe_error({"code": bad})["code"], "run_failed", bad)
+        self.assertEqual(safe_error({"code": "a\nb\x07c"})["code"], "abc")
+        self.assertEqual(len(safe_error({"code": "x" * 500, "message": "y" * 900})["code"]), 100)
+        self.assertEqual(len(safe_error({"code": "c", "message": "y" * 900})["message"]), 500)
+        self.assertNotIn("exit_code", safe_error({"code": "c", "exit_code": True}))
+        self.assertNotIn("message", safe_error({"code": "c", "message": {"deep": 1}}))
+
+    def test_results_carry_only_the_safe_projection_from_both_contracts(self):
+        hostile = {"code": {"nested": ["secret"]}, "message": ["m"], "exit_code": "1", "stderr": "tok"}
+        parsed = parse_json_result(json.dumps({"status": "failed", "error": hostile}), 1)
+        self.assertEqual(parsed.error, {"code": "run_failed"})
+        _, _, streamed = fold([line(1, "run.started"), line(2, "run.failed", status="failed", error=hostile)], returncode=1)
+        self.assertEqual(streamed.error, {"code": "run_failed"})
 
 
 class LiveEventTests(unittest.TestCase):

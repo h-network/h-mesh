@@ -73,6 +73,11 @@ its own process group.
   line followed by a failing exit, an invalid or self-contradictory result
   (`run.completed` carrying another `status`), a timeout or a cancel is
   therefore never reported as completed).
+- **Fail closed at the edges**: a message whose text cannot be encoded as UTF-8
+  (a JSON-escaped lone surrogate) is dead-lettered before anything is spawned;
+  every step after the spawn runs under the same cleanup that reaps the group
+  and closes the pipes; a run's reported `error` is reduced to typed, bounded
+  fields before it reaches logs, the dead-letter notice or the streams.
 - **Presence**: the `presence` hash is `working` from just before the run until
   `finally`, then `idle` (`since` and `last_activity` are set on each change).
   A write failure is logged, never raised.

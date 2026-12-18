@@ -139,6 +139,36 @@ class HeadlessResult:
         return self.returncode == 0 and self.status == "completed" and isinstance(self.response, str)
 
 
+_ERROR_TEXT_MAX = 500
+_ERROR_CODE_MAX = 100
+
+
+def safe_error(error: object) -> dict | None:
+    """A reported ``error`` reduced to typed, bounded, printable fields, or None.
+
+    ``code`` and ``message`` are kept only when they are strings (control
+    characters stripped, cut), ``exit_code`` only when an integer; a missing or
+    malformed code becomes ``run_failed``. Done once, where the result is built,
+    so every later sink (logs, dead-letter notice, published events) is safe.
+    """
+    if not isinstance(error, dict):
+        return None
+
+    def text(value: object, limit: int) -> str | None:
+        if not isinstance(value, str):
+            return None
+        cleaned = "".join(ch for ch in value if ch.isprintable())[:limit]
+        return cleaned or None
+
+    safe = {"code": text(error.get("code"), _ERROR_CODE_MAX) or "run_failed"}
+    message = text(error.get("message"), _ERROR_TEXT_MAX)
+    if message:
+        safe["message"] = message
+    if _is_type(error.get("exit_code"), int):
+        safe["exit_code"] = error["exit_code"]
+    return safe
+
+
 def _failure(returncode: int, stderr: str, code: str, message: str) -> HeadlessResult:
     return HeadlessResult(
         returncode=returncode, status="failed", stderr=stderr,
@@ -220,7 +250,7 @@ def parse_json_result(
     known_status = isinstance(raw_status, str) and raw_status in _STATUSES
     status = raw_status if known_status else "failed"
     response = _opt(obj, "response", str)
-    error = obj.get("error") if isinstance(obj.get("error"), dict) else None
+    error = safe_error(obj.get("error"))
     if raw_status == "completed":
         problem = _completion_problem(obj, expected_provider)
         if problem is not None:
@@ -410,7 +440,7 @@ class StreamAccumulator:
             return _failure(returncode, stderr, "incomplete_stream", "stream ended without a terminal event")
         status = terminal["type"].split(".", 1)[1]
         declared = terminal.get("status")
-        if declared is not None and declared != status:
+        if declared != status:  # absent and null included: the pinned runner always states it
             # e.g. run.completed claiming status "cancelled": the record contradicts
             # itself, so none of it is trusted -- but what it reported is kept.
             usage = terminal.get("usage")
@@ -422,7 +452,8 @@ class StreamAccumulator:
                 usage=usage if isinstance(usage, dict) else None,
                 usage_is_incomplete=_opt(terminal, "usage_is_incomplete", bool),
                 stderr=stderr,
-                error={"code": "invalid_result", "message": f"{terminal['type']} carries status {str(declared)[:40]!r}"},
+                # Fixed text: the declared value is arbitrary data and is not echoed.
+                error={"code": "invalid_result", "message": "terminal status is missing or does not match its event type"},
             )
         body = {k: v for k, v in terminal.items() if k not in ("type", "sequence")}
         body["status"] = status

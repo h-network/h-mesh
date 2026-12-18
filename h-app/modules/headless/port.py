@@ -50,6 +50,7 @@ from lib.h_agent_contract import (
     build_json_stdin,
     live_event,
     parse_json_result,
+    safe_error,
 )
 from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workdir
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
@@ -277,13 +278,8 @@ class _RunEvents:
         if isinstance(result.usage, dict):
             event["usage"] = result.usage
         if kind == "run.failed":
-            error = result.error if isinstance(result.error, dict) else {}
-            safe = {"code": str(error.get("code") or "run_failed")[:200]}
-            if isinstance(error.get("message"), str):
-                safe["message"] = error["message"][:500]
-            if isinstance(error.get("exit_code"), int) and not isinstance(error.get("exit_code"), bool):
-                safe["exit_code"] = error["exit_code"]
-            event["error"] = safe
+            # result.error was already reduced to typed, bounded fields by lib.h_agent_contract.safe_error.
+            event["error"] = safe_error(result.error) or {"code": "run_failed"}
         self._send(event)
 
 
@@ -315,34 +311,15 @@ def _kill_group(proc: subprocess.Popen) -> None:
         pass
 
 
-def _run_h_agent(
-    command: list[str], stdin: str, env: dict[str, str], cwd: str, cli: str,
-    *, on_event=None, cancelled=None,
-) -> HeadlessResult:
-    """Spawn ``h-agent run --stream`` in its own process group; the outcome is always a HeadlessResult.
+def _drive_h_agent(proc: subprocess.Popen, pending: bytes, cli: str, on_event, cancelled):
+    """Feed stdin and read the stream until the leader is done; returns (outcome, accumulator, stderr bytes).
 
-    One ``select`` loop drives raw nonblocking stdin/stdout/stderr, so no thread
-    can be left holding a pipe a descendant keeps open. Each accepted event goes
-    to ``on_event``. ``cancelled(run_id)`` is polled while output is read and
-    once more before a completion is accepted. On cancel or timeout h-agent gets
-    ``SIGTERM`` (it stops the vendor and can still report ``run.cancelled`` with
-    usage), the output keeps draining for ``KILL_GRACE_SECONDS``, then the whole
-    group is killed. The group is also swept on every normal exit so no
-    descendant outlives the run.
+    Everything that can fail after the spawn lives here, under the caller's
+    cleanup guard.
     """
-    try:
-        proc = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env, cwd=cwd, start_new_session=True, bufsize=0,
-        )
-    except FileNotFoundError as exc:
-        # Nothing was spawned: provably no effect.
-        raise DeadLetter(f"h-agent not found: {exc}") from exc
-
     out_fd, err_fd, in_fd = proc.stdout.fileno(), proc.stderr.fileno(), proc.stdin.fileno()
     for fd in (out_fd, err_fd, in_fd):
         os.set_blocking(fd, False)
-    pending = stdin.encode("utf-8")
     out_open = err_open = True
     stderr_parts: list[bytes] = []
     stderr_kept = 0
@@ -430,7 +407,7 @@ def _run_h_agent(
             if err_fd in ready:
                 read_stderr()
 
-    try:
+    if True:
         while True:
             now = time.monotonic()
             if outcome is None:
@@ -468,6 +445,45 @@ def _run_h_agent(
             handle(buf)
         if outcome is None and check_cancel():
             outcome = "cancelled"  # a marker that arrived between polls still wins
+    return outcome, acc, b"".join(stderr_parts)
+
+
+def _encode_stdin(stdin: str) -> bytes:
+    """The prompt as UTF-8 bytes. A message may carry a JSON-escaped lone surrogate that
+    cannot be encoded: refuse it before anything is spawned (a clean, pre-effect dead letter)."""
+    try:
+        return stdin.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DeadLetter("message text is not valid Unicode and cannot be sent to h-agent") from None
+
+
+def _run_h_agent(
+    command: list[str], stdin: str, env: dict[str, str], cwd: str, cli: str,
+    *, on_event=None, cancelled=None,
+) -> HeadlessResult:
+    """Spawn ``h-agent run --stream`` in its own process group; the outcome is always a HeadlessResult.
+
+    One ``select`` loop drives raw nonblocking stdin/stdout/stderr, so no thread
+    can be left holding a pipe a descendant keeps open. Each accepted event goes
+    to ``on_event``. ``cancelled(run_id)`` is polled while output is read and
+    once more before a completion is accepted. On cancel or timeout h-agent gets
+    ``SIGTERM`` (it stops the vendor and can still report ``run.cancelled`` with
+    usage), the output keeps draining for ``KILL_GRACE_SECONDS``, then the whole
+    group is killed. The group is also swept on every normal exit so no
+    descendant outlives the run.
+    """
+    pending = _encode_stdin(stdin)  # before the spawn: nothing to clean up if it fails
+    try:
+        proc = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, cwd=cwd, start_new_session=True, bufsize=0,
+        )
+    except FileNotFoundError as exc:
+        # Nothing was spawned: provably no effect.
+        raise DeadLetter(f"h-agent not found: {exc}") from exc
+
+    try:
+        outcome, acc, stderr_bytes = _drive_h_agent(proc, pending, cli, on_event, cancelled)
     finally:
         # Every exit path: sweep the group so no descendant outlives the run, reap, close.
         _kill_group(proc)
@@ -481,7 +497,7 @@ def _run_h_agent(
             except OSError:
                 pass
 
-    stderr = b"".join(stderr_parts).decode("utf-8", "replace")
+    stderr = stderr_bytes.decode("utf-8", "replace")
     returncode = proc.returncode if proc.returncode is not None else 1
     if outcome == "timeout":
         return acc.keep_reported(parse_json_result("", 124, "timed out"))
