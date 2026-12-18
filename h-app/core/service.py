@@ -521,6 +521,15 @@ class Switch:
                     key, {"message": json.dumps(record, separators=(",", ":"))},
                     maxlen=self.FEED_MAXLEN, approximate=True,
                 )
+                try:
+                    # The office-wide event stream (`GET /events/stream`) carries the same record.
+                    self.r.xadd(
+                        prefix(self.pod, self.tenant, resource="events"),
+                        {"data": json.dumps({"event": "message", **record}, separators=(",", ":"))},
+                        maxlen=self.FEED_MAXLEN, approximate=True,
+                    )
+                except Exception:
+                    pass
         except Exception:
             pass
 

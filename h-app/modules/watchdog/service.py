@@ -227,6 +227,16 @@ class Watchdog:
             maxlen=1000,
             approximate=True,
         )
+        try:
+            # The office-wide event stream (`GET /events/stream`) carries alerts too.
+            self.r.xadd(
+                prefix(self.pod, self.tenant, resource="events"),
+                {"data": json.dumps({**record, "event": "alert"}, separators=(",", ":"))},
+                maxlen=1000,
+                approximate=True,
+            )
+        except Exception:
+            pass
         print(raw, flush=True)
         # ⚠ Both `print` and `mirror` are required here. Container stdout and
         # the Redis stream both die with the container, so without the durable

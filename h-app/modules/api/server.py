@@ -10,6 +10,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import redis
@@ -28,6 +29,7 @@ from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, is_me
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib import provider_config
+from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
 from core.receipts import trace as trace_delivery
 from modules.office.usage_report import collect_usage, finite_number, load_record as _json_record, parse_timestamp
 from . import schemas
@@ -407,6 +409,18 @@ def _render_restdoc_html(app: FastAPI) -> str:
         "/messages": {
             "desc": "The office-wide message feed: every Message the switch forwarded, one entry per concrete destination, newest last (`{ts, stream_id, correlation_id, in_reply_to, source, destination, context, text}`), capped at about 1000 entries. Cursor catch-up with `?after=<cursor>` and `limit`. Operator token only.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages?after=1723150000000-0&limit=50"',
+        },
+        "/agents/{agent}/runs/stream": {
+            "desc": "SSE of a headless agent's live run events (`event: run`; `run.started`, `assistant.delta`, `assistant.message`, `tool.started`, `tool.completed` and one terminal `run.completed` / `run.failed` / `run.cancelled`), each `{ts, agent, stream_id, correlation_id, context, run_id, sequence, type, text?, tool?, call_id?, status?, duration_ms?, usage?, error?}`; never tool arguments, raw output or the final response. `after=<cursor>` or `Last-Event-ID` resumes, `stream_id=<32 hex>` narrows it to one message. Operator token only; `400` for an agent that is not headless.",
+            "curl": 'curl -N -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/runs/stream?stream_id=0123456789abcdef0123456789abcdef"',
+        },
+        "/agents/{agent}/runs/{run_id}/cancel": {
+            "desc": "POST: ask the headless port to stop a live run, by h-agent `run_id` or the message's `stream_id`. `202 {agent, run_id, status: \"cancel_requested\"}`; the request is a 300-second marker the port polls, then it terminates the run's process group, publishes `run.cancelled`, commits no memory and dead-letters the message as cancelled (the sender gets the usual failure notice, never a fabricated reply). Headless agents only (`400` otherwise). Operator token only.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/runs/0123456789abcdef0123456789abcdef/cancel',
+        },
+        "/events/stream": {
+            "desc": "One SSE connection for the whole office: `event: message` (every forwarded Message, as in `/messages`), `event: run` (live headless run events) and `event: alert` (watchdog alerts). `after=<cursor>` or `Last-Event-ID` resumes. Best effort and capped at about 1000 entries; `/messages/stream`, `/alerts/stream` and the per-agent run stream are unchanged. Operator token only.",
+            "curl": 'curl -N -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/events/stream',
         },
         "/messages/stream": {
             "desc": "Live Server-Sent Events (SSE) stream of the office-wide message feed. Supports cursor (`?after=<cursor>`). Operator token only.",
@@ -811,7 +825,9 @@ def _read_stream_page(
             if not isinstance(val_dict, dict):
                 continue
             val_dict["cursor"] = cid
-            entries.append(normalize(val_dict) if normalize is not None else val_dict)
+            cleaned = normalize(val_dict) if normalize is not None else val_dict
+            if cleaned is not None:  # normalize may reject an entry
+                entries.append(cleaned)
         except (ValueError, TypeError, AttributeError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
             continue
     return entries, last_id
@@ -831,7 +847,7 @@ def _stream_response(
     request: Request,
     client: Any,
     key: str,
-    event_name: str,
+    event_name: Any,
     after: str | None,
     preferred_field: str,
     still_authorized: Any = None,
@@ -872,7 +888,8 @@ def _stream_response(
                 for entry in entries:
                     cid = entry["cursor"]
                     data_json = json.dumps(entry)
-                    yield f"id: {cid}\nevent: {event_name}\ndata: {data_json}\n\n"
+                    name = event_name(entry) if callable(event_name) else event_name
+                    yield f"id: {cid}\nevent: {name}\ndata: {data_json}\n\n"
                 last_sent = time.monotonic()
             elif last_id is not None:
                 continue  # a page of unusable entries: read on from the advanced cursor
@@ -967,6 +984,13 @@ def _str_or_none(value: Any, limit: int | None = None) -> str | None:
     if isinstance(value, str) and value:
         return value[:limit] if limit else value
     return None
+
+
+_STREAM_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def _now_iso_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _dead_summary(position: int, raw: Any) -> dict[str, Any]:
@@ -1319,7 +1343,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     @app.get("/deliveries/{stream_id}", response_model=schemas.DeliveryResponse)
     def delivery_status(stream_id: str) -> dict[str, Any]:
         """Where a sent message is, read-only: the same answer as `h-mesh-office delivery`."""
-        if not re.fullmatch(r"[0-9a-f]{32}", stream_id):
+        if not _STREAM_ID_RE.fullmatch(stream_id):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="stream_id must be 32 lowercase hex characters")
         try:
             return trace_delivery(client, pod=settings.pod, tenant=settings.tenant, stream_id=stream_id)
@@ -1411,6 +1435,53 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     async def office_messages_stream(request: Request, after: str | None = None) -> StreamingResponse:
         feed_key = prefix(settings.pod, settings.tenant, resource="feed")
         return _stream_response(request, client, feed_key, "message", after, "message", normalize=_clean_feed_message)
+
+    def _headless_agent(agent: str) -> None:
+        # Only the headless port publishes run events and polls for cancellation.
+        _colleague_or_member(agent)
+        if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) != "headless":
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="agent is not a headless agent")
+
+    @app.get("/agents/{agent}/runs/stream", include_in_schema=False)
+    async def agent_runs_stream(
+        agent: str, request: Request, after: str | None = None, stream_id: str | None = None,
+    ) -> StreamingResponse:
+        """Live events of a headless agent's runs (SSE `event: run`); `stream_id` narrows it to one message."""
+        _headless_agent(agent)
+        if stream_id is not None and not _STREAM_ID_RE.fullmatch(stream_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="stream_id must be 32 lowercase hex characters")
+
+        def only(entry: dict[str, Any]) -> dict[str, Any] | None:
+            return entry if stream_id is None or entry.get("stream_id") == stream_id else None
+
+        key = prefix(settings.pod, settings.tenant, agent=agent, resource="runs.stream")
+        return _stream_response(request, client, key, "run", after, "event", normalize=only)
+
+    @app.post(
+        "/agents/{agent}/runs/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED,
+        response_model=schemas.RunCancelResponse,
+    )
+    def cancel_run(agent: str, run_id: str) -> dict[str, str]:
+        """Ask the headless port to stop a live run (by its h-agent run_id or the message's stream_id)."""
+        _headless_agent(agent)
+        try:
+            key = cancel_key(settings.pod, settings.tenant, agent, run_id)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid run_id") from None
+        client.set(key, _now_iso_utc(), ex=CANCEL_TTL_SECONDS)
+        return {"agent": agent, "run_id": run_id, "status": "cancel_requested"}
+
+    def _event_name(entry: dict[str, Any]) -> str:
+        return entry["event"]
+
+    def _office_event(entry: dict[str, Any]) -> dict[str, Any] | None:
+        return entry if entry.get("event") in ("message", "run", "alert") else None
+
+    @app.get("/events/stream", include_in_schema=False)
+    async def office_events_stream(request: Request, after: str | None = None) -> StreamingResponse:
+        """One SSE connection for the office: `event: message`, `event: run` and `event: alert` frames."""
+        key = prefix(settings.pod, settings.tenant, resource="events")
+        return _stream_response(request, client, key, _event_name, after, "data", normalize=_office_event)
 
     @app.get("/agents/{agent}", response_model=schemas.AgentStatusResponse)
     def agent_queues(agent: str) -> dict[str, Any]:
