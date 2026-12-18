@@ -1198,27 +1198,70 @@ class HeadlessPortTests(unittest.TestCase):
                 patch("modules.headless.port.log_record") as log_mock:
             self.deliver()
 
-        self.assertEqual(self.calls(), [])
         self.assertEqual(self.dead(), 0)
-        self.assertIsNone(self.reply())
-
         target_dir = self.workdir / "attachments" / stream_id
         final_path = target_dir / "report.bin"
         self.assertTrue(final_path.is_file())
         self.assertFalse(final_path.is_symlink())
         self.assertEqual(final_path.read_bytes(), raw_bytes)
         self.assertEqual([p.name for p in target_dir.iterdir()], ["report.bin"])
+        own_mock.assert_any_call(str(target_dir))
+
+        (call,) = self.calls()
+        self.assertEqual(call["argv"], ["run", "claude", "--stream", "-"])
+        expected_notice = (
+            f"[attachment from alice] saved to {final_path} "
+            f"(application/octet-stream, {len(raw_bytes)} bytes)\n"
+            "[attachment caption] binary report"
+        )
+        self.assertEqual(call["stdin"], expected_notice)
+
+        reply = self.reply()
+        self.assertIsNotNone(reply)
+        self.assertEqual(reply["payload"], {"text": "reply-1"})
+        self.assertEqual((reply["correlation_id"], reply["in_reply_to"]), (stream_id, stream_id))
+        self.assertEqual((reply["l2"]["source"], reply["l2"]["destination"]), ("bob", "alice"))
         self.assertTrue(
             was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=stream_id, source="alice")
         )
-        own_mock.assert_any_call(str(target_dir))
-        delivered_logs = [
+        self.assertEqual([e["type"] for e in self.runs_events()], ["run.started", "run.completed"])
+        self.assertEqual(self.presence()["state"], "idle")
+
+        saved_logs = [
             call for call in log_mock.call_args_list
-            if len(call.args) >= 2 and call.args[:2] == ("headless", "headless_attachment_delivered")
+            if len(call.args) >= 2 and call.args[:2] == ("headless", "headless_attachment_saved")
         ]
-        self.assertEqual(len(delivered_logs), 1)
-        self.assertEqual(delivered_logs[0].kwargs["byte_count"], len(raw_bytes))
-        self.assertEqual(delivered_logs[0].kwargs["evidence"], "application/octet-stream")
+        self.assertEqual(len(saved_logs), 1)
+        self.assertEqual(saved_logs[0].kwargs["byte_count"], len(raw_bytes))
+        self.assertEqual(saved_logs[0].kwargs["evidence"], "application/octet-stream")
+
+    def test_attachment_failed_run_dead_letters_without_recording_delivered(self):
+        from lib.reply_correlation import was_delivered
+
+        self.redis.set(incarnation_key(POD, self.tenant, "bob"), "3" * 32)
+        fake_h_agent.configure(self.bin, exit=1, terminal="failed")
+        raw_bytes = b"sample-attachment"
+        payload = {
+            "filename": "notes.txt",
+            "mime_type": "text/plain",
+            "content_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "caption": "please review",
+        }
+        stream_id = self.queue(kind="Attachment", payload=payload)
+        self.deliver()
+
+        final_path = self.workdir / "attachments" / stream_id / "notes.txt"
+        self.assertTrue(final_path.is_file())
+        self.assertEqual(final_path.read_bytes(), raw_bytes)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(self.dead(), 1)
+        self.assert_only_failure_notice()
+        self.assertFalse(
+            was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=stream_id, source="alice")
+        )
+        self.assertEqual([e["type"] for e in self.runs_events()], ["run.started", "run.failed"])
+        self.assertEqual(self.presence()["state"], "idle")
+        self.assertEqual(len(self.usage_rows()), 1)
 
     def test_attachment_invalid_payloads_dead_letter_without_writing(self):
         from core.channels import DeadLetter

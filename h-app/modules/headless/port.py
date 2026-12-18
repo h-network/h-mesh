@@ -557,20 +557,10 @@ def _valid_context(payload) -> str | None:
     return raw_context
 
 
-def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> None:
-    source = envelope.get("l2", {}).get("source", "unknown")
-    payload = envelope.get("payload", {})
-    text = payload.get("text", "") if isinstance(payload, dict) else str(payload)
-    if not text:
-        raise DeadLetter("empty message text")
-    # Everything below up to the spawn is provably pre-effect: a clean
-    # DeadLetter, not an unresolved delivery.
-    context = _valid_context(payload)
-    stream_id = envelope.get("stream_id")
-    correlation_id = envelope.get("correlation_id")
-    if context is not None and not stream_id:
-        raise DeadLetter("remembered message has no stream_id")
-
+def _prepare_run_config(
+    r, pod: str, tenant: str, agent: str, *, has_context: bool
+) -> tuple[str, str | None, dict | None, list[str]]:
+    """Resolve agent CLI/profile/provider/command pre-effect (DeadLetter on config errors)."""
     cli = _agent_setting(r, pod, tenant, agent, "launch") or "claude"
     profile = _agent_setting(r, pod, tenant, agent, "profile")
     model = _agent_setting(r, pod, tenant, agent, "model") or None
@@ -578,13 +568,33 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
     provider = _agent_provider(r, pod, tenant, agent)
     try:
         command = build_headless_command(
-            cli, input_json=context is not None, model=model, effort=effort, provider=provider,
+            cli, input_json=has_context, model=model, effort=effort, provider=provider,
             stream=True,
         )
     except ValueError as exc:
         raise DeadLetter(str(exc)) from exc
+    return cli, profile, provider, command
 
-    prompt = f"[message from {source}] {text}"
+
+def _run_headless_turn(
+    r,
+    pod: str,
+    tenant: str,
+    agent: str,
+    *,
+    source: str,
+    stream_id: str | None,
+    correlation_id: str | None,
+    prompt: str,
+    cli: str,
+    profile: str | None,
+    provider: dict | None,
+    command: list[str],
+    context: str | None = None,
+    raw_text: str | None = None,
+    cwd_info: tuple[str, bool] | None = None,
+) -> None:
+    """Execute one ``h-agent run --stream`` turn with events, presence, cancel, usage, memory, and reply."""
     memory = None
     if context is not None:
         memory = ChatMemory(r, pod, tenant, agent, ttl_seconds_max=CHAT_MEMORY_TTL_SECONDS)
@@ -593,7 +603,7 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         stdin = prompt
 
     env = _build_env(r, pod, tenant, agent, profile, provider)
-    cwd, custom_cwd = _agent_cwd(r, pod, tenant, agent)
+    cwd, custom_cwd = cwd_info if cwd_info is not None else _agent_cwd(r, pod, tenant, agent)
     _seed_guide(r, pod, tenant, agent, cwd, custom_cwd, profile, cli)
 
     log_record(
@@ -636,9 +646,9 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         code = (result.error or {}).get("code", "run_failed")
         raise DeadLetter(f"h-agent run did not complete: status={result.status} exit={result.returncode} code={code}")
 
-    if memory is not None:
+    if memory is not None and raw_text is not None:
         memory.commit_exchange(
-            context, text, result.response,
+            context, raw_text, result.response,
             stream_id=stream_id,
             ttl_seconds=CHAT_MEMORY_TTL_SECONDS,
             hot_keep_count=CHAT_MEMORY_HOT_KEEP_COUNT,
@@ -654,6 +664,32 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         r, pod=pod, tenant=tenant, source=agent, destination=source,
         payload={"text": result.response}, kind="Message",
         correlation_id=stream_id, module=MODULE, in_reply_to=stream_id,
+    )
+
+
+def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> None:
+    source = envelope.get("l2", {}).get("source", "unknown")
+    payload = envelope.get("payload", {})
+    text = payload.get("text", "") if isinstance(payload, dict) else str(payload)
+    if not text:
+        raise DeadLetter("empty message text")
+    # Everything below up to the spawn is provably pre-effect: a clean
+    # DeadLetter, not an unresolved delivery.
+    context = _valid_context(payload)
+    stream_id = envelope.get("stream_id")
+    correlation_id = envelope.get("correlation_id")
+    if context is not None and not stream_id:
+        raise DeadLetter("remembered message has no stream_id")
+
+    cli, profile, provider, command = _prepare_run_config(
+        r, pod, tenant, agent, has_context=context is not None
+    )
+    prompt = f"[message from {source}] {text}"
+    _run_headless_turn(
+        r, pod, tenant, agent,
+        source=source, stream_id=stream_id, correlation_id=correlation_id,
+        prompt=prompt, cli=cli, profile=profile, provider=provider, command=command,
+        context=context, raw_text=text,
     )
 
 
@@ -765,22 +801,25 @@ def _write_attachment_file(cwd: str, stream_id: str, filename: str, data: bytes)
 
 
 def _deliver_attachment(r, pod: str, tenant: str, agent: str, envelope: dict) -> None:
-    """Validate and store an Attachment in the headless agent's workspace."""
+    """Validate, store, and deliver an Attachment notice through ``h-agent run --stream``."""
     stream_id = _valid_attachment_stream_id(envelope)
     validated = validate_attachment_payload(envelope.get("payload"))
+    context = _valid_context(envelope.get("payload"))
+    cli, profile, provider, command = _prepare_run_config(
+        r, pod, tenant, agent, has_context=context is not None
+    )
 
     l2 = envelope.get("l2") if isinstance(envelope.get("l2"), dict) else {}
     source = l2.get("source", "unknown")
     correlation_id = envelope.get("correlation_id") or l2.get("correlation_id")
 
-    cwd, _ = _agent_cwd(r, pod, tenant, agent)
+    cwd, custom_cwd = _agent_cwd(r, pod, tenant, agent)
     final_path = _write_attachment_file(cwd, stream_id, validated.filename, validated.data)
 
-    record_delivered(r, pod=pod, tenant=tenant, agent=agent, stream_id=stream_id, source=source)
     try:
         log_record(
             MODULE,
-            "headless_attachment_delivered",
+            "headless_attachment_saved",
             stream_id=stream_id,
             correlation_id=correlation_id,
             source=source,
@@ -791,6 +830,20 @@ def _deliver_attachment(r, pod: str, tenant: str, agent: str, envelope: dict) ->
         )
     except Exception:
         pass
+
+    notice = (
+        f"[attachment from {source}] saved to {final_path} "
+        f"({validated.mime_type}, {len(validated.data)} bytes)"
+    )
+    if validated.caption:
+        notice += f"\n[attachment caption] {validated.caption}"
+
+    _run_headless_turn(
+        r, pod, tenant, agent,
+        source=source, stream_id=stream_id, correlation_id=correlation_id,
+        prompt=notice, cli=cli, profile=profile, provider=provider, command=command,
+        context=context, raw_text=notice, cwd_info=(cwd, custom_cwd),
+    )
 
 
 def deliver_headless(

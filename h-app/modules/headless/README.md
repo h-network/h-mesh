@@ -97,8 +97,9 @@ its own process group.
   killed. Usage the run reported is kept even for a cancelled, timed-out or
   output-limited run; **nothing** is committed to `ChatMemory`; the message is
   dead-lettered as cancelled (the sender gets the usual failure notice, never an
-  invented reply). `RUN_TIMEOUT_SECONDS` takes the same path. Only `headless`
-  agents are covered: `openshell` neither publishes run events nor polls.
+  invented reply). `RUN_TIMEOUT_SECONDS` takes the same path. `openshell` agents
+  support the same live run-event streams and cancel routes (see
+  `modules/openshell/README.md`).
 
 ## Workspace guide (`AGENTS.md`)
 
@@ -173,12 +174,17 @@ board and attachment envelope kinds as the `tmux` and `openshell` ports:
   `h-mesh-office list`/`take`/`note`/`done`/`return`/`show` during a turn.
 - **`Attachment`**: validates the payload with
   `lib.attachment_schema.validate_attachment_payload` (strict RFC 4648 base64,
-  safe basename, 10 MiB decoded cap) before touching the filesystem, writes the
-  decoded bytes into `<cwd>/attachments/<stream_id>/<filename>` using
-  `O_DIRECTORY | O_NOFOLLOW` subdirectory traversal and an exclusive temp file
-  plus atomic `os.link` (never following symlinks and never clobbering an
-  existing file or symlink), applies `ensure_workdir_ownership`, records
-  delivery provenance (`record_delivered`), and logs
-  `headless_attachment_delivered` without spawning `h-agent`. Invalid payloads,
-  invalid `stream_id`s, or symlink/existing-target conflicts dead-letter cleanly
-  before writing.
+  safe basename, 10 MiB decoded cap) and resolves agent provider/CLI config
+  before touching the filesystem, writes the decoded bytes into
+  `<cwd>/attachments/<stream_id>/<filename>` using `O_DIRECTORY | O_NOFOLLOW`
+  subdirectory traversal and an exclusive temp file plus atomic `os.link`
+  (never following symlinks and never clobbering an existing file or symlink),
+  applies `ensure_workdir_ownership`, logs `headless_attachment_saved`, and
+  delivers the standard `[attachment from <source>] saved to <path> (<mime>, <N> bytes)`
+  notice (plus `\n[attachment caption] <caption>` when present) through the same
+  `h-agent run --stream` execution path as `Message` (live run events,
+  `working`/`idle` presence, cancel polling, usage accounting, `record_delivered`
+  and correlated reply back to `source` only on completed success). Invalid
+  payloads, invalid `stream_id`s, or symlink/existing-target conflicts
+  dead-letter cleanly before writing or spawning; failed or cancelled runs
+  dead-letter without recording `delivered`.
