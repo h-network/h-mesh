@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import redis
+
 H_APP = Path(__file__).resolve().parents[1]
 if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
@@ -12,6 +14,7 @@ if str(H_APP) not in sys.path:
 from core.envelope import parse
 from core.keys import prefix, validate_segment
 from lib.coop_tokens import grant
+from lib.h_agent_contract import live_event
 from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
 from modules.api import agui
 from modules.api import server as server_module
@@ -139,7 +142,10 @@ def run_agui_post(
                 except asyncio.CancelledError:
                     pass
 
-    with patch.object(server_module, "SSE_POLL_INTERVAL_S", 0.005):
+    with (
+        patch.object(server_module, "SSE_POLL_INTERVAL_S", 0.005),
+        patch.object(server_module, "AGUI_REPLY_WAIT_S", 0.15),
+    ):
         asyncio.run(driver())
     return status_code, resp_headers, b"".join(chunks).decode("utf-8")
 
@@ -182,10 +188,11 @@ class AgUiContextAndInputTests(unittest.TestCase):
                 "forwardedProps": {"ui": "openbot"},
                 "resume": None,
                 "messages": [
+                    {"id": "m0", "role": "system", "content": "system instructions"},
                     {"id": "m1", "role": "user", "content": "older question"},
                     {"id": "m2", "role": "assistant", "content": "older answer"},
-                    {"id": "m3", "role": "user", "content": "latest question"},
-                    {"id": "m4", "role": "system", "content": "ignored system"},
+                    {"id": "m3", "role": "developer", "content": "dev context"},
+                    {"id": "m4", "role": "user", "content": "latest question"},
                 ],
             }
         )
@@ -201,9 +208,10 @@ class AgUiContextAndInputTests(unittest.TestCase):
                 "runId": "run-2",
                 "messages": [
                     {
+                        "id": "m1",
                         "role": "user",
                         "content": [
-                            {"type": "image", "url": "https://example.invalid/a.png"},
+                            {"type": "binary", "mimeType": "image/png", "url": "https://example.invalid/a.png"},
                             {"type": "text", "text": "line one"},
                             {"type": "text", "text": "line two"},
                         ],
@@ -219,20 +227,77 @@ class AgUiContextAndInputTests(unittest.TestCase):
             "not-an-object",
             [],
             {},
-            {"runId": "r1", "messages": [{"role": "user", "content": "hi"}]},
-            {"threadId": "   ", "runId": "r1", "messages": [{"role": "user", "content": "hi"}]},
-            {"threadId": "t1", "runId": "", "messages": [{"role": "user", "content": "hi"}]},
+            {"runId": "r1", "messages": [{"id": "m1", "role": "user", "content": "hi"}]},
+            {"threadId": "   ", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": "hi"}]},
+            {"threadId": "t1", "runId": "", "messages": [{"id": "m1", "role": "user", "content": "hi"}]},
             {"threadId": "t1", "runId": "r1", "messages": []},
             {"threadId": "t1", "runId": "r1", "messages": ["not-a-dict"]},
-            {"threadId": "t1", "runId": "r1", "messages": [{"role": "assistant", "content": "only bot"}]},
-            {"threadId": "t1", "runId": "r1", "messages": [{"role": "user", "content": "   "}]},
-            {"threadId": "t1", "runId": "r1", "messages": [{"role": "user", "content": [{"type": "image"}]}]},
-            {"threadId": "t1", "runId": "r1", "messages": [{"role": "user", "content": f"{secret}\ud800"}]},
-            {"threadId": f"{secret}\ud800", "runId": "r1", "messages": [{"role": "user", "content": "hi"}]},
-            {"threadId": "t1", "runId": "r1", "messages": [{"role": "user", "content": "x" * (agui.MAX_PROMPT_BYTES + 1)}]},
+            # Missing required message id per AG-UI 1.0 schema.
+            {"threadId": "t1", "runId": "r1", "messages": [{"role": "user", "content": "hi"}]},
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "   ", "role": "user", "content": "hi"}]},
+            # Invalid role per AG-UI 1.0 schema.
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "moderator", "content": "hi"}]},
+            # Trailing non-user continuations must be rejected instead of replaying a stale earlier user turn.
+            {
+                "threadId": "t1",
+                "runId": "r1",
+                "messages": [
+                    {"id": "m1", "role": "user", "content": "earlier prompt"},
+                    {"id": "m2", "role": "assistant", "content": "calling tool"},
+                    {"id": "m3", "role": "tool", "content": "tool output", "toolCallId": "tc-1"},
+                ],
+            },
+            {
+                "threadId": "t1",
+                "runId": "r1",
+                "messages": [
+                    {"id": "m1", "role": "user", "content": "earlier prompt"},
+                    {"id": "m2", "role": "assistant", "content": "already answered"},
+                ],
+            },
+            {
+                "threadId": "t1",
+                "runId": "r1",
+                "messages": [
+                    {"id": "m1", "role": "user", "content": "earlier prompt"},
+                    {"id": "m2", "role": "system", "content": "trailing system"},
+                ],
+            },
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "assistant", "content": "only bot"}]},
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": "   "}]},
+            # Malformed content parts.
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": []}]},
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": ["raw-str"]}]},
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": [{"text": "no-type"}]}]},
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": [{"type": "text", "text": 42}]}]},
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": [{"type": "binary"}]}]},
+            # Lone UTF-8 surrogates across ANY request field (not only latest user text).
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": f"{secret}\ud800"}]},
+            {"threadId": f"{secret}\ud800", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": "hi"}]},
+            {
+                "threadId": "t1",
+                "runId": "r1",
+                "state": {"nested": [f"{secret}\ud800"]},
+                "messages": [{"id": "m1", "role": "user", "content": "hi"}],
+            },
+            {
+                "threadId": "t1",
+                "runId": "r1",
+                "forwardedProps": {f"{secret}\ud800": 1},
+                "messages": [{"id": "m1", "role": "user", "content": "hi"}],
+            },
+            {
+                "threadId": "t1",
+                "runId": "r1",
+                "messages": [
+                    {"id": "m1", "role": "assistant", "content": f"{secret}\ud800"},
+                    {"id": "m2", "role": "user", "content": "clean latest"},
+                ],
+            },
+            {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": "x" * (agui.MAX_PROMPT_BYTES + 1)}]},
         ]
-        for payload in bad_payloads:
-            with self.subTest(payload_type=type(payload).__name__):
+        for idx, payload in enumerate(bad_payloads):
+            with self.subTest(case=idx):
                 with self.assertRaises(agui.AgUiInputError) as ctx:
                     agui.parse_run_agent_input(payload)
                 self.assertNotIn(secret, str(ctx.exception))
@@ -272,22 +337,27 @@ class AgUiTranslatorTests(unittest.TestCase):
         )
 
     def test_whole_message_only_and_response_fallback_emit_text_frames(self):
-        tr1 = agui.AgUiEventTranslator("t1", "r1", "bob")
-        ev1 = tr1.translate({"type": "assistant.message", "text": "All at once"})
-        ev1.extend(tr1.translate({"type": "run.completed"}))
+        # Whole-message-only truncated by live_event at 8192 -> complete_run appends missing tail seamlessly.
+        full_long = ("A" * 8192) + ("B" * 1808)
+        tr_long = agui.AgUiEventTranslator("t1", "r1", "bob")
+        ev_long = []
+        ev_long.extend(tr_long.translate({"type": "assistant.message", "text": full_long[:8192]}))
+        ev_long.extend(tr_long.complete_run(final_reply=full_long))
         self.assertEqual(
-            [e["type"] for e in ev1],
-            ["RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "RUN_FINISHED"],
+            [e["type"] for e in ev_long],
+            ["RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "RUN_FINISHED"],
         )
-        self.assertEqual(ev1[2]["delta"], "All at once")
+        self.assertEqual(ev_long[2]["messageId"], ev_long[3]["messageId"])
+        self.assertEqual(ev_long[2]["delta"] + ev_long[3]["delta"], full_long)
 
-        tr2 = agui.AgUiEventTranslator("t2", "r2", "bob")
-        ev2 = tr2.translate({"type": "run.completed", "response": "Fallback response"})
+        # Terminal-only run (zero prior deltas/messages) reconciled from correlated final_reply.
+        tr_term = agui.AgUiEventTranslator("t2", "r2", "bob")
+        ev_term = tr_term.complete_run(final_reply="Authoritative reply")
         self.assertEqual(
-            [e["type"] for e in ev2],
+            [e["type"] for e in ev_term],
             ["RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "RUN_FINISHED"],
         )
-        self.assertEqual(ev2[2]["delta"], "Fallback response")
+        self.assertEqual(ev_term[2]["delta"], "Authoritative reply")
 
     def test_delta_plus_repeating_assistant_message_deduplicates_and_preserves_post_tool_text(self):
         # Exact repeat after deltas closes message without duplicating content.
@@ -297,21 +367,29 @@ class AgUiTranslatorTests(unittest.TestCase):
             {"type": "assistant.delta", "text": "Hi "},
             {"type": "assistant.delta", "text": "there"},
             {"type": "assistant.message", "text": "Hi there"},
-            {"type": "run.completed"},
         ):
             out.extend(tr.translate(ev))
+        out.extend(tr.complete_run(final_reply="Hi there"))
         deltas = [e["delta"] for e in out if e["type"] == "TEXT_MESSAGE_CONTENT"]
         self.assertEqual("".join(deltas), "Hi there")
+
+        # Streaming >8192 chars via deltas followed by live_event-truncated 8192-char assistant.message repeat.
+        big = ("X" * 5000) + ("Y" * 5000)
+        tr_big = agui.AgUiEventTranslator("tb", "rb", "bob")
+        out_big = []
+        out_big.extend(tr_big.translate({"type": "assistant.delta", "text": big[:5000]}))
+        out_big.extend(tr_big.translate({"type": "assistant.delta", "text": big[5000:]}))
+        out_big.extend(tr_big.translate({"type": "assistant.message", "text": big[:8192]}))
+        out_big.extend(tr_big.complete_run(final_reply=big))
+        self.assertEqual("".join(e["delta"] for e in out_big if e["type"] == "TEXT_MESSAGE_CONTENT"), big)
+        self.assertEqual(len([e for e in out_big if e["type"] == "TEXT_MESSAGE_START"]), 1)
 
         # Extended assistant.message appends only the unseen suffix.
         tr2 = agui.AgUiEventTranslator("t2", "r2", "bob")
         out2 = []
-        for ev in (
-            {"type": "assistant.delta", "text": "Hi "},
-            {"type": "assistant.message", "text": "Hi there!"},
-            {"type": "run.completed"},
-        ):
-            out2.extend(tr2.translate(ev))
+        out2.extend(tr2.translate({"type": "assistant.delta", "text": "Hi "}))
+        out2.extend(tr2.translate({"type": "assistant.message", "text": "Hi there!"}))
+        out2.extend(tr2.complete_run(final_reply="Hi there!"))
         deltas2 = [e["delta"] for e in out2 if e["type"] == "TEXT_MESSAGE_CONTENT"]
         self.assertEqual(deltas2, ["Hi ", "there!"])
 
@@ -323,14 +401,32 @@ class AgUiTranslatorTests(unittest.TestCase):
             {"type": "tool.started", "call_id": "c1", "tool": "bash"},
             {"type": "tool.completed", "call_id": "c1"},
             {"type": "assistant.message", "text": "OK"},
-            {"type": "run.completed"},
         ):
             out3.extend(tr3.translate(ev))
+        out3.extend(tr3.complete_run(final_reply="OK"))
         content_events = [e for e in out3 if e["type"] == "TEXT_MESSAGE_CONTENT"]
         self.assertEqual([e["delta"] for e in content_events], ["OK", "OK"])
         self.assertNotEqual(content_events[0]["messageId"], content_events[1]["messageId"])
 
     def test_tool_call_lifecycle_and_auto_close_before_terminal(self):
+        # Tool-first run: TOOL_CALL_START must omit optional parentMessageId (never invent msg-..-0),
+        # and tool.completed must emit a schema-valid redacted TOOL_CALL_RESULT with role="tool".
+        tr_first = agui.AgUiEventTranslator("t0", "r0", "bob")
+        out0 = []
+        out0.extend(tr_first.translate({"type": "tool.started", "call_id": "c0", "tool": "search"}))
+        out0.extend(tr_first.translate({"type": "tool.completed", "call_id": "c0"}))
+        out0.extend(tr_first.complete_run(final_reply="Found it"))
+        tc_first = next(e for e in out0 if e["type"] == "TOOL_CALL_START")
+        self.assertNotIn("parentMessageId", tc_first)
+        self.assertEqual(tc_first, {"type": "TOOL_CALL_START", "toolCallId": "c0", "toolCallName": "search"})
+        tc_res = next(e for e in out0 if e["type"] == "TOOL_CALL_RESULT")
+        self.assertEqual(tc_res["toolCallId"], "c0")
+        self.assertEqual(tc_res["role"], "tool")
+        self.assertEqual(tc_res["content"], "completed")
+        self.assertTrue(isinstance(tc_res["messageId"], str) and tc_res["messageId"])
+
+        # Text followed by tools: TOOL_CALL_START carries real parentMessageId;
+        # completed tool emits TOOL_CALL_RESULT("completed"), dangling tool auto-closes with TOOL_CALL_RESULT("interrupted").
         tr = agui.AgUiEventTranslator("t1", "r1", "bob")
         out = []
         for ev in (
@@ -352,8 +448,10 @@ class AgUiTranslatorTests(unittest.TestCase):
                 "TEXT_MESSAGE_END",
                 "TOOL_CALL_START",
                 "TOOL_CALL_END",
+                "TOOL_CALL_RESULT",
                 "TOOL_CALL_START",
                 "TOOL_CALL_END",
+                "TOOL_CALL_RESULT",
                 "RUN_FINISHED",
             ],
         )
@@ -362,8 +460,17 @@ class AgUiTranslatorTests(unittest.TestCase):
         self.assertEqual(out[4]["toolCallName"], "read_file")
         self.assertEqual(out[4]["parentMessageId"], first_msg_id)
         self.assertEqual(out[5], {"type": "TOOL_CALL_END", "toolCallId": "c1"})
-        self.assertEqual(out[6]["toolCallId"], "c2")
-        self.assertEqual(out[7], {"type": "TOOL_CALL_END", "toolCallId": "c2"})
+        self.assertEqual(out[6]["toolCallId"], "c1")
+        self.assertEqual(out[6]["role"], "tool")
+        self.assertEqual(out[6]["content"], "completed")
+        self.assertEqual(out[7]["toolCallId"], "c2")
+        self.assertEqual(out[7]["parentMessageId"], first_msg_id)
+        self.assertEqual(out[8], {"type": "TOOL_CALL_END", "toolCallId": "c2"})
+        self.assertEqual(out[9]["toolCallId"], "c2")
+        self.assertEqual(out[9]["role"], "tool")
+        self.assertEqual(out[9]["content"], "interrupted")
+        msg_ids = [e["messageId"] for e in out if e["type"] in ("TEXT_MESSAGE_START", "TOOL_CALL_RESULT")]
+        self.assertEqual(len(msg_ids), len(set(msg_ids)))
 
     def test_cancelled_failed_and_hostile_events(self):
         tr_cancel = agui.AgUiEventTranslator("t1", "r1", "bob")
@@ -374,8 +481,19 @@ class AgUiTranslatorTests(unittest.TestCase):
         out_c.extend(tr_cancel.translate({"type": "assistant.delta", "text": "ignored after terminal"}))
         self.assertEqual(
             [e["type"] for e in out_c],
-            ["RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "TOOL_CALL_START", "TOOL_CALL_END", "RUN_FINISHED"],
+            [
+                "RUN_STARTED",
+                "TEXT_MESSAGE_START",
+                "TEXT_MESSAGE_CONTENT",
+                "TEXT_MESSAGE_END",
+                "TOOL_CALL_START",
+                "TOOL_CALL_END",
+                "TOOL_CALL_RESULT",
+                "RUN_FINISHED",
+            ],
         )
+        self.assertEqual(out_c[-2]["content"], "interrupted")
+        self.assertEqual(out_c[-2]["role"], "tool")
         self.assertEqual(out_c[-1]["outcome"], {"type": "cancelled"})
 
         tr_fail = agui.AgUiEventTranslator("t2", "r2", "bob")
@@ -393,6 +511,12 @@ class AgUiTranslatorTests(unittest.TestCase):
         self.assertNotIn("\n", out_f[-1]["code"])
         self.assertNotIn("\x00", out_f[-1]["message"])
 
+        # Escaped lone surrogate in stored text must produce valid UTF-8 SSE frame, never UnicodeEncodeError.
+        frame = agui.format_agui_sse({"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": "hi \ud800 there"})
+        encoded = frame.encode("utf-8")
+        decoded = json.loads(encoded.decode("utf-8").removeprefix("data: ").strip())
+        self.assertEqual(decoded["delta"], "hi \ufffd there")
+
 
 class AgUiEndpointTests(unittest.TestCase):
     def setUp(self):
@@ -404,6 +528,7 @@ class AgUiEndpointTests(unittest.TestCase):
         )
         self.egress_key = prefix(POD, TENANT, "api", "egress")
         self.runs_key = prefix(POD, TENANT, agent="bob", resource="runs.stream")
+        self.inbox_key = prefix(POD, TENANT, agent="api", resource="inbox")
 
     def _valid_body(self, **overrides):
         body = {
@@ -413,6 +538,20 @@ class AgUiEndpointTests(unittest.TestCase):
         }
         body.update(overrides)
         return body
+
+    def _push_inbox_reply(self, *, stream_id: str, text: str, source: str = "bob", kind: str = "Message"):
+        envelope = {
+            "kind": kind,
+            "in_reply_to": stream_id,
+            "l2": {"source": source, "destination": "api"},
+            "payload": {"text": text},
+        }
+        self.redis.xadd(self.inbox_key, {"envelope": json.dumps(envelope)})
+
+    def _push_live_run_event(self, stream_id: str, event: dict):
+        reduced = live_event({"run_id": "be-1", "provider": "claude", **event})
+        record = {"ts": "2026-12-18T10:00:00.000Z", "agent": "bob", "stream_id": stream_id, **reduced}
+        self.redis.xadd(self.runs_key, {"event": json.dumps(record, separators=(",", ":"))})
 
     def test_auth_coop_and_agent_eligibility_gates_queue_nothing(self):
         self.assertEqual(request(self.app, "POST", "/agents/bob/ag-ui", body=self._valid_body())[0], 401)
@@ -426,11 +565,33 @@ class AgUiEndpointTests(unittest.TestCase):
                     request(self.app, "POST", f"/agents/{non_headless}/ag-ui", token=TOKEN, body=self._valid_body())[0],
                     400,
                 )
-        # Invalid JSON and invalid RunAgentInput payloads all return 400 and queue nothing.
+        # Invalid JSON, missing message id, and lone surrogates anywhere in the body all return 400 and queue nothing.
         self.assertEqual(request(self.app, "POST", "/agents/bob/ag-ui", token=TOKEN, raw=b"{bad json")[0], 400)
         self.assertEqual(request(self.app, "POST", "/agents/bob/ag-ui", token=TOKEN, body={"threadId": "t1", "runId": "r1", "messages": []})[0], 400)
         self.assertEqual(
-            request(self.app, "POST", "/agents/bob/ag-ui", token=TOKEN, raw=b'{"threadId":"t1","runId":"r1","messages":[{"role":"user","content":"\\ud800"}]}')[0],
+            request(self.app, "POST", "/agents/bob/ag-ui", token=TOKEN, body={"threadId": "t1", "runId": "r1", "messages": [{"role": "user", "content": "hi"}]})[0],
+            400,
+        )
+        self.assertEqual(
+            request(self.app, "POST", "/agents/bob/ag-ui", token=TOKEN, raw=b'{"threadId":"t1","runId":"r1","state":{"k":"\\ud800"},"messages":[{"id":"m1","role":"user","content":"hi"}]}')[0],
+            400,
+        )
+        # Trailing tool continuation returns 400 and queues nothing (never replays stale earlier user turn).
+        self.assertEqual(
+            request(
+                self.app,
+                "POST",
+                "/agents/bob/ag-ui",
+                token=TOKEN,
+                body={
+                    "threadId": "t1",
+                    "runId": "r1",
+                    "messages": [
+                        {"id": "m1", "role": "user", "content": "old question"},
+                        {"id": "m2", "role": "tool", "content": "tool result", "toolCallId": "c1"},
+                    ],
+                },
+            )[0],
             400,
         )
         self.assertEqual(self.redis.lists.get(self.egress_key, []), [])
@@ -445,9 +606,13 @@ class AgUiEndpointTests(unittest.TestCase):
         )
         self.assertIn("text/event-stream", op["responses"]["200"]["content"])
         self.assertIn("RunAgentInput", spec["components"]["schemas"])
+        self.assertIn("AgUiMessage", spec["components"]["schemas"])
+        self.assertIn("id", spec["components"]["schemas"]["AgUiMessage"]["required"])
+        self.assertIn("role", spec["components"]["schemas"]["AgUiMessage"]["required"])
 
         html = server_module._render_restdoc_html(self.app)
         self.assertIn("/agents/{agent}/ag-ui", html)
+        self.assertIn('"id":"m1"', html)
 
     def test_end_to_end_streaming_race_free_context_isolation_and_sse_framing(self):
         # Pre-seed a historical event before the POST: must NOT be replayed.
@@ -466,27 +631,28 @@ class AgUiEndpointTests(unittest.TestCase):
             captured["context"] = env["payload"]["context"]
             captured["text"] = env["payload"]["text"]
 
-            # Interleave corrupt entries and another run's events alongside this run.
+            # Interleave corrupt entries and another run's events alongside realistic live_event records.
             self.redis.xadd(self.runs_key, {"event": b"\xff\xfe"})
             self.redis.xadd(self.runs_key, {"event": "[1]"})
             self.redis.xadd(self.runs_key, {"event": json.dumps({"stream_id": "f" * 32, "type": "assistant.delta", "text": "OTHER"})})
             for ev in (
-                {"stream_id": sid, "type": "run.started", "run_id": "be-1", "sequence": 1},
-                {"stream_id": sid, "type": "assistant.delta", "text": "Hello ", "sequence": 2},
-                {"stream_id": sid, "type": "assistant.delta", "text": "world", "sequence": 3},
-                {"stream_id": sid, "type": "assistant.message", "text": "Hello world", "sequence": 4},
-                {"stream_id": sid, "type": "tool.started", "call_id": "c1", "tool": "ls", "sequence": 5},
-                {"stream_id": sid, "type": "tool.completed", "call_id": "c1", "sequence": 6},
-                {"stream_id": sid, "type": "assistant.delta", "text": "!", "sequence": 7},
-                {"stream_id": sid, "type": "run.completed", "status": "completed", "sequence": 8},
+                {"type": "run.started", "sequence": 1},
+                {"type": "assistant.delta", "text": "Hello ", "sequence": 2},
+                {"type": "assistant.delta", "text": "world", "sequence": 3},
+                {"type": "assistant.message", "text": "Hello world", "sequence": 4},
+                {"type": "tool.started", "call_id": "c1", "tool": "ls", "sequence": 5},
+                {"type": "tool.completed", "call_id": "c1", "sequence": 6},
+                {"type": "assistant.delta", "text": "!", "sequence": 7},
+                {"type": "run.completed", "status": "completed", "sequence": 8},
             ):
-                self.redis.xadd(self.runs_key, {"event": json.dumps(ev)})
+                self._push_live_run_event(sid, ev)
+            self._push_inbox_reply(stream_id=sid, text="!")
 
         body = self._valid_body(
             threadId="openbot-thread-42",
             runId="run-99",
             messages=[
-                {"role": "user", "content": [{"type": "text", "text": "hello"}, {"type": "text", "text": "bob"}]}
+                {"id": "m1", "role": "user", "content": [{"type": "text", "text": "hello"}, {"type": "text", "text": "bob"}]}
             ],
             forwardedProps={"source": "copilotkit"},
         )
@@ -510,19 +676,86 @@ class AgUiEndpointTests(unittest.TestCase):
                 "TEXT_MESSAGE_END",
                 "TOOL_CALL_START",
                 "TOOL_CALL_END",
+                "TOOL_CALL_RESULT",
                 "TEXT_MESSAGE_START",
                 "TEXT_MESSAGE_CONTENT",
                 "TEXT_MESSAGE_END",
                 "RUN_FINISHED",
             ],
         )
+        tc_result = next(e for e in events if e["type"] == "TOOL_CALL_RESULT")
+        self.assertEqual(tc_result["toolCallId"], "c1")
+        self.assertEqual(tc_result["role"], "tool")
+        self.assertEqual(tc_result["content"], "completed")
         self.assertEqual(events[0]["protocolVersion"], "1.0")
         self.assertEqual(events[0]["threadId"], "openbot-thread-42")
         self.assertEqual(events[0]["runId"], "run-99")
         self.assertEqual("".join(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT"), "Hello world!")
         self.assertEqual(events[-1]["outcome"], {"type": "success"})
-        # Clean completion must NOT write a cancel key.
         self.assertEqual(self.redis.exists(cancel_key(POD, TENANT, "bob", captured["stream_id"])), 0)
+
+    def test_terminal_only_and_long_truncated_producer_reconcile_from_correlated_api_inbox(self):
+        # Case 1: Real headless producer shape — run.completed has NO response on runs.stream;
+        # correlated api:inbox message arrives slightly after run.completed (ignoring spoofed entries).
+        async def producer_terminal_only():
+            while not self.redis.lists.get(self.egress_key):
+                await asyncio.sleep(0.002)
+            sid = parse(self.redis.lists[self.egress_key][0])["stream_id"]
+            self._push_live_run_event(sid, {"type": "run.started", "sequence": 1})
+            self._push_live_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 2})
+            await asyncio.sleep(0.02)
+            # Wrong source, wrong in_reply_to, and correlation_id-only (missing trusted in_reply_to) must all be ignored.
+            self._push_inbox_reply(stream_id=sid, text="SPOOFED", source="mallory")
+            self._push_inbox_reply(stream_id="9" * 32, text="OTHER_RUN", source="bob")
+            self.redis.xadd(
+                self.inbox_key,
+                {
+                    "envelope": json.dumps(
+                        {
+                            "kind": "Message",
+                            "correlation_id": sid,
+                            "l2": {"source": "bob", "destination": "api"},
+                            "payload": {"text": "UNTRUSTED_CORRELATION_ONLY"},
+                        }
+                    )
+                },
+            )
+            self._push_inbox_reply(stream_id=sid, text="Full terminal-only answer", source="bob")
+
+        code, _, raw_sse = run_agui_post(self.app, "/agents/bob/ag-ui", self._valid_body(), background=producer_terminal_only)
+        self.assertEqual(code, 200)
+        events = parse_agui_sse(raw_sse)
+        self.assertEqual(
+            [e["type"] for e in events],
+            ["RUN_STARTED", "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "RUN_FINISHED"],
+        )
+        self.assertEqual(events[2]["delta"], "Full terminal-only answer")
+
+        # Case 2: Long whole-message-only answer (>8192 chars) truncated by live_event on runs.stream;
+        # correlated api:inbox delivers the full 10,000-char reply without duplication or truncation.
+        self.redis.lists.clear()
+        long_answer = ("P" * 8192) + ("Q" * 1808)
+
+        async def producer_long_truncated():
+            while not self.redis.lists.get(self.egress_key):
+                await asyncio.sleep(0.002)
+            sid = parse(self.redis.lists[self.egress_key][0])["stream_id"]
+            self._push_live_run_event(sid, {"type": "run.started", "sequence": 1})
+            # live_event cuts draft text at 8192 chars, matching the real producer.
+            self._push_live_run_event(sid, {"type": "assistant.message", "text": long_answer, "sequence": 2})
+            self._push_live_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 3})
+            await asyncio.sleep(0.01)
+            self._push_inbox_reply(stream_id=sid, text=long_answer, source="bob")
+
+        code2, _, raw_sse2 = run_agui_post(self.app, "/agents/bob/ag-ui", self._valid_body(), background=producer_long_truncated)
+        self.assertEqual(code2, 200)
+        events2 = parse_agui_sse(raw_sse2)
+        content_evs = [e for e in events2 if e["type"] == "TEXT_MESSAGE_CONTENT"]
+        self.assertEqual(len(content_evs), 2)
+        self.assertEqual(content_evs[0]["messageId"], content_evs[1]["messageId"])
+        self.assertEqual(len(content_evs[0]["delta"]), 8192)
+        self.assertEqual(content_evs[0]["delta"] + content_evs[1]["delta"], long_answer)
+        self.assertEqual(events2[-1]["outcome"], {"type": "success"})
 
     def test_dead_letter_before_run_emits_run_error_and_closes(self):
         dead_key = prefix(POD, TENANT, "bob", "dead")
@@ -549,17 +782,13 @@ class AgUiEndpointTests(unittest.TestCase):
                 await asyncio.sleep(0.002)
             raw_env = self.redis.lists[self.egress_key].pop(0)
             sid = parse(raw_env)["stream_id"]
-            # Mirrors headless/port.py: terminal event lands on runs.stream right before DeadLetter.
-            self.redis.xadd(
-                self.runs_key,
+            self._push_live_run_event(
+                sid,
                 {
-                    "event": json.dumps(
-                        {
-                            "stream_id": sid,
-                            "type": "run.failed",
-                            "error": {"code": "provider_error", "message": "upstream 502"},
-                        }
-                    )
+                    "type": "run.failed",
+                    "status": "failed",
+                    "sequence": 1,
+                    "error": {"code": "provider_error", "message": "upstream 502"},
                 },
             )
             self.redis.rpush(dead_key, raw_env)
@@ -573,6 +802,42 @@ class AgUiEndpointTests(unittest.TestCase):
         self.assertEqual(events[-1]["code"], "provider_error")
         self.assertEqual(events[-1]["message"], "upstream 502")
 
+    def test_stream_read_error_hides_redis_details_and_writes_cancel_key(self):
+        def boom(*args, **kwargs):
+            raise redis.exceptions.ConnectionError("redis://user:secret-redis-pass@internal-redis:6379/0 refused")
+
+        with patch.object(self.redis, "xrange", side_effect=boom):
+            code, _, raw_sse = run_agui_post(self.app, "/agents/bob/ag-ui", self._valid_body())
+
+        self.assertEqual(code, 200)
+        events = parse_agui_sse(raw_sse)
+        self.assertEqual([e["type"] for e in events], ["RUN_STARTED", "RUN_ERROR"])
+        self.assertEqual(events[-1]["code"], "stream_read_error")
+        self.assertEqual(events[-1]["message"], "stream read failed")
+        self.assertNotIn("secret-redis-pass", raw_sse)
+        self.assertNotIn("internal-redis", raw_sse)
+        sid = parse(self.redis.lists[self.egress_key][0])["stream_id"]
+        ckey = cancel_key(POD, TENANT, "bob", sid)
+        self.assertEqual(self.redis.exists(ckey), 1)
+        self.assertTrue(0 < self.redis.ttl(ckey) <= CANCEL_TTL_SECONDS)
+
+    def test_stored_lone_surrogate_in_stream_never_crashes_sse_encoding(self):
+        async def producer():
+            while not self.redis.lists.get(self.egress_key):
+                await asyncio.sleep(0.002)
+            sid = parse(self.redis.lists[self.egress_key][0])["stream_id"]
+            # Raw JSON with escaped lone surrogate simulating stored data.
+            raw_delta = f'{{"stream_id":"{sid}","type":"assistant.delta","text":"ok \\ud800 end"}}'
+            self.redis.xadd(self.runs_key, {"event": raw_delta})
+            self._push_live_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 2})
+
+        code, _, raw_sse = run_agui_post(self.app, "/agents/bob/ag-ui", self._valid_body(), background=producer)
+        self.assertEqual(code, 200)
+        events = parse_agui_sse(raw_sse)
+        content = next(e for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+        self.assertEqual(content["delta"], "ok \ufffd end")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+
     def test_external_run_cancelled_emits_run_finished_cancelled(self):
         captured: dict[str, str] = {}
 
@@ -581,8 +846,8 @@ class AgUiEndpointTests(unittest.TestCase):
                 await asyncio.sleep(0.002)
             sid = parse(self.redis.lists[self.egress_key][0])["stream_id"]
             captured["stream_id"] = sid
-            self.redis.xadd(self.runs_key, {"event": json.dumps({"stream_id": sid, "type": "assistant.delta", "text": "half"})})
-            self.redis.xadd(self.runs_key, {"event": json.dumps({"stream_id": sid, "type": "run.cancelled"})})
+            self._push_live_run_event(sid, {"type": "assistant.delta", "text": "half", "sequence": 1})
+            self._push_live_run_event(sid, {"type": "run.cancelled", "status": "cancelled", "sequence": 2})
 
         code, _, raw_sse = run_agui_post(self.app, "/agents/bob/ag-ui", self._valid_body(), background=producer)
         self.assertEqual(code, 200)
@@ -615,10 +880,7 @@ class AgUiEndpointTests(unittest.TestCase):
                 await asyncio.sleep(0.002)
             sid = parse(self.redis.lists[self.egress_key][0])["stream_id"]
             captured["stream_id"] = sid
-            self.redis.xadd(
-                self.runs_key,
-                {"event": json.dumps({"stream_id": sid, "type": "assistant.delta", "text": "in progress"})},
-            )
+            self._push_live_run_event(sid, {"type": "assistant.delta", "text": "in progress", "sequence": 1})
 
         code, _, raw_sse = run_agui_post(
             self.app,
@@ -635,7 +897,6 @@ class AgUiEndpointTests(unittest.TestCase):
         self.assertTrue(0 < self.redis.ttl(ckey) <= CANCEL_TTL_SECONDS)
 
     def test_instant_run_completing_before_stream_starts_loses_no_events(self):
-        # Pre-seed an earlier stream entry so initial_cursor is non-None.
         self.redis.xadd(
             self.runs_key,
             {"event": json.dumps({"stream_id": "1" * 32, "type": "assistant.delta", "text": "OLD"})},
@@ -646,9 +907,10 @@ class AgUiEndpointTests(unittest.TestCase):
             result = orig_rpush(key, *values)
             if key == self.egress_key and values:
                 sid = parse(values[0])["stream_id"]
-                self.redis.xadd(self.runs_key, {"event": json.dumps({"stream_id": sid, "type": "run.started"})})
-                self.redis.xadd(self.runs_key, {"event": json.dumps({"stream_id": sid, "type": "assistant.delta", "text": "instant"})})
-                self.redis.xadd(self.runs_key, {"event": json.dumps({"stream_id": sid, "type": "run.completed"})})
+                self._push_live_run_event(sid, {"type": "run.started", "sequence": 1})
+                self._push_live_run_event(sid, {"type": "assistant.delta", "text": "instant", "sequence": 2})
+                self._push_live_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 3})
+                self._push_inbox_reply(stream_id=sid, text="instant")
             return result
 
         with patch.object(self.redis, "rpush", side_effect=instant_rpush):
@@ -670,7 +932,6 @@ class AgUiEndpointTests(unittest.TestCase):
                 await asyncio.sleep(0.002)
             raw_env = self.redis.lists[self.egress_key].pop(0)
             self.redis.rpush(dead_key, raw_env)
-            # Keep appending unrelated run entries so last_id keeps advancing.
             for idx in range(25):
                 self.redis.xadd(
                     self.runs_key,

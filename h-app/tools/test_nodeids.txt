@@ -2584,3 +2584,6 @@ h-app/tests/test_api_agui.py::AgUiEndpointTests::test_timeout_writes_cancel_key_
 h-app/tests/test_api_agui.py::AgUiEndpointTests::test_client_disconnect_before_terminal_writes_ttl_bounded_cancel_key
 h-app/tests/test_api_agui.py::AgUiEndpointTests::test_instant_run_completing_before_stream_starts_loses_no_events
 h-app/tests/test_api_agui.py::AgUiEndpointTests::test_other_run_chatter_does_not_starve_failure_detection
+h-app/tests/test_api_agui.py::AgUiEndpointTests::test_terminal_only_and_long_truncated_producer_reconcile_from_correlated_api_inbox
+h-app/tests/test_api_agui.py::AgUiEndpointTests::test_stream_read_error_hides_redis_details_and_writes_cancel_key
+h-app/tests/test_api_agui.py::AgUiEndpointTests::test_stored_lone_surrogate_in_stream_never_crashes_sse_encoding

@@ -96,6 +96,7 @@ SSE_KEEPALIVE_INTERVAL_S = 3.0
 SSE_POLL_INTERVAL_S = 0.1
 AGUI_RUN_TIMEOUT_S = float(os.getenv("AGUI_RUN_TIMEOUT_S", "3600"))
 AGUI_FAILURE_CHECK_INTERVAL_S = 0.5
+AGUI_REPLY_WAIT_S = float(os.getenv("AGUI_REPLY_WAIT_S", "2.0"))
 # A cooperation token (lib/coop_tokens.py) may send only to a concrete agent,
 # never to these fixed doors or to a broadcast, and never to an api client's
 # mailbox or the lifecycle "host" port (port_type "office").
@@ -433,8 +434,8 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/runs/0123456789abcdef0123456789abcdef/cancel',
         },
         "/agents/{agent}/ag-ui": {
-            "desc": "POST: zero-dependency AG-UI 1.0 (`RunAgentInput`) HTTP/SSE adapter for headless agents (OpenBot, CopilotKit, AG-UI 1.0 clients). Maps `threadId` deterministically to an isolated ChatMemory context (`agui-<24 hex>`), snapshots `runs.stream` before sending, streams AG-UI 1.0 `data: <json>\\n\\n` events (`RUN_STARTED`, `TEXT_MESSAGE_*`, `TOOL_CALL_*`, `RUN_FINISHED` / `RUN_ERROR`), detects pre-run dead-letter failures, and cancels the live run if the client disconnects. Headless agents only (`400` otherwise). Operator token only (`403` for cooperation tokens).",
-            "curl": 'curl -N -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"threadId":"t-1","runId":"r-1","messages":[{"role":"user","content":"hello"}]}\' http://localhost:8080/agents/sme-2/ag-ui',
+            "desc": "POST: zero-dependency AG-UI 1.0 (`RunAgentInput`) HTTP/SSE adapter for headless agents (OpenBot, CopilotKit, AG-UI 1.0 clients). Maps `threadId` deterministically to server-managed ChatMemory (`agui-<24 hex>`); requires the final entry in `messages` to have `role == 'user'` (rejects trailing `tool`/`assistant`/non-user continuations with `400` instead of replaying stale user turns). Snapshots `runs.stream` and `api:inbox` before sending, streams AG-UI 1.0 `data: <json>\\n\\n` events (`RUN_STARTED`, `TEXT_MESSAGE_*`, `TOOL_CALL_START`/`TOOL_CALL_END`/`TOOL_CALL_RESULT`, `RUN_FINISHED` / `RUN_ERROR`), reconciles the final reply via the provenance-checked `api:inbox` message (`source == agent` and `in_reply_to == stream_id`), detects pre-run dead-letter failures, and cancels the live run on disconnect or stream read failure. Headless agents only (`400` otherwise). Operator token only (`403` for cooperation tokens).",
+            "curl": 'curl -N -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"threadId":"t-1","runId":"r-1","messages":[{"id":"m1","role":"user","content":"hello"}]}\' http://localhost:8080/agents/sme-2/ag-ui',
         },
         "/events/stream": {
             "desc": "One SSE connection for the whole office: `event: message` (every forwarded Message, as in `/messages`), `event: run` (live headless run events) and `event: alert` (watchdog alerts). `after=<cursor>` or `Last-Event-ID` resumes. Best effort and capped at about 1000 entries; `/messages/stream`, `/alerts/stream` and the per-agent run stream are unchanged. Operator token only.",
@@ -1596,8 +1597,10 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
 
         runs_key = prefix(settings.pod, settings.tenant, agent=agent, resource="runs.stream")
-        # Race-free cursor snapshot BEFORE sending so even an instant run never loses events.
+        inbox_key = prefix(settings.pod, settings.tenant, agent="api", resource="inbox")
+        # Race-free cursor snapshots BEFORE sending so even an instant run or reply is never missed.
         initial_cursor = await asyncio.to_thread(_latest_stream_id, client, runs_key)
+        initial_inbox_cursor = await asyncio.to_thread(_latest_stream_id, client, inbox_key)
 
         correlation_id = uuid.uuid4().hex
         try:
@@ -1627,6 +1630,8 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
 
         async def event_generator():
             cursor = initial_cursor
+            inbox_cursor = initial_inbox_cursor
+            run_completed_seen = False
             now = time.monotonic()
             last_sent = now
             last_failure_check = now
@@ -1634,6 +1639,61 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
 
             def only_this_run(entry: dict[str, Any]) -> dict[str, Any] | None:
                 return entry if entry.get("stream_id") == stream_id else None
+
+            def only_correlated_reply(entry: dict[str, Any]) -> dict[str, Any] | None:
+                if (
+                    entry.get("kind") == "Message"
+                    and entry.get("in_reply_to") == stream_id
+                    and isinstance(entry.get("l2"), dict)
+                    and entry["l2"].get("source") == agent
+                    and isinstance(entry.get("payload"), dict)
+                    and isinstance(entry["payload"].get("text"), str)
+                ):
+                    return entry
+                return None
+
+            async def _wait_for_correlated_reply(wait_until: float) -> tuple[str | None, bool]:
+                nonlocal inbox_cursor
+                while True:
+                    if await request.is_disconnected():
+                        return None, False
+                    try:
+                        reply_entries, last_inbox_id = await asyncio.to_thread(
+                            _read_stream_page,
+                            client,
+                            inbox_key,
+                            inbox_cursor,
+                            100,
+                            "envelope",
+                            only_correlated_reply,
+                        )
+                    except Exception:
+                        return None, True
+                    if last_inbox_id is not None:
+                        inbox_cursor = last_inbox_id
+                    if reply_entries:
+                        return reply_entries[-1]["payload"]["text"], False
+                    if last_inbox_id is not None:
+                        await asyncio.sleep(0)
+                        continue
+                    remaining = wait_until - time.monotonic()
+                    if remaining <= 0:
+                        return None, False
+                    await asyncio.sleep(min(SSE_POLL_INTERVAL_S, remaining))
+
+            async def _finish_completed(entry: dict[str, Any]):
+                nonlocal run_completed_seen
+                run_completed_seen = True
+                wait_until = min(deadline, time.monotonic() + AGUI_REPLY_WAIT_S)
+                reply_text, read_failed = await _wait_for_correlated_reply(wait_until)
+                if await request.is_disconnected():
+                    return []
+                if read_failed and not translator.has_emitted_text:
+                    return translator.error_events("stream read failed", "stream_read_error")
+                return translator.complete_run(
+                    final_reply=reply_text,
+                    response_fallback=entry.get("response"),
+                )
 
             try:
                 for ev in translator.start_events():
@@ -1653,9 +1713,9 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                             "event",
                             only_this_run,
                         )
-                    except Exception as exc:
-                        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
-                        for ev in translator.error_events(str(detail), "stream_read_error"):
+                    except Exception:
+                        await asyncio.to_thread(_request_cancel)
+                        for ev in translator.error_events("stream read failed", "stream_read_error"):
                             yield format_agui_sse(ev)
                         break
 
@@ -1664,12 +1724,16 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
 
                     if entries:
                         for entry in entries:
+                            if entry.get("type") == "run.completed":
+                                for ev in await _finish_completed(entry):
+                                    yield format_agui_sse(ev)
+                                break
                             for ev in translator.translate(entry):
                                 yield format_agui_sse(ev)
                             if translator.finished:
                                 break
                         last_sent = time.monotonic()
-                        if translator.finished:
+                        if translator.finished or run_completed_seen:
                             break
                         if last_sent >= deadline:
                             await asyncio.to_thread(_request_cancel)
@@ -1699,7 +1763,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                             # Final drain of runs.stream first so a real run.failed / run.cancelled
                             # terminal event wins over a generic dead-letter notice.
                             for _ in range(20):
-                                if translator.finished:
+                                if translator.finished or run_completed_seen:
                                     break
                                 try:
                                     tail_entries, tail_id = await asyncio.to_thread(
@@ -1717,11 +1781,15 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                                     break
                                 cursor = tail_id
                                 for entry in tail_entries:
+                                    if entry.get("type") == "run.completed":
+                                        for ev in await _finish_completed(entry):
+                                            yield format_agui_sse(ev)
+                                        break
                                     for ev in translator.translate(entry):
                                         yield format_agui_sse(ev)
                                     if translator.finished:
                                         break
-                            if not translator.finished:
+                            if not translator.finished and not run_completed_seen:
                                 fail_code, fail_msg = failure
                                 for ev in translator.error_events(fail_msg, fail_code):
                                     yield format_agui_sse(ev)
@@ -1738,7 +1806,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
 
                     await asyncio.sleep(SSE_POLL_INTERVAL_S)
             finally:
-                if not translator.finished:
+                if not translator.finished and not run_completed_seen:
                     _request_cancel()
 
         return StreamingResponse(
