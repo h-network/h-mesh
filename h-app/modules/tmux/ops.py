@@ -22,21 +22,26 @@ from lib.profile_env import resolve_claude_profile_env
 from services.claude_statusline import install_statusline
 
 
-# Optional override for a delay (in seconds) between paste-buffer and Enter.
-# Default is 0: `submit_text` sanitizes bracketed-paste escapes, strips
-# trailing CR/LF, preserves internal newlines (`-r`), and chains
-# `paste-buffer -p -r -d ; send-keys Enter` in one single tmux invocation so
-# Enter is emitted immediately outside ESC[201~ without a separate sleep or
-# subprocess round-trip. Operators can still set `PASTE_ENTER_DELAY > 0` as a
-# fallback for a non-standard CLI if ever needed.
+# Seconds between `paste-buffer -p -r -d` and `send-keys Enter`.
+# Default is 0.5: under multi-agent CPU contention, async bracketed-paste
+# handlers (notably Claude Code's Ink/React input loop) can swallow an Enter
+# that arrives in the same PTY read chunk as `ESC[201~`. Operators can set
+# `PASTE_ENTER_DELAY=0` to opt into single-invocation chained
+# `paste-buffer -p -r -d ; send-keys Enter`, or any value up to MAX_ENTER_DELAY.
+DEFAULT_ENTER_DELAY = 0.5
+MAX_ENTER_DELAY = 60.0
+
+
 def _parse_enter_delay(raw: str | None) -> float:
-    if not raw:
-        return 0.0
+    if raw is None or not raw.strip():
+        return DEFAULT_ENTER_DELAY
     try:
         value = float(raw)
     except ValueError:
-        return 0.0
-    return value if math.isfinite(value) and value > 0 else 0.0
+        return DEFAULT_ENTER_DELAY
+    if not math.isfinite(value) or value > MAX_ENTER_DELAY:
+        return DEFAULT_ENTER_DELAY
+    return value if value > 0 else 0.0
 
 
 ENTER_DELAY = _parse_enter_delay(os.environ.get("PASTE_ENTER_DELAY"))
