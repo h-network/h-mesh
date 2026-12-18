@@ -285,6 +285,21 @@ class Wave3DocumentsTests(Wave3RealRedisCase):
             self.assertEqual(code, 409)
             self.assertIsNone(self.r.hget(names_key, alias))
 
+    def test_prefix_lookup_ignores_printable_non_sha256_sibling_keys(self):
+        code, ok_doc = self.call("POST", "/documents", {"name": "canon.txt", "text": "canonical body"})
+        self.assertEqual(code, 201)
+        docs_key, _, _ = doc_store._keys(self.pod, self.tenant)
+        self.r.hset(docs_key, f"{ok_doc['short']}-invalid", b"polluter-1")
+        self.r.hset(docs_key, f"{ok_doc['short']}xyz", b"polluter-2")
+        self.r.hset(docs_key, ok_doc["hash"].upper(), b"polluter-upper")
+
+        code, detail = self.call("GET", f"/documents/{ok_doc['short']}")
+        self.assertEqual(code, 200)
+        self.assertEqual(detail["hash"], ok_doc["hash"])
+        code, _, raw_body = raw_request(self.app, "GET", f"/documents/{ok_doc['short']}/raw")
+        self.assertEqual(code, 200)
+        self.assertEqual(raw_body, b"canonical body")
+
 
 class Wave3FederationTests(Wave3RealRedisCase):
     def test_coops_grant_list_revoke_enrollment_and_redaction(self):
@@ -532,6 +547,17 @@ class Wave3FederationTests(Wave3RealRedisCase):
         self.assertEqual(code, 200)
         self.assertEqual([o["name"] for o in listed_offices["offices"]], ["good-office"])
 
+    def test_delete_coop_handles_4500_digit_stored_created_ts_without_500(self):
+        ct_key = coop_tokens_key(self.pod, self.tenant)
+        tid = "5555555555555555"
+        self.r.hset(
+            ct_key,
+            tid,
+            b'{"participant":"huge","kinds":["Message"],"created_ts":' + (b"9" * 4500) + b',"revoked":false}',
+        )
+        code, _ = self.call("DELETE", f"/coops/{tid}")
+        self.assertEqual(code, 404)
+
 
 class Wave3BoardWritesTests(Wave3RealRedisCase):
     def _deliver_queued_add_ticket(self, agent: str):
@@ -766,6 +792,53 @@ class Wave3BoardWritesTests(Wave3RealRedisCase):
         self.r.rpush(todo_key, dup_field_raw)
         self.assertEqual(self.call("PATCH", f"/agents/bob/board/{dup_field_tid}", {"action": "note", "text": "n"})[0], 409)
         self.assertEqual(self.r.lrange(todo_key, 0, -1), [dup_field_raw])
+
+    def test_patch_deeply_nested_stored_ticket_and_request_body_never_500_or_mutate(self):
+        todo_key = prefix(self.pod, self.tenant, "bob", "tasks.todo")
+        hold_key = prefix(self.pod, self.tenant, "bob", "tasks.hold")
+        done_key = prefix(self.pod, self.tenant, "bob", "tasks.done")
+        doing_key = prefix(self.pod, self.tenant, "bob", "tasks.doing")
+
+        # 275-level exceeds Pydantic serialization depth; 550-level would RecursionError recursive traversal
+        for idx, depth in enumerate((275, 550)):
+            tid = f"{idx + 1:02x}" * 16
+            nested = (b"[" * depth) + b"1" + (b"]" * depth)
+            raw_todo = (
+                b'{"v":1,"id":"' + tid.encode("ascii")
+                + b'","title":"Deep","description":' + nested
+                + b',"created_by":"api","status":"todo","created_ts":"2026-12-18T16:00:00Z"}'
+            )
+            self.r.delete(todo_key, hold_key, done_key, doing_key)
+            self.r.rpush(todo_key, raw_todo)
+            for body in (
+                {"action": "retitle", "title": "Renamed"},
+                {"action": "note", "text": "progress"},
+                {"action": "hold", "reason": "waiting"},
+                {"action": "cancel", "reason": "drop"},
+            ):
+                code, _ = self.call("PATCH", f"/agents/bob/board/{tid}", body)
+                self.assertEqual(code, 409, (depth, body))
+                self.assertEqual(self.r.lrange(todo_key, 0, -1), [raw_todo], (depth, body))
+                self.assertEqual(self.r.llen(hold_key), 0, (depth, body))
+                self.assertEqual(self.r.llen(done_key), 0, (depth, body))
+
+            raw_done = (
+                b'{"v":1,"id":"' + tid.encode("ascii")
+                + b'","title":"Deep","description":' + nested
+                + b',"created_by":"api","status":"cancelled","created_ts":"2026-12-18T16:00:00Z","done_ts":"2026-12-18T16:01:00Z"}'
+            )
+            self.r.delete(todo_key, hold_key, done_key, doing_key)
+            self.r.rpush(done_key, raw_done)
+            code, _ = self.call("PATCH", f"/agents/bob/board/{tid}", {"action": "reopen", "todo": True})
+            self.assertEqual(code, 409, depth)
+            self.assertEqual(self.r.lrange(done_key, 0, -1), [raw_done], depth)
+            self.assertEqual(self.r.llen(todo_key), 0, depth)
+            self.assertEqual(self.r.llen(doing_key), 0, depth)
+
+        # Deep 550-level nested request body must return 400 (never 500 RecursionError in has_lone_surrogate)
+        deep_body = b'{"title":' + (b"[" * 550) + b'"x"' + (b"]" * 550) + b',"description":"d"}'
+        code, _, _ = raw_request(self.app, "POST", "/agents/bob/board", body=deep_body)
+        self.assertEqual(code, 400)
 
 
 class Wave3AuthAndOpenApiTests(Wave3RealRedisCase):

@@ -57,7 +57,7 @@ def _load(raw) -> dict | None:
         return None
     try:
         record = json.loads(_decode(raw))
-    except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, ValueError, TypeError, UnicodeDecodeError, RecursionError):
         return None
     return record if isinstance(record, dict) else None
 

@@ -52,9 +52,11 @@ from lib.board_interaction import (
     valid_notes,
 )
 from lib.reply_correlation import is_valid_reply_id
+from modules.api.schemas import BoardTicketMutationResponse
 
 _COOP_TOKEN_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _COOP_TOKEN_RE = re.compile(r"^coop\.[0-9a-f]{16}\.[A-Za-z0-9_-]{43}$")
+_DOC_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _TICKET_REF_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _RESERVED_COOP_PARTICIPANTS = frozenset({"api", "host", RELAY_PARTICIPANT})
@@ -99,17 +101,25 @@ return 0
 
 
 def has_lone_surrogate(value: Any) -> bool:
-    """Return True if ``value`` (or any nested key/item) contains a lone UTF-16 surrogate."""
-    if isinstance(value, str):
-        try:
-            value.encode("utf-8")
-            return False
-        except UnicodeEncodeError:
-            return True
-    if isinstance(value, list):
-        return any(has_lone_surrogate(item) for item in value)
-    if isinstance(value, dict):
-        return any(has_lone_surrogate(k) or has_lone_surrogate(v) for k, v in value.items())
+    """Return True if ``value`` (or any nested key/item) contains a lone UTF-16 surrogate.
+
+    Uses an explicit stack rather than Python recursion so deeply nested JSON
+    payloads never hit ``RecursionError``.
+    """
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            try:
+                current.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                stack.append(key)
+                stack.append(item)
     return False
 
 
@@ -408,11 +418,11 @@ def _resolve_document_ref(client: Any, *, pod: str, tenant: str, ref: str) -> tu
                     raise _bad_request("invalid document reference") from None
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="document not found")
             raise _bad_request("invalid document reference")
-        # Isolate non-UTF8 or surrogate sibling keys in docs while matching prefixes.
+        # Isolate non-UTF8, surrogate, or non-canonical (non-SHA-256) sibling keys in docs.
         matches: list[str] = []
         for raw_key in client.hkeys(docs_key) or []:
             key_str = _safe_decode(raw_key)
-            if key_str is not None and key_str.startswith(lower):
+            if key_str is not None and _DOC_HASH_RE.fullmatch(key_str) and key_str.startswith(lower):
                 matches.append(key_str)
         matches.sort()
         if not matches:
@@ -579,7 +589,11 @@ def grant_coop(client: Any, *, pod: str, tenant: str, body: dict[str, Any]) -> d
 def revoke_coop(client: Any, *, pod: str, tenant: str, token_id: str) -> dict[str, Any]:
     if not isinstance(token_id, str) or has_lone_surrogate(token_id) or not _COOP_TOKEN_ID_RE.fullmatch(token_id):
         raise _bad_request("token_id must be 16 lowercase hex characters")
-    if not coop_tokens.revoke(client, pod, tenant, token_id):
+    try:
+        revoked = coop_tokens.revoke(client, pod, tenant, token_id)
+    except (ValueError, TypeError, RecursionError, UnicodeError):
+        revoked = False
+    if not revoked:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="unknown cooperation token")
     try:
         log_record("api", "coop_revoked", source="api", evidence=token_id)
@@ -769,8 +783,8 @@ def _safe_normalize_ticket(raw: Any, *, state: str) -> dict[str, Any] | None:
         return None
 
 
-def _assert_serializable_ticket(ticket: dict[str, Any]) -> None:
-    """Validate projected ticket BEFORE mutating Redis so malformed targets never partially commit."""
+def _assert_serializable_ticket(ticket: dict[str, Any], *, agent: str, state: str) -> None:
+    """Validate projected ticket with the actual response model BEFORE mutating Redis."""
     if has_lone_surrogate(ticket):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -778,7 +792,12 @@ def _assert_serializable_ticket(ticket: dict[str, Any]) -> None:
         )
     try:
         json.dumps(ticket, allow_nan=False).encode("utf-8")
-    except (TypeError, ValueError, OverflowError, RecursionError, UnicodeEncodeError):
+        BoardTicketMutationResponse(
+            agent=agent,
+            state=state,
+            ticket=ticket,
+        ).model_dump_json()
+    except Exception:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="stored ticket is malformed and cannot be updated",
@@ -1087,7 +1106,7 @@ def patch_board_ticket(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="stored ticket is malformed and cannot be updated",
             )
-        _assert_serializable_ticket(projected)
+        _assert_serializable_ticket(projected, agent=agent, state=state)
         _atomic_rewrite_ticket(client, key=keys[state], raw=raw, replacement=replacement)
         try:
             record_task_event(
@@ -1128,8 +1147,14 @@ def patch_board_ticket(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="stored ticket is malformed and cannot be updated",
             )
-        _assert_serializable_ticket(projected)
-        replacement = serialize_ticket(stored)
+        _assert_serializable_ticket(projected, agent=agent, state=state)
+        try:
+            replacement = serialize_ticket(stored)
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="stored ticket is malformed and cannot be updated",
+            ) from None
         _atomic_rewrite_ticket(client, key=keys[state], raw=raw, replacement=replacement)
         try:
             record_task_event("note", id=normalized["id"], title=normalized["title"], agent=agent, actor="api")
@@ -1149,7 +1174,7 @@ def patch_board_ticket(
         ticket["held_ts"] = now
         if reason is not None:
             ticket["hold_reason"] = reason
-        _assert_serializable_ticket(ticket)
+        _assert_serializable_ticket(ticket, agent=agent, state="hold")
         _atomic_transition_ticket(
             client,
             source_key=keys[state],
@@ -1178,7 +1203,7 @@ def patch_board_ticket(
             if len(notes) < NOTES_MAX:
                 notes.append({"ts": now, "by": "api", "text": f"cancelled: {reason}"})
                 ticket["notes"] = notes
-        _assert_serializable_ticket(ticket)
+        _assert_serializable_ticket(ticket, agent=agent, state="done")
         _atomic_transition_ticket(
             client,
             source_key=keys[state],
@@ -1220,7 +1245,7 @@ def patch_board_ticket(
         ticket["status"] = "doing"
         ticket["started_ts"] = now
         dest_state = "doing"
-    _assert_serializable_ticket(ticket)
+    _assert_serializable_ticket(ticket, agent=agent, state=dest_state)
     _atomic_transition_ticket(
         client,
         source_key=keys["done"],
