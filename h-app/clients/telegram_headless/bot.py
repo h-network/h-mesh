@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+import hashlib
 import logging
 import math
 import mimetypes
@@ -261,6 +262,12 @@ def _safe_mime_type(raw_mime: str | None, filename: str, *, default: str = "appl
     return default
 
 
+def _agent_callback_data(agent: str) -> str:
+    """Compact deterministic callback_data (always 18 ASCII bytes <= Telegram's 64-byte cap)."""
+    digest = hashlib.sha256(agent.encode("utf-8")).hexdigest()[:16]
+    return f"a:{digest}"
+
+
 @dataclass
 class _ActiveRun:
     chat_id: int
@@ -325,21 +332,25 @@ class HeadlessTelegramBot:
             ptype = entry.get("port_type") or ""
             mark = "✓ " if name == active else ""
             label = f"{mark}{name} ({ptype}, {presence})"
-            rows.append([{"text": label[:64], "callback_data": f"agent:{name}"}])
+            rows.append([{"text": label[:64], "callback_data": _agent_callback_data(name)}])
         return {"inline_keyboard": rows}
 
-    def _resolve_agent_for_chat(self, chat_id: int) -> tuple[str | None, list[dict[str, Any]]]:
+    def _reconcile_cached_agent(self, chat_id: int, agents: list[dict[str, Any]]) -> str | None:
+        valid_names = {entry["agent"] for entry in agents}
         with self._lock:
             selected = self._active_agent.get(chat_id)
-        if selected:
-            return selected, []
+            if selected is not None and selected not in valid_names:
+                del self._active_agent[chat_id]
+                selected = None
+            if selected is None and len(agents) == 1:
+                selected = agents[0]["agent"]
+                self._active_agent[chat_id] = selected
+        return selected
+
+    def _resolve_agent_for_chat(self, chat_id: int) -> tuple[str | None, list[dict[str, Any]]]:
         agents = self._mesh.list_headless_agents()
-        if len(agents) == 1:
-            sole = agents[0]["agent"]
-            with self._lock:
-                self._active_agent[chat_id] = sole
-            return sole, agents
-        return None, agents
+        selected = self._reconcile_cached_agent(chat_id, agents)
+        return selected, agents
 
     # ------------------------------------------------------------------
     # Commands
@@ -367,13 +378,10 @@ class HeadlessTelegramBot:
     def _handle_agents(self, chat_id: int) -> None:
         agents = self._mesh.list_headless_agents()
         if not agents:
+            self._reconcile_cached_agent(chat_id, agents)
             self._tg.send_message(chat_id, "No headless or openshell agents are currently enrolled.")
             return
-        with self._lock:
-            active = self._active_agent.get(chat_id)
-            if active is None and len(agents) == 1:
-                active = agents[0]["agent"]
-                self._active_agent[chat_id] = active
+        active = self._reconcile_cached_agent(chat_id, agents)
         lines = ["Available headless/openshell agents:"]
         for entry in agents:
             name = entry["agent"]
@@ -391,8 +399,8 @@ class HeadlessTelegramBot:
 
     def _handle_status(self, chat_id: int) -> None:
         agents = self._mesh.list_headless_agents()
+        active = self._reconcile_cached_agent(chat_id, agents)
         with self._lock:
-            active = self._active_agent.get(chat_id)
             running = self._active_runs.get(chat_id)
         if not agents:
             self._tg.send_message(chat_id, "Status: no headless or openshell agents enrolled.")
@@ -458,21 +466,23 @@ class HeadlessTelegramBot:
             run.cancel_event.set()
             stream = run.stream
             agent = run.agent
-            cancel_target = run.stream_id or run.run_id
+            # Only POST /cancel with a real server-allocated stream_id (never a client UUID).
+            cancel_target = run.stream_id
 
-        # Immediately sever the AG-UI HTTP connection (triggers server-side cancel on disconnect).
+        # Non-blocking socket shutdown (triggers server-side cancel on disconnect without stalling poll loop).
         if stream is not None:
             stream.close()
 
-        # Also best-effort POST /agents/{agent}/runs/{id}/cancel in background so poll loop stays instant.
-        def _post_cancel() -> None:
-            try:
-                self._mesh.cancel_run(agent, cancel_target)
-            except MeshApiError as exc:
-                self._log.debug("best-effort cancel_run failed: %s", self._scrub(str(exc)))
+        # Also best-effort POST /agents/{agent}/runs/{stream_id}/cancel asynchronously when stream_id is known.
+        if cancel_target:
+            def _post_cancel() -> None:
+                try:
+                    self._mesh.cancel_run(agent, cancel_target)
+                except MeshApiError as exc:
+                    self._log.debug("best-effort cancel_run failed: %s", self._scrub(str(exc)))
 
-        t = threading.Thread(target=_post_cancel, name=f"tg-cancel-{chat_id}", daemon=True)
-        t.start()
+            t = threading.Thread(target=_post_cancel, name=f"tg-cancel-{chat_id}", daemon=True)
+            t.start()
         return True, f"Cancelling active run on {agent}…"
 
     def _handle_cancel_command(self, chat_id: int) -> None:
@@ -641,16 +651,31 @@ class HeadlessTelegramBot:
 
             stream: ActiveAgUiStream | None = None
             try:
+                def _on_stream_created(handle: ActiveAgUiStream) -> None:
+                    with self._lock:
+                        run.stream = handle
+                        early = run.cancel_event.is_set()
+                    if early:
+                        handle.close()
+
                 stream = self._mesh.open_agui_stream(
                     agent,
                     thread_id=thread_id,
                     run_id=run.run_id,
                     text=text,
+                    on_stream_created=_on_stream_created,
                 )
                 with self._lock:
                     run.stream = stream
+                    if stream.stream_id:
+                        run.stream_id = stream.stream_id
                     cancelled_early = run.cancel_event.is_set()
                 if cancelled_early:
+                    if stream.stream_id:
+                        try:
+                            self._mesh.cancel_run(agent, stream.stream_id)
+                        except MeshApiError:
+                            pass
                     stream.close()
                     renderer.finish_cancelled()
                     return
@@ -680,7 +705,7 @@ class HeadlessTelegramBot:
                     renderer.finish_error("unexpected streaming error")
             finally:
                 if stream is not None:
-                    stream.close()
+                    stream._finalize()
 
         self._spawn_worker(run, _worker)
 
@@ -794,13 +819,20 @@ class HeadlessTelegramBot:
                     return
 
                 file_meta = self._tg.get_file(info["file_id"], max_bytes=ATTACHMENT_MAX_BYTES)
-                data = self._tg.download_file(file_meta["file_path"], max_bytes=ATTACHMENT_MAX_BYTES)
-
                 if run.cancel_event.is_set():
                     _finish_status("🛑 Attachment turn cancelled.")
                     return
 
-                after_cursor = self._mesh.snapshot_api_cursor()
+                data = self._tg.download_file(file_meta["file_path"], max_bytes=ATTACHMENT_MAX_BYTES)
+                if run.cancel_event.is_set():
+                    _finish_status("🛑 Attachment turn cancelled.")
+                    return
+
+                after_cursor = self._mesh.snapshot_api_cursor(cancel_event=run.cancel_event)
+                if run.cancel_event.is_set():
+                    _finish_status("🛑 Attachment turn cancelled.")
+                    return
+
                 sent = self._mesh.send_attachment(
                     agent,
                     filename=info["filename"],
@@ -877,8 +909,7 @@ class HeadlessTelegramBot:
                     pass
             return
 
-        if data.startswith("agent:"):
-            target_agent = data[len("agent:") :].strip()
+        if data.startswith("a:") or data.startswith("agent:"):
             try:
                 agents = self._mesh.list_headless_agents()
             except MeshApiError as exc:
@@ -890,8 +921,15 @@ class HeadlessTelegramBot:
                 self._log.warning("callback /agents error: %s", self._scrub(str(exc)))
                 return
 
-            valid_names = {entry["agent"] for entry in agents}
-            if target_agent not in valid_names:
+            if data.startswith("a:"):
+                matches = [entry["agent"] for entry in agents if _agent_callback_data(entry["agent"]) == data]
+                target_agent = matches[0] if len(matches) == 1 else None
+            else:
+                raw_name = data[len("agent:") :].strip()
+                valid_names = {entry["agent"] for entry in agents}
+                target_agent = raw_name if raw_name in valid_names else None
+
+            if target_agent is None:
                 if isinstance(qid, str):
                     try:
                         self._tg.answer_callback_query(

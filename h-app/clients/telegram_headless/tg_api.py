@@ -367,21 +367,37 @@ class TelegramApiClient:
         try:
             conn.request("GET", self._file_url_path(file_path))
             resp = conn.getresponse()
-            if resp.status >= 400:
+            if resp.status != 200:
                 raise TelegramApiError(
                     f"Telegram file download failed ({resp.status})",
                     status_code=resp.status,
                 )
-            declared = resp.getheader("Content-Length")
-            if declared is not None:
+            declared_length: int | None = None
+            cl_headers = resp.headers.get_all("Content-Length") or []
+            if cl_headers:
+                if len(cl_headers) > 1:
+                    raise TelegramApiError(
+                        "Telegram file download returned multiple Content-Length headers",
+                        status_code=resp.status,
+                    )
+                raw_cl = cl_headers[0].strip()
+                if not raw_cl.isascii() or not raw_cl.isdigit():
+                    raise TelegramApiError(
+                        "Telegram file download returned invalid Content-Length",
+                        status_code=resp.status,
+                    )
                 try:
-                    if int(declared.strip()) > cap:
-                        raise TelegramFileTooLargeError(
-                            f"file exceeds maximum allowed size of {cap} bytes",
-                            status_code=413,
-                        )
+                    declared_length = int(raw_cl, 10)
                 except ValueError:
-                    pass
+                    raise TelegramApiError(
+                        "Telegram file download returned invalid Content-Length",
+                        status_code=resp.status,
+                    ) from None
+                if declared_length > cap:
+                    raise TelegramFileTooLargeError(
+                        f"file exceeds maximum allowed size of {cap} bytes",
+                        status_code=413,
+                    )
 
             chunks: list[bytes] = []
             total = 0
@@ -397,6 +413,11 @@ class TelegramApiClient:
                         status_code=413,
                     )
                 chunks.append(chunk)
+            if declared_length is not None and total != declared_length:
+                raise TelegramApiError(
+                    f"Telegram file download truncated (expected {declared_length} bytes, got {total})",
+                    status_code=resp.status,
+                )
             return b"".join(chunks)
         except TelegramApiError:
             raise

@@ -444,9 +444,13 @@ packages.
   threads in `ChatMemory` from raw user context names.
 - **Race-free streaming & authoritative reply reconciliation:** snapshots the
   newest `runs.stream` and `api:inbox` cursors **before** calling `send()`,
-  then streams compact UTF-8-safe AG-UI 1.0 SSE frames (`data: <json>\n\n`,
-  `Content-Type: text/event-stream`, `Cache-Control: no-cache`,
-  `X-Accel-Buffering: no`) with periodic `: keepalive\n\n` comments:
+  exposes the server-allocated envelope `stream_id` in response header
+  `X-H-Mesh-Stream-Id` (also listed in CORS `expose_headers` so clients can
+  explicitly invoke `POST /agents/{agent}/runs/{stream_id}/cancel` alongside
+  disconnect cancellation), then streams compact UTF-8-safe AG-UI 1.0 SSE
+  frames (`data: <json>\n\n`, `Content-Type: text/event-stream`,
+  `Cache-Control: no-cache`, `X-Accel-Buffering: no`) with periodic
+  `: keepalive\n\n` comments:
   - `RUN_STARTED` (emitted once, first, with `protocolVersion: "1.0"`)
   - `TEXT_MESSAGE_START` -> `TEXT_MESSAGE_CONTENT` -> `TEXT_MESSAGE_END`
     (deduplicates exact `assistant.message` repeats and `live_event`-truncated

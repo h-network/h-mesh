@@ -57,6 +57,9 @@ class _MockTelegramServer:
         self.files: dict[str, dict[str, Any]] = {}
         self.file_bytes: dict[str, bytes] = {}
         self.stream_oversized_paths: set[str] = set()
+        self.truncated_paths: dict[str, tuple[int, bytes]] = {}
+        self.partial_status_paths: set[str] = set()
+        self.invalid_cl_paths: set[str] = set()
         self.next_message_id = 100
         self.fail_429_once_methods: dict[str, float] = {}
         self.fail_500_methods: set[str] = set()
@@ -89,7 +92,35 @@ class _MockTelegramServer:
                 rel = self.path[len(prefix) :]
                 with outer.lock:
                     is_oversized = rel in outer.stream_oversized_paths
+                    trunc = outer.truncated_paths.get(rel)
+                    is_partial = rel in outer.partial_status_paths
+                    is_bad_cl = rel in outer.invalid_cl_paths
                     blob = outer.file_bytes.get(rel)
+                if trunc is not None:
+                    declared_len, partial_bytes = trunc
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(declared_len))
+                    self.end_headers()
+                    self.wfile.write(partial_bytes)
+                    self.wfile.flush()
+                    return
+                if is_partial:
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", "3")
+                    self.end_headers()
+                    self.wfile.write(b"abc")
+                    return
+                if is_bad_cl:
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", "not-a-number")
+                    self.end_headers()
+                    self.wfile.write(b"abc")
+                    return
                 if is_oversized:
                     # Stream >10 MiB without Content-Length using chunked transfer to test incremental cap
                     self.close_connection = True
@@ -266,13 +297,18 @@ class _MockMeshServer:
         self.cancel_calls: list[tuple[str, str]] = []
         self.envelopes_sent: list[tuple[str, dict[str, Any]]] = []
         self.agui_requests: list[tuple[str, dict[str, Any]]] = []
+        self.agui_stream_ids: list[str] = []
         self.agui_disconnects = 0
+        self.agui_connection_close = False
+        self.agui_before_headers_hook = None
         self.fail_next_get_agents = False
 
         # Custom hook: (agent, body, write_event_fn) -> None
         self.agui_handler = self._default_agui_handler
         # Custom hook on POST /agents/{agent}/envelopes: (agent, envelope, stream_id) -> None
         self.envelope_hook = None
+        # Optional hook on GET /agents/api/messages: () -> None
+        self.messages_hook = None
 
         outer = self
 
@@ -336,6 +372,9 @@ class _MockMeshServer:
                     return
 
                 if path == "/agents/api/messages":
+                    hook = outer.messages_hook
+                    if hook is not None:
+                        hook()
                     after = (query.get("after") or [None])[0]
                     with outer.lock:
                         msgs = list(outer.api_messages)
@@ -414,11 +453,21 @@ class _MockMeshServer:
 
                 if len(segs) == 3 and segs[0] == "agents" and segs[2] == "ag-ui":
                     agent = segs[1]
+                    server_sid = hashlib.sha256(f"agui-{agent}-{time.monotonic_ns()}".encode()).hexdigest()[:32]
                     with outer.lock:
                         outer.agui_requests.append((agent, body))
+                        outer.agui_stream_ids.append(server_sid)
+                        before_headers = outer.agui_before_headers_hook
+                        use_close = outer.agui_connection_close
+                    if before_headers is not None:
+                        before_headers(agent, body)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("X-H-Mesh-Stream-Id", server_sid)
+                    if use_close:
+                        self.send_header("Connection", "close")
+                        self.close_connection = True
                     self.end_headers()
 
                     def _write_chunk(raw_bytes: bytes) -> bool:
@@ -594,6 +643,42 @@ class TelegramApiAndMeshClientTests(unittest.TestCase):
         self.assertNotIn(BOT_TOKEN, scrub_bot_token(f"https://api.telegram.org/bot{BOT_TOKEN}/getMe", BOT_TOKEN))
         self.assertNotIn(API_TOKEN, scrub_api_token(f"Authorization: Bearer {API_TOKEN}", API_TOKEN))
 
+    def test_download_file_rejects_truncated_partial_and_invalid_content_length(self):
+        tg = TelegramApiClient(BOT_TOKEN, api_base=self.tg_srv.base_url)
+
+        # Truncated transfer: declares Content-Length: 8 but closes after 3 bytes
+        self.tg_srv.truncated_paths["docs/trunc.bin"] = (8, b"abc")
+        with self.assertRaises(TelegramApiError) as ctx1:
+            tg.download_file("docs/trunc.bin")
+        self.assertIn("truncated", str(ctx1.exception).lower())
+        self.assertNotIn(BOT_TOKEN, str(ctx1.exception))
+
+        # Non-200 status (e.g. 206 Partial Content) rejected cleanly
+        self.tg_srv.partial_status_paths.add("docs/partial.bin")
+        with self.assertRaises(TelegramApiError) as ctx2:
+            tg.download_file("docs/partial.bin")
+        self.assertEqual(ctx2.exception.status_code, 206)
+        self.assertNotIn(BOT_TOKEN, str(ctx2.exception))
+
+        # Invalid Content-Length header rejected cleanly
+        self.tg_srv.invalid_cl_paths.add("docs/badcl.bin")
+        with self.assertRaises(TelegramApiError) as ctx3:
+            tg.download_file("docs/badcl.bin")
+        self.assertIn("content-length", str(ctx3.exception).lower())
+        self.assertNotIn(BOT_TOKEN, str(ctx3.exception))
+
+    def test_list_headless_agents_skips_unhashable_malformed_rows_and_keeps_healthy_siblings(self):
+        self.mesh_srv.agent_details = [
+            {"agent": "bad-list-type", "port_type": ["headless"]},
+            {"agent": "bad-dict-type", "port_type": {"kind": "headless"}},
+            {"agent": 123, "port_type": "headless"},
+            {"agent": "analyst", "port_type": "headless", "cli": "claude", "provider": "anthropic"},
+            {"agent": "sandbox", "port_type": "openshell", "cli": "codex", "provider": "openai"},
+        ]
+        mesh = MeshApiClient(self.mesh_srv.base_url, API_TOKEN)
+        agents = mesh.list_headless_agents()
+        self.assertEqual([a["agent"] for a in agents], ["analyst", "sandbox"])
+
 
 class TelegramHeadlessEndToEndTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -651,7 +736,9 @@ class TelegramHeadlessEndToEndTests(unittest.TestCase):
         self.assertNotIn("alice", sent["text"])
         self.assertNotIn("host", sent["text"])
         buttons = [btn["callback_data"] for row in sent["reply_markup"]["inline_keyboard"] for btn in row]
-        self.assertEqual(buttons, ["agent:analyst", "agent:sandbox"])
+        self.assertEqual(len(buttons), 2)
+        self.assertTrue(all(len(cb.encode("utf-8")) <= 64 for cb in buttons))
+        sandbox_cb = buttons[1]
 
         # Forged callback_query targeting non-headless agent is refused
         bot.process_update({
@@ -671,7 +758,7 @@ class TelegramHeadlessEndToEndTests(unittest.TestCase):
             "callback_query": {
                 "id": "cb-ok",
                 "message": {"message_id": 101, "chat": {"id": 1001}},
-                "data": "agent:sandbox",
+                "data": sandbox_cb,
             },
         })
         self.assertEqual(self.tg_srv.calls_for("answerCallbackQuery")[-1]["text"], "Active agent: sandbox")
@@ -839,11 +926,16 @@ class TelegramHeadlessEndToEndTests(unittest.TestCase):
         edits_1001 = [e for e in self.tg_srv.calls_for("editMessageText") if e["chat_id"] == 1001]
         self.assertTrue(any("cancelled" in e["text"].lower() for e in edits_1001))
         self.assertEqual(edits_1001[-1]["reply_markup"], {"inline_keyboard": []})
-        # Both disconnect and best-effort POST /cancel occurred
+        # Both disconnect and explicit POST /cancel with the REAL server X-H-Mesh-Stream-Id (NOT client runId)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and not self.mesh_srv.cancel_calls:
             time.sleep(0.02)
         self.assertGreaterEqual(len(self.mesh_srv.cancel_calls), 1)
+        first_server_sid = self.mesh_srv.agui_stream_ids[0]
+        first_client_run_id = self.mesh_srv.agui_requests[0][1]["runId"]
+        self.assertNotEqual(first_server_sid, first_client_run_id)
+        self.assertIn(("analyst", first_server_sid), self.mesh_srv.cancel_calls)
+        self.assertNotIn(("analyst", first_client_run_id), self.mesh_srv.cancel_calls)
 
         # Now test /cancel command on a second slow run
         chat1_started.clear()
@@ -991,6 +1083,244 @@ class TelegramHeadlessEndToEndTests(unittest.TestCase):
         self.assertGreaterEqual(len(chunks), 3)
         self.assertTrue(all(1 <= len(c) <= 4096 for c in chunks))
         self.assertEqual(split_telegram_message("", 4096), ["(no response)"])
+
+    def test_reconciled_short_correction_after_8192_char_draft_does_not_concatenate(self):
+        tg_client = TelegramApiClient(BOT_TOKEN, api_base=self.tg_srv.base_url)
+        renderer = AgUiStreamRenderer(
+            tg_client,
+            chat_id=1001,
+            agent="analyst",
+            cancel_token="tok-corr",
+            edit_interval_s=0.5,
+        )
+        renderer.start()
+        before_edits = len(self.tg_srv.calls_for("editMessageText"))
+        before_sends = len(self.tg_srv.calls_for("sendMessage"))
+
+        draft_8192 = "D" * 8192
+        correction = "Corrected answer."
+        self.assertEqual(len(correction), 17)
+        renderer.handle_event({"type": "TEXT_MESSAGE_START", "messageId": "m-draft"})
+        renderer.handle_event({"type": "TEXT_MESSAGE_CONTENT", "messageId": "m-draft", "delta": draft_8192})
+        renderer.handle_event({"type": "TEXT_MESSAGE_END", "messageId": "m-draft"})
+        renderer.handle_event({"type": "TEXT_MESSAGE_START", "messageId": "m-authoritative"})
+        renderer.handle_event({"type": "TEXT_MESSAGE_CONTENT", "messageId": "m-authoritative", "delta": correction})
+        renderer.handle_event({"type": "TEXT_MESSAGE_END", "messageId": "m-authoritative"})
+        renderer.handle_event({"type": "RUN_FINISHED", "outcome": {"type": "success"}})
+
+        final_edits = self.tg_srv.calls_for("editMessageText")[before_edits:]
+        extra_sends = self.tg_srv.calls_for("sendMessage")[before_sends:]
+        self.assertEqual(len(final_edits), 1)
+        self.assertEqual(final_edits[0]["text"], correction)
+        self.assertEqual(final_edits[0]["reply_markup"], {"inline_keyboard": []})
+        self.assertEqual(extra_sends, [])
+
+    def test_attachment_cancel_during_cursor_snapshot_aborts_before_post(self):
+        self.mesh_srv.agent_details = [{"agent": "analyst", "port_type": "headless", "cli": "claude", "provider": None}]
+        doc_bytes = b"cancel-me-during-snapshot"
+        self.tg_srv.files["fid-race"] = {"file_id": "fid-race", "file_path": "docs/race.txt", "file_size": len(doc_bytes)}
+        self.tg_srv.file_bytes["docs/race.txt"] = doc_bytes
+
+        bot = self._make_bot(attachment_timeout_s=5.0)
+        fired = threading.Event()
+
+        def cancel_on_snapshot() -> None:
+            if not fired.is_set():
+                fired.set()
+                sends = self.tg_srv.calls_for("sendMessage")
+                stop_cb = sends[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                bot.process_update({
+                    "update_id": 99,
+                    "callback_query": {
+                        "id": "cb-stop-attach",
+                        "message": {"message_id": 101, "chat": {"id": 1001}},
+                        "data": stop_cb,
+                    },
+                })
+
+        self.mesh_srv.messages_hook = cancel_on_snapshot
+        bot.process_update({
+            "update_id": 1,
+            "message": {
+                "message_id": 30,
+                "chat": {"id": 1001},
+                "document": {
+                    "file_id": "fid-race",
+                    "file_name": "race.txt",
+                    "mime_type": "text/plain",
+                    "file_size": len(doc_bytes),
+                },
+            },
+        })
+        self.assertTrue(bot.wait_idle(timeout=5.0))
+        self.assertTrue(fired.is_set())
+        # Attachment envelope must NEVER be posted and no bogus POST /cancel may be sent
+        self.assertEqual(len(self.mesh_srv.envelopes_sent), 0)
+        self.assertEqual(self.mesh_srv.cancel_calls, [])
+        edits = self.tg_srv.calls_for("editMessageText")
+        self.assertTrue(edits)
+        self.assertIn("cancelled", edits[-1]["text"].lower())
+        self.assertEqual(edits[-1]["reply_markup"], {"inline_keyboard": []})
+
+    def test_63_char_agent_name_callback_data_within_telegram_64_byte_limit(self):
+        long_a = "a" * 63
+        long_b = "b" * 63
+        self.mesh_srv.agent_details = [
+            {"agent": long_a, "port_type": "headless", "cli": "claude", "provider": None},
+            {"agent": long_b, "port_type": "openshell", "cli": "codex", "provider": None},
+        ]
+        self.mesh_srv.presence = {long_a: "idle", long_b: "working"}
+        bot = self._make_bot()
+
+        bot.process_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 1001}, "text": "/agents"}})
+        sent = self.tg_srv.calls_for("sendMessage")[-1]
+        buttons = [btn["callback_data"] for row in sent["reply_markup"]["inline_keyboard"] for btn in row]
+        self.assertEqual(len(buttons), 2)
+        for cb in buttons:
+            self.assertLessEqual(len(cb.encode("utf-8")), 64, cb)
+
+        bot.process_update({
+            "update_id": 2,
+            "callback_query": {
+                "id": "cb-long",
+                "message": {"message_id": 101, "chat": {"id": 1001}},
+                "data": buttons[0],
+            },
+        })
+        self.assertEqual(self.tg_srv.calls_for("answerCallbackQuery")[-1]["text"], f"Active agent: {long_a}")
+
+        bot.process_update({"update_id": 3, "message": {"message_id": 2, "chat": {"id": 1001}, "text": "ping long"}})
+        self.assertTrue(bot.wait_idle(timeout=5.0))
+        self.assertEqual(self.mesh_srv.agui_requests[-1][0], long_a)
+
+    def test_stale_cached_agent_reconciled_after_agent_replacement(self):
+        bot = self._make_bot()
+
+        # 1. Select analyst while both analyst & sandbox exist
+        bot.process_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 1001}, "text": "/agents"}})
+        buttons = [
+            btn["callback_data"]
+            for row in self.tg_srv.calls_for("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+            for btn in row
+        ]
+        bot.process_update({
+            "update_id": 2,
+            "callback_query": {
+                "id": "cb-analyst",
+                "message": {"message_id": 101, "chat": {"id": 1001}},
+                "data": buttons[0],
+            },
+        })
+        self.assertEqual(self.tg_srv.calls_for("answerCallbackQuery")[-1]["text"], "Active agent: analyst")
+
+        # 2. Retire analyst so sandbox is now the sole remaining headless/openshell agent
+        self.mesh_srv.agent_details = [
+            {"agent": "sandbox", "port_type": "openshell", "cli": "codex", "provider": None},
+        ]
+        bot.process_update({"update_id": 3, "message": {"message_id": 2, "chat": {"id": 1001}, "text": "/agents"}})
+        self.assertIn("Auto-selected: sandbox", self.tg_srv.calls_for("sendMessage")[-1]["text"])
+
+        # Subsequent message MUST route to sandbox, NOT stale analyst
+        bot.process_update({"update_id": 4, "message": {"message_id": 3, "chat": {"id": 1001}, "text": "hello new sole"}})
+        self.assertTrue(bot.wait_idle(timeout=5.0))
+        self.assertEqual(self.mesh_srv.agui_requests[-1][0], "sandbox")
+
+        # 3. Replace sandbox with two new agents (no /agents call first): message must NOT route to removed sandbox
+        self.mesh_srv.agent_details = [
+            {"agent": "new-a", "port_type": "headless", "cli": "claude", "provider": None},
+            {"agent": "new-b", "port_type": "openshell", "cli": "codex", "provider": None},
+        ]
+        before_agui = len(self.mesh_srv.agui_requests)
+        bot.process_update({"update_id": 5, "message": {"message_id": 4, "chat": {"id": 1001}, "text": "stale check"}})
+        self.assertTrue(bot.wait_idle(timeout=3.0))
+        self.assertEqual(len(self.mesh_srv.agui_requests), before_agui)
+        prompt_msg = self.tg_srv.calls_for("sendMessage")[-1]
+        self.assertIn("select an active agent", prompt_msg["text"].lower())
+
+    def test_cancel_non_blocking_on_connection_close_sse_and_header_wait(self):
+        self.mesh_srv.agent_details = [{"agent": "analyst", "port_type": "headless", "cli": "claude", "provider": None}]
+
+        # (a) Connection: close chunked SSE stream going silent after RUN_STARTED
+        idle_started = threading.Event()
+        release_server = threading.Event()
+
+        def idle_after_start(_agent: str, body: dict[str, Any], emit, _write_chunk) -> None:
+            emit({"type": "RUN_STARTED", "threadId": body["threadId"], "runId": body["runId"], "protocolVersion": "1.0"})
+            idle_started.set()
+            # Sit completely silent (no keepalives) for up to 10s
+            release_server.wait(timeout=10.0)
+
+        self.mesh_srv.agui_connection_close = True
+        self.mesh_srv.agui_handler = idle_after_start
+        bot = self._make_bot(edit_interval_s=0.01)
+
+        try:
+            bot.process_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 1001}, "text": "silent sse"}})
+            self.assertTrue(idle_started.wait(timeout=3.0))
+            # Give reader thread a beat to block in resp.readline() after RUN_STARTED
+            time.sleep(0.05)
+
+            stop_cb = self.tg_srv.calls_for("sendMessage")[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            t0 = time.monotonic()
+            bot.process_update({
+                "update_id": 2,
+                "callback_query": {
+                    "id": "cb-stop-close",
+                    "message": {"message_id": 101, "chat": {"id": 1001}},
+                    "data": stop_cb,
+                },
+            })
+            stop_elapsed = time.monotonic() - t0
+            self.assertLess(stop_elapsed, 0.5, f"Stop blocked poll thread for {stop_elapsed:.2f}s")
+            self.assertTrue(bot.wait_idle(timeout=2.0), "worker thread did not wake on Connection: close cancel")
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not self.mesh_srv.cancel_calls:
+                time.sleep(0.02)
+            sid_a = self.mesh_srv.agui_stream_ids[0]
+            self.assertIn(("analyst", sid_a), self.mesh_srv.cancel_calls)
+            edits_a = self.tg_srv.calls_for("editMessageText")
+            self.assertTrue(edits_a and "cancelled" in edits_a[-1]["text"].lower())
+            self.assertEqual(edits_a[-1]["reply_markup"], {"inline_keyboard": []})
+
+            # (b) Stop while open_agui_stream is still awaiting response headers
+            headers_blocked = threading.Event()
+            release_headers = threading.Event()
+
+            def block_before_headers(_agent: str, _body: dict[str, Any]) -> None:
+                headers_blocked.set()
+                release_headers.wait(timeout=10.0)
+
+            self.mesh_srv.agui_before_headers_hook = block_before_headers
+            cancel_count_before = len(self.mesh_srv.cancel_calls)
+
+            bot.process_update({"update_id": 3, "message": {"message_id": 2, "chat": {"id": 1001}, "text": "slow headers"}})
+            self.assertTrue(headers_blocked.wait(timeout=3.0))
+            time.sleep(0.05)
+
+            stop_cb_b = self.tg_srv.calls_for("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            t1 = time.monotonic()
+            bot.process_update({
+                "update_id": 4,
+                "callback_query": {
+                    "id": "cb-stop-hdr",
+                    "message": {"message_id": 102, "chat": {"id": 1001}},
+                    "data": stop_cb_b,
+                },
+            })
+            hdr_stop_elapsed = time.monotonic() - t1
+            self.assertLess(hdr_stop_elapsed, 0.5, f"Stop blocked poll thread during header wait ({hdr_stop_elapsed:.2f}s)")
+            self.assertTrue(bot.wait_idle(timeout=2.0), "worker thread did not wake during header wait")
+            # No bogus POST /cancel with client runId before headers arrived
+            time.sleep(0.05)
+            self.assertEqual(len(self.mesh_srv.cancel_calls), cancel_count_before)
+            edits_b = self.tg_srv.calls_for("editMessageText")
+            self.assertIn("cancelled", edits_b[-1]["text"].lower())
+            self.assertEqual(edits_b[-1]["reply_markup"], {"inline_keyboard": []})
+        finally:
+            release_server.set()
+            if "release_headers" in locals():
+                release_headers.set()
 
 
 if __name__ == "__main__":

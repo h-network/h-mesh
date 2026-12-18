@@ -18,9 +18,6 @@ from clients.telegram_headless.tg_api import (
     TelegramApiError,
 )
 
-# Matches lib.h_agent_contract._LIVE_TEXT_MAX so tail continuation messages
-# emitted by modules/api/agui.py after an 8192-char live draft reassemble cleanly.
-_LIVE_TEXT_MAX = 8192
 _EMPTY_KEYBOARD: dict[str, Any] = {"inline_keyboard": []}
 
 
@@ -141,16 +138,7 @@ class AgUiStreamRenderer:
         return self.message_id
 
     def _current_preview_text(self) -> str:
-        """Build the latest accumulated assistant text for live preview."""
-        if not self._messages:
-            return ""
-        # Check if the latest message is an 8192-char continuation tail
-        if (
-            len(self._messages) >= 2
-            and not self._messages[-1][2]
-            and len(self._messages[-2][1]) == _LIVE_TEXT_MAX
-        ):
-            return self._messages[-2][1] + self._messages[-1][1]
+        """Return the latest non-empty assistant message buffer for live preview."""
         for entry in reversed(self._messages):
             if entry[1]:
                 return entry[1]
@@ -206,14 +194,7 @@ class AgUiStreamRenderer:
             pass
 
     def _reconcile_final_text(self) -> str:
-        if not self._messages:
-            return ""
-        if (
-            len(self._messages) >= 2
-            and not self._messages[-1][2]
-            and len(self._messages[-2][1]) == _LIVE_TEXT_MAX
-        ):
-            return (self._messages[-2][1] + self._messages[-1][1]).strip()
+        """Return the final authoritative assistant message text (never concatenating across messageIds)."""
         for entry in reversed(self._messages):
             if entry[1] and entry[1].strip():
                 return entry[1]

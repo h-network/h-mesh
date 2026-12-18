@@ -11,10 +11,11 @@ import http.client
 import ipaddress
 import json
 import re
+import socket
 import ssl
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlencode, urlsplit
 
 from lib.attachment_schema import ATTACHMENT_MAX_BYTES, MIME_TYPE_REGEX
@@ -116,21 +117,28 @@ def agui_thread_context(thread_id: str) -> str:
 class ActiveAgUiStream:
     """Cancellable AG-UI 1.0 SSE stream over an open ``http.client`` connection.
 
-    Calling ``close()`` from another thread shuts down the underlying socket so
-    blocking reads return promptly and the server observes client disconnect
-    (triggering server-side headless/openshell run cancellation).
+    Registered with the caller BEFORE ``connect()`` / ``getresponse()`` and
+    captures the underlying raw socket before ``getresponse()`` can clear
+    ``conn.sock`` (e.g. on ``Connection: close``). Calling ``close()`` from
+    another thread performs non-blocking ``SHUT_RDWR`` + ``close()`` on the
+    captured socket without calling ``resp.close()``, so the poll loop never
+    blocks and the awakened worker thread closes ``resp``/``conn`` cleanly in
+    its ``finally``.
     """
 
     def __init__(
         self,
         conn: http.client.HTTPConnection,
-        resp: http.client.HTTPResponse,
+        resp: http.client.HTTPResponse | None = None,
         *,
         api_token: str,
+        stream_id: str | None = None,
     ) -> None:
         self._conn = conn
         self._resp = resp
+        self._raw_sock: Any = None
         self._api_token = api_token
+        self.stream_id = stream_id
         self._lock = threading.Lock()
         self._closed = False
 
@@ -139,33 +147,84 @@ class ActiveAgUiStream:
         with self._lock:
             return self._closed
 
+    @staticmethod
+    def _shutdown_sock(sock: Any) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _underlying_sock(self):
+        if self._raw_sock is not None:
+            return self._raw_sock
+        sock = self._conn.sock
+        if sock is not None:
+            return sock
+        if self._resp is not None:
+            fp = getattr(self._resp, "fp", None)
+            raw = getattr(fp, "raw", None)
+            return getattr(raw, "_sock", None)
+        return None
+
+    def attach_socket(self, sock: Any) -> None:
+        """Capture the live socket immediately after ``connect()``."""
+        with self._lock:
+            self._raw_sock = sock
+            already_closed = self._closed
+        if already_closed and sock is not None:
+            self._shutdown_sock(sock)
+
+    def attach_response(self, resp: http.client.HTTPResponse, *, stream_id: str | None) -> None:
+        """Attach the opened ``HTTPResponse`` and server-allocated ``stream_id``."""
+        with self._lock:
+            self._resp = resp
+            self.stream_id = stream_id
+            if self._raw_sock is None:
+                fp = getattr(resp, "fp", None)
+                raw = getattr(fp, "raw", None)
+                self._raw_sock = getattr(raw, "_sock", None)
+            already_closed = self._closed
+            sock = self._raw_sock
+        if already_closed and sock is not None:
+            self._shutdown_sock(sock)
+
     def close(self) -> None:
+        """Non-blocking stream cancellation: shut down the captured socket only."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            sock = self._conn.sock
-            if sock is not None:
-                try:
-                    sock.shutdown(2)  # socket.SHUT_RDWR
-                except OSError:
-                    pass
+            sock = self._underlying_sock()
+        if sock is not None:
+            self._shutdown_sock(sock)
+
+    def _finalize(self) -> None:
+        self.close()
+        resp = self._resp
+        if resp is not None:
             try:
-                self._resp.close()
+                resp.close()
             except Exception:
                 pass
-            try:
-                self._conn.close()
-            except Exception:
-                pass
+        try:
+            self._conn.close()
+        except Exception:
+            pass
 
     def iter_events(self) -> Iterator[dict[str, Any]]:
         """Yield parsed AG-UI 1.0 JSON event dicts from the SSE byte stream."""
         data_lines: list[str] = []
         try:
+            resp = self._resp
+            if resp is None:
+                return
             while not self.closed:
                 try:
-                    raw_line = self._resp.readline(_MAX_SSE_LINE_BYTES)
+                    raw_line = resp.readline(_MAX_SSE_LINE_BYTES)
                 except Exception as exc:
                     if self.closed:
                         return
@@ -202,7 +261,7 @@ class ActiveAgUiStream:
                 if isinstance(event, dict):
                     yield event
         finally:
-            self.close()
+            self._finalize()
 
 
 class MeshApiClient:
@@ -352,7 +411,12 @@ class MeshApiClient:
                 continue
             name = entry.get("agent")
             ptype = entry.get("port_type")
-            if not isinstance(name, str) or ptype not in HEADLESS_PORT_TYPES:
+            if (
+                not isinstance(name, str)
+                or not _SEGMENT_RE.fullmatch(name)
+                or not isinstance(ptype, str)
+                or ptype not in HEADLESS_PORT_TYPES
+            ):
                 continue
             presence_state = "unknown"
             inline_presence = entry.get("presence")
@@ -386,6 +450,7 @@ class MeshApiClient:
         thread_id: str,
         run_id: str,
         text: str,
+        on_stream_created: Callable[[ActiveAgUiStream], None] | None = None,
     ) -> ActiveAgUiStream:
         """Open a live AG-UI 1.0 SSE stream via ``POST /agents/{agent}/ag-ui``."""
         safe_agent = self._validate_segment(agent, "agent name")
@@ -405,8 +470,22 @@ class MeshApiClient:
             raise MeshApiError("message contains invalid Unicode", status_code=400)
         body_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         route = f"/agents/{quote(safe_agent, safe='')}/ag-ui"
-        conn = self._open_conn(self._stream_timeout_s)
+        conn = self._open_conn(self._request_timeout_s)
+        stream = ActiveAgUiStream(conn, api_token=self._token)
+        if on_stream_created is not None:
+            on_stream_created(stream)
+        if stream.closed:
+            stream._finalize()
+            return stream
         try:
+            conn.connect()
+            sock = conn.sock
+            if sock is not None:
+                sock.settimeout(self._stream_timeout_s)
+                stream.attach_socket(sock)
+            if stream.closed:
+                stream._finalize()
+                return stream
             conn.request(
                 "POST",
                 self._full_path(route),
@@ -420,7 +499,9 @@ class MeshApiClient:
             )
             resp = conn.getresponse()
         except Exception as exc:
-            conn.close()
+            stream._finalize()
+            if stream.closed:
+                return stream
             raise MeshApiError(
                 scrub_api_token(f"h-mesh AG-UI connect error: {exc}", self._token)
             ) from None
@@ -429,6 +510,7 @@ class MeshApiClient:
             try:
                 raw = resp.read()
             finally:
+                resp.close()
                 conn.close()
             detail = f"HTTP {resp.status}"
             try:
@@ -444,7 +526,16 @@ class MeshApiClient:
                 detail=detail,
             )
 
-        return ActiveAgUiStream(conn, resp, api_token=self._token)
+        raw_sid = resp.getheader("X-H-Mesh-Stream-Id")
+        server_stream_id: str | None = None
+        if isinstance(raw_sid, str):
+            cleaned_sid = raw_sid.strip()
+            if cleaned_sid and not has_lone_surrogate(cleaned_sid) and not any(
+                ord(c) < 32 or ord(c) == 127 for c in cleaned_sid
+            ):
+                server_stream_id = cleaned_sid
+        stream.attach_response(resp, stream_id=server_stream_id)
+        return stream
 
     def cancel_run(self, agent: str, run_id: str) -> dict[str, Any]:
         safe_agent = self._validate_segment(agent, "agent name")
@@ -502,10 +593,12 @@ class MeshApiClient:
         )
         return data if isinstance(data, dict) else {"messages": [], "next_cursor": after}
 
-    def snapshot_api_cursor(self) -> str | None:
+    def snapshot_api_cursor(self, *, cancel_event: threading.Event | None = None) -> str | None:
         """Advance to the current tail cursor of ``/agents/api/messages`` before sending."""
         cursor: str | None = None
         for _ in range(20):
+            if cancel_event is not None and cancel_event.is_set():
+                return cursor
             page = self.get_api_messages(after=cursor, limit=500)
             next_cursor = page.get("next_cursor")
             messages = page.get("messages") or []
