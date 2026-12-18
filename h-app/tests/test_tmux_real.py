@@ -1048,18 +1048,22 @@ class RealTmuxIntegrationTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][0], ("send-keys", "-t", "sess:alice", "Enter"))
 
-    def test_submit_text_default_chains_paste_and_enter_with_no_sleep_and_honors_delay_override(self):
+    def test_submit_text_default_delay_override_bounds_and_zero_delay_chaining(self):
         from unittest.mock import patch
         from modules.tmux import ops
 
-        self.assertEqual(ops._parse_enter_delay(None), 0.0)
-        self.assertEqual(ops._parse_enter_delay(""), 0.0)
+        self.assertEqual(ops._parse_enter_delay(None), ops.DEFAULT_ENTER_DELAY)
+        self.assertEqual(ops._parse_enter_delay(""), ops.DEFAULT_ENTER_DELAY)
+        self.assertEqual(ops._parse_enter_delay("   "), ops.DEFAULT_ENTER_DELAY)
         self.assertEqual(ops._parse_enter_delay("0"), 0.0)
         self.assertEqual(ops._parse_enter_delay("-0.5"), 0.0)
-        self.assertEqual(ops._parse_enter_delay("nan"), 0.0)
-        self.assertEqual(ops._parse_enter_delay("inf"), 0.0)
-        self.assertEqual(ops._parse_enter_delay("not-a-float"), 0.0)
         self.assertEqual(ops._parse_enter_delay("0.25"), 0.25)
+        self.assertEqual(ops._parse_enter_delay("60"), 60.0)
+        self.assertEqual(ops._parse_enter_delay("60.1"), ops.DEFAULT_ENTER_DELAY)
+        self.assertEqual(ops._parse_enter_delay("1e100"), ops.DEFAULT_ENTER_DELAY)
+        self.assertEqual(ops._parse_enter_delay("nan"), ops.DEFAULT_ENTER_DELAY)
+        self.assertEqual(ops._parse_enter_delay("inf"), ops.DEFAULT_ENTER_DELAY)
+        self.assertEqual(ops._parse_enter_delay("not-a-float"), ops.DEFAULT_ENTER_DELAY)
 
         calls = []
 
@@ -1067,6 +1071,19 @@ class RealTmuxIntegrationTests(unittest.TestCase):
             calls.append((args, kwargs))
             return (0, "", "")
 
+        # Default 0.5s split path
+        with patch.object(ops, "ENTER_DELAY", ops.DEFAULT_ENTER_DELAY), \
+             patch.object(ops, "run_tmux", side_effect=fake_run), \
+             patch.object(ops.time, "sleep") as mock_sleep:
+            ops.submit_text("sess", "alice", "hello\n", stream_id="s2", socket="sock")
+        mock_sleep.assert_called_once_with(ops.DEFAULT_ENTER_DELAY)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][1].get("input_data"), "hello")
+        self.assertEqual(calls[1][0][:6], ("paste-buffer", "-b", calls[0][0][2], "-p", "-r", "-d"))
+        self.assertEqual(calls[2][0], ("send-keys", "-t", "sess:alice", "Enter"))
+
+        # Explicit 0s chained single-invocation path
+        calls.clear()
         with patch.object(ops, "ENTER_DELAY", 0.0), \
              patch.object(ops, "run_tmux", side_effect=fake_run), \
              patch.object(ops.time, "sleep") as mock_sleep:
@@ -1080,16 +1097,6 @@ class RealTmuxIntegrationTests(unittest.TestCase):
             calls[1][0],
             ("paste-buffer", "-b", buf_name, "-p", "-r", "-d", "-t", "sess:alice", ";", "send-keys", "-t", "sess:alice", "Enter"),
         )
-
-        calls.clear()
-        with patch.object(ops, "ENTER_DELAY", 0.05), \
-             patch.object(ops, "run_tmux", side_effect=fake_run), \
-             patch.object(ops.time, "sleep") as mock_sleep:
-            ops.submit_text("sess", "alice", "hello\n", stream_id="s2", socket="sock")
-        mock_sleep.assert_called_once_with(0.05)
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(calls[1][0][:6], ("paste-buffer", "-b", calls[0][0][2], "-p", "-r", "-d"))
-        self.assertEqual(calls[2][0], ("send-keys", "-t", "sess:alice", "Enter"))
 
     def test_submit_text_cleans_up_buffer_when_paste_fails_on_missing_target(self):
         from modules.tmux.ops import TmuxCommandError, run_tmux, submit_text
