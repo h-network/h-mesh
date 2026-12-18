@@ -945,6 +945,162 @@ class RealTmuxIntegrationTests(unittest.TestCase):
             assert_pane_contains("agent1", marker1)
             assert_pane_contains("agent2", marker2)
 
+    def test_submit_text_bracketed_paste_pty_receives_sanitized_single_shot_and_enter(self):
+        from modules.tmux.ops import run_tmux, submit_text
+
+        out_path = os.path.join(self.tmpdir, "bp_pty.bin")
+        ready_path = os.path.join(self.tmpdir, "bp_ready")
+        reader_script = os.path.join(self.tmpdir, "bp_reader.py")
+        with open(reader_script, "w", encoding="utf-8") as f:
+            f.write(
+                "import os, select, sys, termios, time, tty\n"
+                "fd = 0\n"
+                "old = termios.tcgetattr(fd)\n"
+                "tty.setraw(fd)\n"
+                "try:\n"
+                "    sys.stdout.write('\\x1b[?2004h')\n"
+                "    sys.stdout.flush()\n"
+                f"    open({ready_path!r}, 'w').write('ready')\n"
+                "    buf = bytearray()\n"
+                "    deadline = time.monotonic() + 3.0\n"
+                "    while time.monotonic() < deadline:\n"
+                "        r, _, _ = select.select([fd], [], [], 0.05)\n"
+                "        if r:\n"
+                "            buf.extend(os.read(fd, 4096))\n"
+                "            if b'\\x1b[201~\\r' in buf:\n"
+                "                break\n"
+                f"    open({out_path!r}, 'wb').write(bytes(buf))\n"
+                "finally:\n"
+                "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n"
+            )
+
+        run_tmux(
+            "new-session", "-d", "-s", self.session_name, "-n", "bp",
+            sys.executable, reader_script,
+            socket=self.socket,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not os.path.exists(ready_path):
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(ready_path), "raw PTY reader did not become ready")
+        time.sleep(0.15)
+
+        hostile = (
+            "line1 'q' \"dq\" 🚀\n"
+            "nested \x1b[\x1b[201~201~ start \x1b[200~ end \x1b[201~ c1 \x9b200~\x9b201~ tail\r\n"
+        )
+        submit_text(self.session_name, "bp", hostile, stream_id="deadbeef", socket=self.socket)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not os.path.exists(out_path):
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(out_path), "raw PTY reader did not write captured bytes")
+        raw = open(out_path, "rb").read()
+        self.assertTrue(raw.startswith(b"\x1b[200~"), f"missing bracketed-paste open: {raw!r}")
+        self.assertTrue(raw.endswith(b"\x1b[201~\r"), f"missing bracketed-paste close+CR: {raw!r}")
+        inner = raw[len(b"\x1b[200~"):-len(b"\x1b[201~\r")].decode("utf-8")
+        self.assertEqual(inner, "line1 'q' \"dq\" 🚀\nnested  start  end  c1  tail")
+
+    def test_submit_text_non_bracketed_paste_pane_gets_clean_text_without_escape_wrappers(self):
+        from modules.tmux.ops import run_tmux, submit_text
+
+        out_path = os.path.join(self.tmpdir, "plain_cat.out")
+        run_tmux(
+            "new-session", "-d", "-s", self.session_name, "-n", "plain",
+            "sh", "-c", f"cat > {out_path}",
+            socket=self.socket,
+        )
+        time.sleep(0.25)
+        submit_text(
+            self.session_name, "plain", "line1\nline2 'quotes' 🚀\n",
+            stream_id="cafe0001", socket=self.socket,
+        )
+        time.sleep(0.25)
+        run_tmux("send-keys", "-t", f"{self.session_name}:plain", "C-d", socket=self.socket)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and (
+            not os.path.exists(out_path) or os.path.getsize(out_path) == 0
+        ):
+            time.sleep(0.05)
+        got = open(out_path, "r", encoding="utf-8").read()
+        self.assertEqual(got, "line1\nline2 'quotes' 🚀\n")
+        self.assertNotIn("\x1b[200~", got)
+        self.assertNotIn("\x1b[201~", got)
+
+    def test_submit_text_empty_or_escape_only_payload_sends_enter_without_load_buffer_error(self):
+        from unittest.mock import patch
+        from modules.tmux import ops
+
+        run_tmux = ops.run_tmux
+        run_tmux("new-session", "-d", "-s", self.session_name, "-n", "empty", "bash", socket=self.socket)
+        time.sleep(0.2)
+        for empty_case in ("", "\n", "\r\n", "\x1b[201~\n", "\x1b[\x1b[201~201~\r\n"):
+            ops.submit_text(self.session_name, "empty", empty_case, socket=self.socket)
+
+        calls = []
+
+        def fake_run(*args, **kwargs):
+            calls.append((args, kwargs))
+            return (0, "", "")
+
+        with patch.object(ops, "run_tmux", side_effect=fake_run):
+            ops.submit_text("sess", "alice", "\x1b[201~\n", socket="sock")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], ("send-keys", "-t", "sess:alice", "Enter"))
+
+    def test_submit_text_default_chains_paste_and_enter_with_no_sleep_and_honors_delay_override(self):
+        from unittest.mock import patch
+        from modules.tmux import ops
+
+        self.assertEqual(ops._parse_enter_delay(None), 0.0)
+        self.assertEqual(ops._parse_enter_delay(""), 0.0)
+        self.assertEqual(ops._parse_enter_delay("0"), 0.0)
+        self.assertEqual(ops._parse_enter_delay("-0.5"), 0.0)
+        self.assertEqual(ops._parse_enter_delay("nan"), 0.0)
+        self.assertEqual(ops._parse_enter_delay("inf"), 0.0)
+        self.assertEqual(ops._parse_enter_delay("not-a-float"), 0.0)
+        self.assertEqual(ops._parse_enter_delay("0.25"), 0.25)
+
+        calls = []
+
+        def fake_run(*args, **kwargs):
+            calls.append((args, kwargs))
+            return (0, "", "")
+
+        with patch.object(ops, "ENTER_DELAY", 0.0), \
+             patch.object(ops, "run_tmux", side_effect=fake_run), \
+             patch.object(ops.time, "sleep") as mock_sleep:
+            ops.submit_text("sess", "alice", "hello\nworld\n", stream_id="s1", socket="sock")
+        mock_sleep.assert_not_called()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0][0], "load-buffer")
+        self.assertEqual(calls[0][1].get("input_data"), "hello\nworld")
+        buf_name = calls[0][0][2]
+        self.assertEqual(
+            calls[1][0],
+            ("paste-buffer", "-b", buf_name, "-p", "-r", "-d", "-t", "sess:alice", ";", "send-keys", "-t", "sess:alice", "Enter"),
+        )
+
+        calls.clear()
+        with patch.object(ops, "ENTER_DELAY", 0.05), \
+             patch.object(ops, "run_tmux", side_effect=fake_run), \
+             patch.object(ops.time, "sleep") as mock_sleep:
+            ops.submit_text("sess", "alice", "hello\n", stream_id="s2", socket="sock")
+        mock_sleep.assert_called_once_with(0.05)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1][0][:6], ("paste-buffer", "-b", calls[0][0][2], "-p", "-r", "-d"))
+        self.assertEqual(calls[2][0], ("send-keys", "-t", "sess:alice", "Enter"))
+
+    def test_submit_text_cleans_up_buffer_when_paste_fails_on_missing_target(self):
+        from modules.tmux.ops import TmuxCommandError, run_tmux, submit_text
+
+        run_tmux("new-session", "-d", "-s", self.session_name, "-n", "alive", "bash", socket=self.socket)
+        time.sleep(0.2)
+        with self.assertRaises(TmuxCommandError):
+            submit_text(self.session_name, "nonexistent", "hello", stream_id="fail1", socket=self.socket)
+        _, bufs, _ = run_tmux("list-buffers", socket=self.socket)
+        self.assertNotIn("hmesh_nonexistent", bufs)
+
 
 if __name__ == "__main__":
     unittest.main()

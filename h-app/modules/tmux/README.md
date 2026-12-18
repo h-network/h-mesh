@@ -108,6 +108,22 @@ The #20 stamp is written before `[message from relay]`, outside the text the
 header is parsed from, so a stamped relayed message still gets its hint
 (`test_the_hint_still_matches_with_the_full_time_and_id_stamp_in_front`).
 
+**Terminal submission (`submit_text`).** Before loading a message into a
+per-delivery tmux buffer, `submit_text` strips embedded/nested bracketed-paste
+control sequences (`ESC[200~`, `ESC[201~`, and their 8-bit C1 equivalents
+`0x9b 200~` / `0x9b 201~`) in a fixpoint loop so untrusted message text cannot
+break out of bracketed paste mid-message, and trims trailing `\r`/`\n` so a
+single-line message does not pick up a trailing blank line inside the TUI input
+box. By default (`PASTE_ENTER_DELAY=0`), it submits in one single tmux
+invocation: `paste-buffer -b <buf> -p -r -d -t <target> ; send-keys -t <target>
+Enter` — letting tmux apply bracketed paste only when the pane requested it
+(`-p`), preserving internal newlines raw (`-r`), and emitting `Enter` right
+outside `ESC[201~` with no `time.sleep` or separate subprocess round-trip. When
+a payload is empty after normalization (for example `""` or `"\n"`), it skips
+`load-buffer`/`paste-buffer` and sends `Enter` directly. Operators can still
+set `PASTE_ENTER_DELAY` to a positive number of seconds as a fallback escape
+hatch if a future CLI ever needs a split delay.
+
 ## Default tmux.conf keys
 
 `assets/tmux.conf` is the tmux config h-mesh ships (installed as `~/.tmux.conf` by
