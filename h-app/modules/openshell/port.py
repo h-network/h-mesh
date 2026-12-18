@@ -92,6 +92,8 @@ CANCEL_GRACE_SECONDS = 5.0
 # Backpressure and retention bounds: the reader may hold this many bytes of
 # stream output ahead of the consumer, and a run keeps this much stderr.
 QUEUE_MAX_BYTES = 1 << 20
+# ... and this many items, so a burst of empty (zero-byte) chunks cannot grow it either.
+QUEUE_MAX_ITEMS = 1024
 STDERR_KEEP_BYTES = 65536
 
 _CODEX_AUTH_PATH = "/sandbox/.codex/auth.json"
@@ -536,18 +538,20 @@ class _UnresolvedRun(OpenShellUnavailable):
 
 
 class _BoundedItems:
-    """Hand-off between the RPC reader thread and the consumer, bounded by BYTES.
+    """Hand-off between the RPC reader thread and the consumer, bounded by BYTES and ITEMS.
 
-    ``put`` blocks while the buffer holds ``QUEUE_MAX_BYTES`` (an item is always
-    admitted into an empty buffer, so one oversized chunk cannot deadlock) --
+    ``put`` blocks while the buffer holds ``QUEUE_MAX_BYTES`` or ``QUEUE_MAX_ITEMS``
+    (an item is always admitted into an empty buffer, so one oversized chunk
+    cannot deadlock) --
     that stalls the reader, which stops pulling from the gRPC stream and lets
     its flow control push back on the sandbox. ``close`` wakes a blocked
     ``put`` and makes it (and every later one) return False, so the reader
     thread can never be stranded on a full buffer when the consumer is gone.
     """
 
-    def __init__(self, max_bytes: int):
+    def __init__(self, max_bytes: int, max_items: int = QUEUE_MAX_ITEMS):
         self._max = max_bytes
+        self._max_items = max_items
         self._items: collections.deque = collections.deque()
         self._bytes = 0
         self._closed = False
@@ -556,7 +560,11 @@ class _BoundedItems:
     def put(self, kind: str, value=None) -> bool:
         size = len(value.data) if isinstance(value, ExecChunk) else 0
         with self._cond:
-            while self._items and self._bytes + size > self._max and not self._closed:
+            while (
+                self._items
+                and (self._bytes + size > self._max or len(self._items) >= self._max_items)
+                and not self._closed
+            ):
                 self._cond.wait(0.2)
             if self._closed:
                 return False
@@ -603,6 +611,8 @@ def _consume_stream(stream, cli: str, on_event, cancelled) -> HeadlessResult:
     def reader() -> None:
         try:
             for item in stream:
+                if isinstance(item, ExecChunk) and not item.data:
+                    continue  # an empty chunk carries nothing
                 if not items.put("item", item):
                     return
             items.put("end")

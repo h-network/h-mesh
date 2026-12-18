@@ -189,13 +189,14 @@ with no terminal event is a failed run), partial drafts are never promoted, and
 - **Failure model:** the prompt is UTF-8 encoded before any sandbox call, so a
   lone surrogate is a clean pre-effect `DeadLetter`. A transport failure after
   the stream opened (or a malformed stream: a second `exit` record, or any
-  record after the first) publishes `run.failed` (`gateway_unavailable`) and
+  event after the first, payload-less ones included) publishes `run.failed` (`gateway_unavailable`) and
   stays an unresolved delivery, since the command may have run. Usage a
   terminal line had already reported before the failure is kept: it is in that
   `run.failed` and in `headless.usage`.
-- **Bounded memory:** the reader thread hands output to the consumer through a
-  1 MiB byte-bounded buffer, so a slow consumer stalls the RPC (gRPC flow
-  control pushes back) instead of buffering the run; the buffer is closed on
+- **Bounded memory:** empty stdout/stderr chunks are dropped at the source (and
+  again before the buffer), and the reader thread hands output to the consumer
+  through a buffer bounded by 1 MiB AND 1024 items, so a slow consumer stalls
+  the RPC (gRPC flow control pushes back) instead of buffering the run; the buffer is closed on
   every exit so the reader can never be stranded on it when a run is
   cancelled. `ExecStream` retains no stdout and `STDERR_KEEP_BYTES` (64 KiB) of
   stderr; `exec_sandbox_stream` is not pinned to the sandbox's owner replica

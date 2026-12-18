@@ -707,7 +707,7 @@ class ExecStream:
 
     Iteration yields ``ExecChunk`` (``stream`` is ``"stdout"`` or ``"stderr"``)
     as the gateway delivers them and then exactly one ``ExecResult`` carrying
-    the exit code. Memory is bounded: stdout is NOT retained (the result's
+    the exit code. Empty chunks are dropped. Memory is bounded: stdout is NOT retained (the result's
     ``stdout`` is empty -- the chunks were the stream) and only the first
     ``EXEC_STDERR_KEEP_BYTES`` of stderr are kept in the result. A transport
     failure, a stream that ends without an ``exit`` event, and a malformed
@@ -734,22 +734,23 @@ class ExecStream:
         exit_code: int | None = None
         try:
             for event in self._call:
-                payload = event.WhichOneof("payload")
-                if payload is None:
-                    continue
-                if exit_code is not None:
+                if exit_code is not None:  # ANY event after the exit record, payload-less included
                     self.cancel()
                     raise OpenShellUnavailable(
                         f"exec_sandbox_stream({self._sandbox_id!r}) sent a record after its exit record"
                     )
+                payload = event.WhichOneof("payload")
                 if payload == "stdout":
-                    yield ExecChunk(stream="stdout", data=bytes(event.stdout.data))
+                    data = bytes(event.stdout.data)
+                    if data:  # an empty chunk carries nothing: never retained, never enqueued
+                        yield ExecChunk(stream="stdout", data=data)
                 elif payload == "stderr":
                     data = bytes(event.stderr.data)
-                    if stderr_kept < EXEC_STDERR_KEEP_BYTES:
-                        stderr.append(data[: EXEC_STDERR_KEEP_BYTES - stderr_kept])
-                        stderr_kept += len(data)
-                    yield ExecChunk(stream="stderr", data=data)
+                    if data:
+                        if stderr_kept < EXEC_STDERR_KEEP_BYTES:
+                            stderr.append(data[: EXEC_STDERR_KEEP_BYTES - stderr_kept])
+                            stderr_kept += len(data)
+                        yield ExecChunk(stream="stderr", data=data)
                 elif payload == "exit":
                     exit_code = int(event.exit.exit_code)
         except (grpc.RpcError, SandboxError) as exc:

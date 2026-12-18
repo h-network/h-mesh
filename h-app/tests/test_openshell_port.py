@@ -36,6 +36,8 @@ from modules.openshell.port import (
     STDERR_KEEP_BYTES,
     SUPPORTED_CLIS,
     USAGE_MAX_ENTRIES,
+    QUEUE_MAX_ITEMS,
+    _BoundedItems,
     _consume_stream,
     _UnresolvedRun,
     _deliver_text,
@@ -1165,6 +1167,63 @@ class OpenShellConsumeStreamTests(unittest.TestCase):
         # While stuck the reader got at most the buffer's worth (plus the item in flight) ahead.
         self.assertLessEqual(seen_at_release[0], QUEUE_MAX_BYTES // 65536 + 2)
         self.assertGreaterEqual(seen_at_release[0], 1)
+
+    def test_empty_chunk_bursts_are_dropped_before_the_buffer(self):
+        empty = [ExecChunk(stream="stderr", data=b""), ExecChunk(stream="stdout", data=b"")]
+        items = empty * 50000  # 100k zero-byte events: no byte bound would ever see them
+        items.append(ExecChunk(stream="stdout", data=_line(
+            sequence=1, type="run.completed", status="completed", response="ok", duration_ms=1)))
+        items.append(ExecResult(0, "", ""))
+        puts = []
+        real_put = _BoundedItems.put
+
+        def counting(self_, kind, value=None):
+            puts.append(kind)
+            return real_put(self_, kind, value)
+
+        with patch.object(_BoundedItems, "put", counting):
+            result = _consume_stream(_ScriptedStream(items), "claude", None, None)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(puts, ["item", "item", "end"])  # the terminal line, the exit result, the end
+
+    def test_the_buffer_bounds_the_item_count_as_well_as_the_bytes(self):
+        buffer = _BoundedItems(QUEUE_MAX_BYTES, max_items=4)
+        landed = []
+
+        def producer():
+            for number in range(10):
+                if not buffer.put("item", None):  # zero-byte items: only the item bound can stop these
+                    return
+                landed.append(number)
+
+        thread = threading.Thread(target=producer, daemon=True)
+        thread.start()
+        time.sleep(0.4)
+        self.assertEqual(len(landed), 4)  # the 5th put is blocked
+        for expected in range(10):
+            buffer.get(2)
+            deadline = time.monotonic() + 2
+            while len(landed) < min(10, expected + 5) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertLessEqual(len(landed) - (expected + 1), 4)
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(QUEUE_MAX_ITEMS, 1024)
+
+    def test_closing_the_buffer_releases_a_producer_blocked_on_the_item_bound(self):
+        buffer = _BoundedItems(QUEUE_MAX_BYTES, max_items=2)
+        outcomes = []
+        thread = threading.Thread(
+            target=lambda: outcomes.extend(buffer.put("item", None) for _ in range(5)), daemon=True
+        )
+        thread.start()
+        time.sleep(0.3)
+        buffer.close()
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcomes[:2], [True, True])
+        self.assertFalse(any(outcomes[2:]))
 
     def test_cancel_with_a_full_buffer_never_strands_the_reader_thread(self):
         chunk = ExecChunk(stream="stderr", data=b"e" * 65536)
