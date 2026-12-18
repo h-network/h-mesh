@@ -157,16 +157,20 @@ only of bad entries there can repeat.
 Operator token only (cooperation tokens receive `403`):
 
 - `GET /agents/{agent}/runs/stream?after=&stream_id=` is SSE (`event: run`) of a
-  headless agent's live run events (`modules/headless/README.md` lists the fields
-  and what is never published). `stream_id` (32 lowercase hex, else `400`)
-  narrows it to one message; `after` or `Last-Event-ID` resumes. `404` for an
-  unknown agent, `400` for one whose port is not `headless` (`openshell` does not
-  publish run events).
+  headless or openshell agent's live run events (`modules/headless/README.md`
+  lists the fields and what is never published; the OpenShell port publishes
+  the same events from `h-agent run --stream`). `stream_id` (32 lowercase hex,
+  else `400`) narrows it to one message; `after` or `Last-Event-ID` resumes.
+  `404` for an unknown agent, `400` for one whose port is not `headless` or
+  `openshell` (`tmux`, `api` and `host` publish no run events).
 - `POST /agents/{agent}/runs/{run_id}/cancel` returns `202 {agent, run_id,
   status: "cancel_requested"}` and sets a 300-second marker the port polls; the
-  run's process group is then terminated and the message dead-lettered as
-  cancelled; `400` for a non-`headless` agent (`openshell` does not poll for
-  cancellation). `run_id` is an h-agent run id or the message's `stream_id`
+  run is then stopped and the message dead-lettered as cancelled: a headless
+  run's process group is terminated; an openshell run's `ExecSandbox` RPC is
+  cancelled (the gateway decides what happens to the sandbox process, so
+  `run.cancelled` carries no usage unless `h-agent` reported it first). Nothing
+  is committed to memory and no reply is sent. `400` for a non-`headless` /
+  non-`openshell` agent. `run_id` is an h-agent run id or the message's `stream_id`
   (lowercase letters, digits and hyphens, at most 62; an all-digit 32-hex id is
   fine; else `400`).
 - `GET /events/stream?after=` multiplexes the office onto ONE SSE connection:
@@ -412,13 +416,13 @@ which envelope it means, rather than something else guessing.
 ## AG-UI 1.0 streaming endpoint (`POST /agents/{agent}/ag-ui`)
 
 `modules/api/agui.py` exposes a zero-dependency **AG-UI 1.0** (`RunAgentInput`)
-HTTP/SSE adapter at `POST /agents/{agent}/ag-ui` so headless h-mesh agents plug
+HTTP/SSE adapter at `POST /agents/{agent}/ag-ui` so headless and openshell h-mesh agents plug
 directly into OpenBot, CopilotKit, and any AG-UI 1.0 client without extra
 packages.
 
 - **Auth & eligibility:** operator token only (`403` for `coop.*` tokens),
-  enrolled agent (`404` otherwise), and `port_type == "headless"` (`400` for
-  `tmux`, `openshell`, `api`, or `host`).
+  enrolled agent (`404` otherwise), and `port_type` of `headless` or `openshell` (`400` for
+  `tmux`, `api`, or `host`).
 - **Input validation & server-managed history scope (`400` before any envelope
   is sent):** follows frozen AG-UI 1.0 `RunAgentInput`: requires non-empty
   `threadId`, `runId`, and non-empty `messages` where each entry carries a
@@ -455,7 +459,7 @@ packages.
     a fixed `RUN_ERROR` (`reply_unavailable` / `stream_read_error`, never
     retrying the model automatically) if the authoritative reply cannot be read
     or does not arrive within the bounded wait — including when
-    `headless/port.py` intentionally omits an inbox reply for a whitespace-only
+    `headless/port.py` and `openshell/port.py` intentionally omit an inbox reply for a whitespace-only
     completion)
   - `TOOL_CALL_START` -> `TOOL_CALL_END` -> `TOOL_CALL_RESULT` (omits optional
     `parentMessageId` on tool-first calls; emits a schema-valid redacted
@@ -472,7 +476,7 @@ packages.
   read failures without leaking Redis errors; enforces `AGUI_RUN_TIMEOUT_S`
   (default `3600`s); and if the HTTP client disconnects before a terminal
   event, writes the TTL-bounded `lib.run_control.cancel_key` for `stream_id`
-  (best-effort) so the headless run terminates cleanly.
+  (best-effort) so the headless or openshell run terminates cleanly.
 
 Example (OpenBot / CopilotKit / curl):
 

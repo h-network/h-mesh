@@ -576,5 +576,28 @@ class OpenShellReconcilerTests(unittest.TestCase):
         )
 
 
+class StoppedPhaseGuardTests(unittest.TestCase):
+    """`SANDBOX_PHASE_SUSPENDED` is absent from openshell 0.0.116: that must not break the import."""
+
+    def test_a_proto_without_suspended_is_skipped_not_an_error(self):
+        from modules.openshell.reconciler import _stopped_phase_ints
+
+        self.assertEqual(_stopped_phase_ints(SimpleNamespace(SANDBOX_PHASE_STOPPED=7)), frozenset({7}))
+        both = SimpleNamespace(SANDBOX_PHASE_STOPPED=7, SANDBOX_PHASE_SUSPENDED=9)
+        self.assertEqual(_stopped_phase_ints(both), frozenset({7, 9}))
+        self.assertEqual(_stopped_phase_ints(SimpleNamespace()), frozenset())
+
+    def test_the_installed_proto_yields_exactly_the_stopped_phases_it_defines(self):
+        from modules.openshell.reconciler import _STOPPED_PHASE_INTS
+
+        expected = {
+            getattr(openshell_pb2, name)
+            for name in ("SANDBOX_PHASE_STOPPED", "SANDBOX_PHASE_SUSPENDED")
+            if hasattr(openshell_pb2, name)
+        }
+        self.assertTrue(expected)
+        self.assertEqual(_STOPPED_PHASE_INTS, expected)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,10 @@
 """Thin wrapper around the real NVIDIA OpenShell SDK (`openshell.SandboxClient`).
 
 Verified against `openshell` 0.0.116 (`SandboxClient.create/get/delete/exec`,
-`SandboxRef`, `ExecResult`) — see docs/LLD-port-openshell.md. There is
+`SandboxRef`, `ExecResult`) — see docs/LLD-port-openshell.md — and, for the exec
+paths (`exec_sandbox`, `exec_sandbox_stream`), 0.1.10 as well: the two SDK
+layouts address an exec differently (sandbox id vs. workspace + sandbox name)
+and are told apart by signature / proto-descriptor inspection. There is
 deliberately no fake-success fallback anywhere in this module: every method
 either reaches the real gateway through the SDK or raises
 `OpenShellUnavailable`. A prior attempt at this integration shipped a
@@ -13,12 +16,13 @@ not to repeat that.
 
 from __future__ import annotations
 
+import inspect
 import os
 import pathlib
 from typing import Iterator, Mapping, Sequence
 
 import grpc
-from openshell import ExecResult, SandboxClient, SandboxError, SandboxRef, TlsConfig, WorkspaceClient
+from openshell import ExecChunk, ExecResult, SandboxClient, SandboxError, SandboxRef, TlsConfig, WorkspaceClient
 
 # `_proto` is underscore-private in the SDK's own naming, but it is the only
 # way to build a `SandboxSpec` carrying providers/environment — the SDK's
@@ -42,6 +46,9 @@ OPENSHELL_GATEWAY_TLS_CA_ENV = "OPENSHELL_GATEWAY_TLS_CA"
 OPENSHELL_GATEWAY_TLS_CERT_ENV = "OPENSHELL_GATEWAY_TLS_CERT"
 OPENSHELL_GATEWAY_TLS_KEY_ENV = "OPENSHELL_GATEWAY_TLS_KEY"
 OPENSHELL_GATEWAY_BEARER_TOKEN_ENV = "OPENSHELL_GATEWAY_BEARER_TOKEN"
+# `ExecStream` keeps at most this much of a run's stderr (a diagnostic tail for
+# a failed run); stdout is never retained -- it is the live stream.
+EXEC_STDERR_KEEP_BYTES = 65536
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_READY_TIMEOUT_SECONDS = 120.0
 
@@ -108,6 +115,25 @@ def _tls_from_env() -> TlsConfig | None:
     )
 
 
+def _takes_workspace(function) -> bool:
+    """Whether an SDK call takes the keyword-only ``workspace=`` (openshell >= 0.1).
+
+    openshell 0.0.116 addresses an exec by sandbox *id* and has no
+    ``workspace`` parameter; 0.1.x addresses it by sandbox *name* inside a
+    ``workspace``. Decided from the callable's own signature so an
+    autospecced or injected client is judged exactly like the real one.
+    """
+    try:
+        return "workspace" in inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _exec_request_fields() -> frozenset[str]:
+    """Field names of the installed ``ExecSandboxRequest`` proto (descriptor inspection)."""
+    return frozenset(openshell_pb2.ExecSandboxRequest.DESCRIPTOR.fields_by_name)
+
+
 class OpenShellClient:
     """Sandbox lifecycle and exec, scoped to one OpenShell workspace.
 
@@ -141,6 +167,21 @@ class OpenShellClient:
         # grpc channel); accepted directly here so tests can inject a fake
         # without needing a fake that also mimics `SandboxClient._channel`.
         self._workspace_client = workspace_client
+        # sandbox id -> name, learned from every SandboxRef this client hands out:
+        # the ids the port passes around address an exec on openshell 0.0.116,
+        # the names address it on 0.1.x (see `_exec_target`).
+        self._names: dict[str, str] = {}
+
+    def _remember(self, ref):
+        name = getattr(ref, "name", None)
+        ref_id = getattr(ref, "id", None)
+        if isinstance(name, str) and name and isinstance(ref_id, str) and ref_id:
+            self._names[ref_id] = name
+        return ref
+
+    def _exec_target(self, sandbox_id: str, *, by_name: bool) -> str:
+        """The identifier this SDK layout addresses an exec by, from the id callers hold."""
+        return self._names.get(sandbox_id, sandbox_id) if by_name else sandbox_id
 
     def close(self) -> None:
         self._client.close()
@@ -248,9 +289,9 @@ class OpenShellClient:
             self._client.create(
                 workspace=self.workspace, spec=spec, name=name, labels=labels
             )
-            return self._client.wait_ready(
+            return self._remember(self._client.wait_ready(
                 name, workspace=self.workspace, timeout_seconds=ready_timeout
-            )
+            ))
         except (grpc.RpcError, SandboxError) as exc:
             raise OpenShellUnavailable(f"create_sandbox({name!r}) failed: {exc}") from exc
 
@@ -319,7 +360,7 @@ class OpenShellClient:
 
     def get_sandbox(self, name: str) -> SandboxRef:
         try:
-            return self._client.get(name, workspace=self.workspace)
+            return self._remember(self._client.get(name, workspace=self.workspace))
         except (grpc.RpcError, SandboxError) as exc:
             if _is_not_found(exc):
                 raise OpenShellNotFound(f"get_sandbox({name!r}) not found: {exc}") from exc
@@ -342,7 +383,7 @@ class OpenShellClient:
                 result = self._client.list(
                     workspace=self.workspace, limit=limit, offset=offset, label_selector=label_selector
                 )
-            return list(result)
+            return [self._remember(ref) for ref in result]
         except (grpc.RpcError, SandboxError) as exc:
             raise OpenShellUnavailable(f"list_sandboxes() failed: {exc}") from exc
 
@@ -363,7 +404,9 @@ class OpenShellClient:
         """
         try:
             self._client.start(name, workspace=self.workspace)
-            return self._client.wait_ready(name, workspace=self.workspace, timeout_seconds=ready_timeout)
+            return self._remember(
+                self._client.wait_ready(name, workspace=self.workspace, timeout_seconds=ready_timeout)
+            )
         except (grpc.RpcError, SandboxError) as exc:
             raise OpenShellUnavailable(f"start_sandbox({name!r}) failed: {exc}") from exc
 
@@ -390,16 +433,76 @@ class OpenShellClient:
         is its own invocation; per-CLI headless/resume flags carry
         conversation continuity instead (docs/LLD-port-openshell.md).
         """
+        # Both SDK layouts: 0.0.116 execs by sandbox id with no workspace, 0.1.x
+        # by sandbox name with a required keyword-only `workspace=`.
+        by_name = _takes_workspace(self._client.exec)
+        kwargs: dict[str, object] = {"env": env, "stdin": stdin, "timeout_seconds": timeout_seconds}
+        if by_name:
+            kwargs["workspace"] = self.workspace
         try:
-            return self._client.exec(
-                sandbox_id,
-                command,
-                env=env,
-                stdin=stdin,
-                timeout_seconds=timeout_seconds,
-            )
+            return self._client.exec(self._exec_target(sandbox_id, by_name=by_name), command, **kwargs)
         except (grpc.RpcError, SandboxError) as exc:
             raise OpenShellUnavailable(f"exec_sandbox({sandbox_id!r}) failed: {exc}") from exc
+
+    def exec_sandbox_stream(
+        self,
+        sandbox_id: str,
+        command: Sequence[str],
+        *,
+        stdin: bytes | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout_seconds: int | None = None,
+    ) -> "ExecStream":
+        """Open the gateway's server-streaming ``ExecSandbox`` RPC and return its handle.
+
+        The RPC is natively streaming (``unary_stream``): the gateway sends
+        ``stdout`` / ``stderr`` events as the process produces them and one
+        final ``exit`` event. ``exec_sandbox`` hides that behind the SDK's
+        buffered ``exec``; this goes to the raw stub (``self._client._stub``)
+        instead so the caller keeps the grpc call object and can ``cancel()``
+        it from another thread -- the SDK's own ``exec_stream`` generator
+        cannot be interrupted while it is blocked on the next event.
+
+        Unlike the SDK's ``exec_stream`` the call is not pinned to the owner
+        replica (``x-openshell-replica``); the SDK documents that a live
+        non-owner replica relays the call, so routing is an optimisation only.
+        Both SDK layouts are supported (see `_exec_request_fields`). The
+        submission itself is eager: the RPC is already started on return, so a
+        failure to open it is raised here, not at first iteration.
+        """
+        if not command:
+            raise ValueError("command must not be empty")
+        # The request shape is decided from the installed proto descriptor:
+        # 0.0.116 has `sandbox_id` + `timeout_seconds`; 0.1.x has a
+        # `workspace_scope` selector, the sandbox *name* in `sandbox`, and an
+        # `execution_timeout` duration.
+        fields = _exec_request_fields()
+        deadline = self.timeout
+        if timeout_seconds:
+            deadline = max(deadline, timeout_seconds + 10)
+        if "workspace_scope" in fields:
+            request = openshell_pb2.ExecSandboxRequest(
+                workspace_scope=datamodel_pb2.WorkspaceSelector(workspace=self.workspace),
+                sandbox=self._exec_target(sandbox_id, by_name=True),
+                command=list(command),
+                environment=dict(env or {}),
+                stdin=stdin or b"",
+            )
+            if timeout_seconds:
+                request.execution_timeout.seconds = timeout_seconds
+        else:
+            request = openshell_pb2.ExecSandboxRequest(
+                sandbox_id=sandbox_id,
+                command=list(command),
+                environment=dict(env or {}),
+                timeout_seconds=timeout_seconds or 0,
+                stdin=stdin or b"",
+            )
+        try:
+            call = self._client._stub.ExecSandbox(request, timeout=deadline)
+        except (grpc.RpcError, SandboxError) as exc:
+            raise OpenShellUnavailable(f"exec_sandbox_stream({sandbox_id!r}) failed: {exc}") from exc
+        return ExecStream(call, sandbox_id)
 
     # -- Service exposure -------------------------------------------------
     # No high-level SDK wrapper exists for any of these; the SDK only ships
@@ -597,3 +700,67 @@ class OpenShellClient:
             yield from stream
         except (grpc.RpcError, SandboxError) as exc:
             raise OpenShellUnavailable(f"watch_sandbox({sandbox_id!r}) failed: {exc}") from exc
+
+
+class ExecStream:
+    """An in-flight ``ExecSandbox`` call: iterate for output, ``cancel()`` to abort.
+
+    Iteration yields ``ExecChunk`` (``stream`` is ``"stdout"`` or ``"stderr"``)
+    as the gateway delivers them and then exactly one ``ExecResult`` carrying
+    the exit code. Empty chunks are dropped. Memory is bounded: stdout is NOT retained (the result's
+    ``stdout`` is empty -- the chunks were the stream) and only the first
+    ``EXEC_STDERR_KEEP_BYTES`` of stderr are kept in the result. A transport
+    failure, a stream that ends without an ``exit`` event, and a malformed
+    stream (a second ``exit`` record, or any event after the first) raise
+    ``OpenShellUnavailable``: the process may still have run, so callers must
+    treat that as an unresolved outcome. ``cancel()`` is thread-safe and aborts
+    the RPC; what the gateway then does to the sandbox process is the gateway's
+    business -- this class makes no claim that the remote process is signalled.
+    """
+
+    def __init__(self, call, sandbox_id: str = "") -> None:
+        self._call = call
+        self._sandbox_id = sandbox_id
+
+    def cancel(self) -> None:
+        try:
+            self._call.cancel()
+        except Exception:  # cancelling an already-finished call is not an error
+            pass
+
+    def __iter__(self) -> Iterator[ExecChunk | ExecResult]:
+        stderr: list[bytes] = []
+        stderr_kept = 0
+        exit_code: int | None = None
+        try:
+            for event in self._call:
+                if exit_code is not None:  # ANY event after the exit record, payload-less included
+                    self.cancel()
+                    raise OpenShellUnavailable(
+                        f"exec_sandbox_stream({self._sandbox_id!r}) sent a record after its exit record"
+                    )
+                payload = event.WhichOneof("payload")
+                if payload == "stdout":
+                    data = bytes(event.stdout.data)
+                    if data:  # an empty chunk carries nothing: never retained, never enqueued
+                        yield ExecChunk(stream="stdout", data=data)
+                elif payload == "stderr":
+                    data = bytes(event.stderr.data)
+                    if data:
+                        if stderr_kept < EXEC_STDERR_KEEP_BYTES:
+                            stderr.append(data[: EXEC_STDERR_KEEP_BYTES - stderr_kept])
+                            stderr_kept += len(data)
+                        yield ExecChunk(stream="stderr", data=data)
+                elif payload == "exit":
+                    exit_code = int(event.exit.exit_code)
+        except (grpc.RpcError, SandboxError) as exc:
+            raise OpenShellUnavailable(f"exec_sandbox_stream({self._sandbox_id!r}) failed: {exc}") from exc
+        if exit_code is None:
+            raise OpenShellUnavailable(
+                f"exec_sandbox_stream({self._sandbox_id!r}) ended without an exit event"
+            )
+        yield ExecResult(
+            exit_code=exit_code,
+            stdout="",
+            stderr=b"".join(stderr).decode("utf-8", errors="replace"),
+        )
