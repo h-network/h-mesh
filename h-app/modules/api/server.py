@@ -24,7 +24,13 @@ from starlette.concurrency import run_in_threadpool
 
 from core.channels import DeadLetter, send
 from core.envelope import EnvelopeError, parse, parse_for_switch, resolve_destination
-from core.keys import ingress_stalled_key, prefix, validate_segment
+from core.keys import (
+    ingress_stalled_key,
+    prefix,
+    receive_undeliverable_key,
+    receive_unresolved_key,
+    validate_segment,
+)
 from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, is_member, members, port_type
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
@@ -33,6 +39,12 @@ from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
 from core.receipts import trace as trace_delivery
 from modules.office.usage_report import collect_usage, finite_number, load_record as _json_record, parse_timestamp
 from . import schemas
+from .agui import (
+    AgUiEventTranslator,
+    AgUiInputError,
+    format_agui_sse,
+    parse_run_agent_input,
+)
 from lib import audit as audit_store
 from lib.coop_tokens import TOKEN_PREFIX as COOP_TOKEN_PREFIX
 from lib.coop_tokens import diagnose as diagnose_coop_token
@@ -82,6 +94,8 @@ SSE_KEEPALIVE_INTERVAL_S = 3.0
 # at; it stays linear,
 # which is not the same thing.
 SSE_POLL_INTERVAL_S = 0.1
+AGUI_RUN_TIMEOUT_S = float(os.getenv("AGUI_RUN_TIMEOUT_S", "3600"))
+AGUI_FAILURE_CHECK_INTERVAL_S = 0.5
 # A cooperation token (lib/coop_tokens.py) may send only to a concrete agent,
 # never to these fixed doors or to a broadcast, and never to an api client's
 # mailbox or the lifecycle "host" port (port_type "office").
@@ -417,6 +431,10 @@ def _render_restdoc_html(app: FastAPI) -> str:
         "/agents/{agent}/runs/{run_id}/cancel": {
             "desc": "POST: ask the headless port to stop a live run, by h-agent `run_id` or the message's `stream_id`. `202 {agent, run_id, status: \"cancel_requested\"}`; the request is a 300-second marker the port polls, then it terminates the run's process group, publishes `run.cancelled`, commits no memory and dead-letters the message as cancelled (the sender gets the usual failure notice, never a fabricated reply). Headless agents only (`400` otherwise). Operator token only.",
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/runs/0123456789abcdef0123456789abcdef/cancel',
+        },
+        "/agents/{agent}/ag-ui": {
+            "desc": "POST: zero-dependency AG-UI 1.0 (`RunAgentInput`) HTTP/SSE adapter for headless agents (OpenBot, CopilotKit, AG-UI 1.0 clients). Maps `threadId` deterministically to an isolated ChatMemory context (`agui-<24 hex>`), snapshots `runs.stream` before sending, streams AG-UI 1.0 `data: <json>\\n\\n` events (`RUN_STARTED`, `TEXT_MESSAGE_*`, `TOOL_CALL_*`, `RUN_FINISHED` / `RUN_ERROR`), detects pre-run dead-letter failures, and cancels the live run if the client disconnects. Headless agents only (`400` otherwise). Operator token only (`403` for cooperation tokens).",
+            "curl": 'curl -N -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"threadId":"t-1","runId":"r-1","messages":[{"role":"user","content":"hello"}]}\' http://localhost:8080/agents/sme-2/ag-ui',
         },
         "/events/stream": {
             "desc": "One SSE connection for the whole office: `event: message` (every forwarded Message, as in `/messages`), `event: run` (live headless run events) and `event: alert` (watchdog alerts). `after=<cursor>` or `Last-Event-ID` resumes. Best effort and capped at about 1000 entries; `/messages/stream`, `/alerts/stream` and the per-agent run stream are unchanged. Operator token only.",
@@ -1023,6 +1041,85 @@ def _dead_summary(position: int, raw: Any) -> dict[str, Any]:
     return entry
 
 
+def _latest_stream_id(client: Any, key: str) -> str | None:
+    """Return the newest Redis stream entry id for ``key`` (or None when empty)."""
+    if hasattr(client, "xrevrange"):
+        try:
+            tail = client.xrevrange(key, max="+", min="-", count=1)
+            if tail:
+                eid = tail[0][0]
+                return eid.decode() if isinstance(eid, bytes) else str(eid)
+            return None
+        except Exception:
+            pass
+    try:
+        entries = client.xrange(key, min="-", max="+")
+        if entries:
+            eid = entries[-1][0]
+            return eid.decode() if isinstance(eid, bytes) else str(eid)
+    except Exception:
+        pass
+    return None
+
+
+def _list_contains_stream_id(raw_items: list[Any], stream_id: str, *, json_wrapped: bool = False) -> bool:
+    for raw in raw_items:
+        try:
+            if json_wrapped:
+                text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+                record = json.loads(text)
+                if not isinstance(record, dict):
+                    continue
+                env = record.get("envelope")
+                if isinstance(env, str):
+                    if record.get("encoding") == "hex":
+                        env_bytes = bytes.fromhex(env[:66])
+                    else:
+                        env_bytes = env.encode("utf-8", "replace")
+                    if env_bytes[1:33].decode("ascii", "ignore") == stream_id:
+                        return True
+            else:
+                data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8", "replace")
+                if data[1:33].decode("ascii", "ignore") == stream_id:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+def _check_agui_delivery_failure(
+    client: Any, pod: str, tenant: str, agent: str, stream_id: str
+) -> tuple[str, str] | None:
+    """Detect pre-spawn dead-letter / undeliverable / unresolved failure for ``stream_id``."""
+    try:
+        receipt = trace_delivery(client, pod=pod, tenant=tenant, stream_id=stream_id, extra_agents=(agent,))
+        state = receipt.get("state")
+        stages = {loc.get("stage") for loc in receipt.get("locations", []) if isinstance(loc, dict)}
+        if state == "failed" or "dead" in stages or "undeliverable" in stages:
+            return ("delivery_failed", "envelope was dead-lettered or destination retired before run completed")
+        if state == "unresolved" or "unresolved" in stages:
+            return ("delivery_unresolved", "envelope delivery outcome is unresolved")
+        return None
+    except Exception:
+        pass
+
+    # Fallback for test fakes without Lua eval().
+    try:
+        for dead_owner in (agent, "api"):
+            dead_items = client.lrange(prefix(pod, tenant, dead_owner, "dead"), 0, -1) or []
+            if _list_contains_stream_id(dead_items, stream_id, json_wrapped=False):
+                return ("delivery_failed", "envelope was dead-lettered before run completed")
+        undeliv_items = client.lrange(receive_undeliverable_key(pod, tenant), 0, -1) or []
+        if _list_contains_stream_id(undeliv_items, stream_id, json_wrapped=True):
+            return ("delivery_failed", "destination retired before opening envelope")
+        unres_items = client.lrange(receive_unresolved_key(pod, tenant), 0, -1) or []
+        if _list_contains_stream_id(unres_items, stream_id, json_wrapped=True):
+            return ("delivery_unresolved", "envelope delivery outcome is unresolved")
+    except Exception:
+        pass
+    return None
+
+
 def _clean_feed_message(message: dict[str, Any]) -> dict[str, Any]:
     """A feed record whose text fields are text or null, whatever an older or foreign writer stored."""
     cleaned = dict(message)
@@ -1470,6 +1567,189 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid run_id") from None
         client.set(key, _now_iso_utc(), ex=CANCEL_TTL_SECONDS)
         return {"agent": agent, "run_id": run_id, "status": "cancel_requested"}
+
+    @app.post(
+        "/agents/{agent}/ag-ui",
+        openapi_extra={
+            **schemas.request_body(schemas.RunAgentInput),
+            "responses": {
+                "200": {
+                    "description": "AG-UI 1.0 Server-Sent Events stream (`data: <compact-json>\\n\\n`)",
+                    "content": {"text/event-stream": {"schema": {"type": "string"}}},
+                }
+            },
+        },
+    )
+    async def agent_agui(agent: str, request: Request) -> StreamingResponse:
+        """Zero-dependency AG-UI 1.0 HTTP/SSE endpoint backed by a headless agent."""
+        _headless_agent(agent)
+        try:
+            raw_body = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="request body must be valid JSON",
+            ) from None
+        try:
+            parsed = parse_run_agent_input(raw_body)
+        except AgUiInputError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
+        runs_key = prefix(settings.pod, settings.tenant, agent=agent, resource="runs.stream")
+        # Race-free cursor snapshot BEFORE sending so even an instant run never loses events.
+        initial_cursor = await asyncio.to_thread(_latest_stream_id, client, runs_key)
+
+        correlation_id = uuid.uuid4().hex
+        try:
+            stream_id = await asyncio.to_thread(
+                send,
+                client,
+                pod=settings.pod,
+                tenant=settings.tenant,
+                source="api",
+                destination=agent,
+                kind="Message",
+                payload={"text": parsed.prompt, "context": parsed.context},
+                correlation_id=correlation_id,
+                module="api",
+            )
+        except EnvelopeError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
+        translator = AgUiEventTranslator(parsed.thread_id, parsed.run_id, agent)
+
+        def _request_cancel() -> None:
+            try:
+                key = cancel_key(settings.pod, settings.tenant, agent, stream_id)
+                client.set(key, _now_iso_utc(), ex=CANCEL_TTL_SECONDS)
+            except Exception:
+                pass
+
+        async def event_generator():
+            cursor = initial_cursor
+            now = time.monotonic()
+            last_sent = now
+            last_failure_check = now
+            deadline = now + AGUI_RUN_TIMEOUT_S
+
+            def only_this_run(entry: dict[str, Any]) -> dict[str, Any] | None:
+                return entry if entry.get("stream_id") == stream_id else None
+
+            try:
+                for ev in translator.start_events():
+                    yield format_agui_sse(ev)
+                last_sent = time.monotonic()
+
+                while not translator.finished:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        entries, last_id = await asyncio.to_thread(
+                            _read_stream_page,
+                            client,
+                            runs_key,
+                            cursor,
+                            100,
+                            "event",
+                            only_this_run,
+                        )
+                    except Exception as exc:
+                        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                        for ev in translator.error_events(str(detail), "stream_read_error"):
+                            yield format_agui_sse(ev)
+                        break
+
+                    if last_id is not None:
+                        cursor = last_id
+
+                    if entries:
+                        for entry in entries:
+                            for ev in translator.translate(entry):
+                                yield format_agui_sse(ev)
+                            if translator.finished:
+                                break
+                        last_sent = time.monotonic()
+                        if translator.finished:
+                            break
+                        if last_sent >= deadline:
+                            await asyncio.to_thread(_request_cancel)
+                            for ev in translator.error_events("agent run timed out", "run_timeout"):
+                                yield format_agui_sse(ev)
+                            break
+                        continue
+
+                    now = time.monotonic()
+                    if now >= deadline:
+                        await asyncio.to_thread(_request_cancel)
+                        for ev in translator.error_events("agent run timed out", "run_timeout"):
+                            yield format_agui_sse(ev)
+                        break
+
+                    if now - last_failure_check >= AGUI_FAILURE_CHECK_INTERVAL_S:
+                        last_failure_check = now
+                        failure = await asyncio.to_thread(
+                            _check_agui_delivery_failure,
+                            client,
+                            settings.pod,
+                            settings.tenant,
+                            agent,
+                            stream_id,
+                        )
+                        if failure is not None:
+                            # Final drain of runs.stream first so a real run.failed / run.cancelled
+                            # terminal event wins over a generic dead-letter notice.
+                            for _ in range(20):
+                                if translator.finished:
+                                    break
+                                try:
+                                    tail_entries, tail_id = await asyncio.to_thread(
+                                        _read_stream_page,
+                                        client,
+                                        runs_key,
+                                        cursor,
+                                        100,
+                                        "event",
+                                        only_this_run,
+                                    )
+                                except Exception:
+                                    break
+                                if tail_id is None:
+                                    break
+                                cursor = tail_id
+                                for entry in tail_entries:
+                                    for ev in translator.translate(entry):
+                                        yield format_agui_sse(ev)
+                                    if translator.finished:
+                                        break
+                            if not translator.finished:
+                                fail_code, fail_msg = failure
+                                for ev in translator.error_events(fail_msg, fail_code):
+                                    yield format_agui_sse(ev)
+                            break
+
+                    if now - last_sent >= SSE_KEEPALIVE_INTERVAL_S:
+                        yield ": keepalive\n\n"
+                        last_sent = now
+
+                    if last_id is not None:
+                        # Advance immediately past skipped/other-run pages without sleeping.
+                        await asyncio.sleep(0)
+                        continue
+
+                    await asyncio.sleep(SSE_POLL_INTERVAL_S)
+            finally:
+                if not translator.finished:
+                    _request_cancel()
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     def _event_name(entry: dict[str, Any]) -> str:
         return entry["event"]

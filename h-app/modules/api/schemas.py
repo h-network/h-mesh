@@ -202,6 +202,23 @@ class RunCancelResponse(BaseModel):
     status: Literal["cancel_requested"]
 
 
+class RunAgentInput(_Open):
+    """AG-UI 1.0 ``RunAgentInput`` request payload for ``POST /agents/{agent}/ag-ui``."""
+
+    threadId: str = Field(description="conversation thread id; hashed to an isolated ChatMemory context (`agui-<24 hex>`)")
+    runId: str = Field(description="caller-chosen AG-UI run identifier echoed in RUN_STARTED and RUN_FINISHED")
+    messages: list[dict[str, Any]] = Field(
+        description="conversation messages; the latest `role == 'user'` entry supplies the prompt (string or `[{'type':'text','text':'...'}]` parts)"
+    )
+    protocolVersion: str | None = Field(default=None, description="optional AG-UI protocol version (e.g. `1.0`)")
+    parentRunId: str | None = None
+    state: Any = None
+    tools: list[dict[str, Any]] | None = None
+    context: list[dict[str, Any]] | None = None
+    forwardedProps: dict[str, Any] | None = None
+    resume: Any = None
+
+
 # --- deliveries and dead letters ---------------------------------------------
 
 class DeliveryLocation(BaseModel):
@@ -287,4 +304,4 @@ class AgentUsageResponse(BaseModel):
     summary: AgentUsageSummary
 
 
-REQUEST_MODELS = (HireRequest, ProviderWriteRequest)
+REQUEST_MODELS = (HireRequest, ProviderWriteRequest, RunAgentInput)

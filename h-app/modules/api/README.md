@@ -408,3 +408,58 @@ fix that only narrows a bug without resolving the case that prompted it is
 worse than an honestly absent field. `office send --reply-to` is exact
 because the replying agent (or OpenShell's automatic reply path) states
 which envelope it means, rather than something else guessing.
+
+## AG-UI 1.0 streaming endpoint (`POST /agents/{agent}/ag-ui`)
+
+`modules/api/agui.py` exposes a zero-dependency **AG-UI 1.0** (`RunAgentInput`)
+HTTP/SSE adapter at `POST /agents/{agent}/ag-ui` so headless h-mesh agents plug
+directly into OpenBot, CopilotKit, and any AG-UI 1.0 client without extra
+packages.
+
+- **Auth & eligibility:** operator token only (`403` for `coop.*` tokens),
+  enrolled agent (`404` otherwise), and `port_type == "headless"` (`400` for
+  `tmux`, `openshell`, `api`, or `host`).
+- **Input validation (`400` before any envelope is sent):** requires non-empty
+  `threadId`, `runId`, and `messages` containing at least one `role == "user"`
+  entry with non-empty text (either a plain string or an AG-UI text-part list
+  `[{"type": "text", "text": "..."}]`); rejects lone UTF-8 surrogates without
+  echoing raw secrets. Optional AG-UI 1.0 fields (`protocolVersion`,
+  `parentRunId`, `state`, `tools`, `context`, `forwardedProps`, `resume`) are
+  accepted and tolerated.
+- **Deterministic thread memory:** `agui_thread_context(threadId)` hashes
+  `threadId` to `agui-<24 hex>` (29 chars, `[a-z0-9-]`), isolating AG-UI
+  threads in `ChatMemory` from raw user context names.
+- **Race-free streaming & translation:** snapshots the newest `runs.stream`
+  cursor **before** calling `send()`, then streams compact AG-UI 1.0 SSE frames
+  (`data: <json>\n\n`, `Content-Type: text/event-stream`,
+  `Cache-Control: no-cache`, `X-Accel-Buffering: no`) with periodic
+  `: keepalive\n\n` comments:
+  - `RUN_STARTED` (emitted once, first, with `protocolVersion: "1.0"`)
+  - `TEXT_MESSAGE_START` -> `TEXT_MESSAGE_CONTENT` -> `TEXT_MESSAGE_END`
+    (deduplicates `assistant.message` repeats after `assistant.delta`, supports
+    whole-message-only vendors and `run.completed` `response`-only fallbacks)
+  - `TOOL_CALL_START` -> `TOOL_CALL_END` (any still-open tool calls and text
+    messages are closed before terminal events)
+  - `RUN_FINISHED` (`outcome: {"type": "success"}` or `{"type": "cancelled"}`)
+    or `RUN_ERROR` (`message`, `code`)
+- **Failure, timeout, and disconnect safety:** checks delivery receipts /
+  dead-letter queues so pre-spawn failures emit `RUN_ERROR` instead of hanging;
+  enforces `AGUI_RUN_TIMEOUT_S` (default `3600`s); and if the HTTP client
+  disconnects before a terminal event, writes the TTL-bounded
+  `lib.run_control.cancel_key` for `stream_id` (best-effort) so the headless
+  run terminates cleanly.
+
+Example (OpenBot / CopilotKit / curl):
+
+```sh
+curl -N -X POST \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "threadId": "thread-123",
+    "runId": "run-001",
+    "protocolVersion": "1.0",
+    "messages": [{"role": "user", "content": "Summarize today'\''s status"}]
+  }' \
+  http://127.0.0.1:8080/agents/analyst/ag-ui
+```
