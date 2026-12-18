@@ -142,6 +142,10 @@ synchronous and precede the kick, so a broadcast pays one `XADD` per recipient
 before delivery starts. `GET /messages` in `modules/api`
 serves it.
 
+The same record is also appended, as `{"event": "message", ...}`, to the capped
+`<pod>:<tenant>:events` stream that `GET /events/stream` reads (best effort and
+independent of the feed write).
+
 ## Delivery trace
 
 `receipts.trace()` reports where one `stream_id` is by scanning egress, ingress,

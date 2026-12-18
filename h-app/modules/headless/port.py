@@ -23,9 +23,12 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 
 import redis
@@ -40,9 +43,12 @@ from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib.git_identity import git_identity_env, restore_unmanaged_git_config_system
 from lib.h_agent_contract import (
+    STREAM_LINE_MAX_BYTES,
     HeadlessResult,
+    StreamAccumulator,
     build_headless_command,
     build_json_stdin,
+    live_event,
     parse_json_result,
 )
 from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workdir
@@ -60,6 +66,17 @@ USAGE_MAX_ENTRIES = 500
 
 # A hung vendor CLI must not hold the delivery lock forever.
 RUN_TIMEOUT_SECONDS = 3600
+
+# Live run events: a bounded stream per agent and one office-wide stream that
+# also carries message and alert events (see modules/api/server.py /events/stream).
+RUNS_STREAM_RESOURCE = "runs.stream"
+EVENTS_RESOURCE = "events"
+EVENTS_MAXLEN = 1000
+# `POST /agents/{agent}/runs/{id}/cancel` sets `run.cancel.<stream_id|run_id>`.
+CANCEL_KEY_PREFIX = "run.cancel."
+CANCEL_POLL_SECONDS = 0.5
+KILL_GRACE_SECONDS = 5.0
+STDERR_KEEP_BYTES = 65536
 
 
 def _text(raw) -> str | None:
@@ -178,21 +195,205 @@ def _seed_guide(
         log_record(MODULE, "warning", destination=agent, reason=f"guide seeding failed: {exc}")
 
 
-def _run_h_agent(
-    command: list[str], stdin: str, env: dict[str, str], cwd: str, cli: str
-) -> HeadlessResult:
-    """Spawn ``h-agent run``; the outcome is always a HeadlessResult."""
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _set_presence(r, pod: str, tenant: str, agent: str, state: str) -> None:
+    """Best-effort live presence: ``working`` while a run is in flight, else ``idle``."""
+    now = _now_iso()
     try:
-        proc = subprocess.run(
-            command, input=stdin, capture_output=True, text=True,
-            env=env, cwd=cwd, timeout=RUN_TIMEOUT_SECONDS, check=False,
+        r.hset(prefix(pod, tenant, agent=agent, resource="presence"),
+               mapping={"state": state, "since": now, "last_activity": now})
+    except Exception as exc:  # presence is advisory; it must never fail a delivery
+        log_record(MODULE, "warning", destination=agent, reason=f"presence write failed: {type(exc).__name__}")
+
+
+class _RunEvents:
+    """Publishes a run's privacy-reduced events, best effort, to both live streams."""
+
+    def __init__(self, r, pod: str, tenant: str, agent: str, *, stream_id, correlation_id, context):
+        self.r, self.agent = r, agent
+        self.runs_key = prefix(pod, tenant, agent=agent, resource=RUNS_STREAM_RESOURCE)
+        self.events_key = prefix(pod, tenant, resource=EVENTS_RESOURCE)
+        self.base = {"agent": agent, "stream_id": stream_id, "correlation_id": correlation_id, "context": context}
+        self.last_sequence = 0
+        self.run_id: str | None = None
+        self.terminal_sent = False
+
+    def publish(self, event: dict) -> None:
+        """`event` is already `live_event`-reduced."""
+        self.last_sequence = max(self.last_sequence, event.get("sequence", 0))
+        self.run_id = self.run_id or event.get("run_id")
+        if event.get("type") in ("run.completed", "run.failed", "run.cancelled"):
+            self.terminal_sent = True
+        record = {"ts": _now_iso(), **self.base, **event}
+        try:
+            pipe = self.r.pipeline(transaction=False)
+            pipe.xadd(self.runs_key, {"event": json.dumps(record, separators=(",", ":"))},
+                      maxlen=EVENTS_MAXLEN, approximate=True)
+            pipe.xadd(self.events_key, {"data": json.dumps({"event": "run", **record}, separators=(",", ":"))},
+                      maxlen=EVENTS_MAXLEN, approximate=True)
+            pipe.execute()
+        except Exception as exc:
+            log_record(MODULE, "warning", destination=self.agent, reason=f"run event publish failed: {type(exc).__name__}")
+
+    def synthesize_terminal(self, kind: str, *, code: str | None = None, message: str | None = None) -> None:
+        """The run ended without its own terminal event (killed, timed out, cut off)."""
+        if self.terminal_sent:
+            return
+        event = {
+            "run_id": self.run_id or "unknown", "provider": "h-mesh",
+            "sequence": self.last_sequence + 1, "type": kind,
+            "status": kind.split(".", 1)[1],
+        }
+        if code:
+            event["error"] = {"code": code, **({"message": message} if message else {})}
+        self.publish(event)
+
+
+def _terminate(proc: subprocess.Popen) -> None:
+    """SIGTERM the child's whole process group, then SIGKILL if it lingers."""
+    for sig, wait in ((signal.SIGTERM, KILL_GRACE_SECONDS), (signal.SIGKILL, KILL_GRACE_SECONDS)):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=wait)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    # Anything left in the group after the leader exited is still ours to stop.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _run_h_agent(
+    command: list[str], stdin: str, env: dict[str, str], cwd: str, cli: str,
+    *, on_event=None, cancelled=None,
+) -> HeadlessResult:
+    """Spawn ``h-agent run --stream`` in its own process group; the outcome is always a HeadlessResult.
+
+    Each accepted event goes to ``on_event`` (live view). ``cancelled(run_id)``
+    is polled while output is read; when true the whole process group is
+    terminated and the result is ``cancelled`` with nothing salvaged from the
+    partial answer. ``RUN_TIMEOUT_SECONDS`` bounds the run the same way.
+    """
+    try:
+        proc = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, cwd=cwd, start_new_session=True,
         )
     except FileNotFoundError as exc:
         # Nothing was spawned: provably no effect.
         raise DeadLetter(f"h-agent not found: {exc}") from exc
-    except subprocess.TimeoutExpired:
+
+    stderr_parts: list[bytes] = []
+
+    def pump_stderr() -> None:
+        kept = 0
+        for chunk in iter(lambda: proc.stderr.read(4096), b""):
+            if kept < STDERR_KEEP_BYTES:
+                stderr_parts.append(chunk[: STDERR_KEEP_BYTES - kept])
+                kept += len(chunk)
+
+    def push_stdin() -> None:
+        try:
+            proc.stdin.write(stdin.encode("utf-8"))
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    workers = [threading.Thread(target=pump_stderr, daemon=True), threading.Thread(target=push_stdin, daemon=True)]
+    for worker in workers:
+        worker.start()
+
+    acc = StreamAccumulator(expected_provider=cli)
+    outcome = None  # "timeout" | "cancelled"
+    buf = b""
+    skipping = False
+    fd = proc.stdout.fileno()
+    deadline = time.monotonic() + RUN_TIMEOUT_SECONDS
+    last_cancel_check = 0.0
+
+    def handle(line: bytes) -> None:
+        event = acc.feed(line)
+        if event is not None and on_event is not None:
+            try:
+                on_event(event)
+            except Exception as exc:  # live view is advisory
+                log_record(MODULE, "warning", reason=f"run event handler failed: {type(exc).__name__}")
+
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                outcome = "timeout"
+                break
+            if cancelled is not None and now - last_cancel_check >= CANCEL_POLL_SECONDS:
+                last_cancel_check = now
+                try:
+                    if cancelled(acc.run_id):
+                        outcome = "cancelled"
+                        break
+                except Exception:
+                    pass
+            ready, _, _ = select.select([fd], [], [], min(0.2, max(0.0, deadline - now)))
+            if not ready:
+                if proc.poll() is not None:
+                    break  # exited without closing the pipe (a grandchild holds it)
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break  # EOF
+            buf += chunk
+            while True:
+                newline = buf.find(b"\n")
+                if newline < 0:
+                    break
+                line, buf = buf[:newline], buf[newline + 1:]
+                if skipping:
+                    skipping = False  # the tail of an oversized line
+                else:
+                    handle(line)
+            if len(buf) > STREAM_LINE_MAX_BYTES:
+                buf, skipping = b"", True
+        if outcome is None and buf and not skipping:
+            handle(buf)
+    except BaseException:
+        _terminate(proc)
+        raise
+
+    if outcome is not None:
+        _terminate(proc)
+    else:
+        try:
+            proc.wait(timeout=KILL_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            _terminate(proc)
+    for worker in workers:
+        worker.join(timeout=2)
+    for pipe in (proc.stdout, proc.stderr):
+        try:
+            pipe.close()
+        except OSError:
+            pass
+    stderr = b"".join(stderr_parts).decode("utf-8", "replace")
+    if outcome == "timeout":
         return parse_json_result("", 124, "timed out")
-    return parse_json_result(proc.stdout, proc.returncode, proc.stderr, expected_provider=cli)
+    if outcome == "cancelled":
+        return HeadlessResult(
+            returncode=130, status="cancelled", run_id=acc.run_id, provider=acc.provider,
+            error={"code": "cancelled", "message": "cancelled by request"}, stderr=stderr,
+        )
+    return acc.finalize(proc.returncode if proc.returncode is not None else 1, stderr)
 
 
 def _record_usage(r, pod: str, tenant: str, agent: str, cli: str, stream_id, result: HeadlessResult) -> None:
@@ -263,6 +464,7 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
     try:
         command = build_headless_command(
             cli, input_json=context is not None, model=model, effort=effort, provider=provider,
+            stream=True,
         )
     except ValueError as exc:
         raise DeadLetter(str(exc)) from exc
@@ -283,7 +485,35 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         MODULE, "headless_run_started", stream_id=stream_id, correlation_id=correlation_id,
         source=source, destination=agent, evidence=cli,
     )
-    result = _run_h_agent(command, stdin, env, cwd, cli)
+    events = _RunEvents(r, pod, tenant, agent, stream_id=stream_id, correlation_id=correlation_id, context=context)
+
+    def cancel_requested(run_id) -> bool:
+        keys = [stream_id, run_id]
+        for ident in keys:
+            if isinstance(ident, str) and ident:
+                try:
+                    validate_segment(ident)
+                except KeyError:
+                    continue
+                if r.exists(prefix(pod, tenant, agent=agent, resource=f"{CANCEL_KEY_PREFIX}{ident}")):
+                    return True
+        return False
+
+    _set_presence(r, pod, tenant, agent, "working")
+    try:
+        result = _run_h_agent(
+            command, stdin, env, cwd, cli,
+            on_event=lambda event: events.publish(live_event(event)), cancelled=cancel_requested,
+        )
+        if result.status == "cancelled":
+            events.synthesize_terminal("run.cancelled")
+        elif not events.terminal_sent:
+            events.synthesize_terminal(
+                "run.failed", code=(result.error or {}).get("code", "run_failed"),
+                message=(result.error or {}).get("message"),
+            )
+    finally:
+        _set_presence(r, pod, tenant, agent, "idle")
     _record_usage(r, pod, tenant, agent, cli, stream_id, result)
     log_record(
         MODULE, "headless_run_finished", stream_id=stream_id, correlation_id=correlation_id,
@@ -291,6 +521,8 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         reason=f"exit={result.returncode} run_id={result.run_id}"
         + (f" error={result.error.get('code')}" if result.error else ""),
     )
+    if result.status == "cancelled":
+        raise DeadLetter("h-agent run cancelled by request; no reply was produced")
     if not result.ok:
         code = (result.error or {}).get("code", "run_failed")
         raise DeadLetter(f"h-agent run did not complete: status={result.status} exit={result.returncode} code={code}")

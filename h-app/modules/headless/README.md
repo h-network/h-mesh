@@ -1,7 +1,7 @@
 # headless module
 
 The delivery port for agents whose `port_type` is `headless`. Each `Message`
-runs exactly one `h-agent run <cli> --json -` process and the opener sends the
+runs exactly one `h-agent run <cli> --stream -` process and the opener sends the
 reply itself (there is no pane or sandbox to paste into). It replaces the old
 `claude_sdk` port. The h-agent contract is pinned to h-network/h-agent
 `h-agent-dev/middleware` @ `afec06a` (`docs/run.md`, `docs/sessions.md`); the
@@ -47,6 +47,38 @@ and a string `response` commits the raw `(text, response)` with
 `stream_id` writes nothing. A failed or cancelled run commits nothing and
 dead-letters the envelope. `--session` is never used. `ListContexts` replies
 with the agent's live contexts.
+
+## Live run events, presence and cancellation
+
+The port reads `h-agent run --stream` (JSON Lines, `docs/run.md`) line by line
+instead of waiting for one result; `lib/h_agent_contract.py`'s
+`StreamAccumulator` folds it into the same `HeadlessResult` a `--json` run gave,
+so nothing downstream changed. **Only the terminal event is trusted**: a
+`run.completed` needs a valid result and exit 0; `run.failed` and
+`run.cancelled` carry no response, and partial `assistant.delta` /
+`assistant.message` text is a live draft that is never committed or replied. A
+stream with no terminal event is a failed `incomplete_stream`. The child runs in
+its own process group.
+
+- **Live events** (best effort; a Redis fault never fails the delivery) go to
+  the per-agent `runs.stream` and the office-wide `events` stream (both capped
+  at about 1000 entries; the latter also carries `message` and `alert` events
+  for `GET /events/stream`). A record is `{ts, agent, stream_id,
+  correlation_id, context, run_id, sequence, type, text?, tool?, call_id?,
+  status?, duration_ms?, usage?, error?}`: draft text is cut, and tool arguments,
+  raw output, stderr and the final response are never published. A run that
+  ends without its own terminal event (killed, timed out, cut off) gets a
+  synthesized `run.cancelled` / `run.failed`.
+- **Presence**: the `presence` hash is `working` from just before the run until
+  `finally`, then `idle` (`since` and `last_activity` are set on each change).
+  A write failure is logged, never raised.
+- **Cancellation**: `POST /agents/{agent}/runs/{run_id}/cancel` sets a
+  300-second `run.cancel.<run_id|stream_id>` key. The port polls it every half
+  second while reading output; on a hit it sends `SIGTERM` to the process group,
+  `SIGKILL` after 5 s, publishes `run.cancelled`, commits **nothing** to
+  `ChatMemory`, and dead-letters the message as cancelled (the sender gets the
+  usual failure notice, never an invented reply). `RUN_TIMEOUT_SECONDS` kills the
+  group the same way.
 
 ## Workspace guide (`AGENTS.md`)
 

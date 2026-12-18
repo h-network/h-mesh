@@ -194,6 +194,14 @@ class ContextRemovedResponse(BaseModel):
     removed: int
 
 
+# --- runs ----------------------------------------------------------------------
+
+class RunCancelResponse(BaseModel):
+    agent: str
+    run_id: str
+    status: Literal["cancel_requested"]
+
+
 # --- deliveries and dead letters ---------------------------------------------
 
 class DeliveryLocation(BaseModel):

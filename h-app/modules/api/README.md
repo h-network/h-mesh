@@ -152,6 +152,27 @@ bad entries cannot stall those two. The mailbox, activity and alerts REST
 endpoints still derive `next_cursor` from the entries they return, so a page made
 only of bad entries there can repeat.
 
+### Live runs and the unified event stream
+
+Operator token only (cooperation tokens receive `403`):
+
+- `GET /agents/{agent}/runs/stream?after=&stream_id=` is SSE (`event: run`) of a
+  headless agent's live run events (`modules/headless/README.md` lists the fields
+  and what is never published). `stream_id` (32 lowercase hex, else `400`)
+  narrows it to one message; `after` or `Last-Event-ID` resumes. `404` for an
+  unknown agent, `400` for one that is not headless/openshell.
+- `POST /agents/{agent}/runs/{run_id}/cancel` returns `202 {agent, run_id,
+  status: "cancel_requested"}` and sets a 300-second marker the port polls; the
+  run's process group is then terminated and the message dead-lettered as
+  cancelled. `run_id` is an h-agent run id or the message's `stream_id`
+  (lowercase letters, digits and hyphens, else `400`).
+- `GET /events/stream?after=` multiplexes the office onto ONE SSE connection:
+  `event: message` (the same records as `/messages`), `event: run` and `event:
+  alert` (watchdog alerts), from the capped `events` stream the switch, the
+  headless port and the watchdog each write best effort. Unknown or unreadable
+  entries are skipped and the cursor still advances. `/messages/stream` and
+  `/alerts/stream` are unchanged.
+
 ### Typed OpenAPI
 
 `/openapi.json` is OpenAPI 3.1 with named Pydantic v2 models
