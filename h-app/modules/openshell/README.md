@@ -157,8 +157,8 @@ are scoped strictly to one `ExecSandbox` call:
 Every turn (`Message`, `Command`, `Attachment`) runs `h-agent run --stream` and
 is driven over the gateway's server-streaming `ExecSandbox` RPC through
 `OpenShellClient.exec_sandbox_stream()`, which returns a cancellable
-`ExecStream` (the raw gRPC call; `exec_sandbox()` is unchanged and stays
-buffered for the small setup/credential/wipe execs). stdout is split into
+`ExecStream` (the raw gRPC call; `exec_sandbox()` stays buffered for the small
+setup/credential/wipe execs). stdout is split into
 JSON Lines and folded by the shared `lib.h_agent_contract.StreamAccumulator`,
 so a `--stream` run is judged by the same rules as the headless port: only
 a terminal event whose declared `status` matches its type counts (a missing,
@@ -176,9 +176,11 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   stream opens and `idle` afterwards, on every outcome.
 - **Cancellation:** `POST /agents/{agent}/runs/{id}/cancel` sets the
   `lib.run_control.cancel_key` marker (by `stream_id` or h-agent `run_id`). It is
-  checked before anything is executed, polled every 0.5s while the stream is
-  read, and checked once more after the stream ends and before `ChatMemory` is
-  committed or a reply is sent. On cancel the `ExecSandbox` RPC is cancelled;
+  checked before anything is written or executed (an `Attachment` is not even
+  written into the sandbox), again right before the RPC is dispatched (git
+  seeding and credential writes take time; the credential file is still wiped),
+  polled every 0.5s while the stream is read, and checked once more after the
+  stream ends and before `ChatMemory` is committed or a reply is sent. On cancel the `ExecSandbox` RPC is cancelled;
   the message is dead-lettered as cancelled and nothing is committed or sent.
   **Boundary:** cancelling the RPC does not by itself signal the process inside
   the sandbox (unlike headless, no `SIGTERM` reaches `h-agent`, so no
@@ -186,10 +188,25 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   remote process is the gateway's behaviour.
 - **Failure model:** the prompt is UTF-8 encoded before any sandbox call, so a
   lone surrogate is a clean pre-effect `DeadLetter`. A transport failure after
-  the stream opened publishes `run.failed` (`gateway_unavailable`) and stays an
-  unresolved delivery, since the command may have run. `exec_sandbox_stream`
-  is not pinned to the sandbox's owner replica (the SDK documents that a
-  non-owner replica relays the call).
+  the stream opened (or a malformed stream: a second `exit` record, or any
+  record after the first) publishes `run.failed` (`gateway_unavailable`) and
+  stays an unresolved delivery, since the command may have run. Usage a
+  terminal line had already reported before the failure is kept: it is in that
+  `run.failed` and in `headless.usage`.
+- **Bounded memory:** the reader thread hands output to the consumer through a
+  1 MiB byte-bounded buffer, so a slow consumer stalls the RPC (gRPC flow
+  control pushes back) instead of buffering the run; the buffer is closed on
+  every exit so the reader can never be stranded on it when a run is
+  cancelled. `ExecStream` retains no stdout and `STDERR_KEEP_BYTES` (64 KiB) of
+  stderr; `exec_sandbox_stream` is not pinned to the sandbox's owner replica
+  (the SDK documents that a non-owner replica relays the call).
+- **SDK layouts:** both openshell 0.0.116 (exec addressed by sandbox *id*, no
+  workspace; request fields `sandbox_id` + `timeout_seconds`) and 0.1.x (sandbox
+  *name* + keyword-only `workspace`; `workspace_scope`, `sandbox`,
+  `execution_timeout`) are supported. `exec_sandbox` picks by the SDK `exec`
+  signature and `exec_sandbox_stream` by the proto descriptor; the client
+  remembers the id -> name of every sandbox it hands out so callers keep
+  passing ids.
 - **Timeout:** the gateway is asked for a 3600s execution timeout; the local
   deadline adds 15s of headroom, then the RPC is cancelled.
 

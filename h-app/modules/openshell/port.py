@@ -32,6 +32,7 @@ Conversation continuity is owned by h-mesh via plain-Redis `ChatMemory`
 from __future__ import annotations
 
 import base64
+import collections
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
@@ -43,7 +44,7 @@ import threading
 import time
 
 import redis
-from openshell import ExecResult
+from openshell import ExecChunk, ExecResult
 
 from core.channels import DeadLetter, receive, send
 from core.dispatch import delivery_lock
@@ -88,6 +89,10 @@ EVENTS_RESOURCE = "events"
 EVENTS_MAXLEN = 1000
 CANCEL_POLL_SECONDS = 0.5
 CANCEL_GRACE_SECONDS = 5.0
+# Backpressure and retention bounds: the reader may hold this many bytes of
+# stream output ahead of the consumer, and a run keeps this much stderr.
+QUEUE_MAX_BYTES = 1 << 20
+STDERR_KEEP_BYTES = 65536
 
 _CODEX_AUTH_PATH = "/sandbox/.codex/auth.json"
 _AGY_AUTH_PATH = "/sandbox/.gemini/antigravity-cli/antigravity-oauth-token"
@@ -516,31 +521,97 @@ def _cancelled_result(acc: StreamAccumulator | None, returncode: int, stderr: st
     return acc.keep_reported(result) if acc else result
 
 
+class _UnresolvedRun(OpenShellUnavailable):
+    """The exec stream failed after the run may have started; carries what was reported.
+
+    ``result`` is the failed ``HeadlessResult`` (with any usage / duration a
+    terminal line had already reported) so the caller can still publish
+    ``run.failed`` and record usage while re-raising: the delivery stays
+    unresolved, not dead.
+    """
+
+    def __init__(self, message: str, result: HeadlessResult):
+        super().__init__(message)
+        self.result = result
+
+
+class _BoundedItems:
+    """Hand-off between the RPC reader thread and the consumer, bounded by BYTES.
+
+    ``put`` blocks while the buffer holds ``QUEUE_MAX_BYTES`` (an item is always
+    admitted into an empty buffer, so one oversized chunk cannot deadlock) --
+    that stalls the reader, which stops pulling from the gRPC stream and lets
+    its flow control push back on the sandbox. ``close`` wakes a blocked
+    ``put`` and makes it (and every later one) return False, so the reader
+    thread can never be stranded on a full buffer when the consumer is gone.
+    """
+
+    def __init__(self, max_bytes: int):
+        self._max = max_bytes
+        self._items: collections.deque = collections.deque()
+        self._bytes = 0
+        self._closed = False
+        self._cond = threading.Condition()
+
+    def put(self, kind: str, value=None) -> bool:
+        size = len(value.data) if isinstance(value, ExecChunk) else 0
+        with self._cond:
+            while self._items and self._bytes + size > self._max and not self._closed:
+                self._cond.wait(0.2)
+            if self._closed:
+                return False
+            self._items.append((kind, value, size))
+            self._bytes += size
+            self._cond.notify_all()
+            return True
+
+    def get(self, timeout: float):
+        with self._cond:
+            if not self._items:
+                self._cond.wait(timeout)
+            if not self._items:
+                raise queue.Empty
+            kind, value, size = self._items.popleft()
+            self._bytes -= size
+            self._cond.notify_all()
+            return kind, value
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._items.clear()
+            self._bytes = 0
+            self._cond.notify_all()
+
+
 def _consume_stream(stream, cli: str, on_event, cancelled) -> HeadlessResult:
     """Read one ``ExecSandbox`` stream to the end; the outcome is always a HeadlessResult.
 
-    A reader thread blocks on the RPC; this thread splits stdout into
-    ``--stream`` lines for the shared ``StreamAccumulator`` (each accepted
-    event goes to ``on_event``) and polls ``cancelled(run_id)`` while it waits.
-    On cancel or timeout the RPC itself is cancelled and the stream gets
-    ``CANCEL_GRACE_SECONDS`` to wind down. A transport failure with no cancel
-    in progress is re-raised: the process may have run, so it is unresolved.
+    A reader thread blocks on the RPC and feeds a byte-bounded buffer
+    (``_BoundedItems``); this thread splits stdout into ``--stream`` lines for
+    the shared ``StreamAccumulator`` (each accepted event goes to ``on_event``)
+    and polls ``cancelled(run_id)`` while it waits. Stderr is drained but only
+    ``STDERR_KEEP_BYTES`` of it are kept. On cancel or timeout the RPC itself
+    is cancelled and the stream gets ``CANCEL_GRACE_SECONDS`` to wind down; on
+    every exit the buffer is closed and the RPC cancelled, so the reader thread
+    never outlives the run. A transport failure with no cancel in progress is
+    raised as ``_UnresolvedRun``: the process may have run, so it is unresolved.
     A cancel marker that arrives after the stream ended still wins.
     """
-    items: queue.Queue = queue.Queue()
+    items = _BoundedItems(QUEUE_MAX_BYTES)
 
     def reader() -> None:
         try:
             for item in stream:
-                items.put(("item", item))
-            items.put(("end", None))
+                if not items.put("item", item):
+                    return
+            items.put("end")
         except BaseException as exc:  # handed to the consuming thread
-            items.put(("error", exc))
-
-    threading.Thread(target=reader, daemon=True, name="openshell-exec-reader").start()
+            items.put("error", exc)
 
     acc = StreamAccumulator(expected_provider=cli)
     stderr_parts: list[bytes] = []
+    stderr_kept = 0
     exec_result = None
     failure: BaseException | None = None
     outcome = None  # "timeout" | "cancelled"
@@ -548,6 +619,7 @@ def _consume_stream(stream, cli: str, on_event, cancelled) -> HeadlessResult:
     deadline = time.monotonic() + RUN_TIMEOUT_SECONDS + LOCAL_DEADLINE_HEADROOM_SECONDS
     grace_deadline = None
     last_cancel_check = 0.0
+    ended = False
 
     def handle(line: bytes) -> None:
         event = acc.feed(line)
@@ -580,50 +652,66 @@ def _consume_stream(stream, cli: str, on_event, cancelled) -> HeadlessResult:
         if len(buf) > STREAM_LINE_MAX_BYTES:
             buf, skipping = b"", True
 
-    while True:
-        now = time.monotonic()
-        if outcome is None:
-            if now >= deadline:
-                outcome, grace_deadline = "timeout", now + CANCEL_GRACE_SECONDS
-                stream.cancel()
-            elif cancelled is not None and now - last_cancel_check >= CANCEL_POLL_SECONDS:
-                last_cancel_check = now
-                if check_cancel():
-                    outcome, grace_deadline = "cancelled", now + CANCEL_GRACE_SECONDS
+    threading.Thread(target=reader, daemon=True, name="openshell-exec-reader").start()
+    try:
+        while True:
+            now = time.monotonic()
+            if outcome is None:
+                if now >= deadline:
+                    outcome, grace_deadline = "timeout", now + CANCEL_GRACE_SECONDS
                     stream.cancel()
-        elif now >= grace_deadline:
-            break
-        try:
-            kind, value = items.get(timeout=0.2)
-        except queue.Empty:
-            continue
-        if kind == "end":
-            break
-        if kind == "error":
-            failure = value
-            break
-        if isinstance(value, ExecResult):
-            exec_result = value
-        elif value.stream == "stdout":
-            feed_stdout(value.data)
-        else:
-            stderr_parts.append(value.data)
+                elif cancelled is not None and now - last_cancel_check >= CANCEL_POLL_SECONDS:
+                    last_cancel_check = now
+                    if check_cancel():
+                        outcome, grace_deadline = "cancelled", now + CANCEL_GRACE_SECONDS
+                        stream.cancel()
+            elif now >= grace_deadline:
+                break
+            try:
+                kind, value = items.get(0.2)
+            except queue.Empty:
+                continue
+            if kind == "end":
+                ended = True
+                break
+            if kind == "error":
+                failure = value
+                break
+            if isinstance(value, ExecResult):
+                exec_result = value
+            elif value.stream == "stdout":
+                feed_stdout(value.data)
+            elif stderr_kept < STDERR_KEEP_BYTES:  # always drained, only a bounded part is kept
+                stderr_parts.append(value.data[: STDERR_KEEP_BYTES - stderr_kept])
+                stderr_kept += len(value.data)
+    finally:
+        # Every exit (grace over, an unexpected error): release a reader blocked on a
+        # full buffer and abort the RPC if the stream did not end by itself.
+        items.close()
+        if not ended:
+            stream.cancel()
     if buf and not skipping:
         handle(buf)
     if outcome is None and failure is None and exec_result is not None and check_cancel():
         outcome = "cancelled"  # a marker that arrived between polls still wins
 
-    if failure is not None and outcome is None:
-        raise failure
-    stderr = exec_result.stderr if exec_result is not None else b"".join(stderr_parts).decode("utf-8", "replace")
+    stderr = exec_result.stderr if exec_result is not None and exec_result.stderr else b"".join(stderr_parts).decode("utf-8", "replace")
+    stderr = stderr[:STDERR_KEEP_BYTES]
     returncode = exec_result.exit_code if exec_result is not None else 1
+    if outcome is None and (failure is not None or exec_result is None):
+        # The process may have run: unresolved. Whatever a terminal line already
+        # reported (usage, duration, ids) is kept for the caller to publish and record.
+        partial = acc.keep_reported(HeadlessResult(
+            returncode=1, status="failed", run_id=acc.run_id, provider=acc.provider, stderr=stderr,
+            error={"code": "gateway_unavailable", "message": "the exec stream failed"},
+        ))
+        if isinstance(failure, OpenShellUnavailable) or failure is None:
+            raise _UnresolvedRun(str(failure or "exec stream ended without an exit event"), partial) from failure
+        raise failure
     if outcome == "timeout":
         return acc.keep_reported(parse_json_result("", 124, "timed out"))
     if outcome == "cancelled":
         return _cancelled_result(acc, returncode, stderr)
-    if exec_result is None:
-        # The stream closed without an exit event: nothing can be trusted.
-        raise OpenShellUnavailable("exec stream ended without an exit event")
     return acc.finalize(returncode, stderr)
 
 
@@ -656,9 +744,9 @@ def _exec_headless(
 
     Everything up to ``on_start`` is pre-effect and fails as a clean
     ``DeadLetter``: stdin is UTF-8 encoded before the sandbox is touched at
-    all, and a cancel marker already set is honoured before anything runs.
-    ``on_start`` is called right before the stream is opened (the run is now
-    in flight); ``on_event`` receives each accepted ``--stream`` event and
+    all, and a cancel marker is honoured before git seeding and again right
+    before the RPC is dispatched. ``on_start`` is called right before the
+    stream is opened (the run is now in flight); ``on_event`` receives each accepted ``--stream`` event and
     ``cancelled(run_id)`` is the cancel poll (see ``_consume_stream``).
     """
     stdin = _encode_stdin(stdin_text)
@@ -689,6 +777,10 @@ def _exec_headless(
     )
 
     def run() -> HeadlessResult:
+        # Git seeding and credential writes above took time: a cancel that landed
+        # meanwhile must stop the run BEFORE the RPC is dispatched.
+        if cancelled is not None and cancelled(None):
+            return _cancelled_result(None, 1, "")
         if on_start is not None:
             on_start()
         stream = client.exec_sandbox_stream(
@@ -724,17 +816,20 @@ def _run_turn(
     client: OpenShellClient,
     sbx_name: str,
     config: dict,
-    stdin_text: str,
+    stdin_text,
     *,
     context: str | None = None,
     input_format: str | None = None,
 ) -> HeadlessResult:
     """One live run: `_exec_headless` plus run events, presence and cancellation.
 
+    ``stdin_text`` is the prompt, or a callable returning it that runs only
+    after the first cancel check (an attachment's sandbox write lives there).
     Returns the final validated ``HeadlessResult`` (usage recorded, terminal
     event published, presence back to ``idle``). A pre-effect failure raises
     ``DeadLetter`` with nothing published; a transport failure after the run
-    started publishes ``run.failed`` and re-raises (unresolved, not dead).
+    started publishes ``run.failed`` (keeping any usage a terminal line had
+    already reported, and recording it) and re-raises (unresolved, not dead).
     """
     stream_id = envelope.get("stream_id")
     correlation_id = envelope.get("correlation_id")
@@ -765,30 +860,35 @@ def _run_turn(
 
     try:
         try:
-            result = _exec_headless(
-                client,
-                sbx_name,
-                cli,
-                stdin_text,
-                profile=config["profile"],
-                agent=agent,
-                provider_name=config["provider"],
-                tenant=tenant,
-                model=config["model"],
-                effort=config["effort"],
-                skip_permissions=config["skip_permissions"],
-                claude_tools=config["claude_tools"],
-                input_format=input_format,
-                on_start=on_start,
-                on_event=lambda event: events.publish(live_event(event)),
-                cancelled=cancel_requested,
-            )
+            if cancel_requested(None):
+                result = _cancelled_result(None, 1, "")  # before anything, attachment write included
+            else:
+                result = _exec_headless(
+                    client,
+                    sbx_name,
+                    cli,
+                    stdin_text() if callable(stdin_text) else stdin_text,
+                    profile=config["profile"],
+                    agent=agent,
+                    provider_name=config["provider"],
+                    tenant=tenant,
+                    model=config["model"],
+                    effort=config["effort"],
+                    skip_permissions=config["skip_permissions"],
+                    claude_tools=config["claude_tools"],
+                    input_format=input_format,
+                    on_start=on_start,
+                    on_event=lambda event: events.publish(live_event(event)),
+                    cancelled=cancel_requested,
+                )
         except OpenShellUnavailable as exc:
             if started:
-                events.finish(HeadlessResult(
+                partial = getattr(exc, "result", None) or HeadlessResult(
                     returncode=1, status="failed", run_id=events.run_id, provider=events.provider,
                     error={"code": "gateway_unavailable", "message": "the exec stream failed"},
-                ))
+                )
+                events.finish(partial)
+                _record_usage(r, pod, tenant, agent, cli=cli, stream_id=stream_id, result=partial)
                 log_record(MODULE, "openshell_run_unresolved", stream_id=stream_id, destination=agent, reason=type(exc).__name__)
             raise
         if result.ok and cancel_requested(result.run_id):
@@ -1001,15 +1101,21 @@ def _deliver_attachment(
         raise DeadLetter("missing stream_id for attachment delivery")
 
     source = envelope.get("l2", {}).get("source", "unknown")
-    final_path = _write_attachment(
-        client, sbx_name, stream_id, validated.filename, validated.data
-    )
-    notice = (
-        f"[attachment from {source}] saved to {final_path} "
-        f"({validated.mime_type}, {len(validated.data)} bytes)"
-    )
-    if validated.caption:
-        notice += f"\n[attachment caption] {validated.caption}"
+
+    def write_and_notify() -> str:
+        # Runs only after `_run_turn`'s first cancel check: a cancelled
+        # attachment never reaches the sandbox.
+        final_path = _write_attachment(
+            client, sbx_name, stream_id, validated.filename, validated.data
+        )
+        notice = (
+            f"[attachment from {source}] saved to {final_path} "
+            f"({validated.mime_type}, {len(validated.data)} bytes)"
+        )
+        if validated.caption:
+            notice += f"\n[attachment caption] {validated.caption}"
+        return notice
+
     log_record(
         MODULE,
         "openshell_run_started",
@@ -1019,7 +1125,7 @@ def _deliver_attachment(
         destination=agent,
         evidence=config["cli"],
     )
-    result = _run_turn(r, pod, tenant, agent, envelope, client, sbx_name, config, notice)
+    result = _run_turn(r, pod, tenant, agent, envelope, client, sbx_name, config, write_and_notify)
     _finish_delivery(r, pod, tenant, agent, source, envelope, result=result)
 
 

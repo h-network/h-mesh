@@ -30,9 +30,14 @@ from lib.reply_correlation import was_delivered
 from lib.run_control import cancel_key
 from modules.openshell.client import OpenShellUnavailable
 from modules.openshell.naming import sandbox_name, short_name, workspace_name
+from modules.openshell import port as port_module
 from modules.openshell.port import (
+    QUEUE_MAX_BYTES,
+    STDERR_KEEP_BYTES,
     SUPPORTED_CLIS,
     USAGE_MAX_ENTRIES,
+    _consume_stream,
+    _UnresolvedRun,
     _deliver_text,
     _exec_headless,
     build_h_agent_run_command,
@@ -1084,6 +1089,143 @@ class OpenShellChatMemoryTests(unittest.TestCase):
         self.client.exec_sandbox.assert_not_called()
 
 
+def _line(**fields) -> bytes:
+    return (json.dumps({"run_id": "run-1", "provider": "claude", **fields}) + "\n").encode()
+
+
+class _ScriptedStream:
+    """A stream double that yields `items` (callables are invoked lazily) and records cancel()."""
+
+    def __init__(self, items):
+        self.items = items
+        self.cancelled = threading.Event()
+
+    def __iter__(self):
+        for item in self.items:
+            yield item() if callable(item) else item
+
+    def cancel(self):
+        self.cancelled.set()
+
+
+class OpenShellConsumeStreamTests(unittest.TestCase):
+    """`_consume_stream` in isolation (no Redis): bounded memory, backpressure, no stranded reader."""
+
+    def reader_threads(self):
+        return [t for t in threading.enumerate() if t.name == "openshell-exec-reader" and t.is_alive()]
+
+    def assert_no_reader_left(self):
+        deadline = time.monotonic() + 3
+        while self.reader_threads() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.reader_threads(), [])
+
+    def test_stderr_is_drained_but_only_a_bounded_part_is_kept(self):
+        chunk = ExecChunk(stream="stderr", data=b"e" * 65536)
+        drained = []
+        items = [ExecChunk(stream="stdout", data=_line(sequence=1, type="run.started"))]
+        items += [lambda: drained.append(1) or chunk for _ in range(200)]  # 12.5 MiB of stderr
+        items.append(ExecResult(1, "", ""))
+        result = _consume_stream(_ScriptedStream(items), "claude", None, None)
+        self.assertEqual(len(drained), 200)  # every chunk was consumed
+        self.assertEqual(result.error["code"], "incomplete_stream")
+        self.assertEqual(len(result.stderr), STDERR_KEEP_BYTES)
+
+    def test_stderr_from_the_final_result_is_bounded_too(self):
+        items = [ExecResult(1, "", "x" * (10 * STDERR_KEEP_BYTES))]
+        result = _consume_stream(_ScriptedStream(items), "claude", None, None)
+        self.assertEqual(len(result.stderr), STDERR_KEEP_BYTES)
+
+    def test_a_slow_consumer_stalls_the_reader_at_the_byte_bound(self):
+        produced = []
+        chunk = ExecChunk(stream="stderr", data=b"e" * 65536)
+        total = 400  # 25 MiB if nothing pushed back
+        items = [ExecChunk(stream="stdout", data=_line(sequence=1, type="run.started"))]
+        items += [lambda: produced.append(1) or chunk for _ in range(total)]
+        items.append(ExecChunk(stream="stdout", data=_line(
+            sequence=2, type="run.completed", status="completed", response="ok", duration_ms=1)))
+        items.append(ExecResult(0, "", ""))
+        seen_at_release = []
+        release = threading.Event()
+
+        def slow(event):  # the consumer is stuck in its first event handler
+            release.wait(10)
+
+        def let_go():
+            seen_at_release.append(len(produced))
+            release.set()
+
+        timer = threading.Timer(0.6, let_go)
+        timer.start()
+        result = _consume_stream(_ScriptedStream(items), "claude", slow, None)
+        timer.join()
+
+        self.assertTrue(result.ok)
+        self.assertEqual(len(produced), total)  # nothing was lost once the consumer caught up
+        # While stuck the reader got at most the buffer's worth (plus the item in flight) ahead.
+        self.assertLessEqual(seen_at_release[0], QUEUE_MAX_BYTES // 65536 + 2)
+        self.assertGreaterEqual(seen_at_release[0], 1)
+
+    def test_cancel_with_a_full_buffer_never_strands_the_reader_thread(self):
+        chunk = ExecChunk(stream="stderr", data=b"e" * 65536)
+
+        class Endless(_ScriptedStream):
+            def __iter__(self):  # ignores cancel(): a gateway that keeps sending
+                yield ExecChunk(stream="stdout", data=_line(sequence=1, type="run.started"))
+                while True:
+                    yield chunk
+
+        stream = Endless([])
+        with patch.object(port_module, "CANCEL_GRACE_SECONDS", 0.3):
+            began = time.monotonic()
+            result = _consume_stream(stream, "claude", None, lambda run_id: True)
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertEqual(result.status, "cancelled")
+        self.assertTrue(stream.cancelled.is_set())
+        self.assert_no_reader_left()
+
+    def test_an_error_raised_by_the_event_consumer_still_releases_the_reader(self):
+        chunk = ExecChunk(stream="stderr", data=b"e" * 65536)
+
+        class Endless(_ScriptedStream):
+            def __iter__(self):
+                yield ExecChunk(stream="stdout", data=_line(sequence=1, type="run.started"))
+                while True:
+                    yield chunk
+
+        stream = Endless([])
+        with patch.object(port_module, "StreamAccumulator") as acc:
+            acc.return_value.feed.side_effect = RuntimeError("bug in the accumulator")
+            acc.return_value.run_id = None
+            with self.assertRaises(RuntimeError):
+                _consume_stream(stream, "claude", None, None)
+        self.assertTrue(stream.cancelled.is_set())
+        self.assert_no_reader_left()
+
+    def test_a_failure_after_a_terminal_line_keeps_its_reported_usage(self):
+        usage = {"input_tokens": 7, "output_tokens": 2}
+
+        def boom():
+            raise OpenShellUnavailable("connection reset")
+
+        for tail in ([boom], []):  # an RPC error, and a stream that just stops with no exit record
+            with self.subTest(tail="error" if tail else "no exit"):
+                items = [
+                    ExecChunk(stream="stdout", data=_line(sequence=1, type="run.started")),
+                    ExecChunk(stream="stdout", data=_line(
+                        sequence=2, type="run.completed", status="completed", response="done",
+                        duration_ms=5, usage=usage)),
+                    *tail,
+                ]
+                with self.assertRaises(_UnresolvedRun) as caught:
+                    _consume_stream(_ScriptedStream(items), "claude", None, None)
+                partial = caught.exception.result
+                self.assertEqual((partial.status, partial.usage, partial.duration_ms), ("failed", usage, 5))
+                self.assertEqual(partial.error["code"], "gateway_unavailable")
+                self.assertFalse(partial.ok)
+                self.assertIsNone(partial.response)
+
+
 class _HangingStream:
     """A stream that emits its lines, then blocks like a long run until cancel() is called."""
 
@@ -1349,6 +1491,70 @@ class OpenShellStreamTests(unittest.TestCase):
         unresolved = self.r.lrange(prefix(POD, self.tenant, resource="unresolved"), 0, -1)
         self.assertEqual([parse(json.loads(x)["envelope"])["stream_id"] for x in unresolved], [stream_id])
         self.assertEqual(self.dead(), 0)
+
+    def test_an_rpc_failure_after_a_terminal_line_keeps_the_reported_usage_and_stays_unresolved(self):
+        usage = {"input_tokens": 7, "output_tokens": 2}
+
+        class DiesAfterTerminal:
+            def __iter__(self_inner):
+                yield ExecChunk(stream="stdout", data=_line(sequence=1, type="run.started"))
+                yield ExecChunk(stream="stdout", data=_line(
+                    sequence=2, type="run.completed", status="completed", response="done",
+                    duration_ms=5, usage=usage))
+                raise OpenShellUnavailable("connection reset after the terminal line")
+
+            def cancel(self_inner):
+                pass
+
+        self.use_stream(lambda result: DiesAfterTerminal())
+        stream_id = self.queue({"text": "go", "context": "ctx-a"})
+        self.deliver()
+
+        events = self.run_events()
+        self.assertEqual([e["type"] for e in events], ["run.started", "run.failed"])
+        self.assertEqual(events[-1]["usage"], usage)
+        self.assertEqual(events[-1]["error"]["code"], "gateway_unavailable")
+        rows = [json.loads(x) for x in self.r.lrange(prefix(POD, self.tenant, agent="bob", resource="headless.usage"), 0, -1)]
+        self.assertEqual([(row["usage"], row["status"], row["stream_id"]) for row in rows], [(usage, "failed", stream_id)])
+        unresolved = self.r.lrange(prefix(POD, self.tenant, resource="unresolved"), 0, -1)
+        self.assertEqual([parse(json.loads(x)["envelope"])["stream_id"] for x in unresolved], [stream_id])
+        self.assertEqual((self.dead(), self.memory().read_turns("ctx-a"), self.egress()), (0, [], []))
+        self.assertEqual(self.presence()["state"], "idle")
+
+    def test_a_pre_cancelled_attachment_never_reaches_the_sandbox(self):
+        stream_id = self.queue(
+            {
+                "filename": "note.txt", "mime_type": "text/plain",
+                "content_base64": base64.b64encode(b"hello").decode(),
+            },
+            kind="Attachment",
+        )
+        self.r.set(cancel_key(POD, self.tenant, "bob", stream_id), "1", ex=60)
+        self.deliver()
+
+        self.client.get_sandbox.assert_not_called()
+        self.client.exec_sandbox.assert_not_called()  # the attachment write is an exec
+        self.client.exec_sandbox_stream.assert_not_called()
+        self.assertEqual([e["type"] for e in self.run_events()], ["run.cancelled"])
+        self.assertEqual(self.dead(), 1)
+        self.assertNotEqual(self.presence().get("state"), "working")
+
+    def test_a_cancel_arriving_during_git_setup_stops_the_run_before_the_rpc(self):
+        stream_id = self.queue({"text": "slow start", "context": "ctx-a"})
+        marker = cancel_key(POD, self.tenant, "bob", stream_id)
+
+        def seed(*args, **kwargs):  # the marker lands while the sandbox is being prepared
+            self.r.set(marker, "1", ex=60)
+            return ExecResult(0, "", "")
+
+        self.client.exec_sandbox.side_effect = seed
+        self.deliver()
+
+        self.assertEqual(self.client.exec_sandbox.call_count, 1)  # the git seed, nothing else
+        self.client.exec_sandbox_stream.assert_not_called()
+        self.assertEqual([e["type"] for e in self.run_events()], ["run.cancelled"])
+        self.assertEqual((self.dead(), self.memory().read_turns("ctx-a")), (1, []))
+        self.assertNotEqual(self.presence().get("state"), "working")
 
     def test_presence_and_event_write_failures_never_fail_the_delivery(self):
         from modules.openshell import port
