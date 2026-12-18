@@ -161,3 +161,24 @@ Any run that reports `usage` appends a raw record (usage, `usage_is_incomplete`,
 run id, provider, model, duration, status) to `headless.usage` (newest first,
 capped at 500) on every outcome, including failures; `office usage` shows
 these as unpriced native counters (see `modules/office/README.md`).
+
+## Task board and attachments
+
+Alongside `Message` and `ListContexts`, `deliver_headless` supports the same
+board and attachment envelope kinds as the `tmux` and `openshell` ports:
+
+- **`AddTicket`**: delegates directly to the shared
+  `lib.board_interaction.add_ticket`, appending the ticket to the agent's
+  `tasks.todo` board without spawning `h-agent`. Headless agents can run
+  `h-mesh-office list`/`take`/`note`/`done`/`return`/`show` during a turn.
+- **`Attachment`**: validates the payload with
+  `lib.attachment_schema.validate_attachment_payload` (strict RFC 4648 base64,
+  safe basename, 10 MiB decoded cap) before touching the filesystem, writes the
+  decoded bytes into `<cwd>/attachments/<stream_id>/<filename>` using
+  `O_DIRECTORY | O_NOFOLLOW` subdirectory traversal and an exclusive temp file
+  plus atomic `os.link` (never following symlinks and never clobbering an
+  existing file or symlink), applies `ensure_workdir_ownership`, records
+  delivery provenance (`record_delivered`), and logs
+  `headless_attachment_delivered` without spawning `h-agent`. Invalid payloads,
+  invalid `stream_id`s, or symlink/existing-target conflicts dead-letter cleanly
+  before writing.

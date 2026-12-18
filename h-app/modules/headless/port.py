@@ -15,8 +15,8 @@ after a ``completed`` run. A ``Message`` with no ``context`` is a genuine
 one-off: plain-text stdin, no memory read, no memory write. The port never
 passes ``--session`` and never resumes a vendor session.
 
-Any envelope kind other than ``Message``/``ListContexts`` is dead-lettered by
-``core.channels``' own unknown-kind handling.
+Any envelope kind other than ``Message``/``AddTicket``/``Attachment``/``ListContexts``
+is dead-lettered by ``core.channels``' own unknown-kind handling.
 """
 
 from __future__ import annotations
@@ -38,6 +38,8 @@ from core.dispatch import delivery_lock
 from core.keys import prefix, validate_segment
 from core.logging import configure_logging, log_record
 from core.registry import members
+from lib.attachment_schema import validate_attachment_payload
+from lib.board_interaction import add_ticket
 from lib.chat_memory import HOT_KEEP_COUNT as CHAT_MEMORY_HOT_KEEP_COUNT
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
@@ -671,12 +673,136 @@ def _deliver_list_contexts(r, pod: str, tenant: str, agent: str, envelope: dict)
     )
 
 
+def _valid_attachment_stream_id(envelope: dict) -> str:
+    if not isinstance(envelope, dict):
+        raise DeadLetter("envelope must be a dict")
+    l2 = envelope.get("l2")
+    stream_id = envelope.get("stream_id") or (l2.get("stream_id") if isinstance(l2, dict) else None)
+    if not stream_id or not isinstance(stream_id, str):
+        raise DeadLetter("missing stream_id for attachment delivery")
+    try:
+        stream_bytes = stream_id.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise DeadLetter(f"invalid stream_id for attachment delivery: {exc}") from exc
+    if (
+        not (1 <= len(stream_bytes) <= 255)
+        or stream_id in (".", "..")
+        or "/" in stream_id
+        or "\\" in stream_id
+        or any(ord(c) < 32 or ord(c) == 127 for c in stream_id)
+    ):
+        raise DeadLetter("invalid stream_id for attachment delivery")
+    return stream_id
+
+
+def _open_sub_dir_nofollow(parent_fd: int, name: str) -> int:
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+
+
+def _write_attachment_file(cwd: str, stream_id: str, filename: str, data: bytes) -> str:
+    """Write attachment bytes safely into ``<cwd>/attachments/<stream_id>/<filename>``.
+
+    Traverses subdirectories with ``O_DIRECTORY | O_NOFOLLOW``, writes to an
+    exclusive temp file created with ``O_CREAT | O_EXCL | O_NOFOLLOW``, fsyncs,
+    and publishes via ``os.link`` so symlinks are never followed and neither an
+    existing file nor an existing symlink is ever clobbered.
+    """
+    cwd_fd = attachments_fd = target_dir_fd = -1
+    tmp_name: str | None = None
+    try:
+        cwd_fd = os.open(cwd, os.O_RDONLY | os.O_DIRECTORY)
+        attachments_fd = _open_sub_dir_nofollow(cwd_fd, "attachments")
+        target_dir_fd = _open_sub_dir_nofollow(attachments_fd, stream_id)
+        tmp_name = f".tmp.{os.urandom(8).hex()}"
+        file_fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=target_dir_fd,
+        )
+        try:
+            handle = os.fdopen(file_fd, "wb")
+        except BaseException:
+            os.close(file_fd)
+            raise
+        with handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(
+            tmp_name,
+            filename,
+            src_dir_fd=target_dir_fd,
+            dst_dir_fd=target_dir_fd,
+        )
+        try:
+            os.fsync(target_dir_fd)
+        except OSError:
+            pass
+    except FileExistsError as exc:
+        raise DeadLetter(f"attachment target already exists: {filename!r}") from exc
+    except OSError as exc:
+        raise DeadLetter(f"attachment file write failed: {exc}") from exc
+    finally:
+        if tmp_name is not None and target_dir_fd >= 0:
+            try:
+                os.unlink(tmp_name, dir_fd=target_dir_fd)
+            except OSError:
+                pass
+        for fd in (target_dir_fd, attachments_fd, cwd_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    target_dir = os.path.join(cwd, "attachments", stream_id)
+    ensure_workdir_ownership(target_dir)
+    return os.path.join(target_dir, filename)
+
+
+def _deliver_attachment(r, pod: str, tenant: str, agent: str, envelope: dict) -> None:
+    """Validate and store an Attachment in the headless agent's workspace."""
+    stream_id = _valid_attachment_stream_id(envelope)
+    validated = validate_attachment_payload(envelope.get("payload"))
+
+    l2 = envelope.get("l2") if isinstance(envelope.get("l2"), dict) else {}
+    source = l2.get("source", "unknown")
+    correlation_id = envelope.get("correlation_id") or l2.get("correlation_id")
+
+    cwd, _ = _agent_cwd(r, pod, tenant, agent)
+    final_path = _write_attachment_file(cwd, stream_id, validated.filename, validated.data)
+
+    record_delivered(r, pod=pod, tenant=tenant, agent=agent, stream_id=stream_id, source=source)
+    try:
+        log_record(
+            MODULE,
+            "headless_attachment_delivered",
+            stream_id=stream_id,
+            correlation_id=correlation_id,
+            source=source,
+            destination=agent,
+            byte_count=len(validated.data),
+            evidence=validated.mime_type,
+            reason=f"path={final_path}",
+        )
+    except Exception:
+        pass
+
+
 def deliver_headless(
     r, pod: str, tenant: str, agent: str, timeout: int = 0, blocking: bool = False, **kwargs
 ) -> None:
-    """Drain one agent's ingress, running one ``h-agent run`` per Message."""
+    """Drain one agent's ingress, handling Message, AddTicket, Attachment, and ListContexts."""
     openers = {
         "Message": lambda env: _deliver_message(r, pod, tenant, agent, env),
+        "AddTicket": lambda env: add_ticket(
+            r=r, pod=pod, tenant=tenant, agent=agent, envelope=env
+        ),
+        "Attachment": lambda env: _deliver_attachment(r, pod, tenant, agent, env),
         "ListContexts": lambda env: _deliver_list_contexts(r, pod, tenant, agent, env),
     }
     receive(

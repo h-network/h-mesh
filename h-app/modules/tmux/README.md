@@ -201,8 +201,9 @@ back into the sweep, since its guide was just rewritten.
 the guide for a headless agent (`modules/headless/port.py` seeds it, see its
 README): it explains that the final response is delivered to the sender
 automatically (so no duplicate `send`), notes per-agent context memory, and
-omits the `## Task board` section (`office add` refuses headless targets). The
-default `port_type="tmux"` output is byte-identical to before.
+includes a concise `## Task board` section reminding headless agents to update
+or finish board state before returning since no persistent session stays open
+after the turn. The default `port_type="tmux"` output is byte-identical to before.
 `write_agent_guide(managed=False)` is for an operator-chosen `--cwd`: a file
 there is replaced (or a duplicate `CLAUDE.md` removed) only if its full bytes
 were recorded as written by h-mesh for that file name, agent and directory
