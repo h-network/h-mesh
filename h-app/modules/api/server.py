@@ -38,7 +38,7 @@ from lib import provider_config
 from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
 from core.receipts import trace as trace_delivery
 from modules.office.usage_report import collect_usage, finite_number, load_record as _json_record, parse_timestamp
-from . import schemas
+from . import schemas, wave3
 from .agui import (
     AgUiEventTranslator,
     AgUiInputError,
@@ -478,8 +478,40 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/activity/stream"',
         },
         "/agents/{agent}/board": {
-            "desc": "Get task board lists (todo, doing, hold, done) for a specific agent.",
+            "desc": "GET: task board lists (todo, doing, hold, done) for a specific agent. POST: queue an AddTicket envelope for an enrolled colleague agent (`tmux`, `headless`, `openshell`) with `{title, description, priority?, related?, id?, authority?}` -> `202 {id, agent, title, stream_id, correlation_id, status: \"queued\"}`. Operator token only.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/board',
+        },
+        "/agents/{agent}/board/{ticket_id}": {
+            "desc": "PATCH: mutate a ticket on a colleague agent's board with explicit `{action}` (`retitle` with `title`, `note` with `text`, `hold` with optional `reason`, `cancel` with optional `reason`, `reopen` with optional `todo: bool`) using atomic Redis updates -> `200 {agent, state, ticket}`. DELETE: remove a ticket from the agent's board -> `200 {agent, id, state, deleted}`. Operator token only.",
+            "curl": 'curl -X PATCH -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"action":"note","text":"verified"}\' http://localhost:8080/agents/sme-2/board/01234567',
+        },
+        "/documents": {
+            "desc": "Content-addressed document store (`lib/doc_store.py`; under `/documents`, not Swagger `/docs`). POST: upload `{name, text}` or `{name, content_base64}` (exactly one; 10 MiB cap) -> `201 {hash, short, ref, name, size, by, ts}`. GET: list stored document metadata -> `200 {documents}`. Operator token only.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"name":"spec.md","text":"# Spec"}\' http://localhost:8080/documents',
+        },
+        "/documents/{ref}": {
+            "desc": "GET: resolve a document by full hash, unique prefix (>=8 hex), `doc:<hash>`, or name and return metadata plus `content_base64`. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/documents/spec.md',
+        },
+        "/documents/{ref}/raw": {
+            "desc": "GET: download raw document bytes (`application/octet-stream`) with safe `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`. Operator token only.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/documents/spec.md/raw',
+        },
+        "/coops": {
+            "desc": "Inter-office cooperation tokens (`lib/coop_tokens.py`). GET: list active tokens (metadata only; never hashes or secrets). POST: grant a new token `{participant, kinds?}` (marks interoffice + enrols `port_type=api` participant if needed) and return `{id, participant, kinds, token}` ONCE. Operator token only.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"participant":"office-b"}\' http://localhost:8080/coops',
+        },
+        "/coops/{token_id}": {
+            "desc": "DELETE: immediately revoke a cooperation token by its 16-hex `token_id` -> `200 {id, revoked: true}`. Operator token only.",
+            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/coops/0123456789abcdef',
+        },
+        "/offices": {
+            "desc": "Remote offices address book (`offices` / `offices.tokens`, zero outbound probing). GET: list configured offices (`name`, `url`, `participant`, `added_by`, `added_ts`, `has_ca_cert`; never tokens). POST: add or update `{name, url, participant, token, allow_http?}` (write-only token; no host `ca_cert` path; enrols `relay` if needed) -> `201` redacted metadata. Operator token only.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"name":"office-b","url":"https://office-b.example:8080","participant":"office-a","token":"coop..."}\' http://localhost:8080/offices',
+        },
+        "/offices/{name}": {
+            "desc": "DELETE: remove a remote office and its stored token from the address book -> `200 {removed}`. Operator token only.",
+            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/offices/office-b',
         },
         "/alerts": {
             "desc": "Get stored watchdog alert events across the tenant. Supports cursor catch-up (`?after=<cursor>`) and limit.",
@@ -532,6 +564,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
         badge_class = (
             "badge-get" if method == "GET"
             else "badge-delete" if method == "DELETE"
+            else "badge-patch" if method == "PATCH"
             else "badge-post"
         )
         routes_html.append(
@@ -566,6 +599,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
       --code-bg: #090d16;
       --method-get: #16a34a;
       --method-post: #2563eb;
+      --method-patch: #d97706;
       --method-delete: #dc2626;
       --warning-bg: #451a03;
       --warning-border: #b45309;
@@ -637,6 +671,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
     }}
     .badge-get {{ background: var(--method-get); }}
     .badge-post {{ background: var(--method-post); }}
+    .badge-patch {{ background: var(--method-patch); }}
     .badge-delete {{ background: var(--method-delete); }}
     pre, code {{
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -1198,7 +1233,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(settings.api_cors_origins),
-            allow_methods=["GET", "POST", "DELETE"],
+            allow_methods=["GET", "POST", "PATCH", "DELETE"],
             allow_headers=["Authorization", "Content-Type"],
         )
 
@@ -2134,6 +2169,116 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
             raise HTTPException(status_code=404, detail="unknown agent")
         return board_response(agent, [client.lrange(key, 0, -1) for key in keys])
+
+    @app.post(
+        "/agents/{agent}/board",
+        status_code=status.HTTP_202_ACCEPTED,
+        response_model=schemas.BoardTicketQueuedResponse,
+        openapi_extra=schemas.request_body(schemas.BoardTicketCreateRequest),
+    )
+    def create_board_ticket(agent: str, body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Queue an AddTicket envelope for an enrolled colleague agent."""
+        return wave3.enqueue_board_ticket(
+            client, pod=settings.pod, tenant=settings.tenant, agent=agent, body=body
+        )
+
+    @app.patch(
+        "/agents/{agent}/board/{ticket_id}",
+        response_model=schemas.BoardTicketMutationResponse,
+        openapi_extra=schemas.request_body(schemas.BoardTicketPatchRequest),
+    )
+    def update_board_ticket(
+        agent: str, ticket_id: str, body: dict[str, Any] = Depends(_json_object_body)
+    ) -> dict[str, Any]:
+        """Mutate one ticket on a colleague agent's board (retitle, note, hold, cancel, reopen)."""
+        return wave3.patch_board_ticket(
+            client, pod=settings.pod, tenant=settings.tenant, agent=agent, ticket_id=ticket_id, body=body
+        )
+
+    @app.delete("/agents/{agent}/board/{ticket_id}", response_model=schemas.BoardTicketDeleteResponse)
+    def remove_board_ticket(agent: str, ticket_id: str) -> dict[str, Any]:
+        """Delete one ticket from a colleague agent's board."""
+        return wave3.delete_board_ticket(
+            client, pod=settings.pod, tenant=settings.tenant, agent=agent, ticket_id=ticket_id
+        )
+
+    # --- Wave 3: documents & inter-office federation -------------------------
+
+    @app.post(
+        "/documents",
+        status_code=status.HTTP_201_CREATED,
+        response_model=schemas.DocumentCreateResponse,
+        openapi_extra=schemas.request_body(schemas.DocumentCreateRequest),
+    )
+    def post_document(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Store a content-addressed document (under `/documents`, not Swagger `/docs`)."""
+        return wave3.create_document(client, pod=settings.pod, tenant=settings.tenant, body=body)
+
+    @app.get("/documents", response_model=schemas.DocumentsListResponse)
+    def get_documents() -> dict[str, Any]:
+        """List stored document metadata (no bodies)."""
+        return {"documents": wave3.list_documents(client, pod=settings.pod, tenant=settings.tenant)}
+
+    @app.get("/documents/{ref}", response_model=schemas.DocumentDetailResponse)
+    def get_document(ref: str) -> dict[str, Any]:
+        """Fetch one stored document's metadata and base64 body."""
+        return wave3.get_document_detail(client, pod=settings.pod, tenant=settings.tenant, ref=ref)
+
+    @app.get(
+        "/documents/{ref}/raw",
+        responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
+    )
+    def get_document_raw(ref: str) -> Response:
+        """Download raw bytes of one stored document."""
+        data, safe_name = wave3.get_document_raw(client, pod=settings.pod, tenant=settings.tenant, ref=ref)
+        return Response(
+            content=data,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_name}"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/coops", response_model=schemas.CoopsListResponse)
+    def get_coops() -> dict[str, Any]:
+        """List active cooperation tokens (metadata only; never hashes or secrets)."""
+        return {"coops": wave3.list_active_coops(client, pod=settings.pod, tenant=settings.tenant)}
+
+    @app.post(
+        "/coops",
+        status_code=status.HTTP_201_CREATED,
+        response_model=schemas.CoopGrantResponse,
+        openapi_extra=schemas.request_body(schemas.CoopGrantRequest),
+    )
+    def post_coop(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Grant a cooperation token (returned once) and enrol its api participant if needed."""
+        return wave3.grant_coop(client, pod=settings.pod, tenant=settings.tenant, body=body)
+
+    @app.delete("/coops/{token_id}", response_model=schemas.CoopRevokeResponse)
+    def delete_coop(token_id: str) -> dict[str, Any]:
+        """Revoke a cooperation token by its 16-hex token id."""
+        return wave3.revoke_coop(client, pod=settings.pod, tenant=settings.tenant, token_id=token_id)
+
+    @app.get("/offices", response_model=schemas.OfficesListResponse)
+    def get_offices() -> dict[str, Any]:
+        """List remote offices in the address book (metadata only; never tokens)."""
+        return {"offices": wave3.list_offices(client, pod=settings.pod, tenant=settings.tenant)}
+
+    @app.post(
+        "/offices",
+        status_code=status.HTTP_201_CREATED,
+        response_model=schemas.OfficeInfo,
+        openapi_extra=schemas.request_body(schemas.OfficeWriteRequest),
+    )
+    def post_office(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Add or update a remote office in the address book (write-only token; zero outbound probing)."""
+        return wave3.add_office(client, pod=settings.pod, tenant=settings.tenant, body=body)
+
+    @app.delete("/offices/{name}", response_model=schemas.OfficeRemoveResponse)
+    def delete_office(name: str) -> dict[str, Any]:
+        """Remove a remote office and its stored token from the address book."""
+        return wave3.remove_office(client, pod=settings.pod, tenant=settings.tenant, name=name)
 
     def _context_memory_agent(agent: str) -> ChatMemory:
         try:

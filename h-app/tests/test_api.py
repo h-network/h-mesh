@@ -1001,7 +1001,7 @@ class CoopTokenApiTests(unittest.TestCase):
         for path in paths:
             self.assertEqual(request(self.app, "GET", path, token=self.token)[0], 403, path)
         self.assertEqual(request(self.app, "POST", "/agents/coop-a/messages", token=self.token, body={})[0], 405)
-        self.assertEqual(request(self.app, "POST", "/agents/alice/board", token=self.token, body={})[0], 405)
+        self.assertEqual(request(self.app, "POST", "/agents/alice/board", token=self.token, body={})[0], 403)
         self.assertEqual(request(self.app, "DELETE", "/agents/alice/contexts/ctx-1", token=self.token)[0], 403)
         for path in ("/providers", "/messages", "/messages/stream", "/agents/bob/contexts/ctx-1"):
             self.assertEqual(request(self.app, "GET", path, token=self.token)[0], 403, path)
