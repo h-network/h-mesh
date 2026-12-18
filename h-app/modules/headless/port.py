@@ -15,8 +15,8 @@ after a ``completed`` run. A ``Message`` with no ``context`` is a genuine
 one-off: plain-text stdin, no memory read, no memory write. The port never
 passes ``--session`` and never resumes a vendor session.
 
-Any envelope kind other than ``Message``/``ListContexts`` is dead-lettered by
-``core.channels``' own unknown-kind handling.
+Any envelope kind other than ``Message``/``AddTicket``/``Attachment``/``ListContexts``
+is dead-lettered by ``core.channels``' own unknown-kind handling.
 """
 
 from __future__ import annotations
@@ -38,6 +38,8 @@ from core.dispatch import delivery_lock
 from core.keys import prefix, validate_segment
 from core.logging import configure_logging, log_record
 from core.registry import members
+from lib.attachment_schema import validate_attachment_payload
+from lib.board_interaction import add_ticket
 from lib.chat_memory import HOT_KEEP_COUNT as CHAT_MEMORY_HOT_KEEP_COUNT
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
@@ -166,10 +168,19 @@ def _build_env(
 
 
 def _agent_cwd(r, pod: str, tenant: str, agent: str) -> tuple[str, bool]:
-    """The workspace and whether the operator chose it, from ONE read of ``cwd``."""
+    """The workspace and whether the operator chose it, from ONE read of ``cwd``.
+
+    A workspace that cannot be prepared (for instance a non-directory path or
+    permission error) is a provable pre-effect failure and dead-letters cleanly.
+    """
     custom = _agent_setting(r, pod, tenant, agent, "cwd") or None
     workdir = get_agent_workdir(agent, custom)
-    os.makedirs(workdir, exist_ok=True)
+    try:
+        os.makedirs(workdir, exist_ok=True)
+        if not os.path.isdir(workdir):
+            raise NotADirectoryError(f"workspace is not a directory: {workdir!r}")
+    except OSError as exc:
+        raise DeadLetter(f"workspace unavailable: {exc}") from exc
     ensure_workdir_ownership(workdir)
     return workdir, custom is not None
 
@@ -329,7 +340,9 @@ def _drive_h_agent(proc: subprocess.Popen, pending: bytes, cli: str, on_event, c
     skipping = False
     deadline = time.monotonic() + RUN_TIMEOUT_SECONDS
     term_deadline = None
-    last_cancel_check = 0.0
+    # The caller already checked ``cancelled`` immediately before ``Popen``,
+    # so start the periodic poll window from now.
+    last_cancel_check = time.monotonic()
 
     def close_stdin() -> None:
         nonlocal pending
@@ -473,6 +486,16 @@ def _run_h_agent(
     descendant outlives the run.
     """
     pending = _encode_stdin(stdin)  # before the spawn: nothing to clean up if it fails
+    if cancelled is not None:
+        try:
+            pre_cancelled = bool(cancelled(None))
+        except Exception:
+            pre_cancelled = False
+        if pre_cancelled:
+            return HeadlessResult(
+                returncode=0, status="cancelled", run_id=None, provider=cli,
+                error={"code": "cancelled", "message": "cancelled by request"}, stderr="",
+            )
     try:
         proc = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -555,20 +578,10 @@ def _valid_context(payload) -> str | None:
     return raw_context
 
 
-def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> None:
-    source = envelope.get("l2", {}).get("source", "unknown")
-    payload = envelope.get("payload", {})
-    text = payload.get("text", "") if isinstance(payload, dict) else str(payload)
-    if not text:
-        raise DeadLetter("empty message text")
-    # Everything below up to the spawn is provably pre-effect: a clean
-    # DeadLetter, not an unresolved delivery.
-    context = _valid_context(payload)
-    stream_id = envelope.get("stream_id")
-    correlation_id = envelope.get("correlation_id")
-    if context is not None and not stream_id:
-        raise DeadLetter("remembered message has no stream_id")
-
+def _prepare_run_config(
+    r, pod: str, tenant: str, agent: str, *, has_context: bool
+) -> tuple[str, str | None, dict | None, list[str]]:
+    """Resolve agent CLI/profile/provider/command pre-effect (DeadLetter on config errors)."""
     cli = _agent_setting(r, pod, tenant, agent, "launch") or "claude"
     profile = _agent_setting(r, pod, tenant, agent, "profile")
     model = _agent_setting(r, pod, tenant, agent, "model") or None
@@ -576,13 +589,84 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
     provider = _agent_provider(r, pod, tenant, agent)
     try:
         command = build_headless_command(
-            cli, input_json=context is not None, model=model, effort=effort, provider=provider,
+            cli, input_json=has_context, model=model, effort=effort, provider=provider,
             stream=True,
         )
     except ValueError as exc:
         raise DeadLetter(str(exc)) from exc
+    return cli, profile, provider, command
 
-    prompt = f"[message from {source}] {text}"
+
+def _is_cancelled(r, pod: str, tenant: str, agent: str, *idents) -> bool:
+    for ident in idents:
+        if not isinstance(ident, str) or not ident:
+            continue
+        try:
+            key = cancel_key(pod, tenant, agent, ident)
+        except ValueError:
+            continue
+        try:
+            if r.exists(key):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _abort_if_pre_cancelled(
+    r,
+    pod: str,
+    tenant: str,
+    agent: str,
+    *,
+    stream_id: str | None,
+    correlation_id: str | None,
+    source: str,
+    cli: str,
+    context: str | None = None,
+) -> None:
+    """If ``stream_id`` is already marked cancelled, emit one ``run.cancelled`` and DeadLetter pre-effect."""
+    if not _is_cancelled(r, pod, tenant, agent, stream_id):
+        return
+    result = HeadlessResult(
+        returncode=0,
+        status="cancelled",
+        run_id=None,
+        provider=cli,
+        error={"code": "cancelled", "message": "cancelled by request"},
+    )
+    events = _RunEvents(
+        r, pod, tenant, agent,
+        stream_id=stream_id, correlation_id=correlation_id, context=context,
+    )
+    events.finish(result)
+    log_record(
+        MODULE, "headless_run_finished", stream_id=stream_id, correlation_id=correlation_id,
+        source=source, destination=agent, evidence=result.status,
+        reason="exit=0 run_id=None error=cancelled",
+    )
+    raise DeadLetter("h-agent run cancelled by request; no reply was produced")
+
+
+def _run_headless_turn(
+    r,
+    pod: str,
+    tenant: str,
+    agent: str,
+    *,
+    source: str,
+    stream_id: str | None,
+    correlation_id: str | None,
+    prompt: str,
+    cli: str,
+    profile: str | None,
+    provider: dict | None,
+    command: list[str],
+    context: str | None = None,
+    raw_text: str | None = None,
+    cwd_info: tuple[str, bool] | None = None,
+) -> None:
+    """Execute one ``h-agent run --stream`` turn with events, presence, cancel, usage, memory, and reply."""
     memory = None
     if context is not None:
         memory = ChatMemory(r, pod, tenant, agent, ttl_seconds_max=CHAT_MEMORY_TTL_SECONDS)
@@ -591,7 +675,7 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         stdin = prompt
 
     env = _build_env(r, pod, tenant, agent, profile, provider)
-    cwd, custom_cwd = _agent_cwd(r, pod, tenant, agent)
+    cwd, custom_cwd = cwd_info if cwd_info is not None else _agent_cwd(r, pod, tenant, agent)
     _seed_guide(r, pod, tenant, agent, cwd, custom_cwd, profile, cli)
 
     log_record(
@@ -601,16 +685,7 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
     events = _RunEvents(r, pod, tenant, agent, stream_id=stream_id, correlation_id=correlation_id, context=context)
 
     def cancel_requested(run_id) -> bool:
-        for ident in (stream_id, run_id):
-            if not isinstance(ident, str) or not ident:
-                continue
-            try:
-                key = cancel_key(pod, tenant, agent, ident)
-            except ValueError:
-                continue
-            if r.exists(key):
-                return True
-        return False
+        return _is_cancelled(r, pod, tenant, agent, stream_id, run_id)
 
     _set_presence(r, pod, tenant, agent, "working")
     try:
@@ -634,9 +709,9 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         code = (result.error or {}).get("code", "run_failed")
         raise DeadLetter(f"h-agent run did not complete: status={result.status} exit={result.returncode} code={code}")
 
-    if memory is not None:
+    if memory is not None and raw_text is not None:
         memory.commit_exchange(
-            context, text, result.response,
+            context, raw_text, result.response,
             stream_id=stream_id,
             ttl_seconds=CHAT_MEMORY_TTL_SECONDS,
             hot_keep_count=CHAT_MEMORY_HOT_KEEP_COUNT,
@@ -652,6 +727,37 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         r, pod=pod, tenant=tenant, source=agent, destination=source,
         payload={"text": result.response}, kind="Message",
         correlation_id=stream_id, module=MODULE, in_reply_to=stream_id,
+    )
+
+
+def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> None:
+    source = envelope.get("l2", {}).get("source", "unknown")
+    payload = envelope.get("payload", {})
+    text = payload.get("text", "") if isinstance(payload, dict) else str(payload)
+    if not text:
+        raise DeadLetter("empty message text")
+    # Everything below up to the spawn is provably pre-effect: a clean
+    # DeadLetter, not an unresolved delivery.
+    context = _valid_context(payload)
+    stream_id = envelope.get("stream_id")
+    correlation_id = envelope.get("correlation_id")
+    if context is not None and not stream_id:
+        raise DeadLetter("remembered message has no stream_id")
+
+    cli, profile, provider, command = _prepare_run_config(
+        r, pod, tenant, agent, has_context=context is not None
+    )
+    _abort_if_pre_cancelled(
+        r, pod, tenant, agent,
+        stream_id=stream_id, correlation_id=correlation_id,
+        source=source, cli=cli, context=context,
+    )
+    prompt = f"[message from {source}] {text}"
+    _run_headless_turn(
+        r, pod, tenant, agent,
+        source=source, stream_id=stream_id, correlation_id=correlation_id,
+        prompt=prompt, cli=cli, profile=profile, provider=provider, command=command,
+        context=context, raw_text=text,
     )
 
 
@@ -671,12 +777,161 @@ def _deliver_list_contexts(r, pod: str, tenant: str, agent: str, envelope: dict)
     )
 
 
+def _valid_attachment_stream_id(envelope: dict) -> str:
+    if not isinstance(envelope, dict):
+        raise DeadLetter("envelope must be a dict")
+    l2 = envelope.get("l2")
+    stream_id = envelope.get("stream_id") or (l2.get("stream_id") if isinstance(l2, dict) else None)
+    if not stream_id or not isinstance(stream_id, str):
+        raise DeadLetter("missing stream_id for attachment delivery")
+    try:
+        stream_bytes = stream_id.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise DeadLetter(f"invalid stream_id for attachment delivery: {exc}") from exc
+    if (
+        not (1 <= len(stream_bytes) <= 255)
+        or stream_id in (".", "..")
+        or "/" in stream_id
+        or "\\" in stream_id
+        or any(ord(c) < 32 or ord(c) == 127 for c in stream_id)
+    ):
+        raise DeadLetter("invalid stream_id for attachment delivery")
+    return stream_id
+
+
+def _open_sub_dir_nofollow(parent_fd: int, name: str) -> int:
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+
+
+def _write_attachment_file(cwd: str, stream_id: str, filename: str, data: bytes) -> str:
+    """Write attachment bytes safely into ``<cwd>/attachments/<stream_id>/<filename>``.
+
+    Traverses subdirectories with ``O_DIRECTORY | O_NOFOLLOW``, writes to an
+    exclusive temp file created with ``O_CREAT | O_EXCL | O_NOFOLLOW``, fsyncs,
+    and publishes via ``os.link`` so symlinks are never followed and neither an
+    existing file nor an existing symlink is ever clobbered.
+    """
+    cwd_fd = attachments_fd = target_dir_fd = -1
+    created_tmp_name: str | None = None
+    try:
+        cwd_fd = os.open(cwd, os.O_RDONLY | os.O_DIRECTORY)
+        attachments_fd = _open_sub_dir_nofollow(cwd_fd, "attachments")
+        target_dir_fd = _open_sub_dir_nofollow(attachments_fd, stream_id)
+        candidate_tmp = f".tmp.{os.urandom(8).hex()}"
+        file_fd = os.open(
+            candidate_tmp,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=target_dir_fd,
+        )
+        created_tmp_name = candidate_tmp
+        try:
+            handle = os.fdopen(file_fd, "wb")
+        except BaseException:
+            os.close(file_fd)
+            raise
+        with handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(
+            created_tmp_name,
+            filename,
+            src_dir_fd=target_dir_fd,
+            dst_dir_fd=target_dir_fd,
+        )
+        try:
+            os.fsync(target_dir_fd)
+        except OSError:
+            pass
+    except FileExistsError as exc:
+        what = filename if created_tmp_name is not None else "temp file"
+        raise DeadLetter(f"attachment target already exists: {what!r}") from exc
+    except OSError as exc:
+        raise DeadLetter(f"attachment file write failed: {exc}") from exc
+    finally:
+        if created_tmp_name is not None and target_dir_fd >= 0:
+            try:
+                os.unlink(created_tmp_name, dir_fd=target_dir_fd)
+            except OSError:
+                pass
+        for fd in (target_dir_fd, attachments_fd, cwd_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    target_dir = os.path.join(cwd, "attachments", stream_id)
+    ensure_workdir_ownership(target_dir)
+    return os.path.join(target_dir, filename)
+
+
+def _deliver_attachment(r, pod: str, tenant: str, agent: str, envelope: dict) -> None:
+    """Validate, store, and deliver an Attachment notice through ``h-agent run --stream``."""
+    stream_id = _valid_attachment_stream_id(envelope)
+    validated = validate_attachment_payload(envelope.get("payload"))
+    context = _valid_context(envelope.get("payload"))
+    cli, profile, provider, command = _prepare_run_config(
+        r, pod, tenant, agent, has_context=context is not None
+    )
+
+    l2 = envelope.get("l2") if isinstance(envelope.get("l2"), dict) else {}
+    source = l2.get("source", "unknown")
+    correlation_id = envelope.get("correlation_id") or l2.get("correlation_id")
+
+    _abort_if_pre_cancelled(
+        r, pod, tenant, agent,
+        stream_id=stream_id, correlation_id=correlation_id,
+        source=source, cli=cli, context=context,
+    )
+
+    cwd, custom_cwd = _agent_cwd(r, pod, tenant, agent)
+    final_path = _write_attachment_file(cwd, stream_id, validated.filename, validated.data)
+
+    try:
+        log_record(
+            MODULE,
+            "headless_attachment_saved",
+            stream_id=stream_id,
+            correlation_id=correlation_id,
+            source=source,
+            destination=agent,
+            byte_count=len(validated.data),
+            evidence=validated.mime_type,
+            reason=f"path={final_path}",
+        )
+    except Exception:
+        pass
+
+    notice = (
+        f"[attachment from {source}] saved to {final_path} "
+        f"({validated.mime_type}, {len(validated.data)} bytes)"
+    )
+    if validated.caption:
+        notice += f"\n[attachment caption] {validated.caption}"
+
+    _run_headless_turn(
+        r, pod, tenant, agent,
+        source=source, stream_id=stream_id, correlation_id=correlation_id,
+        prompt=notice, cli=cli, profile=profile, provider=provider, command=command,
+        context=context, raw_text=notice, cwd_info=(cwd, custom_cwd),
+    )
+
+
 def deliver_headless(
     r, pod: str, tenant: str, agent: str, timeout: int = 0, blocking: bool = False, **kwargs
 ) -> None:
-    """Drain one agent's ingress, running one ``h-agent run`` per Message."""
+    """Drain one agent's ingress, handling Message, AddTicket, Attachment, and ListContexts."""
     openers = {
         "Message": lambda env: _deliver_message(r, pod, tenant, agent, env),
+        "AddTicket": lambda env: add_ticket(
+            r=r, pod=pod, tenant=tenant, agent=agent, envelope=env
+        ),
+        "Attachment": lambda env: _deliver_attachment(r, pod, tenant, agent, env),
         "ListContexts": lambda env: _deliver_list_contexts(r, pod, tenant, agent, env),
     }
     receive(
