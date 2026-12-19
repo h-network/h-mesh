@@ -508,17 +508,22 @@ def test_bootstrap_writes_office_summary_and_attach_script_without_secrets(tmp_p
 
     summary_file = office_dir / "SUMMARY.md"
     attach_script = office_dir / "attach.sh"
+    login_script = office_dir / "login.sh"
     assert summary_file.is_file()
     assert attach_script.is_file()
+    assert login_script.is_file()
     assert stat.S_IMODE(summary_file.stat().st_mode) == 0o644
     assert stat.S_IMODE(attach_script.stat().st_mode) == 0o755
+    assert stat.S_IMODE(login_script.stat().st_mode) == 0o755
 
     summary_text = summary_file.read_text()
     attach_text = attach_script.read_text()
+    login_text = login_script.read_text()
 
     for secret in (fake_oauth_default, fake_oauth_backup, fake_tg_token, fake_tg_chat, fake_api_token):
         assert secret not in summary_text
         assert secret not in attach_text
+        assert secret not in login_text
 
     assert "testpod" in summary_text
     assert "testtenant" in summary_text
@@ -531,6 +536,8 @@ def test_bootstrap_writes_office_summary_and_attach_script_without_secrets(tmp_p
     assert "plaintext (H_MESH_ALLOW_PLAINTEXT=1)" in summary_text
     assert "h-mesh-testpod-testtenant" in summary_text
     assert str(attach_script) in summary_text
+    assert "### Provider login" in summary_text
+    assert str(login_script) in summary_text
     assert "logs -f" in summary_text
     assert "down" in summary_text
     assert "up -d" in summary_text
@@ -1202,3 +1209,388 @@ def test_bootstrap_help_documents_the_new_options():
     for needle in ("claude|codex|agy|grok", "--port <tmux|headless|openshell>",
                    "--openshell-gateway", "--openshell-image"):
         assert needle in res.stdout
+
+
+def test_bootstrap_generates_login_helper_for_direct_status_interactive_and_validation(tmp_path):
+    log = tmp_path / "docker_calls.log"
+    _fake_docker(tmp_path, log)
+    office_dir = tmp_path / "my o'reilly dir" / "testpod" / "testtenant"
+    office_dir.mkdir(parents=True)
+    env_file = office_dir / ".env"
+    secret_oauth = "oauth-secret-do-not-leak-999"
+    secret_tg = "tg-secret-do-not-leak-888"
+    secret_api = "api-secret-do-not-leak-777"
+    env_file.write_text(
+        "POD=testpod\n"
+        "TENANT=testtenant\n"
+        f"CLAUDE_OAUTH_TOKEN_DEFAULT={secret_oauth}\n"
+        f"TELEGRAM_BOT_TOKEN={secret_tg}\n"
+        "TELEGRAM_CHAT_ID=555666777\n"
+        f"API_TOKEN={secret_api}\n"
+        "H_MESH_ALLOW_PLAINTEXT=1\n"
+    )
+    env = _env_with_fake_docker(tmp_path)
+
+    res = subprocess.run(
+        [*_bootstrap_args(env_file), "--non-interactive"],
+        env=env, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+    )
+    assert res.returncode == 0, res.stderr
+
+    login_script = office_dir / "login.sh"
+    summary_text = (office_dir / "SUMMARY.md").read_text()
+    assert login_script.is_file()
+    assert stat.S_IMODE(login_script.stat().st_mode) == 0o755
+    assert f"Login:   {login_script}" in res.stdout
+    assert "### Provider login" in summary_text
+    # SUMMARY.md must quote spaces and apostrophes so copy-pasted commands parse cleanly in bash.
+    quoted_login = subprocess.run(
+        ["bash", "-c", 'printf "%q" "$1"', "--", str(login_script)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert f"{quoted_login} status" in summary_text
+    assert f"{quoted_login} codex" in summary_text
+
+    login_text = login_script.read_text()
+    for secret in (secret_oauth, secret_tg, secret_api, "555666777"):
+        assert secret not in login_text
+        assert secret not in summary_text
+
+    # Syntax check on the generated helper script.
+    syntax = subprocess.run(["bash", "-n", str(login_script)], capture_output=True, text=True, timeout=10)
+    assert syntax.returncode == 0, syntax.stderr
+
+    # Help mode.
+    help_res = subprocess.run([str(login_script), "--help"], env=env, capture_output=True, text=True, timeout=10)
+    assert help_res.returncode == 0, help_res.stderr
+    assert "Usage:" in help_res.stdout
+
+    def _run_login(args, *, stdin_text=None, run_env=None):
+        log.write_text("")
+        return subprocess.run(
+            [str(login_script), *args],
+            cwd=tmp_path,
+            env=env if run_env is None else run_env,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    # Direct login variants: default account, named account, flag-as-second-arg, agy default.
+    # Login calls keep TTY allocation (no -T).
+    for args, expected_tail in (
+        (["codex"], "exec h-mesh h-agent account login codex default"),
+        (["codex", "work"], "exec h-mesh h-agent account login codex work"),
+        (["codex", "--device-auth"], "exec h-mesh h-agent account login codex default --device-auth"),
+        (["agy"], "exec h-mesh h-agent account login agy default"),
+    ):
+        r = _run_login(args)
+        assert r.returncode == 0, f"{args}: {r.stderr}"
+        call = log.read_text().splitlines()[-1]
+        assert "-p h-mesh-testpod-testtenant" in call
+        assert f"--env-file {env_file}" in call
+        assert "exec -T " not in call
+        assert call.rstrip().endswith(expected_tail), call
+
+    # Status mode: all 4 CLIs and single CLI/account MUST pass -T to docker compose exec.
+    r_status_all = _run_login(["status"])
+    assert r_status_all.returncode == 0, r_status_all.stderr
+    status_lines = log.read_text().splitlines()
+    for cli in ("claude", "codex", "grok", "agy"):
+        assert any(line.rstrip().endswith(f"exec -T h-mesh h-agent account status {cli} default") for line in status_lines), status_lines
+
+    r_status_one = _run_login(["status", "claude", "work"])
+    assert r_status_one.returncode == 0, r_status_one.stderr
+    assert log.read_text().splitlines()[-1].rstrip().endswith("exec -T h-mesh h-agent account status claude work")
+
+    # Explicit ./login.sh status treats ONLY rc=0 (signed in) and rc=3 (not signed in,
+    # per upstream h-agent account status) as non-fatal; any other non-zero rc (including
+    # rc=1 with stdout-only output or rc=127) fails non-zero, while interactive mode
+    # still proceeds to login prompts.
+    err_bin = tmp_path / "err_docker_bin"
+    err_bin.mkdir()
+    err_docker = err_bin / "docker"
+    err_docker.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "$@" >> "{log}"\n'
+        'if [[ "$*" == *"account status"* ]]; then\n'
+        '    case "${FAKE_DOCKER_MODE:-}" in\n'
+        '        signed_out)\n'
+        '            echo "no usable local login detected" >&2\n'
+        '            exit 3\n'
+        '            ;;\n'
+        '        stdout_err)\n'
+        '            echo "container unavailable"\n'
+        '            exit 1\n'
+        '            ;;\n'
+        '        missing_cli)\n'
+        '            echo "cli not found" >&2\n'
+        '            exit 127\n'
+        '            ;;\n'
+        '        *)\n'
+        '            echo "service h-mesh is not running" >&2\n'
+        '            exit 1\n'
+        '            ;;\n'
+        '    esac\n'
+        'fi\n'
+        'exit 0\n'
+    )
+    err_docker.chmod(0o755)
+    err_env = {**env, "PATH": f"{err_bin}:{env['PATH']}"}
+    r_status_fail = _run_login(["status"], run_env=err_env)
+    assert r_status_fail.returncode != 0
+    assert "service h-mesh is not running" in r_status_fail.stderr
+
+    r_status_stdout_err = _run_login(["status"], run_env={**err_env, "FAKE_DOCKER_MODE": "stdout_err"})
+    assert r_status_stdout_err.returncode != 0
+    assert "container unavailable" in r_status_stdout_err.stdout
+
+    r_status_missing = _run_login(["status"], run_env={**err_env, "FAKE_DOCKER_MODE": "missing_cli"})
+    assert r_status_missing.returncode != 0
+
+    r_status_signed_out = _run_login(["status"], run_env={**err_env, "FAKE_DOCKER_MODE": "signed_out"})
+    assert r_status_signed_out.returncode == 0, r_status_signed_out.stderr
+    assert "no usable local login detected" in r_status_signed_out.stderr
+
+    # Interactive mode: checks all 4 statuses with -T (even if status errors), prompts, then execs login.
+    r_inter = _run_login([], stdin_text="codex\nwork\n", run_env=err_env)
+    assert r_inter.returncode == 0, f"stdout={r_inter.stdout}\nstderr={r_inter.stderr}"
+    inter_lines = log.read_text().splitlines()
+    for cli in ("claude", "codex", "grok", "agy"):
+        assert any(line.rstrip().endswith(f"exec -T h-mesh h-agent account status {cli} default") for line in inter_lines)
+    assert inter_lines[-1].rstrip().endswith("exec h-mesh h-agent account login codex work")
+
+    # Interactive mode with agy skips account prompt and fixes account to 'default'.
+    r_inter_agy = _run_login([], stdin_text="agy\n")
+    assert r_inter_agy.returncode == 0, r_inter_agy.stderr
+    assert log.read_text().splitlines()[-1].rstrip().endswith("exec h-mesh h-agent account login agy default")
+
+    # Reject invalid CLIs, non-default agy accounts, explicit empty "", '..', and unsafe account names.
+    for bad_args in (
+        ["vim"],
+        ["--unknown"],
+        ["agy", "work"],
+        ["status", "agy", "work"],
+        ["codex", ""],
+        ["status", "codex", ""],
+        ["codex", "a..b"],
+        ["status", "codex", "a..b"],
+        ["codex", "bad name"],
+        ["codex", "a;id"],
+        ["status", "codex", "work", "extra"],
+    ):
+        r_bad = _run_login(bad_args)
+        assert r_bad.returncode == 2, f"{bad_args} unexpectedly returned {r_bad.returncode}: {r_bad.stdout}\n{r_bad.stderr}"
+        assert log.read_text().strip() == "", f"docker should not be invoked for {bad_args}"
+
+
+def test_bootstrap_interactive_headless_telegram_mode_switching_and_explicit_disable(tmp_path):
+    log = tmp_path / "docker.log"
+    _fake_docker(tmp_path, log)
+    env_file = tmp_path / ".env"
+    env = _env_with_fake_docker(tmp_path)
+    env["H_MESH_ALLOW_PLAINTEXT"] = "1"
+
+    # Base answers before Telegram: agents, CLI, agent mode, office net, publish ports, api port,
+    # session port, multi-acct, oauth, local provider -> 10 blank answers.
+    pre_tg = [""] * 10
+
+    # 1. Select headless Telegram mode interactively with CSV chat IDs (skips voice prompt).
+    out_hl, code_hl = _bootstrap_wizard(
+        env_file, env, [*pre_tg, "y", "tg-headless-tok", "123, -55", "y"]
+    )
+    assert code_hl == 0, out_hl
+    assert "Use headless Telegram mode" in out_hl
+    assert "Enable spoken voice replies?" not in out_hl
+    assert "Telegram:     enabled (headless mode), chat id 123, -55" in out_hl
+    text_hl = env_file.read_text()
+    assert "TELEGRAM_BOT_TOKEN=tg-headless-tok" in text_hl
+    assert "TELEGRAM_CHAT_ID=123, -55" in text_hl
+    assert "TELEGRAM_MODE=headless" in text_hl
+    assert "TELEGRAM_VOICE=" not in text_hl
+    summary_hl = (tmp_path / "SUMMARY.md").read_text()
+    assert "**Telegram:** enabled (headless mode)" in summary_hl
+    assert "tg-headless-tok" not in summary_hl and "123, -55" not in summary_hl
+
+    # 2. Blank Enter at Telegram prompt preserves existing headless CSV settings on rerun,
+    # even when an ambient TELEGRAM_MODE=classic is present in the caller's shell.
+    out_blank, code_blank = _bootstrap_wizard(
+        env_file, {**env, "TELEGRAM_MODE": "classic"}, [*pre_tg, ""]
+    )
+    assert code_blank == 0, out_blank
+    assert "TELEGRAM_MODE=headless" in env_file.read_text()
+    assert "TELEGRAM_CHAT_ID=123, -55" in env_file.read_text()
+
+    # 3. Switching headless (CSV) -> classic leaving single-ID re-prompt blank or padded fails closed.
+    log.write_text("")
+    for bad_reprompt in ("", " 123 ", "\t-55", "123\t"):
+        out_bad_sw, code_bad_sw = _bootstrap_wizard(
+            env_file, env, [*pre_tg, "y", "", "", "n", bad_reprompt]
+        )
+        assert code_bad_sw == 2, f"{bad_reprompt!r}: {out_bad_sw}"
+        assert "Single Telegram Chat ID for classic mode" in out_bad_sw
+        assert "up -d" not in log.read_text()
+        assert "TELEGRAM_MODE=headless" in env_file.read_text()
+        assert "TELEGRAM_CHAT_ID=123, -55" in env_file.read_text()
+
+    # Initial Chat ID prompt in classic mode also rejects space/tab-padded inputs via PTY.
+    for bad_initial in (" 123 ", "\t-55", "123\t", "   "):
+        out_bad_init, code_bad_init = _bootstrap_wizard(
+            env_file, env, [*pre_tg, "y", "", bad_initial, "n"]
+        )
+        assert code_bad_init == 2, f"{bad_initial!r}: {out_bad_init}"
+        assert "invalid TELEGRAM_CHAT_ID" in out_bad_init
+        assert "up -d" not in log.read_text()
+        assert "TELEGRAM_MODE=headless" in env_file.read_text()
+        assert "TELEGRAM_CHAT_ID=123, -55" in env_file.read_text()
+
+    # 4. Switching headless (CSV) -> classic supplying a single chat ID writes explicit TELEGRAM_MODE=classic.
+    out_ok_sw, code_ok_sw = _bootstrap_wizard(
+        env_file, env, [*pre_tg, "y", "", "", "n", "123", "n"]
+    )
+    assert code_ok_sw == 0, out_ok_sw
+    assert "Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [Y/n]:" in out_ok_sw
+    text_cl = env_file.read_text()
+    assert "TELEGRAM_MODE=classic" in text_cl
+    assert "TELEGRAM_CHAT_ID=123" in text_cl
+    assert "TELEGRAM_VOICE=0" in text_cl
+    assert "**Telegram:** enabled\n" in (tmp_path / "SUMMARY.md").read_text()
+
+    # 5. Explicit 'n' at Telegram prompt removes credentials and writes explicit TELEGRAM_MODE=off
+    # so a container recreate overrides any retained tenant-volume Telegram settings.
+    out_no, code_no = _bootstrap_wizard(env_file, env, [*pre_tg, "n"])
+    assert code_no == 0, out_no
+    text_off = env_file.read_text()
+    for key in ("TELEGRAM_BOT_TOKEN=", "TELEGRAM_CHAT_ID=", "TELEGRAM_VOICE="):
+        assert key not in text_off
+    assert "TELEGRAM_MODE=off" in text_off
+    assert "Telegram:     not enabled" in out_no
+    assert "**Telegram:** not enabled (disabled)" in (tmp_path / "SUMMARY.md").read_text()
+
+    # Blank Enter rerun keeps TELEGRAM_MODE=off disabled.
+    out_off_rerun, code_off_rerun = _bootstrap_wizard(env_file, env, [*pre_tg, ""])
+    assert code_off_rerun == 0, out_off_rerun
+    assert "TELEGRAM_MODE=off" in env_file.read_text()
+    assert "Telegram:     not enabled" in out_off_rerun
+
+    # Answering 'y' again replaces TELEGRAM_MODE=off with headless cleanly.
+    out_reenable, code_reenable = _bootstrap_wizard(
+        env_file, env, [*pre_tg, "y", "tg-reenabled-tok", "777", "y"]
+    )
+    assert code_reenable == 0, out_reenable
+    assert "TELEGRAM_MODE=headless" in env_file.read_text()
+    assert "TELEGRAM_MODE=off" not in env_file.read_text()
+
+    # 6. Existing .env with TELEGRAM_MODE=bogus fails closed on blank Enter and 'y'
+    # (even with ambient TELEGRAM_MODE=classic), while explicit 'n' clears to TELEGRAM_MODE=off.
+    env_file.write_text(
+        env_file.read_text().replace("TELEGRAM_MODE=headless", "TELEGRAM_MODE=bogus")
+    )
+    ambient_classic_env = {**env, "TELEGRAM_MODE": "classic"}
+    log.write_text("")
+    out_bogus_blank, code_bogus_blank = _bootstrap_wizard(env_file, ambient_classic_env, [*pre_tg, ""])
+    assert code_bogus_blank == 2, out_bogus_blank
+    assert "invalid TELEGRAM_MODE" in out_bogus_blank
+    assert "up -d" not in log.read_text()
+
+    out_bogus_y, code_bogus_y = _bootstrap_wizard(env_file, ambient_classic_env, [*pre_tg, "y", "", "", ""])
+    assert code_bogus_y == 2, out_bogus_y
+    assert "invalid TELEGRAM_MODE" in out_bogus_y
+    assert "up -d" not in log.read_text()
+
+    out_bogus_n, code_bogus_n = _bootstrap_wizard(env_file, ambient_classic_env, [*pre_tg, "n"])
+    assert code_bogus_n == 0, out_bogus_n
+    assert "TELEGRAM_MODE=off" in env_file.read_text()
+    assert "TELEGRAM_BOT_TOKEN=" not in env_file.read_text()
+
+
+def test_bootstrap_noninteractive_headless_telegram_mode_and_validation(tmp_path):
+    # 1. Valid non-interactive headless Telegram mode clears TELEGRAM_VOICE and persists TELEGRAM_MODE=headless.
+    res_hl, env_file = _run_noninteractive(
+        tmp_path,
+        env_extra={
+            "TELEGRAM_BOT_TOKEN": "ni-bot-tok",
+            "TELEGRAM_CHAT_ID": "123, -55",
+            "TELEGRAM_MODE": " HEADLESS ",
+            "TELEGRAM_VOICE": "1",
+            "H_MESH_ALLOW_PLAINTEXT": "1",
+        },
+    )
+    assert res_hl.returncode == 0, res_hl.stderr
+    text = env_file.read_text()
+    assert "TELEGRAM_BOT_TOKEN=ni-bot-tok" in text
+    assert "TELEGRAM_CHAT_ID=123, -55" in text
+    assert "TELEGRAM_MODE=headless" in text
+    assert "TELEGRAM_VOICE=" not in text
+    assert "Telegram:     enabled (headless mode), chat id 123, -55" in res_hl.stdout
+    assert "**Telegram:** enabled (headless mode)" in (tmp_path / "SUMMARY.md").read_text()
+
+    # 2. Switching to classic non-interactively with existing CSV chat ID fails closed before Compose.
+    (tmp_path / "docker.log").write_text("")
+    res_csv_cl, _ = _run_noninteractive(
+        tmp_path,
+        env_file=env_file,
+        env_extra={"TELEGRAM_MODE": "classic", "H_MESH_ALLOW_PLAINTEXT": "1"},
+    )
+    assert res_csv_cl.returncode == 2
+    assert "single base-10 integer TELEGRAM_CHAT_ID" in res_csv_cl.stderr
+    assert "up -d" not in (tmp_path / "docker.log").read_text()
+
+    # 2b. Non-interactive rerun on an existing headless .env with stale TELEGRAM_VOICE=1
+    # (with zero incoming env overrides) removes the stale TELEGRAM_VOICE entry.
+    env_file.write_text(env_file.read_text() + "TELEGRAM_VOICE=1\n")
+    res_stale_voice, _ = _run_noninteractive(
+        tmp_path,
+        env_file=env_file,
+        env_extra={"H_MESH_ALLOW_PLAINTEXT": "1"},
+    )
+    assert res_stale_voice.returncode == 0, res_stale_voice.stderr
+    assert "TELEGRAM_MODE=headless" in env_file.read_text()
+    assert "TELEGRAM_VOICE=" not in env_file.read_text()
+
+    # 3. Switching to classic with a single chat ID writes explicit TELEGRAM_MODE=classic.
+    res_ok_cl, _ = _run_noninteractive(
+        tmp_path,
+        env_file=env_file,
+        env_extra={"TELEGRAM_MODE": "classic", "TELEGRAM_CHAT_ID": "123", "H_MESH_ALLOW_PLAINTEXT": "1"},
+    )
+    assert res_ok_cl.returncode == 0, res_ok_cl.stderr
+    assert "TELEGRAM_MODE=classic" in env_file.read_text()
+    assert "TELEGRAM_CHAT_ID=123" in env_file.read_text()
+
+    # 3b. Non-interactive TELEGRAM_MODE=off removes credentials and persists TELEGRAM_MODE=off.
+    res_off, _ = _run_noninteractive(
+        tmp_path,
+        env_file=env_file,
+        env_extra={"TELEGRAM_MODE": "off", "H_MESH_ALLOW_PLAINTEXT": "1"},
+    )
+    assert res_off.returncode == 0, res_off.stderr
+    off_text = env_file.read_text()
+    assert "TELEGRAM_MODE=off" in off_text
+    assert "TELEGRAM_BOT_TOKEN=" not in off_text
+    assert "TELEGRAM_CHAT_ID=" not in off_text
+
+    # 4. Invalid TELEGRAM_MODE and invalid headless/classic chat IDs fail closed without persisting or running Compose.
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    for extra, expected_err in (
+        ({"TELEGRAM_MODE": "bogus"}, "invalid TELEGRAM_MODE"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "not-an-int", "TELEGRAM_MODE": "headless"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "123,\n456", "TELEGRAM_MODE": "headless"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "9" * 21, "TELEGRAM_MODE": "headless"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "9" * 4500, "TELEGRAM_MODE": "headless"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "   ", "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": " 123 ", "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "\t-55", "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "n/a", "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "9" * 21, "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "123,456", "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
+    ):
+        bad_env_file = bad_dir / ".env"
+        bad_env_file.unlink(missing_ok=True)
+        res_bad, _ = _run_noninteractive(bad_dir, env_file=bad_env_file, env_extra=extra)
+        assert res_bad.returncode == 2, f"{extra}: rc={res_bad.returncode}\n{res_bad.stdout}\n{res_bad.stderr}"
+        assert expected_err in res_bad.stderr
+        assert "up -d" not in (bad_dir / "docker.log").read_text()
+        assert not bad_env_file.exists()

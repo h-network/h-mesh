@@ -592,3 +592,76 @@ def test_bound_to_none_clears_the_persisted_bindings_and_survives_a_restart(noni
         persisted = _read_persisted(ctx, monkeypatch)
         assert "AGENT_PROVIDERS" not in persisted, extra
         assert persisted["PROVIDER_LOCAL_URL"] == "http://10.0.0.5:8000"
+
+
+@pytest.mark.parametrize("initial_mode", ["classic", "headless"])
+def test_bootstrap_explicit_disable_clears_retained_tenant_volume_telegram(
+    noninteractive_env, tmp_path, monkeypatch, initial_mode
+):
+    from test_container_bootstrap import _bootstrap_wizard, _env_with_fake_docker, _fake_docker
+
+    ctx = noninteractive_env
+    _fake_docker(tmp_path, tmp_path / "docker.log")
+    env_file = tmp_path / ".env"
+    boot_env = _env_with_fake_docker(tmp_path)
+    boot_env["H_MESH_ALLOW_PLAINTEXT"] = "1"
+    pre_tg = [""] * 10
+
+    # 1. Enable Telegram in bootstrap.sh and persist it into the retained tenant state volume
+    # via setup.sh --non-interactive (matching container entrypoint.sh).
+    if initial_mode == "headless":
+        tg_answers = ["y", "tg-retained-tok", "123, -55", "y"]
+    else:
+        tg_answers = ["y", "tg-retained-tok", "123", "n", "n"]
+    out_en, code_en = _bootstrap_wizard(env_file, boot_env, [*pre_tg, *tg_answers])
+    assert code_en == 0, out_en
+
+    def _parse_env_file(path: Path) -> dict[str, str]:
+        parsed: dict[str, str] = {}
+        for line in path.read_text().splitlines():
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                parsed[k] = v
+        return parsed
+
+    initial_env = _parse_env_file(env_file)
+    initial_env["AGENTS"] = "alice,bob"
+    out_setup1, code_setup1 = _run_setup(ctx, {
+        k: v for k, v in initial_env.items() if k not in ("POD", "TENANT")
+    })
+    assert code_setup1 == 0, out_setup1
+    persisted1 = _read_persisted(ctx, monkeypatch)
+    assert persisted1.get("TELEGRAM_BOT_TOKEN") == "tg-retained-tok"
+    assert persisted1.get("API_TOKEN")
+    api_token = persisted1["API_TOKEN"]
+    if initial_mode == "headless":
+        assert persisted1.get("TELEGRAM_MODE") == "headless"
+        assert "telegram_headless" in enabled_daemon_modules(persisted1)
+    else:
+        assert "telegram_bot" in enabled_daemon_modules(persisted1)
+
+    # 2. Explicitly disable Telegram ('n') in container/bootstrap.sh -> writes TELEGRAM_MODE=off.
+    out_dis, code_dis = _bootstrap_wizard(env_file, boot_env, [*pre_tg, "n"])
+    assert code_dis == 0, out_dis
+    disabled_env = _parse_env_file(env_file)
+    assert disabled_env.get("TELEGRAM_MODE") == "off"
+    assert "TELEGRAM_BOT_TOKEN" not in disabled_env
+    assert "TELEGRAM_CHAT_ID" not in disabled_env
+
+    # 3. Simulate container recreate: run setup.sh --non-interactive with the generated .env
+    # against the SAME retained tenant state volume. Telegram must be cleared, not resurrected.
+    out_setup2, code_setup2 = _run_setup(ctx, {
+        k: v for k, v in disabled_env.items() if k not in ("POD", "TENANT")
+    })
+    assert code_setup2 == 0, out_setup2
+    assert "Telegram bot: not enabled" in out_setup2
+    persisted2 = _read_persisted(ctx, monkeypatch)
+    for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_MODE", "TELEGRAM_VOICE"):
+        assert key not in persisted2
+    assert persisted2.get("API_TOKEN") == api_token
+    assert persisted2.get("AGENTS") == disabled_env["AGENTS"]
+    modules = enabled_daemon_modules(persisted2)
+    assert "api" in modules
+    assert "telegram_bot" not in modules
+    assert "session" not in modules
+    assert "telegram_headless" not in modules

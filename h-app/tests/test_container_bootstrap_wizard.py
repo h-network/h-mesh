@@ -158,13 +158,14 @@ def test_telegram_yes_with_both_values_persists_all_three(tmp_path):
     output, code = _run_wizard(
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
-        # ..., voice=n, TLS cert path=blank, explicit plaintext=yes
-        answers=_with_defaults(["", "", "", "y", "tg-token-xyz", "12345", "n", "", "y"]),
+        # ..., headless=n (default), voice=n, TLS cert path=blank, explicit plaintext=yes
+        answers=_with_defaults(["", "", "", "y", "tg-token-xyz", "12345", "", "n", "", "y"]),
     )
     assert code == 0, output
     text = _env_file_text(env_file)
     assert "TELEGRAM_BOT_TOKEN=tg-token-xyz" in text
     assert "TELEGRAM_CHAT_ID=12345" in text
+    assert "TELEGRAM_MODE=classic" in text
     assert "TELEGRAM_VOICE=0" in text
 
 
@@ -176,7 +177,7 @@ def test_enabling_telegram_forces_a_plaintext_or_tls_decision(tmp_path):
     output, code = _run_wizard(
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
-        answers=_with_defaults(["", "", "", "y", "tg-token-xyz", "12345", "n", "", "y"]),  # blank cert + explicit yes = plaintext
+        answers=_with_defaults(["", "", "", "y", "tg-token-xyz", "12345", "", "n", "", "y"]),  # blank cert + explicit yes = plaintext
     )
     assert code == 0, output
     assert "H_MESH_ALLOW_PLAINTEXT=1" in _env_file_text(env_file)
@@ -193,7 +194,7 @@ def test_telegram_with_a_real_cert_path_persists_cert_and_key_not_plaintext(tmp_
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
         answers=_with_defaults([
-            "", "", "", "y", "tg-token-xyz", "12345", "n",
+            "", "", "", "y", "tg-token-xyz", "12345", "", "n",
             str(cert), str(key), "",
         ]),
     )
@@ -210,7 +211,7 @@ def test_a_cert_path_with_no_key_is_a_hard_error_before_persisting_anything(tmp_
     output, code = _run_wizard(
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
-        answers=_with_defaults(["", "", "", "y", "tg-token-xyz", "12345", "n", "/home/ubuntu/tlscerts/tls.crt", ""]),
+        answers=_with_defaults(["", "", "", "y", "tg-token-xyz", "12345", "", "n", "/home/ubuntu/tlscerts/tls.crt", ""]),
     )
     assert code != 0
     text = _env_file_text(env_file)
@@ -230,8 +231,8 @@ def test_rerun_with_existing_plaintext_choice_does_not_reprompt(tmp_path):
         ["--pod", "testpod", "--tenant", "testtenant", "--env-file", str(env_file)],
         env=_env(tmp_path),
         # oauth blank, telegram=y, both prompts show "[keep existing]" so
-        # blank keeps them, voice -- no TLS/plaintext answer supplied at all
-        answers=_with_defaults(["", "", "", "y", "", "", "n"]),
+        # blank keeps them, headless=n (default), voice -- no TLS/plaintext answer supplied at all
+        answers=_with_defaults(["", "", "", "y", "", "", "", "n"]),
     )
     assert code == 0, output
     assert "H_MESH_ALLOW_PLAINTEXT=1" in _env_file_text(env_file)
