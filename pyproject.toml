@@ -37,6 +37,7 @@ h-mesh-office = "modules.office.cli:main"
 h-mesh-clone-to-all = "modules.office.cli:clone_to_all_entrypoint"
 h-mesh-upgrade = "services.upgrade:main"
 h-mesh-start = "services.daemons:main"
+h-mesh-telegram-headless = "clients.telegram_headless:main"
 
 [tool.setuptools]
 package-dir = {"" = "h-app"}

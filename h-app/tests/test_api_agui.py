@@ -1132,6 +1132,81 @@ class AgUiEndpointTests(unittest.TestCase):
         self.assertEqual([e["type"] for e in events], ["RUN_STARTED", "RUN_ERROR"])
         self.assertEqual(events[-1]["code"], "delivery_failed")
 
+    def test_agui_response_exposes_stream_id_header_for_explicit_cancel_and_cors(self):
+        captured: dict[str, str] = {}
+
+        async def producer():
+            while not self.redis.lists.get(self.egress_key):
+                await asyncio.sleep(0.002)
+            env = parse(self.redis.lists[self.egress_key].pop(0))
+            sid = env["stream_id"]
+            captured["stream_id"] = sid
+            self._push_live_run_event(sid, {"type": "run.started", "sequence": 1})
+            self._push_live_run_event(sid, {"type": "assistant.delta", "text": "ok", "sequence": 2})
+            self._push_live_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 3})
+            self._push_inbox_reply(stream_id=sid, text="ok")
+
+        code, headers, _ = run_agui_post(self.app, "/agents/bob/ag-ui", self._valid_body(), background=producer)
+        self.assertEqual(code, 200)
+        header_sid = headers.get("x-h-mesh-stream-id")
+        self.assertEqual(header_sid, captured["stream_id"])
+
+        # Explicit cancel using X-H-Mesh-Stream-Id sets the real server cancel_key for that stream_id
+        c_code, _, _ = run_agui_post(self.app, f"/agents/bob/runs/{header_sid}/cancel", {})
+        self.assertEqual(c_code, 202)
+        ckey = cancel_key(POD, TENANT, "bob", captured["stream_id"])
+        self.assertEqual(self.redis.exists(ckey), 1)
+
+        # Published CORS config exposes X-H-Mesh-Stream-Id to browser/AG-UI clients
+        cors_app = create_app(
+            settings=ApiSettings(
+                pod=POD,
+                tenant=TENANT,
+                api_token=TOKEN,
+                api_published=True,
+                api_cors_origins=("https://ui.example",),
+            ),
+            redis_client=self.redis,
+        )
+        req_headers = [
+            (b"authorization", f"Bearer {TOKEN}".encode("ascii")),
+            (b"origin", b"https://ui.example"),
+        ]
+        seen_headers: dict[str, str] = {}
+
+        async def run_cors_probe():
+            sent = False
+
+            async def receive():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    for k, v in message.get("headers", []):
+                        seen_headers[k.decode("latin1").lower()] = v.decode("latin1")
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/health",
+                "raw_path": b"/health",
+                "query_string": b"",
+                "headers": req_headers,
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8080),
+            }
+            await cors_app(scope, receive, send)
+
+        asyncio.run(run_cors_probe())
+        self.assertIn("X-H-Mesh-Stream-Id", seen_headers.get("access-control-expose-headers", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

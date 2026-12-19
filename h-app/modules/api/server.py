@@ -1237,6 +1237,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             allow_origins=list(settings.api_cors_origins),
             allow_methods=["GET", "POST", "PATCH", "DELETE"],
             allow_headers=["Authorization", "Content-Type"],
+            expose_headers=["X-H-Mesh-Stream-Id"],
         )
 
     @app.get("/openapi.json", include_in_schema=False)
@@ -1854,6 +1855,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
+                "X-H-Mesh-Stream-Id": stream_id,
             },
         )
 
