@@ -352,6 +352,42 @@ class HeadlessTelegramBot:
         selected = self._reconcile_cached_agent(chat_id, agents)
         return selected, agents
 
+    def _resolve_turn_agent(
+        self,
+        chat_id: int,
+        intended_agent: str | None,
+    ) -> tuple[str | None, list[dict[str, Any]]]:
+        """Validate a snapshotted ``intended_agent`` against the fresh roster without clobbering concurrent switches."""
+        agents = self._mesh.list_headless_agents()
+        valid_names = {entry["agent"] for entry in agents}
+        if intended_agent is not None:
+            if intended_agent in valid_names:
+                return intended_agent, agents
+            with self._lock:
+                current = self._active_agent.get(chat_id)
+                if current == intended_agent:
+                    del self._active_agent[chat_id]
+                    current = None
+                elif current is not None and current not in valid_names:
+                    del self._active_agent[chat_id]
+                    current = None
+                if current is None and len(agents) == 1:
+                    sole = agents[0]["agent"]
+                    self._active_agent[chat_id] = sole
+                    return sole, agents
+            if len(agents) == 1:
+                return agents[0]["agent"], agents
+            return None, agents
+
+        if len(agents) == 1:
+            sole = agents[0]["agent"]
+            with self._lock:
+                current = self._active_agent.get(chat_id)
+                if current is None or current not in valid_names:
+                    self._active_agent[chat_id] = sole
+            return sole, agents
+        return None, agents
+
     # ------------------------------------------------------------------
     # Commands
     # ------------------------------------------------------------------
@@ -563,20 +599,21 @@ class HeadlessTelegramBot:
     # Background runs (AG-UI text streaming + Attachment forwarding)
     # ------------------------------------------------------------------
 
-    def _register_run(self, chat_id: int, agent: str | None = None) -> _ActiveRun | None:
+    def _register_run(self, chat_id: int) -> tuple[_ActiveRun | None, str | None]:
         run_id = uuid.uuid4().hex
         cancel_token = secrets.token_hex(8)
-        run = _ActiveRun(
-            chat_id=chat_id,
-            agent=agent,
-            run_id=run_id,
-            cancel_token=cancel_token,
-        )
         with self._lock:
             if chat_id in self._active_runs:
-                return None
+                return None, None
+            intended_agent = self._active_agent.get(chat_id)
+            run = _ActiveRun(
+                chat_id=chat_id,
+                agent=intended_agent,
+                run_id=run_id,
+                cancel_token=cancel_token,
+            )
             self._active_runs[chat_id] = run
-        return run
+        return run, intended_agent
 
     def _clear_run(self, run: _ActiveRun) -> None:
         with self._lock:
@@ -607,9 +644,10 @@ class HeadlessTelegramBot:
             self._tg.send_message(chat_id, "Message contains invalid Unicode and could not be sent.")
             return
 
-        # Reserve the chat run slot synchronously (non-blocking) and resolve the
-        # active agent inside the worker thread so roster lookups never stall the poll loop.
-        run = self._register_run(chat_id)
+        # Reserve the chat run slot synchronously (non-blocking) and snapshot
+        # intended_agent before spawning the worker so concurrent inline switches
+        # never hijack an already-submitted turn or get clobbered by it.
+        run, intended_agent = self._register_run(chat_id)
         if run is None:
             self._tg.send_message(
                 chat_id,
@@ -621,7 +659,7 @@ class HeadlessTelegramBot:
             if run.cancel_event.is_set():
                 return
             try:
-                agent, agents = self._resolve_agent_for_chat(chat_id)
+                agent, agents = self._resolve_turn_agent(chat_id, intended_agent)
             except MeshApiError as exc:
                 if not run.cancel_event.is_set():
                     try:
@@ -779,8 +817,8 @@ class HeadlessTelegramBot:
             self._tg.send_message(chat_id, "Attachment exceeds the 10 MiB limit.")
             return
 
-        # Reserve run slot synchronously (non-blocking); resolve agent inside worker thread.
-        run = self._register_run(chat_id)
+        # Reserve run slot synchronously (non-blocking) and snapshot intended_agent.
+        run, intended_agent = self._register_run(chat_id)
         if run is None:
             self._tg.send_message(
                 chat_id,
@@ -792,7 +830,7 @@ class HeadlessTelegramBot:
             if run.cancel_event.is_set():
                 return
             try:
-                agent, agents = self._resolve_agent_for_chat(chat_id)
+                agent, agents = self._resolve_turn_agent(chat_id, intended_agent)
             except MeshApiError as exc:
                 if not run.cancel_event.is_set():
                     try:

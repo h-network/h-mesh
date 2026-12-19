@@ -1400,6 +1400,118 @@ class TelegramHeadlessEndToEndTests(unittest.TestCase):
             release_roster.set()
             release_chat_a.set()
 
+    def test_concurrent_agent_switch_during_lookup_preserves_intended_agent_for_text_and_document(self):
+        self.mesh_srv.agent_details = [
+            {"agent": "alice", "port_type": "headless", "cli": "claude", "provider": None},
+            {"agent": "bob", "port_type": "openshell", "cli": "codex", "provider": None},
+        ]
+        self.mesh_srv.presence = {"alice": "idle", "bob": "idle"}
+        doc_bytes = b"intended-for-alice"
+        self.tg_srv.files["fid-switch"] = {
+            "file_id": "fid-switch",
+            "file_path": "docs/switch.txt",
+            "file_size": len(doc_bytes),
+        }
+        self.tg_srv.file_bytes["docs/switch.txt"] = doc_bytes
+
+        def instant_attach_reply(agent: str, _env: dict[str, Any], stream_id: str) -> None:
+            self.mesh_srv.push_api_message(source=agent, in_reply_to=stream_id, text=f"Doc handled by {agent}")
+
+        self.mesh_srv.envelope_hook = instant_attach_reply
+        bot = self._make_bot(attachment_timeout_s=5.0)
+
+        # Fetch /agents buttons for alice (0) and bob (1)
+        bot.process_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 1001}, "text": "/agents"}})
+        buttons = [
+            btn["callback_data"]
+            for row in self.tg_srv.calls_for("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+            for btn in row
+        ]
+        alice_cb, bob_cb = buttons[0], buttons[1]
+
+        def select(cb_data: str, uid: int) -> None:
+            bot.process_update({
+                "update_id": uid,
+                "callback_query": {
+                    "id": f"cb-{uid}",
+                    "message": {"message_id": 101, "chat": {"id": 1001}},
+                    "data": cb_data,
+                },
+            })
+
+        # --- (a) Text turn: submitted with alice active; user switches to bob mid-lookup ---
+        select(alice_cb, 2)
+        paused_text = threading.Event()
+        release_text = threading.Event()
+        pause_once = [True]
+
+        def pause_first_lookup() -> None:
+            if pause_once[0]:
+                pause_once[0] = False
+                paused_text.set()
+                release_text.wait(timeout=5.0)
+
+        self.mesh_srv.agents_hook = pause_first_lookup
+        try:
+            bot.process_update({"update_id": 3, "message": {"message_id": 3, "chat": {"id": 1001}, "text": "for alice"}})
+            self.assertTrue(paused_text.wait(timeout=3.0))
+            # Switch active selection from alice -> bob while text turn's lookup is paused
+            select(bob_cb, 4)
+            self.assertEqual(self.tg_srv.calls_for("answerCallbackQuery")[-1]["text"], "Active agent: bob")
+            release_text.set()
+            self.assertTrue(bot.wait_idle(timeout=5.0))
+        finally:
+            release_text.set()
+            self.mesh_srv.agents_hook = None
+
+        # Earlier text turn routed to alice; next text turn routes to bob (selection preserved)
+        self.assertEqual(self.mesh_srv.agui_requests[-1][0], "alice")
+        bot.process_update({"update_id": 5, "message": {"message_id": 5, "chat": {"id": 1001}, "text": "now for bob"}})
+        self.assertTrue(bot.wait_idle(timeout=5.0))
+        self.assertEqual(self.mesh_srv.agui_requests[-1][0], "bob")
+
+        # --- (b) Document turn: submitted with alice active; user switches to bob mid-lookup ---
+        select(alice_cb, 6)
+        paused_doc = threading.Event()
+        release_doc = threading.Event()
+        pause_doc_once = [True]
+
+        def pause_doc_lookup() -> None:
+            if pause_doc_once[0]:
+                pause_doc_once[0] = False
+                paused_doc.set()
+                release_doc.wait(timeout=5.0)
+
+        self.mesh_srv.agents_hook = pause_doc_lookup
+        try:
+            bot.process_update({
+                "update_id": 7,
+                "message": {
+                    "message_id": 7,
+                    "chat": {"id": 1001},
+                    "document": {
+                        "file_id": "fid-switch",
+                        "file_name": "switch.txt",
+                        "mime_type": "text/plain",
+                        "file_size": len(doc_bytes),
+                    },
+                },
+            })
+            self.assertTrue(paused_doc.wait(timeout=3.0))
+            select(bob_cb, 8)
+            self.assertEqual(self.tg_srv.calls_for("answerCallbackQuery")[-1]["text"], "Active agent: bob")
+            release_doc.set()
+            self.assertTrue(bot.wait_idle(timeout=5.0))
+        finally:
+            release_doc.set()
+            self.mesh_srv.agents_hook = None
+
+        # Earlier document turn routed to alice; active selection stays bob
+        self.assertEqual(self.mesh_srv.envelopes_sent[-1][0], "alice")
+        bot.process_update({"update_id": 9, "message": {"message_id": 9, "chat": {"id": 1001}, "text": "after doc for bob"}})
+        self.assertTrue(bot.wait_idle(timeout=5.0))
+        self.assertEqual(self.mesh_srv.agui_requests[-1][0], "bob")
+
 
 if __name__ == "__main__":
     unittest.main()
