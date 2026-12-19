@@ -10,7 +10,9 @@ import http.client
 import json
 import math
 import re
+import socket
 import ssl
+import threading
 import time
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -153,6 +155,32 @@ class TelegramApiClient:
         self._max_429_retries = max(0, int(max_429_retries))
         self._max_429_sleep_s = max(0.0, float(max_429_sleep_s))
         self._sleep = sleep_fn
+        self._poll_lock = threading.RLock()
+        self._poll_aborted = threading.Event()
+        self._active_poll_conn: http.client.HTTPConnection | None = None
+        self._active_poll_sock: socket.socket | None = None
+
+    def abort_poll(self) -> None:
+        """Interrupt any in-flight ``getUpdates`` long-poll non-blockingly."""
+        self._poll_aborted.set()
+        with self._poll_lock:
+            conn = self._active_poll_conn
+            sock = self._active_poll_sock
+        sockets: list[Any] = []
+        if sock is not None:
+            sockets.append(sock)
+        conn_sock = getattr(conn, "sock", None) if conn is not None else None
+        if conn_sock is not None and conn_sock is not sock:
+            sockets.append(conn_sock)
+        for s in sockets:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
 
     def _open_conn(self, timeout: float) -> http.client.HTTPConnection:
         if self._scheme == "https":
@@ -177,6 +205,7 @@ class TelegramApiClient:
         payload: dict[str, Any] | None = None,
         *,
         timeout: float | None = None,
+        interruptible: bool = False,
     ) -> Any:
         req_timeout = self._request_timeout_s if timeout is None else float(timeout)
         body_bytes = json.dumps(
@@ -192,18 +221,52 @@ class TelegramApiClient:
 
         attempts = self._max_429_retries + 1
         for attempt in range(attempts):
+            if interruptible and self._poll_aborted.is_set():
+                return None
             conn = self._open_conn(req_timeout)
+            if interruptible:
+                with self._poll_lock:
+                    if self._poll_aborted.is_set():
+                        conn.close()
+                        return None
+                    self._active_poll_conn = conn
             try:
+                conn.connect()
+                if interruptible:
+                    with self._poll_lock:
+                        self._active_poll_sock = conn.sock
+                        if self._poll_aborted.is_set():
+                            return None
                 conn.request("POST", path, body=body_bytes, headers=headers)
                 resp = conn.getresponse()
+                if interruptible:
+                    resp_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                    if resp_sock is not None:
+                        with self._poll_lock:
+                            self._active_poll_sock = resp_sock
+                            if self._poll_aborted.is_set():
+                                return None
                 status_code = resp.status
                 retry_header = resp.getheader("Retry-After")
                 raw = resp.read()
             except Exception as exc:
+                if interruptible and self._poll_aborted.is_set():
+                    return None
                 safe_msg = scrub_bot_token(f"Telegram API {method} transport error: {exc}", self._token)
                 raise TelegramApiError(safe_msg) from None
             finally:
-                conn.close()
+                if interruptible:
+                    with self._poll_lock:
+                        if self._active_poll_conn is conn:
+                            self._active_poll_conn = None
+                            self._active_poll_sock = None
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+            if interruptible and self._poll_aborted.is_set():
+                return None
 
             parsed: dict[str, Any] | None = None
             try:
@@ -219,7 +282,11 @@ class TelegramApiClient:
                     delay = 1.0 if retry_after is None else retry_after
                     delay = min(max(delay, 0.0), self._max_429_sleep_s)
                     if delay > 0:
-                        self._sleep(delay)
+                        if interruptible and self._sleep is time.sleep:
+                            if self._poll_aborted.wait(delay):
+                                return None
+                        else:
+                            self._sleep(delay)
                     continue
                 desc = scrub_bot_token(str((parsed or {}).get("description") or "rate limited"), self._token)
                 raise TelegramApiError(
@@ -257,7 +324,12 @@ class TelegramApiClient:
         }
         if offset is not None:
             payload["offset"] = int(offset)
-        result = self._call("getUpdates", payload, timeout=max(self._request_timeout_s, timeout + 10.0))
+        result = self._call(
+            "getUpdates",
+            payload,
+            timeout=max(self._request_timeout_s, timeout + 10.0),
+            interruptible=True,
+        )
         if not isinstance(result, list):
             return []
         return [item for item in result if isinstance(item, dict)]

@@ -859,3 +859,62 @@ def test_stop_disabled_daemons_stops_only_disabled_daemons(tmp_path):
             if proc is not None and proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
+
+
+def test_stop_disabled_daemons_raises_and_h_mesh_start_refuses_replacement_on_unverified_stop(
+    tmp_path, monkeypatch
+):
+    import services.daemons as daemons_mod
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    unverified = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    pidfile = run_dir / "telegram_bot.pid"
+    identity_file = run_dir / "telegram_bot.pid.identity"
+    pidfile.write_text(f"{unverified.pid}\n")
+    identity_file.write_text("{malformed-json\n")
+    try:
+        headless_env = {
+            "POD": "p",
+            "TENANT": "t",
+            "TELEGRAM_BOT_TOKEN": "tok",
+            "TELEGRAM_CHAT_ID": "12345",
+            "TELEGRAM_MODE": "headless",
+        }
+        headless_enabled = enabled_daemon_modules(headless_env)
+        logs: list[str] = []
+        with pytest.raises(DaemonError, match="failed to stop disabled daemon"):
+            stop_disabled_daemons(run_dir, headless_enabled, log=logs.append, env=headless_env)
+
+        assert unverified.poll() is None, "unverified process must never be signalled"
+        assert pidfile.exists()
+        assert identity_file.exists()
+        assert any("cannot verify" in line and "refusing to signal" in line for line in logs)
+
+        config = daemons_mod.DaemonConfig(
+            pod="p",
+            tenant="t",
+            redis_url="redis://127.0.0.1:1/0",
+            tmux_session="t",
+            tmux_tmpdir=tmp_path / "tmux",
+            tmux_socket=None,
+            python=Path(sys.executable),
+            run_dir=run_dir,
+            env=headless_env,
+        )
+        monkeypatch.setattr(daemons_mod, "resolve_config", lambda _args: config)
+        with patch.object(daemons_mod, "start_daemons") as mock_start:
+            with pytest.raises(SystemExit) as exc:
+                daemons_mod.main(["--pod", "p", "--tenant", "t"])
+            assert exc.value.code == 1
+            mock_start.assert_not_called()
+
+        assert unverified.poll() is None
+        assert pidfile.exists()
+    finally:
+        if unverified.poll() is None:
+            unverified.kill()
+        unverified.wait(timeout=5)

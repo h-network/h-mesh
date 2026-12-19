@@ -143,6 +143,40 @@ def test_post_update_start_failure_repeats_transport_enablement(post_update_env,
     assert config.env['API_TOKEN'] not in error
 
 
+def test_post_update_invalid_telegram_mode_never_stops_or_starts_daemons(post_update_env, capsys):
+    config, calls = post_update_env
+    config.env.update(
+        TELEGRAM_BOT_TOKEN='fake-bot',
+        TELEGRAM_CHAT_ID='123',
+        TELEGRAM_MODE='bogus',
+    )
+    with pytest.raises(SystemExit) as exc:
+        upgrade._post_update(config)
+    assert exc.value.code == 1
+    assert calls == []
+    error = capsys.readouterr().err
+    assert 'invalid TELEGRAM_MODE' in error
+
+
+def test_post_update_failed_stop_never_starts_replacement_daemons(post_update_env, monkeypatch, capsys):
+    config, calls = post_update_env
+    seen_strict = []
+
+    def fail_stop(*_args, **kwargs):
+        seen_strict.append(kwargs.get('strict'))
+        calls.append('stop')
+        raise DaemonError('failed to stop daemon(s): telegram_bot: cannot verify pid 123')
+
+    monkeypatch.setattr(upgrade, 'stop_daemons', fail_stop)
+    with pytest.raises(SystemExit) as exc:
+        upgrade._post_update(config)
+    assert exc.value.code == 1
+    assert seen_strict == [True]
+    assert calls == ['stop']
+    error = capsys.readouterr().err
+    assert 'failed to stop daemon(s)' in error
+
+
 @pytest.mark.parametrize('failure', ['pull', 'install'])
 def test_failed_update_never_enters_restart_or_exec(post_update_env, monkeypatch, failure):
     config, calls = post_update_env

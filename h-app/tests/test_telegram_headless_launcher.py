@@ -222,6 +222,159 @@ class TestTelegramHeadlessLauncher(unittest.TestCase):
                 proc.wait(timeout=5)
             tg_server.close()
 
+    def test_held_long_poll_exits_promptly_on_sigterm_under_default_timeout(self) -> None:
+        poll_entered = threading.Event()
+        release_server = threading.Event()
+
+        class HeldPollHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length:
+                    self.rfile.read(length)
+                poll_entered.set()
+                # Hold open past STOP_TIMEOUT_SECONDS (10s) unless released on teardown.
+                release_server.wait(timeout=30.0)
+                try:
+                    payload = json.dumps({"ok": True, "result": []}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                except OSError:
+                    pass
+
+            def log_message(self, format, *args):
+                return
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HeldPollHandler)
+        port = httpd.server_address[1]
+        server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        server_thread.start()
+        proc = None
+        try:
+            # Deliberately omit TELEGRAM_POLL_TIMEOUT_S so the real 25s default is exercised.
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": str(REPO_ROOT / "h-app"),
+                "POD": "holdpod",
+                "TENANT": "holdtenant",
+                "API_BIND": "127.0.0.1",
+                "API_PORT": "18998",
+                "API_TOKEN": "hold-api-token",
+                "TELEGRAM_BOT_TOKEN": "hold-bot-token",
+                "TELEGRAM_CHAT_ID": "987654321",
+                "TELEGRAM_API_BASE": f"http://127.0.0.1:{port}",
+            }
+            proc = subprocess.Popen(
+                [sys.executable, "-u", "-m", "services.telegram_headless"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertTrue(poll_entered.wait(timeout=10.0), "launcher never entered held getUpdates poll")
+            self.assertIsNone(proc.poll())
+
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=5.0)
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual(proc.returncode, 0, f"unexpected exit {proc.returncode}: {stdout}\n{stderr}")
+            self.assertLess(elapsed, 2.0, f"SIGTERM shutdown took {elapsed:.2f}s during held long-poll")
+            self.assertNotIn("Traceback", stderr)
+            self.assertNotIn("poll error", stdout + stderr)
+            self.assertNotIn("hold-bot-token", stdout + stderr)
+            self.assertNotIn("hold-api-token", stdout + stderr)
+        finally:
+            release_server.set()
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            httpd.shutdown()
+            httpd.server_close()
+            server_thread.join(timeout=5)
+
+    def test_poll_once_does_not_dispatch_or_advance_offset_after_stop(self) -> None:
+        from clients.telegram_headless.bot import Config, HeadlessTelegramBot
+
+        config = Config(
+            api_url="http://127.0.0.1:18997",
+            api_token="tok",
+            telegram_bot_token="bot",
+            allowed_chat_ids=frozenset({12345}),
+            api_ca_cert=None,
+            allow_plaintext=False,
+            telegram_api_base="http://127.0.0.1:18996",
+        )
+        dispatched: list[int] = []
+
+        class _StubTg:
+            def __init__(self, on_poll):
+                self._on_poll = on_poll
+            def get_updates(self, *, offset=None, timeout=25):
+                return self._on_poll(offset, timeout)
+
+        class _StubMesh:
+            pass
+
+        # Case 1: stop() fires before get_updates returns a batch -> nothing dispatched, offset unchanged.
+        bot_ref: list[HeadlessTelegramBot] = []
+        tg1 = _StubTg(lambda _off, _t: (bot_ref[0].stop(), [
+            {"update_id": 100, "message": {"chat": {"id": 12345}, "text": "/help"}},
+            {"update_id": 101, "message": {"chat": {"id": 12345}, "text": "/help"}},
+        ])[1])
+        bot1 = HeadlessTelegramBot(config, tg1, _StubMesh())  # type: ignore[arg-type]
+        bot_ref.append(bot1)
+        bot1.process_update = lambda u: dispatched.append(u["update_id"])  # type: ignore[method-assign]
+        self.assertEqual(bot1.poll_once(), 0)
+        self.assertEqual(dispatched, [])
+        self.assertIsNone(bot1._offset)
+
+        # Case 2: stop() fires mid-batch during update 200 -> update 201 is neither dispatched nor acked.
+        dispatched.clear()
+        tg2 = _StubTg(lambda _off, _t: [
+            {"update_id": 200, "message": {"chat": {"id": 12345}, "text": "/help"}},
+            {"update_id": 201, "message": {"chat": {"id": 12345}, "text": "/help"}},
+        ])
+        bot2 = HeadlessTelegramBot(config, tg2, _StubMesh())  # type: ignore[arg-type]
+
+        def _process_then_stop(update):
+            dispatched.append(update["update_id"])
+            bot2.stop()
+
+        bot2.process_update = _process_then_stop  # type: ignore[method-assign]
+        self.assertEqual(bot2.poll_once(), 1)
+        self.assertEqual(dispatched, [200])
+        self.assertEqual(bot2._offset, 201)
+
+    def test_parse_allowed_chat_ids_rejects_multiline_and_oversized_integers(self) -> None:
+        from clients.telegram_headless import ConfigError, parse_allowed_chat_ids
+
+        for bad in ("123,\n456", "123,\r456", "9" * 4500):
+            with self.assertRaises(ConfigError):
+                parse_allowed_chat_ids(bad)
+
+        res = subprocess.run(
+            [sys.executable, "-m", "services.telegram_headless"],
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": str(REPO_ROOT / "h-app"),
+                "POD": "p",
+                "TENANT": "t",
+                "API_TOKEN": "tok",
+                "TELEGRAM_BOT_TOKEN": "bot",
+                "TELEGRAM_CHAT_ID": "9" * 4500,
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("configuration error", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

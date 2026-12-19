@@ -151,8 +151,18 @@ def _post_update(config) -> None:
     install_statusline(Path(os.environ.get("HOME", str(Path.home()))) / ".claude", log=print)
     print()
 
+    try:
+        daemon_modules = enabled_daemon_modules(config.env)
+    except DaemonError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
     print("Stopping existing daemons (if any)...")
-    stop_daemons(config.run_dir, env=config.env)
+    try:
+        stop_daemons(config.run_dir, env=config.env, strict=True)
+    except DaemonError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     print()
 
     config.tmux_tmpdir.mkdir(parents=True, exist_ok=True)
@@ -162,7 +172,7 @@ def _post_update(config) -> None:
     try:
         start_daemons(
             python=config.python, run_dir=config.run_dir, env=config.env,
-            daemon_modules=enabled_daemon_modules(config.env),
+            daemon_modules=daemon_modules,
         )
     except DaemonError as exc:
         print(f"error: {exc}", file=sys.stderr)

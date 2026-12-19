@@ -350,7 +350,9 @@ def _stop_one(
     log: Callable[[str], None],
     env: dict | None = None,
     quiet_if_absent: bool = False,
-) -> None:
+) -> str | None:
+    """Stop one daemon by pidfile. Returns ``None`` on success, or an error
+    reason if the process could not be verified or stopped."""
     pid_read = _read_pid(pidfile)
     if pid_read.pid is None:
         # Decided from pid_read.corrupt, not a second pidfile.exists() call
@@ -361,22 +363,23 @@ def _stop_one(
             _remove_pidfiles(pidfile)
         elif not quiet_if_absent:
             log(f"  • {name}: not running (no pidfile)")
-        return
+        return None
     pid = pid_read.pid
     pidfd, identity_status = _open_owned_pidfd(pid, name, pidfile, env)
     if identity_status == "stale":
         log(f"  • {name}: pidfile stale (pid {pid} not running), removing")
         _remove_pidfiles(pidfile)
-        return
+        return None
     if identity_status == "mismatch":
         log(
             f"  • {name}: not running (stale pid {pid} belongs to another process), removing"
         )
         _remove_pidfiles(pidfile)
-        return
+        return None
     if identity_status != "owned" or pidfd is None:
-        log(f"  • {name}: cannot verify pid {pid} is this daemon; refusing to signal")
-        return
+        reason = f"{name}: cannot verify pid {pid} is this daemon; refusing to signal"
+        log(f"  • {reason}")
+        return reason
     try:
         log(f"  • {name}: stopping pid {pid}...")
         try:
@@ -384,10 +387,11 @@ def _stop_one(
         except ProcessLookupError:
             _reap_if_child(pid)
             _remove_pidfiles(pidfile)
-            return
+            return None
         except (AttributeError, OSError):
-            log(f"  • {name}: cannot safely signal pid {pid}; leaving it running")
-            return
+            reason = f"{name}: cannot safely signal pid {pid}; leaving it running"
+            log(f"  • {reason}")
+            return reason
         deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
         exited = False
         while time.monotonic() < deadline:
@@ -402,16 +406,19 @@ def _stop_one(
             except ProcessLookupError:
                 exited = True
             except (AttributeError, OSError):
-                log(f"  • {name}: cannot safely send SIGKILL to pid {pid}; leaving it running")
-                return
+                reason = f"{name}: cannot safely send SIGKILL to pid {pid}; leaving it running"
+                log(f"  • {reason}")
+                return reason
             if not exited:
                 readable, _, _ = select.select([pidfd], [], [], STOP_TIMEOUT_SECONDS)
                 exited = bool(readable)
             if not exited:
-                log(f"  • {name}: cannot verify pid {pid} exited after SIGKILL")
-                return
+                reason = f"{name}: cannot verify pid {pid} exited after SIGKILL"
+                log(f"  • {reason}")
+                return reason
         _reap_if_child(pid)
         _remove_pidfiles(pidfile)
+        return None
     finally:
         os.close(pidfd)
 
@@ -421,12 +428,14 @@ def stop_daemons(
     *,
     log: Callable[[str], None] = print,
     env: dict | None = None,
-) -> None:
+    strict: bool = False,
+) -> list[str]:
     """Stop every known daemon found via a live pidfile under run_dir.
 
     Checks ALL_DAEMON_MODULES, not just the always-on set -- an optional
-    daemon (api, telegram_bot) enabled in a previous run but not this one
-    still gets stopped here, rather than left running unmanaged.
+    daemon (api, telegram_bot, telegram_headless) enabled in a previous run
+    but not this one still gets stopped here, rather than left running
+    unmanaged.
 
     Idempotent: a daemon that isn't running (no pidfile, or a stale one left
     behind by a crash) is left alone, not an error -- safe to call whether or
@@ -434,9 +443,19 @@ def stop_daemons(
     before authentication, binding evidence and signalling to one process
     lifetime even if its numeric PID is reused. Missing, unreadable, malformed,
     or mismatched identity fails closed: an unproven process is never signalled.
+
+    Returns a list of error reasons for any daemons that could not be verified
+    or stopped. When ``strict=True``, raises :class:`DaemonError` if any stop
+    was refused or failed.
     """
+    failures: list[str] = []
     for name in ALL_DAEMON_MODULES:
-        _stop_one(name, run_dir / f"{name}.pid", log=log, env=env)
+        err = _stop_one(name, run_dir / f"{name}.pid", log=log, env=env)
+        if err is not None:
+            failures.append(err)
+    if strict and failures:
+        raise DaemonError("failed to stop daemon(s): " + "; ".join(failures))
+    return failures
 
 
 def stop_disabled_daemons(
@@ -451,12 +470,20 @@ def stop_disabled_daemons(
     Used by ``setup.sh`` and ``h-mesh start`` so switching modes (e.g. classic
     <-> headless Telegram, or disabling Telegram) cleanly stops the previously
     active optional daemon(s) without restarting unrelated healthy daemons.
+    Fails closed with :class:`DaemonError` if any disabled daemon cannot be
+    verified or stopped (never signalling an unverified process, and preventing
+    a replacement daemon from starting alongside it).
     """
     enabled_names = set(enabled.keys()) if isinstance(enabled, Mapping) else set(enabled)
+    failures: list[str] = []
     for name in ALL_DAEMON_MODULES:
         if name in enabled_names:
             continue
-        _stop_one(name, run_dir / f"{name}.pid", log=log, env=env, quiet_if_absent=True)
+        err = _stop_one(name, run_dir / f"{name}.pid", log=log, env=env, quiet_if_absent=True)
+        if err is not None:
+            failures.append(err)
+    if failures:
+        raise DaemonError("failed to stop disabled daemon(s): " + "; ".join(failures))
 
 
 def _start_one(name: str, module: str, python: Path, run_dir: Path, env: dict) -> int:

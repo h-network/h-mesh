@@ -726,12 +726,19 @@ finalize_telegram() {
     fi
     TELEGRAM_MODE="$norm_mode"
     if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+        if [[ "$TELEGRAM_CHAT_ID" == *$'\n'* || "$TELEGRAM_CHAT_ID" == *$'\r'* ]]; then
+            echo "error: invalid TELEGRAM_CHAT_ID (must be single-line)" >&2
+            exit 2
+        fi
         if [ "$TELEGRAM_MODE" = "headless" ]; then
-            if ! [[ "$TELEGRAM_CHAT_ID" =~ ^[[:space:]]*-?[0-9]+([[:space:]]*,[[:space:]]*-?[0-9]+)*[[:space:]]*$ ]]; then
-                echo "error: invalid TELEGRAM_CHAT_ID for headless mode (expected base-10 integer or comma-separated integers)" >&2
+            if ! [[ "$TELEGRAM_CHAT_ID" =~ ^[[:blank:]]*-?[0-9]{1,20}([[:blank:]]*,[[:blank:]]*-?[0-9]{1,20})*[[:blank:]]*$ ]]; then
+                echo "error: invalid TELEGRAM_CHAT_ID for headless mode (expected single-line base-10 integer or comma-separated integers)" >&2
                 exit 2
             fi
             TELEGRAM_VOICE=""
+        elif [[ "$TELEGRAM_CHAT_ID" == *,* ]]; then
+            echo "error: classic Telegram mode supports a single TELEGRAM_CHAT_ID, not a comma-separated list" >&2
+            exit 2
         fi
         # ⚠ The bot talks to h-mesh's own REST API (see
         # clients/telegram/README.md and clients/telegram_headless/README.md) --
@@ -975,18 +982,38 @@ if [ "$INTERACTIVE" -eq 1 ]; then
             fi
             if [ "$TELEGRAM_MODE" = "headless" ]; then
                 TELEGRAM_VOICE=0
-            elif [ "$TELEGRAM_VOICE" = "1" ]; then
-                read -rp "  Enable spoken voice replies? [Y/n]: " WANT_VOICE
-                if check_bool "$WANT_VOICE" "y"; then TELEGRAM_VOICE=1; else TELEGRAM_VOICE=0; fi
             else
-                read -rp "  Enable spoken voice replies? [y/N]: " WANT_VOICE
-                if check_bool "$WANT_VOICE" "n"; then TELEGRAM_VOICE=1; else TELEGRAM_VOICE=0; fi
+                if [[ "$TELEGRAM_CHAT_ID" == *,* ]]; then
+                    echo "  note: classic Telegram mode requires a single Chat ID (not a comma-separated list)."
+                    read -rp "  Single Telegram Chat ID for classic mode: " IN_TG_CHAT_CLASSIC
+                    TELEGRAM_CHAT_ID="${IN_TG_CHAT_CLASSIC:-$TELEGRAM_CHAT_ID}"
+                    if [[ "$TELEGRAM_CHAT_ID" == *,* ]]; then
+                        echo "error: classic Telegram mode supports a single TELEGRAM_CHAT_ID, not a comma-separated list" >&2
+                        exit 2
+                    fi
+                fi
+                if [ "$TELEGRAM_VOICE" = "1" ]; then
+                    read -rp "  Enable spoken voice replies? [Y/n]: " WANT_VOICE
+                    if check_bool "$WANT_VOICE" "y"; then TELEGRAM_VOICE=1; else TELEGRAM_VOICE=0; fi
+                else
+                    read -rp "  Enable spoken voice replies? [y/N]: " WANT_VOICE
+                    if check_bool "$WANT_VOICE" "n"; then TELEGRAM_VOICE=1; else TELEGRAM_VOICE=0; fi
+                fi
             fi
         fi
         # Validation (both required) happens
         # below unconditionally, in finalize_telegram -- same call non-
         # interactive mode uses, so a human declining here can't diverge
         # from what a non-interactive run with the same env would resolve to.
+    elif [ -n "${WANT_TELEGRAM//[[:space:]]/}" ]; then
+        # Explicit decline (n/no): disable Telegram even if a prior run or
+        # ambient environment provided a complete pair, so the opposing
+        # Telegram daemon(s) are stopped cleanly instead of staying active.
+        # A blank Enter still keeps existing persisted/env settings intact.
+        TELEGRAM_BOT_TOKEN=""
+        TELEGRAM_CHAT_ID=""
+        TELEGRAM_MODE=""
+        TELEGRAM_VOICE=""
     fi
 
     # Optional exposure of the API / inter-office door beyond this host. A blank
