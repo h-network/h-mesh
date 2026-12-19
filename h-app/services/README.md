@@ -22,8 +22,10 @@ Nothing per-request (e.g. `agentlifecycle`) and nothing CLI-invoked (e.g.
 without Telegram. A complete `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` pair also
 enables the API and selects which Telegram client runs via `TELEGRAM_MODE`:
 empty or `classic` (default) starts `telegram_bot` and `session`; `headless`
-starts `telegram_headless` only (no `telegram_bot` or `session`); any other
-non-empty value fails closed with `DaemonError`. Both `setup.sh` and `h-mesh start`
+starts `telegram_headless` only (no `telegram_bot` or `session`); `off`
+explicitly disables all Telegram daemons even if credentials remain in a
+lower-precedence config layer; any other non-empty value fails closed with
+`DaemonError`. Both `setup.sh` and `h-mesh start`
 call `stop_disabled_daemons()` before starting the enabled set so switching
 modes stops the previous Telegram daemon(s) cleanly without two bots polling
 `getUpdates` against the same token. An API-only opt-in does not start those

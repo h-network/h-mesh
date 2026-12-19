@@ -108,17 +108,17 @@ class DaemonError(RuntimeError):
 
 
 def _normalize_telegram_mode(raw: object) -> str:
-    """Normalize TELEGRAM_MODE: '' / 'classic' -> '', 'headless' -> 'headless'."""
+    """Normalize TELEGRAM_MODE: '' / 'classic' -> '', 'headless' -> 'headless', 'off' -> 'off'."""
     if raw is None:
         return ""
     if not isinstance(raw, str):
-        raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic' or 'headless'")
+        raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic', 'headless', or 'off'")
     mode = raw.strip().lower()
     if mode in ("", "classic"):
         return ""
-    if mode == "headless":
-        return "headless"
-    raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic' or 'headless'")
+    if mode in ("headless", "off"):
+        return mode
+    raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic', 'headless', or 'off'")
 
 
 def enabled_daemon_modules(env: dict) -> dict[str, str]:
@@ -130,15 +130,20 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
     - ``TELEGRAM_MODE`` unset/empty or ``classic`` -> ``telegram_bot`` + ``session``.
     - ``TELEGRAM_MODE=headless`` -> ``telegram_headless`` only (no ``telegram_bot``
       or ``session``).
+    - ``TELEGRAM_MODE=off`` -> disables all Telegram daemons even if credentials
+      remain in a lower-precedence config layer.
     - Any unknown non-empty ``TELEGRAM_MODE`` fails closed with ``DaemonError``.
     A non-empty OPENSHELL_GATEWAY_ENDPOINT enables ``openshell_reconciler``.
     """
     modules = dict(DAEMON_MODULES)
-    telegram_enabled = bool(env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID"))
+    mode = _normalize_telegram_mode(env.get("TELEGRAM_MODE"))
+    telegram_enabled = (
+        mode != "off"
+        and bool(env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID"))
+    )
     if env.get("API_TOKEN") or telegram_enabled:
         modules["api"] = OPTIONAL_DAEMON_MODULES["api"]
     if telegram_enabled:
-        mode = _normalize_telegram_mode(env.get("TELEGRAM_MODE"))
         if mode == "headless":
             modules["telegram_headless"] = OPTIONAL_DAEMON_MODULES["telegram_headless"]
         else:

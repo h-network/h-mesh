@@ -786,6 +786,25 @@ def test_enabled_daemon_modules_headless_telegram_mode():
     assert set(classic) == set(DAEMON_MODULES) | {"api", "telegram_bot", "session"}
     assert "telegram_headless" not in classic
 
+    for raw_off in ("off", " OFF "):
+        off = enabled_daemon_modules({
+            "API_TOKEN": "keep-api",
+            "TELEGRAM_BOT_TOKEN": "x",
+            "TELEGRAM_CHAT_ID": "12345",
+            "TELEGRAM_MODE": raw_off,
+        })
+        assert set(off) == set(DAEMON_MODULES) | {"api"}
+        assert "telegram_bot" not in off
+        assert "session" not in off
+        assert "telegram_headless" not in off
+
+    off_no_api = enabled_daemon_modules({
+        "TELEGRAM_BOT_TOKEN": "x",
+        "TELEGRAM_CHAT_ID": "12345",
+        "TELEGRAM_MODE": "off",
+    })
+    assert set(off_no_api) == set(DAEMON_MODULES)
+
 
 def test_enabled_daemon_modules_rejects_invalid_telegram_mode():
     with pytest.raises(DaemonError, match="invalid TELEGRAM_MODE"):

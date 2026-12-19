@@ -709,6 +709,7 @@ normalize_telegram_mode() {
     case "$raw" in
         ""|classic) printf '%s' "" ;;
         headless)   printf '%s' "headless" ;;
+        off)        printf '%s' "off" ;;
         *)          return 1 ;;
     esac
 }
@@ -721,11 +722,16 @@ normalize_telegram_mode() {
 finalize_telegram() {
     local norm_mode=""
     if ! norm_mode="$(normalize_telegram_mode "$TELEGRAM_MODE")"; then
-        echo "error: invalid TELEGRAM_MODE '$TELEGRAM_MODE' (must be 'classic' or 'headless')" >&2
+        echo "error: invalid TELEGRAM_MODE '$TELEGRAM_MODE' (must be 'classic', 'headless', or 'off')" >&2
         exit 2
     fi
     TELEGRAM_MODE="$norm_mode"
-    if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+    if [ "$TELEGRAM_MODE" = "off" ]; then
+        TELEGRAM_BOT_TOKEN=""
+        TELEGRAM_CHAT_ID=""
+        TELEGRAM_VOICE=""
+        TELEGRAM_MODE=""
+    elif [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
         if [[ "$TELEGRAM_CHAT_ID" == *$'\n'* || "$TELEGRAM_CHAT_ID" == *$'\r'* ]]; then
             echo "error: invalid TELEGRAM_CHAT_ID (must be single-line)" >&2
             exit 2
