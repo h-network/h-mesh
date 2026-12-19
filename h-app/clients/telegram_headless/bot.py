@@ -357,36 +357,27 @@ class HeadlessTelegramBot:
         chat_id: int,
         intended_agent: str | None,
     ) -> tuple[str | None, list[dict[str, Any]]]:
-        """Validate a snapshotted ``intended_agent`` against the fresh roster without clobbering concurrent switches."""
+        """Validate a snapshotted ``intended_agent`` against the fresh roster with strict CAS."""
         agents = self._mesh.list_headless_agents()
         valid_names = {entry["agent"] for entry in agents}
         if intended_agent is not None:
             if intended_agent in valid_names:
                 return intended_agent, agents
+            sole = agents[0]["agent"] if len(agents) == 1 else None
             with self._lock:
-                current = self._active_agent.get(chat_id)
-                if current == intended_agent:
-                    del self._active_agent[chat_id]
-                    current = None
-                elif current is not None and current not in valid_names:
-                    del self._active_agent[chat_id]
-                    current = None
-                if current is None and len(agents) == 1:
-                    sole = agents[0]["agent"]
-                    self._active_agent[chat_id] = sole
-                    return sole, agents
-            if len(agents) == 1:
-                return agents[0]["agent"], agents
-            return None, agents
-
-        if len(agents) == 1:
-            sole = agents[0]["agent"]
-            with self._lock:
-                current = self._active_agent.get(chat_id)
-                if current is None or current not in valid_names:
-                    self._active_agent[chat_id] = sole
+                if self._active_agent.get(chat_id) == intended_agent:
+                    if sole is not None:
+                        self._active_agent[chat_id] = sole
+                    else:
+                        self._active_agent.pop(chat_id, None)
             return sole, agents
-        return None, agents
+
+        sole = agents[0]["agent"] if len(agents) == 1 else None
+        if sole is not None:
+            with self._lock:
+                if self._active_agent.get(chat_id) is None:
+                    self._active_agent[chat_id] = sole
+        return sole, agents
 
     # ------------------------------------------------------------------
     # Commands

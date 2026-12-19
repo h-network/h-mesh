@@ -311,6 +311,8 @@ class _MockMeshServer:
         self.messages_hook = None
         # Optional hook on GET /agents: () -> None
         self.agents_hook = None
+        # Optional hook on GET /agents/{agent}: (agent) -> None
+        self.agent_status_hook = None
 
         outer = self
 
@@ -397,6 +399,10 @@ class _MockMeshServer:
                 segs = [s for s in path.split("/") if s]
                 if len(segs) == 2 and segs[0] == "agents":
                     agent = segs[1]
+                    with outer.lock:
+                        status_hook = outer.agent_status_hook
+                    if status_hook is not None:
+                        status_hook(agent)
                     with outer.lock:
                         state = outer.presence.get(agent, "unknown")
                     self._send_json(
@@ -1511,6 +1517,135 @@ class TelegramHeadlessEndToEndTests(unittest.TestCase):
         bot.process_update({"update_id": 9, "message": {"message_id": 9, "chat": {"id": 1001}, "text": "after doc for bob"}})
         self.assertTrue(bot.wait_idle(timeout=5.0))
         self.assertEqual(self.mesh_srv.agui_requests[-1][0], "bob")
+
+    def test_changing_roster_cas_preserves_newer_selection_for_none_and_retired_text_and_document(self):
+        doc_bytes = b"changing-roster-doc"
+        self.tg_srv.files["fid-cas"] = {
+            "file_id": "fid-cas",
+            "file_path": "docs/cas.txt",
+            "file_size": len(doc_bytes),
+        }
+        self.tg_srv.file_bytes["docs/cas.txt"] = doc_bytes
+
+        def instant_attach_reply(agent: str, _env: dict[str, Any], stream_id: str) -> None:
+            self.mesh_srv.push_api_message(source=agent, in_reply_to=stream_id, text=f"Doc by {agent}")
+
+        self.mesh_srv.envelope_hook = instant_attach_reply
+        uid_box = [100]
+
+        def next_uid() -> int:
+            uid_box[0] += 1
+            return uid_box[0]
+
+        def run_case(*, initial_retired: bool, is_document: bool) -> None:
+            bot = self._make_bot(attachment_timeout_s=5.0)
+            self.mesh_srv.agent_details = [
+                {"agent": "alice", "port_type": "headless", "cli": "claude", "provider": None},
+                {"agent": "bob", "port_type": "openshell", "cli": "codex", "provider": None},
+            ]
+            self.mesh_srv.presence = {"alice": "idle", "bob": "idle", "shell": "idle"}
+
+            if initial_retired:
+                # Select alice first, then retire alice leaving bob as the sole agent
+                bot.process_update({"update_id": next_uid(), "message": {"message_id": next_uid(), "chat": {"id": 1001}, "text": "/agents"}})
+                alice_cb = self.tg_srv.calls_for("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                bot.process_update({
+                    "update_id": next_uid(),
+                    "callback_query": {
+                        "id": f"cb-alice-{next_uid()}",
+                        "message": {"message_id": 101, "chat": {"id": 1001}},
+                        "data": alice_cb,
+                    },
+                })
+                self.assertEqual(self.tg_srv.calls_for("answerCallbackQuery")[-1]["text"], "Active agent: alice")
+
+            # Sole agent bob when the turn begins its roster lookup
+            self.mesh_srv.agent_details = [
+                {"agent": "bob", "port_type": "openshell", "cli": "codex", "provider": None},
+            ]
+
+            paused = threading.Event()
+            release = threading.Event()
+            pause_once = [True]
+
+            def pause_on_bob_status(agent: str) -> None:
+                if agent == "bob" and pause_once[0]:
+                    pause_once[0] = False
+                    paused.set()
+                    release.wait(timeout=5.0)
+
+            self.mesh_srv.agent_status_hook = pause_on_bob_status
+            try:
+                if is_document:
+                    bot.process_update({
+                        "update_id": next_uid(),
+                        "message": {
+                            "message_id": next_uid(),
+                            "chat": {"id": 1001},
+                            "document": {
+                                "file_id": "fid-cas",
+                                "file_name": "cas.txt",
+                                "mime_type": "text/plain",
+                                "file_size": len(doc_bytes),
+                            },
+                        },
+                    })
+                else:
+                    bot.process_update({
+                        "update_id": next_uid(),
+                        "message": {"message_id": next_uid(), "chat": {"id": 1001}, "text": "older turn"},
+                    })
+                self.assertTrue(paused.wait(timeout=3.0))
+
+                # Meanwhile, `shell` is enrolled and selected via /agents + inline callback!
+                self.mesh_srv.agent_details = [
+                    {"agent": "bob", "port_type": "openshell", "cli": "codex", "provider": None},
+                    {"agent": "shell", "port_type": "openshell", "cli": "claude", "provider": None},
+                ]
+                bot.process_update({"update_id": next_uid(), "message": {"message_id": next_uid(), "chat": {"id": 1001}, "text": "/agents"}})
+                buttons = [
+                    btn["callback_data"]
+                    for row in self.tg_srv.calls_for("sendMessage")[-1]["reply_markup"]["inline_keyboard"]
+                    for btn in row
+                ]
+                shell_cb = buttons[1]
+                bot.process_update({
+                    "update_id": next_uid(),
+                    "callback_query": {
+                        "id": f"cb-shell-{next_uid()}",
+                        "message": {"message_id": 102, "chat": {"id": 1001}},
+                        "data": shell_cb,
+                    },
+                })
+                self.assertEqual(self.tg_srv.calls_for("answerCallbackQuery")[-1]["text"], "Active agent: shell")
+
+                release.set()
+                self.assertTrue(bot.wait_idle(timeout=5.0))
+            finally:
+                release.set()
+                self.mesh_srv.agent_status_hook = None
+
+            # Older worker resolved against its sole-bob snapshot, but MUST NOT overwrite newer `shell` selection
+            if is_document:
+                self.assertEqual(self.mesh_srv.envelopes_sent[-1][0], "bob")
+            else:
+                self.assertEqual(self.mesh_srv.agui_requests[-1][0], "bob")
+
+            # Next message MUST route to `shell`!
+            bot.process_update({
+                "update_id": next_uid(),
+                "message": {"message_id": next_uid(), "chat": {"id": 1001}, "text": "must reach shell"},
+            })
+            self.assertTrue(bot.wait_idle(timeout=5.0))
+            self.assertEqual(
+                self.mesh_srv.agui_requests[-1][0],
+                "shell",
+                f"failed for initial_retired={initial_retired}, is_document={is_document}",
+            )
+
+        for initial_retired in (False, True):
+            for is_document in (False, True):
+                run_case(initial_retired=initial_retired, is_document=is_document)
 
 
 if __name__ == "__main__":
