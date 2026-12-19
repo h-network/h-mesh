@@ -309,6 +309,8 @@ class _MockMeshServer:
         self.envelope_hook = None
         # Optional hook on GET /agents/api/messages: () -> None
         self.messages_hook = None
+        # Optional hook on GET /agents: () -> None
+        self.agents_hook = None
 
         outer = self
 
@@ -347,6 +349,10 @@ class _MockMeshServer:
                     outer.requests_log.append(("GET", path, query))
 
                 if path == "/agents":
+                    with outer.lock:
+                        hook = outer.agents_hook
+                    if hook is not None:
+                        hook()
                     with outer.lock:
                         if outer.fail_next_get_agents:
                             outer.fail_next_get_agents = False
@@ -678,6 +684,19 @@ class TelegramApiAndMeshClientTests(unittest.TestCase):
         mesh = MeshApiClient(self.mesh_srv.base_url, API_TOKEN)
         agents = mesh.list_headless_agents()
         self.assertEqual([a["agent"] for a in agents], ["analyst", "sandbox"])
+
+    def test_open_agui_stream_connection_refused_raises_redacted_mesh_api_error(self):
+        import socket
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+
+        mesh = MeshApiClient(f"http://127.0.0.1:{closed_port}", API_TOKEN, request_timeout_s=2.0)
+        with self.assertRaises(MeshApiError) as ctx:
+            mesh.open_agui_stream("analyst", thread_id="t1", run_id="r1", text="hello")
+        self.assertIn("connect error", str(ctx.exception).lower())
+        self.assertNotIn(API_TOKEN, str(ctx.exception))
 
 
 class TelegramHeadlessEndToEndTests(unittest.TestCase):
@@ -1321,6 +1340,65 @@ class TelegramHeadlessEndToEndTests(unittest.TestCase):
             release_server.set()
             if "release_headers" in locals():
                 release_headers.set()
+
+    def test_slow_roster_lookup_on_chat_b_does_not_block_cancel_on_chat_a(self):
+        self.mesh_srv.agent_details = [{"agent": "analyst", "port_type": "headless", "cli": "claude", "provider": None}]
+        chat_a_started = threading.Event()
+        release_chat_a = threading.Event()
+        roster_blocked = threading.Event()
+        release_roster = threading.Event()
+
+        def slow_stream(_agent: str, body: dict[str, Any], emit, _write_chunk) -> None:
+            emit({"type": "RUN_STARTED", "threadId": body["threadId"], "runId": body["runId"], "protocolVersion": "1.0"})
+            chat_a_started.set()
+            release_chat_a.wait(timeout=10.0)
+
+        self.mesh_srv.agui_handler = slow_stream
+        bot = self._make_bot(edit_interval_s=0.01)
+
+        try:
+            # Start chat A (1001) streaming run
+            bot.process_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 1001}, "text": "hold open"}})
+            self.assertTrue(chat_a_started.wait(timeout=3.0))
+
+            # Now stall GET /agents for chat B's roster lookup
+            def slow_roster() -> None:
+                roster_blocked.set()
+                release_roster.wait(timeout=10.0)
+
+            self.mesh_srv.agents_hook = slow_roster
+
+            # Deliver chat B message followed by chat A /cancel in the SAME poll batch
+            with self.tg_srv.lock:
+                self.tg_srv.updates = [
+                    {"update_id": 2, "message": {"message_id": 2, "chat": {"id": 2002}, "text": "slow roster msg"}},
+                    {"update_id": 3, "message": {"message_id": 3, "chat": {"id": 1001}, "text": "/cancel"}},
+                ]
+
+            t0 = time.monotonic()
+            processed = bot.poll_once(timeout=0)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(processed, 2)
+            self.assertLess(elapsed, 0.5, f"poll_once was blocked by chat B roster lookup ({elapsed:.2f}s)")
+            self.assertTrue(roster_blocked.wait(timeout=2.0))
+
+            # Chat A cancelled immediately while chat B's GET /agents is STILL stalled!
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not self.mesh_srv.cancel_calls:
+                time.sleep(0.02)
+            self.assertIn(("analyst", self.mesh_srv.agui_stream_ids[0]), self.mesh_srv.cancel_calls)
+            self.assertFalse(release_roster.is_set())
+
+            # Cancel chat B while its roster lookup is in flight; once unblocked it must NOT open AG-UI
+            before_agui = len(self.mesh_srv.agui_requests)
+            bot.process_update({"update_id": 4, "message": {"message_id": 4, "chat": {"id": 2002}, "text": "/cancel"}})
+            release_roster.set()
+            release_chat_a.set()
+            self.assertTrue(bot.wait_idle(timeout=3.0))
+            self.assertEqual(len(self.mesh_srv.agui_requests), before_agui)
+        finally:
+            release_roster.set()
+            release_chat_a.set()
 
 
 if __name__ == "__main__":

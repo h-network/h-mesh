@@ -499,8 +499,9 @@ class MeshApiClient:
             )
             resp = conn.getresponse()
         except Exception as exc:
+            was_cancelled = stream.closed
             stream._finalize()
-            if stream.closed:
+            if was_cancelled:
                 return stream
             raise MeshApiError(
                 scrub_api_token(f"h-mesh AG-UI connect error: {exc}", self._token)

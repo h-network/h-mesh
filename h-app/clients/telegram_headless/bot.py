@@ -271,7 +271,7 @@ def _agent_callback_data(agent: str) -> str:
 @dataclass
 class _ActiveRun:
     chat_id: int
-    agent: str
+    agent: str | None
     run_id: str
     cancel_token: str
     cancel_event: threading.Event = field(default_factory=threading.Event)
@@ -411,7 +411,8 @@ class HeadlessTelegramBot:
             marker = " (active)" if name == active else ""
             lines.append(f"- {name} [{entry['port_type']}]: {entry.get('presence', 'unknown')}{marker}")
         if running is not None:
-            lines.append(f"\nCurrent chat run: active on {running.agent}")
+            run_label = f"active on {running.agent}" if running.agent else "starting…"
+            lines.append(f"\nCurrent chat run: {run_label}")
         self._tg.send_message(chat_id, "\n".join(lines))
 
     def _handle_new(self, chat_id: int) -> None:
@@ -474,7 +475,7 @@ class HeadlessTelegramBot:
             stream.close()
 
         # Also best-effort POST /agents/{agent}/runs/{stream_id}/cancel asynchronously when stream_id is known.
-        if cancel_target:
+        if cancel_target and agent:
             def _post_cancel() -> None:
                 try:
                     self._mesh.cancel_run(agent, cancel_target)
@@ -483,7 +484,8 @@ class HeadlessTelegramBot:
 
             t = threading.Thread(target=_post_cancel, name=f"tg-cancel-{chat_id}", daemon=True)
             t.start()
-        return True, f"Cancelling active run on {agent}…"
+        label = f" on {agent}" if agent else ""
+        return True, f"Cancelling active run{label}…"
 
     def _handle_cancel_command(self, chat_id: int) -> None:
         _, msg = self._trigger_cancel(chat_id)
@@ -561,7 +563,7 @@ class HeadlessTelegramBot:
     # Background runs (AG-UI text streaming + Attachment forwarding)
     # ------------------------------------------------------------------
 
-    def _register_run(self, chat_id: int, agent: str) -> _ActiveRun | None:
+    def _register_run(self, chat_id: int, agent: str | None = None) -> _ActiveRun | None:
         run_id = uuid.uuid4().hex
         cancel_token = secrets.token_hex(8)
         run = _ActiveRun(
@@ -604,23 +606,10 @@ class HeadlessTelegramBot:
         if has_lone_surrogate(text):
             self._tg.send_message(chat_id, "Message contains invalid Unicode and could not be sent.")
             return
-        try:
-            agent, agents = self._resolve_agent_for_chat(chat_id)
-        except MeshApiError as exc:
-            self._tg.send_message(chat_id, f"❌ {self._scrub(str(exc))}")
-            return
-        if agent is None:
-            if not agents:
-                self._tg.send_message(chat_id, "No headless or openshell agents are currently enrolled.")
-            else:
-                self._tg.send_message(
-                    chat_id,
-                    "Please select an active agent first:",
-                    reply_markup=self._agents_keyboard(agents, None),
-                )
-            return
 
-        run = self._register_run(chat_id, agent)
+        # Reserve the chat run slot synchronously (non-blocking) and resolve the
+        # active agent inside the worker thread so roster lookups never stall the poll loop.
+        run = self._register_run(chat_id)
         if run is None:
             self._tg.send_message(
                 chat_id,
@@ -628,9 +617,40 @@ class HeadlessTelegramBot:
             )
             return
 
-        thread_id = self._thread_id(chat_id, agent)
-
         def _worker() -> None:
+            if run.cancel_event.is_set():
+                return
+            try:
+                agent, agents = self._resolve_agent_for_chat(chat_id)
+            except MeshApiError as exc:
+                if not run.cancel_event.is_set():
+                    try:
+                        self._tg.send_message(chat_id, f"❌ {self._scrub(str(exc))}")
+                    except TelegramApiError:
+                        pass
+                return
+            if run.cancel_event.is_set():
+                return
+            if agent is None:
+                try:
+                    if not agents:
+                        self._tg.send_message(chat_id, "No headless or openshell agents are currently enrolled.")
+                    else:
+                        self._tg.send_message(
+                            chat_id,
+                            "Please select an active agent first:",
+                            reply_markup=self._agents_keyboard(agents, None),
+                        )
+                except TelegramApiError:
+                    pass
+                return
+
+            with self._lock:
+                run.agent = agent
+                if run.cancel_event.is_set():
+                    return
+            thread_id = self._thread_id(chat_id, agent)
+
             renderer = AgUiStreamRenderer(
                 self._tg,
                 chat_id=chat_id,
@@ -759,23 +779,8 @@ class HeadlessTelegramBot:
             self._tg.send_message(chat_id, "Attachment exceeds the 10 MiB limit.")
             return
 
-        try:
-            agent, agents = self._resolve_agent_for_chat(chat_id)
-        except MeshApiError as exc:
-            self._tg.send_message(chat_id, f"❌ {self._scrub(str(exc))}")
-            return
-        if agent is None:
-            if not agents:
-                self._tg.send_message(chat_id, "No headless or openshell agents are currently enrolled.")
-            else:
-                self._tg.send_message(
-                    chat_id,
-                    "Please select an active agent first:",
-                    reply_markup=self._agents_keyboard(agents, None),
-                )
-            return
-
-        run = self._register_run(chat_id, agent)
+        # Reserve run slot synchronously (non-blocking); resolve agent inside worker thread.
+        run = self._register_run(chat_id)
         if run is None:
             self._tg.send_message(
                 chat_id,
@@ -784,6 +789,38 @@ class HeadlessTelegramBot:
             return
 
         def _worker() -> None:
+            if run.cancel_event.is_set():
+                return
+            try:
+                agent, agents = self._resolve_agent_for_chat(chat_id)
+            except MeshApiError as exc:
+                if not run.cancel_event.is_set():
+                    try:
+                        self._tg.send_message(chat_id, f"❌ {self._scrub(str(exc))}")
+                    except TelegramApiError:
+                        pass
+                return
+            if run.cancel_event.is_set():
+                return
+            if agent is None:
+                try:
+                    if not agents:
+                        self._tg.send_message(chat_id, "No headless or openshell agents are currently enrolled.")
+                    else:
+                        self._tg.send_message(
+                            chat_id,
+                            "Please select an active agent first:",
+                            reply_markup=self._agents_keyboard(agents, None),
+                        )
+                except TelegramApiError:
+                    pass
+                return
+
+            with self._lock:
+                run.agent = agent
+                if run.cancel_event.is_set():
+                    return
+
             try:
                 status_msg = self._tg.send_message(
                     chat_id,
