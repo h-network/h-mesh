@@ -74,7 +74,9 @@ receive `404`, and malformed or over-length (>62 chars) context names receive
 
 ## Web UI and operator endpoints
 
-All require the office-wide `API_TOKEN`; cooperation tokens receive `403`.
+All require the office-wide `API_TOKEN`; cooperation tokens receive `403`,
+except `GET /capabilities`, which a cooperation token may also call (see
+"Authentication" below).
 
 - `GET /agents` keeps `{"agents": [...]}` and adds `"agent_details"`: one
   object per agent with `agent`, `port_type`, `cli`, `provider` and, additively

@@ -219,6 +219,8 @@ class CapabilitiesRouteTests(unittest.TestCase):
         html = server_module._render_restdoc_html(self.app)
         self.assertIn("/capabilities", html)
         self.assertIn("target_grants_by_port_type", html)
+        # the auth banner keeps the 404 exception for another participant's mailbox
+        self.assertIn("another participant's mailbox returns 404", html)
 
 
 class GrantsTests(unittest.TestCase):
@@ -455,6 +457,63 @@ class AgentDetailTests(unittest.TestCase):
         for item in body["agent_details"]:
             self.assertEqual(item["presence"], {"state": "unknown", "since": "", "last_activity": ""})
             self.assertIs(item["delivery_unverified"], False)
+
+    def test_unreadable_stored_values_cost_only_their_own_field(self):
+        """Non-UTF-8 bytes and lone surrogates in Redis must never turn the roster into a 500."""
+        class BadRegistry(FakeRedis):
+            def hkeys(self, key):
+                keys = super().hkeys(key)
+                return keys + [b"\xffbad-agent"] if key.endswith(":registry") else keys
+
+            def hget(self, key, field):
+                if key.endswith(":registry") and field == "bad-type":
+                    return b"\xff"
+                return super().hget(key, field)
+
+        bad = BadRegistry()
+        bad.registry.update(self.redis.registry)
+        bad.registry["bad-type"] = "headless"      # replaced by b"\xff" in hget
+        self.redis = bad
+        self.app = create_app(settings=ApiSettings(pod=POD, tenant=TENANT, api_token=TOKEN), redis_client=bad)
+        for agent, cli in (("bob", "claude"), ("cody", "codex"), ("alice", "claude")):
+            self.setting(agent, "launch", cli)
+        # one healthy sibling with real values
+        self.setting("cody", "model", "cody-model")
+        self.setting("cody", "effort", "low")
+        self.redis.hashes[prefix(POD, TENANT, "cody", "presence")] = {"state": "idle", "since": "s", "last_activity": "l"}
+        # bob: every optional value is garbage
+        bad.kv[prefix(POD, TENANT, "bob", "launch")] = b"\xff"
+        bad.kv[prefix(POD, TENANT, "bob", "provider")] = b"\xfe"
+        bad.kv[prefix(POD, TENANT, "bob", "model")] = b"\xff\xfe"
+        bad.kv[prefix(POD, TENANT, "bob", "effort")] = b"\xc3\x28"
+        bad.hashes[prefix(POD, TENANT, "bob", "presence")] = {b"state": b"\xff", b"since": b"\xff", b"last_activity": "\ud800"}
+        # shell: a provider whose stored model has a lone surrogate
+        self.setting("shell", "provider", "surrogate")
+        bad.kv[prefix(POD, TENANT, "alice", "model")] = "lone\ud800".encode("utf-8", "surrogatepass")
+        listed = [{"name": "surrogate", "url": PROVIDER_URL, "model": "m\ud800", "small_model": None, "has_token": False},
+                  {"name": "good", "url": PROVIDER_URL, "model": "good-model", "small_model": None, "has_token": False}]
+        self.setting("grokker", "provider", "good")
+        details = self.details(items=listed)
+
+        bob = details["bob"]
+        self.assertEqual((bob["cli"], bob["provider"], bob["model"], bob["effort"]), (None, None, None, None))
+        self.assertEqual(bob["presence"], {"state": "unknown", "since": "", "last_activity": ""})
+        self.assertEqual(bob["capabilities"]["tuning"]["model"], {"mode": "none", "fixed": None, "choices": []})
+        self.assertEqual(bob["capabilities"]["paths"][0]["text_granularity"], "both")
+        self.assertIsNone(details["shell"]["model"])
+        self.assertEqual(details["shell"]["capabilities"]["tuning"]["model"]["mode"], "none")
+        self.assertIsNone(details["alice"]["model"])
+        self.assertIsNone(details["bad-type"]["port_type"])
+        self.assertIsNone(details["bad-type"]["capabilities"])
+        self.assertNotIn("\xffbad-agent", details)
+        self.assertEqual(sorted(k for k in details if "bad-agent" in k), [])
+        # healthy siblings are intact
+        cody = details["cody"]
+        self.assertEqual((cody["cli"], cody["model"], cody["effort"]), ("codex", "cody-model", "low"))
+        self.assertEqual(cody["presence"], {"state": "idle", "since": "s", "last_activity": "l"})
+        self.assertEqual(cody["capabilities"], headless_capabilities("message", "cody-model"))
+        self.assertEqual(details["grokker"]["model"], "good-model")
+        self.assertEqual(details["api"]["port_type"], "api")
 
     def test_the_roster_stays_operator_only(self):
         _, coop = grant(self.redis, POD, TENANT, "coop-a")

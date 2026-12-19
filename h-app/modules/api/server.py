@@ -216,6 +216,27 @@ def _decode(value: Any) -> Any:
     return value.decode() if isinstance(value, bytes) else value
 
 
+def _clean_text(value: Any) -> str | None:
+    """Stored text as a JSON-safe string, or None if it is not one.
+
+    Redis holds whatever an agent or an old build wrote: bytes that are not UTF-8,
+    or text with a lone surrogate (which JSON encoding refuses), must cost the one
+    field they sit in, never a whole listing.
+    """
+    if isinstance(value, bytes):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(value, str):
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
 def _decode_entry(value: Any) -> Any:
     if isinstance(value, bytes):
         try:
@@ -721,7 +742,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
         <br><code>Authorization: Bearer &lt;API_TOKEN&gt;</code>
       </p>
       <p style="margin-bottom:0;">
-        A <strong>cooperation token</strong> (<code>Authorization: Bearer coop.&lt;token-id&gt;.&lt;secret&gt;</code>) lets one remote office act as one enrolled api participant, and is accepted only on <code>POST /agents/{{agent}}/envelopes</code> (kind <code>Message</code>, <code>as</code> forced to its participant, never to <code>all</code>/<code>host</code>/<code>api</code>) on its own participant's <code>/agents/&lt;participant&gt;/messages</code> and <code>/messages/stream</code>, and on <code>GET /whoami</code> and <code>GET /capabilities</code> (a refusal there carries a top-level <code>reason</code>: <code>revoked</code>, <code>unknown_token</code> or <code>participant_not_enrolled</code>). Every other route returns 403 for it, and a revoked token fails on the next request. Use TLS; the office-wide <code>API_TOKEN</code> must never be shared with another office.
+        A <strong>cooperation token</strong> (<code>Authorization: Bearer coop.&lt;token-id&gt;.&lt;secret&gt;</code>) lets one remote office act as one enrolled api participant, and is accepted only on <code>POST /agents/{{agent}}/envelopes</code> (kind <code>Message</code>, <code>as</code> forced to its participant, never to <code>all</code>/<code>host</code>/<code>api</code>) on its own participant's <code>/agents/&lt;participant&gt;/messages</code> and <code>/messages/stream</code>, and on <code>GET /whoami</code> and <code>GET /capabilities</code> (a refusal there carries a top-level <code>reason</code>: <code>revoked</code>, <code>unknown_token</code> or <code>participant_not_enrolled</code>). Asking for another participant's mailbox returns 404, every other route returns 403 for it, and a revoked token fails on the next request. Use TLS; the office-wide <code>API_TOKEN</code> must never be shared with another office.
       </p>
     </div>
 
@@ -1314,7 +1335,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raw = client.get(prefix(settings.pod, settings.tenant, agent=agent, resource=resource))
         except Exception:
             return None
-        value = _decode(raw).strip() if raw else ""
+        value = (_clean_text(raw) or "").strip() if raw else ""
         return value or None
 
     def _presence(agent: str) -> dict[str, str]:
@@ -1325,7 +1346,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             raw = {}
 
         def field(name: str) -> str:
-            return _decode(raw.get(name.encode()) or raw.get(name)) or ""
+            return _clean_text(raw.get(name.encode()) or raw.get(name)) or ""
 
         state = field("state")
         return {
@@ -1347,15 +1368,22 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             listed = provider_config.list_providers(settings.tenant)
         except Exception:
             return {}  # an unreadable store means "model unknown", not a failed roster
-        return {item["name"]: item["model"] for item in listed if isinstance(item.get("model"), str) and item["model"].strip()}
+        models: dict[str, str] = {}
+        for item in listed:
+            name, model = _clean_text(item.get("name")), _clean_text(item.get("model"))
+            if name and model and model.strip():
+                models[name] = model
+        return models
 
     @app.get("/agents", response_model=schemas.AgentsResponse)
     def agents() -> dict[str, Any]:
-        names = sorted(_decode(agent) for agent in members(client, pod=settings.pod, tenant=settings.tenant))
+        registry_key = prefix(settings.pod, settings.tenant, resource="registry")
+        # One unreadable registry entry is left out; it never fails the roster.
+        names = sorted({name for name in map(_clean_text, client.hkeys(registry_key)) if name})
         provider_models = _provider_models()
         details = []
         for name in names:
-            kind = port_type(client, pod=settings.pod, tenant=settings.tenant, agent=name)
+            kind = _clean_text(client.hget(registry_key, name))
             colleague = kind in COLLEAGUE_PORT_TYPES
             cli = _agent_setting(name, "launch") if colleague else None
             provider = _agent_setting(name, "provider") if colleague else None
