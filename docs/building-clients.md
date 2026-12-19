@@ -73,7 +73,8 @@ exist:
   things: `POST /agents/{agent}/envelopes` with `kind: "Message"` (or the
   `{"text": ...}` shorthand), read its own participant's mailbox
   (`GET /agents/{participant}/messages` and `/messages/stream`), and
-  `GET /whoami`. Everything else is `403`. It cannot use AG-UI or send
+  `GET /whoami`. Asking for *another* participant's mailbox is `404`
+(`invalid client agent`); everything else is `403`. It cannot use AG-UI or send
   attachments. It is not a mobile-app credential.
 
 There is no per-user login, OAuth, or scoped read-only token: an app that
@@ -131,8 +132,15 @@ event stream. Generated SDKs will cover the JSON routes only.
 
 ## 3. Conventions: errors, cursors, SSE framing
 
-**JSON errors.** `4xx`/`5xx` bodies are `{"detail": "<message>"}`. Validation
-messages name the field and never echo secrets. Request bodies are JSON
+**JSON errors.** Errors raised by the handlers are `{"detail": "<message>"}`
+(a few also carry a top-level `"reason"`, e.g. some `401`s). Two shapes differ:
+parameter validation done by the framework itself — a malformed query value such
+as `limit=0` or `limit=abc`, or a path/body field a route declares with a
+typed model — is `422` with **`detail` as a list** of FastAPI validation
+objects (`{"type","loc","msg","input",…}`), and those objects can echo the
+offending `input` back, so never log or display them blindly. Handler-written
+messages name the field and avoid echoing secrets, but do not assume that of
+framework `422`s. Decode `detail` as either a string or an array. Request bodies are JSON
 objects (`Content-Type: application/json`); lone UTF-16 surrogates are
 rejected by many write routes, so sanitise text before encoding.
 
@@ -141,7 +149,8 @@ create, cancel), `201` created (documents, coops, offices, a *new* provider),
 `200` otherwise. `400` bad input, `401` auth, `403` not permitted for this
 token, `404` unknown agent / resource, `409` conflict, `413` too large (audit
 records), `422` envelope-level rejection (bad `as`, oversized payload,
-attachment schema), `500` store trouble.
+attachment schema) *and* framework parameter validation (above), `500`/`503`
+store trouble (`503` for the audit store).
 
 **Cursors.** Stored feeds are Redis streams. Each record you read has a
 `cursor` field (a stream id such as `1723150000000-0`) and list responses
@@ -212,7 +221,11 @@ Rules, all enforced with `400` (messages do not echo your input):
 - `threadId`, `runId`: non-empty strings, at most 512 characters.
 - `messages`: non-empty array; every entry is an object with a non-empty string
   `id` (≤ 512) and a `role` from `user, assistant, system, developer, tool,
-  activity, reasoning`.
+  activity, reasoning`. **Every** `user` entry — not only the last — must have
+  `content` that is a string (an earlier one may be empty) or a non-empty list
+  of content parts, each an object with a non-empty string `type`, and each
+  `text` part must carry a string `text`. A `user` entry with missing, `null`
+  or otherwise typed `content` is `400`.
 - **The last entry must have `role == "user"`.** A trailing `assistant` or
   `tool` message (a tool-result continuation) is rejected with `400`; this
   adapter does not replay conversations.
@@ -220,8 +233,12 @@ Rules, all enforced with `400` (messages do not echo your input):
   `[{"type": "text", "text": "..."}]`. Only `text` parts are used (joined with
   `\n`); other part types are accepted but ignored. The resulting text must be
   non-empty and at most 1 MiB UTF-8.
-- Optional AG-UI fields (`protocolVersion`, `parentRunId`, `state`, `tools`,
-  `context`, `forwardedProps`, `resume`) are tolerated and **ignored**.
+- Optional AG-UI fields: when present and non-null, `protocolVersion` must be
+  a non-blank string of at most 64 characters and `parentRunId` a non-blank
+  string of at most 512 (`400` otherwise); the server checks them but does not
+  act on them (and does not enforce a particular version). `state`, `tools`,
+  `context`, `forwardedProps` and `resume` are tolerated and **ignored**
+  (they are still subject to the surrogate and depth checks below).
 - Lone UTF-16 surrogates anywhere in the body, and JSON nested deeper than 64
   levels, are rejected.
 
@@ -274,8 +291,16 @@ them (`messageId` values look like `msg-<runId>-<n>`):
 {"type":"TOOL_CALL_START","toolCallId":"call-run-7f3a-1","toolCallName":"Bash","parentMessageId":"msg-run-7f3a-1"}
 {"type":"TOOL_CALL_END","toolCallId":"call-run-7f3a-1"}
 {"type":"TOOL_CALL_RESULT","messageId":"msg-run-7f3a-2","toolCallId":"call-run-7f3a-1","content":"completed","role":"tool"}
+{"type":"TEXT_MESSAGE_START","messageId":"msg-run-7f3a-3","role":"assistant","name":"bob"}
+{"type":"TEXT_MESSAGE_CONTENT","messageId":"msg-run-7f3a-3","delta":"was a clean rollout."}
+{"type":"TEXT_MESSAGE_END","messageId":"msg-run-7f3a-3"}
 {"type":"RUN_FINISHED","threadId":"conversation-42","runId":"run-7f3a","outcome":{"type":"success"}}
 ```
+
+A successful run always ends with an assistant message *after* any tool calls:
+the final answer comes from the agent's authoritative reply (below), and a run
+that has none ends in `RUN_ERROR`, not in `RUN_FINISHED` after a tool result.
+(A run with no tool calls is just the first four lines plus `RUN_FINISHED`.)
 
 | event | notes |
 |---|---|
@@ -293,8 +318,8 @@ compatibility.
 `RUN_ERROR.code` values: `run_failed` or the agent's own typed error code
 (the run failed), `delivery_failed` (the message was dead-lettered or the
 agent was retired before the run finished), `delivery_unresolved`,
-`reply_unavailable` (the run completed but no authoritative reply could be
-read), `stream_read_error`, and `run_timeout` (no terminal event within
+`reply_unavailable` (see the note below: the run itself *completed*, but no
+authoritative reply could be read), `stream_read_error`, and `run_timeout` (no terminal event within
 `AGUI_RUN_TIMEOUT_S`, default 3600 s; the server also cancels the run).
 
 ### Reconciling the final text
@@ -316,38 +341,69 @@ and `in_reply_to == <stream id>` — waiting up to `AGUI_REPLY_WAIT_S`
 - No reply arrives in the window (including an empty or whitespace-only
   answer): `RUN_ERROR` with `code: "reply_unavailable"`.
 
-So: append deltas per `messageId` as they stream, and treat the **last
-assistant message before `RUN_FINISHED`** as the answer. A client that must be
-robust to every edge case can instead read the authoritative reply itself from
-the mailbox (section 5) using the stream id from `X-H-Mesh-Stream-Id`.
+**`reply_unavailable` is not a run failure.** It means the agent's run
+reached `run.completed` and the server could not read the reply in time. The
+run is finished, its exchange has normally already been committed to the
+thread's memory, and the reply may still arrive in the mailbox afterwards — so
+do not offer a blind "retry" that would repeat the work; fetch the reply with
+the stream id (section 5), or check `GET /deliveries/{stream_id}`. A run that
+*failed* ends in `RUN_ERROR` with `run_failed` or the agent's own error code
+and commits nothing.
+
+So: append deltas per `messageId` as they stream, and on a successful finish
+(`RUN_FINISHED` with `outcome.type == "success"`) treat the **last assistant
+message** as the answer. That rule does not apply to a `"cancelled"` outcome:
+there the messages are partial drafts of an unfinished run, not an answer. A
+client that must be robust to every edge case can instead read the
+authoritative reply itself from the mailbox (section 5) using the stream id
+from `X-H-Mesh-Stream-Id`.
 
 ### Cancellation
 
-Two mechanisms, both real:
+Cancellation is **best effort**. Two mechanisms exist, and neither is a
+guarantee:
 
 1. **Explicit:** `POST /agents/{agent}/runs/{stream_id}/cancel` with the
-   `X-H-Mesh-Stream-Id` value. Returns `202
-   {"agent","run_id","status":"cancel_requested"}` and sets a 300-second
-   marker that the agent's port polls. The run is stopped (headless: its
-   process group is terminated; openshell: the exec RPC is cancelled), nothing
-   is committed to memory, and your stream ends with `RUN_FINISHED` +
-   `outcome.type == "cancelled"`. `run_id` here may be the stream id or the
-   agent runtime's run id; **never use the AG-UI `runId` you chose.** A
-   marker set before the run starts also takes effect.
-2. **Disconnect:** if the HTTP connection closes before a terminal event,
-   the server sets the same marker itself. Closing the stream *is* a cancel.
-   (Also done on its own after a store read failure and on `run_timeout`.)
+   `X-H-Mesh-Stream-Id` value. It returns `202
+   {"agent","run_id","status":"cancel_requested"}` and **only records a
+   request**: it writes a 300-second marker keyed by that id, and it does so
+   even for an id that does not exist, belongs to a run that already finished,
+   or has not started yet. The agent's port looks for the marker before it
+   starts, while it runs, and once more just before it commits a result. If it
+   sees the marker in time, the run is stopped (headless: its process group is
+   terminated; openshell: the exec RPC is cancelled — what the sandbox does to
+   the remote process is up to the gateway), nothing is committed to memory,
+   and your stream normally ends with `RUN_FINISHED` +
+   `outcome.type == "cancelled"`. `run_id` in the URL may be the stream id or
+   the agent runtime's run id; **never use the AG-UI `runId` you chose.**
+2. **Disconnect:** if the HTTP connection closes before the server has seen the
+   run complete, the server sets the same marker itself. This is also
+   best effort, and it is **skipped once the run has completed**, including
+   while the server is still reconciling the final reply — closing the stream
+   at that point cancels nothing.
 
-Because of (2), an AG-UI run cannot survive the client going away, and the
-stream cannot be re-attached. For work that must outlive the client (a
-backgrounded phone app) use the mailbox pattern in section 5 instead.
+What a `202` does **not** tell you: that anything was cancelled. The run can
+finish before the marker is noticed (it then completes normally and its
+exchange *is* committed to memory), the marker can expire (300 s) before the
+agent's port gets to the message (for example when the agent is paused or busy
+with earlier messages), or the cancel can lose the race with completion. So:
+decide from the terminal event, not from the `202` — `outcome.type ==
+"cancelled"` means it took effect; `"success"` means it did not (the answer and
+the memory commit stand); `RUN_ERROR` means something else ended the run. If a
+message was dead-lettered as cancelled and the stream sees that first, the
+terminal can be a `RUN_ERROR` instead (`delivery_failed`).
+
+Because disconnect-cancel is the only thing tying an AG-UI run to its client,
+a run does not reliably survive the client going away, and the stream cannot be
+re-attached. For work that must outlive the client (a backgrounded phone app)
+use the mailbox pattern in section 5 instead.
 
 ### Related read-only run feeds
 
 `GET /agents/{agent}/runs/stream` (SSE, event `run`) publishes the same live
 run events for every message to that agent — `{ts, agent, stream_id,
-correlation_id, context, run_id, sequence, type, text?, tool?, call_id?,
-status?, duration_ms?, usage?, error?}` — with `?stream_id=<32 hex>` to follow
+correlation_id, context, run_id, sequence, type, cursor, provider?, text?, tool?,
+call_id?, status?, duration_ms?, usage?, error?}` — with `?stream_id=<32 hex>` to follow
 one message and the usual cursor resume. It never carries tool arguments, raw
 tool output or the final response. Use it to build dashboards or to follow
 runs you started through `POST …/envelopes`. `GET /events/stream` multiplexes
@@ -383,10 +439,25 @@ not answered. `stream_id` is your handle for everything afterwards
   hyphens, no dots); the same context continues the same conversation.
   Without it the message is a stateless one-off. Contexts are shared with
   AG-UI's `agui-…` contexts only if you pick the same name.
+- Full-form rules: `kind` must be a non-empty string and `payload` a JSON
+  object, for **every** kind (`422` otherwise). A body that has a `text` key and
+  no keys other than `text`/`as`/`kid`/`sig` is the shorthand; a body with
+  `text` *and* other keys is not, and then needs `kind` and `payload`.
+- **Size limit (non-Attachment kinds).** The server measures
+  `len(json.dumps(<whole request body>).encode("utf-8"))` — Python's default
+  encoding, which writes every non-ASCII character as an ASCII `\uXXXX` escape
+  (6 bytes; 12 for a character outside the Basic Multilingual Plane such as most
+  emoji) and puts spaces after `:` and `,`. That total must be ≤ **1 MiB
+  (1,048,576)**. Your wire bytes are not what is counted: CJK/accented text
+  counts up to 6× its characters (2–3× its UTF-8 size) and emoji-heavy text up to
+  12× — roughly 175,000 CJK characters or 87,000 emoji fit, not a megabyte of
+  UTF-8. Leave headroom. Attachments are exempt from this check and use their
+  own limits below.
 - Errors: `404` unknown or invalid agent, `422` for an envelope the server
-  refuses (JSON over **1 MiB** — `envelope payload exceeds maximum size limit`,
-  an invalid `as`, a malformed attachment, a non-local destination), `401` for
-  a bad `as` signature.
+  refuses (over the size limit above — `envelope payload exceeds maximum size
+  limit of 1MB`, a missing/invalid `kind` or `payload`, an invalid `as`, a
+  malformed attachment, a non-local destination), `401` for a bad `as`
+  signature.
 - Other kinds are accepted without validation (`Command`, `AddTicket`,
   `StartAgent`, …) and an unknown kind dead-letters later; prefer the typed
   routes in section 6 (`/agents/{agent}/board`, `POST /agents`).
@@ -419,8 +490,8 @@ other key (there is no `context`) is `422`. Limits, all `422` on violation:
 | field | rule |
 |---|---|
 | `content_base64` | strict RFC 4648 standard alphabet with padding, ASCII only; at most **13,981,016** characters and **10 MiB (10,485,760 bytes)** once decoded |
-| `filename` | 1–255 UTF-8 bytes; a plain name — no `/`, `\`, NUL/control characters, not `.` or `..` |
-| `mime_type` | ASCII, ≤ 255 bytes, `type/subtype` (`image/jpeg`, `application/pdf`, …) |
+| `filename` | 1–255 UTF-8 bytes; a plain name — not `.` or `..`, no `/` or `\`, and no ASCII control character (code points 0–31, which includes NUL, tab and newline) and no DEL (127) |
+| `mime_type` | ASCII, 1–255 bytes, and a full match of `^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$` (`MIME_TYPE_REGEX` in `h-app/lib/attachment_schema.py`) — one `/`, no spaces and no `;charset=…` parameters; `image/jpeg`, `application/pdf`, `image/svg+xml` are fine |
 | `caption` | optional string, ≤ 65,536 UTF-8 bytes |
 
 Accepted by `tmux`, `headless` and `openshell` agents. The file is written
@@ -496,8 +567,10 @@ catch up promptly after being offline.
 ## 6. REST reference
 
 Everything below needs the operator token unless it says otherwise. Paths use
-`{agent}` for an agent name: lowercase letters, digits and hyphens, not
-all-digits, at most 63 characters. JSON field lists are the real response
+`{agent}` for an agent name: lowercase letters, digits and hyphens, starting
+with a letter or digit, not all-digits, at most 63 characters, and never one of
+the key-space words `pod`, `tenant`, `agent` or `all` (hiring adds its own
+reserved names, below). JSON field lists are the real response
 shapes; extra fields may be added by newer servers (ignore what you do not
 know).
 
@@ -520,7 +593,7 @@ know).
 |---|---|
 | `GET /agents/{agent}/contexts` | `{"agent", "contexts": [names], "context_details": [{"context", "turn_count", "updated_at", "ttl_seconds"}]}` |
 | `GET /agents/{agent}/contexts/{context}` | `{"agent", "context", "turns": […]}` |
-| `DELETE /agents/{agent}/contexts/{context}` | forget it: `{"agent", "context", "removed"}` (`removed: 0` is fine). `404` for an agent with no memory (`tmux`), `400` for a context name that is empty, contains `.`, or is not 1–62 lowercase letters/digits/hyphens |
+| `DELETE /agents/{agent}/contexts/{context}` | forget it: `{"agent", "context", "removed"}` (`removed: 0` is fine). `404` for an agent with no memory (`tmux`), `400` for a context name that contains `.` or is not 1–62 lowercase letters/digits/hyphens. An *empty* name (`…/contexts/` with a trailing slash) never reaches the handler: the framework answers `307` redirecting to `…/contexts`, which most HTTP clients will re-issue as a different request |
 
 ### Providers (local model backends)
 
@@ -535,15 +608,18 @@ instead of falling back to the vendor.
 
 ### Task boards
 
-Boards belong to `tmux`/`headless`/`openshell` agents (`400` otherwise,
-`404` unknown).
+Boards belong to `tmux`/`headless`/`openshell` agents. **Writes**
+(`POST`, `PATCH`, `DELETE`) on any other agent are `400` and on an unknown one
+`404`. **Reads** (`GET /agents/{agent}/board`) work for every enrolled
+participant — `GET /agents/api/board` is a valid `200` with four empty lists —
+and are `404` only for an unknown or invalid name.
 
 | route | |
 |---|---|
 | `GET /agents/{agent}/board` | `{"agent", "todo": [ticket…], "doing": […], "hold": […], "done": […]}` |
 | `GET /board` | `{"agents": [that object per agent]}` |
 | `POST /agents/{agent}/board` | queue a ticket: `{"title", "description", "priority"?, "related"?: [str], "id"?: "<32 hex>", "authority"?: str ≤ 2000 chars}`; unknown fields `400`; a taken `id` `409`. `202 {"id", "agent", "title", "stream_id", "correlation_id", "status": "queued"}` — queued as an `AddTicket` the agent's port applies |
-| `PATCH /agents/{agent}/board/{ticket_id}` | `{"action": "retitle", "title"}`, `{"action": "note", "text"}`, `{"action": "hold", "reason"?}`, `{"action": "cancel", "reason"?}` or `{"action": "reopen", "todo"?: bool}` (reopen goes to `doing`, which needs nothing else to be `doing`, or to `todo` when `todo` is `true`). Other keys for an action are `400`; illegal state transitions and concurrent changes are `409`. `200 {"agent", "state", "ticket"}` |
+| `PATCH /agents/{agent}/board/{ticket_id}` | `{"action": "retitle", "title"}`, `{"action": "note", "text"}`, `{"action": "hold", "reason"?}`, `{"action": "cancel", "reason"?}` or `{"action": "reopen", "todo"?: bool}` (reopen goes to `doing`, which needs nothing else to be `doing`, or to `todo` when `todo` is `true`). Other keys for an action are `400`; illegal state transitions and concurrent changes are `409`. Limits: a `note` text and a `hold`/`cancel` `reason` are at most **2,000 characters** (after trimming; `400` over); a ticket holds at most **50 notes** — one more `note` is `409`, and a `cancel` with a `reason` at 50 notes still cancels but silently drops the reason note. `200 {"agent", "state", "ticket"}` |
 | `DELETE /agents/{agent}/board/{ticket_id}` | `200 {"agent", "id", "state", "deleted"}` |
 
 A ticket is an object with at least `id`, `title`, `description`,
@@ -559,9 +635,9 @@ be confused with Swagger's `/docs`.
 
 | route | |
 |---|---|
-| `POST /documents` | `{"name", "text"}` **or** `{"name", "content_base64"}` (exactly one; ≤ 10 MiB). `name` is 1–128 chars of letters, digits, `.`, `_`, `-`, starting with a letter or digit, and not an all-hex string of 8 or more characters (it would be mistaken for a hash prefix). `201 {"hash", "short", "ref", "name", "size", "by", "ts"}`. Same bytes dedupe; a name points at the newest version |
-| `GET /documents` | `{"documents": [{"hash", "short", "ref", "names", "filename", "mime_type", "size", "by", "ts"}]}` (no bodies) |
-| `GET /documents/{ref}` | metadata plus `content_base64` |
+| `POST /documents` | `{"name", "text"}` **or** `{"name", "content_base64"}` (exactly one; ≤ 10 MiB). `name` is 1–128 chars of letters, digits, `.`, `_`, `-`, starting with a letter or digit, and not an all-*lowercase*-hex string of 8 or more characters (`[0-9a-f]{8,}` would be mistaken for a hash prefix; `ABCDEF12` is accepted). `201 {"hash", "short", "ref", "name", "size", "by", "ts"}`. Same bytes dedupe; a name points at the newest version |
+| `GET /documents` | `{"documents": [{"hash", "short", "ref", "name", "names", "filename", "mime_type", "size", "by", "ts"}]}` (no bodies); `name` is the first of `names` (sorted) or, if it has none, `filename`, and may be `null` |
+| `GET /documents/{ref}` | the same fields (including `name`) plus `content_base64` |
 | `GET /documents/{ref}/raw` | the bytes as `application/octet-stream` with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff` |
 
 ### Usage
@@ -597,7 +673,8 @@ newest run first.
 ### Action audit
 
 `POST /agents/{agent}/audit` stores one record of what an agent did (secrets
-masked server-side, body ≤ 8 KiB → `413`, invalid → `422`, `202 {"id"}`);
+masked server-side; body > 8,192 bytes → `413`, not a valid JSON object → `422`,
+audit store unavailable → `503`, unknown agent → `404`, success `202 {"id"}`);
 `GET /agents/{agent}/audit?after=&limit=` reads them. It exists for agent-side
 hooks, is not tamper-evident, and normal clients do not need it; see
 `h-app/modules/api/README.md`.
@@ -610,7 +687,10 @@ only when the operator enabled the session door. Auth is checked once, at
 connection, with the operator `API_TOKEN` only (cooperation tokens do not
 work): either `Authorization: Bearer <API_TOKEN>` or, for clients that cannot
 set headers, `?token=<API_TOKEN>` — prefer the header, because a URL token can
-end up in logs. A refused connection closes with code `4401`. TLS is required
+end up in logs. A refused connection is rejected **before** the WebSocket is accepted
+(the server calls `close(4401)` ahead of `accept`), so a client does not see a
+`4401` close frame: the upgrade fails with HTTP `403` (a client library reports
+a failed handshake). TLS is required
 for non-loopback binds unless the operator opted into plaintext
 (`SESSION_TLS_CERT`/`SESSION_TLS_KEY`, defaulting to the API's).
 
@@ -618,7 +698,7 @@ for non-loopback binds unless the operator opted into plaintext
 |---|---|
 | client → server | `{"subscribe": ["a", "b"], "mode": "read-only" \| "read-write", "refresh": false}` — `mode` defaults to `read-write` and cannot change once chosen on the connection; `refresh` is optional |
 | client → server | `{"agent": "a", "data": "<keystrokes>"}` — must be subscribed, and not in read-only mode |
-| server → client | `{"agent": "a", "data": "<output bytes>"}` — first a snapshot of the current scrollback, then live output |
+| server → client | `{"agent": "a", "data": "<output bytes>"}` — first a snapshot of the *visible pane* (clear-screen and cursor-home escape sequences, the current screen with its colours, then a cursor-position escape) — **not** the scrollback history — then live output |
 | server → client | `{"error": "<reason>"}` — e.g. `invalid json`, `read-only`, `unknown agents` (with an `agents` list), `agent is not subscribed`; an error from the terminal side also closes the socket with code `1011` |
 
 Chat-style apps should use AG-UI (section 4) instead; sessions are for a
@@ -639,27 +719,69 @@ curl -sS -H "$AUTH" "$H_MESH_URL/whoami"
 curl -sS -H "$AUTH" "$H_MESH_URL/agents"
 curl -sS -H "$AUTH" "$H_MESH_URL/agents/bob"
 
-# Stream one AG-UI run. -N disables curl's buffering; -D - prints the response
-# headers, including X-H-Mesh-Stream-Id.
-curl -sS -N -D - -X POST "$H_MESH_URL/agents/bob/ag-ui" \
+# Stream one AG-UI run. -N disables curl's buffering; -D "$HDR" writes the
+# response headers (including X-H-Mesh-Stream-Id) to a file as soon as they
+# arrive. The run goes to the background so this shell can cancel it.
+HDR=$(mktemp)
+curl -sS -N -D "$HDR" -X POST "$H_MESH_URL/agents/bob/ag-ui" \
   -H "$AUTH" -H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
   -d '{"threadId":"demo-1","runId":"run-1","protocolVersion":"1.0",
-       "messages":[{"id":"m1","role":"user","content":"Summarise the open tickets."}]}'
+       "messages":[{"id":"m1","role":"user","content":"Summarise the open tickets."}]}' &
+CURL_PID=$!
 
-# Cancel it from another shell using the stream id from that header.
+# Read the server's stream id from the saved header (NOT your runId).
+STREAM_ID=
+until [ -n "$STREAM_ID" ]; do
+  sleep 0.2
+  STREAM_ID=$(tr -d '\r' < "$HDR" | awk 'tolower($1)=="x-h-mesh-stream-id:" {print $2}')
+done
+
+# Cancel it (best effort — see section 4). The stream's final event tells you
+# what actually happened. Alternatively just `kill $CURL_PID`: disconnecting
+# asks the server to cancel as well.
 curl -sS -X POST -H "$AUTH" "$H_MESH_URL/agents/bob/runs/$STREAM_ID/cancel"
+wait $CURL_PID
 
 # Forget the conversation: the context is "agui-" + first 24 hex of sha256(threadId).
 CTX=agui-$(printf %s demo-1 | shasum -a 256 | cut -c1-24)     # Linux: sha256sum
 curl -sS -X DELETE -H "$AUTH" "$H_MESH_URL/agents/bob/contexts/$CTX"
 ```
 
-Message + correlated reply (no held-open stream):
+Message + correlated reply (no held-open stream). These helpers use `local`,
+`<<<` and `<( … )` process substitution, so run them under **bash or zsh**, not
+a plain POSIX `sh`:
 
 ```sh
+# Cursor of the newest entry now in the api mailbox (empty if it is empty).
+# Pages through the whole mailbox, so a busy mailbox is handled.
+tail_cursor() {
+  local cur="" page next
+  while :; do
+    page=$(curl -sS -H "$AUTH" "$H_MESH_URL/agents/api/messages?limit=1000${cur:+&after=$cur}")
+    next=$(jq -r '.next_cursor // empty' <<<"$page")
+    if [ "$(jq '.messages | length' <<<"$page")" -lt 1000 ]; then echo "${next:-$cur}"; return; fi
+    cur=$next
+  done
+}
+
+# Poll for the reply that answers <stream_id> from <agent>, starting after <cursor>.
+# The cursor advances on EVERY page, so replies behind more than 100 unrelated
+# entries are still found.
+await_reply() {
+  local agent=$1 sid=$2 cur=$3 page text
+  for _ in $(seq 60); do
+    page=$(curl -sS -H "$AUTH" "$H_MESH_URL/agents/api/messages?limit=100${cur:+&after=$cur}")
+    text=$(jq -r --arg a "$agent" --arg sid "$sid" \
+      '[.messages[] | select(.l2.source == $a and .in_reply_to == $sid) | .payload.text] | last // empty' <<<"$page")
+    if [ -n "$text" ]; then printf '%s\n' "$text"; return 0; fi
+    cur=$(jq -r --arg c "$cur" '.next_cursor // $c' <<<"$page")
+    [ "$(jq '.messages | length' <<<"$page")" -ge 100 ] || sleep 2   # a full page: read the next one at once
+  done
+  return 1
+}
+
 # 1. snapshot the mailbox tail BEFORE sending
-CUR=$(curl -sS -H "$AUTH" "$H_MESH_URL/agents/api/messages?limit=500" | jq -r '.next_cursor // empty')
-#    (if the mailbox has 500+ messages, repeat with ?after=$CUR until a page is shorter)
+CUR=$(tail_cursor)
 
 # 2. send; keep the stream_id
 SID=$(curl -sS -X POST "$H_MESH_URL/agents/bob/envelopes" -H "$AUTH" \
@@ -667,57 +789,115 @@ SID=$(curl -sS -X POST "$H_MESH_URL/agents/bob/envelopes" -H "$AUTH" \
   -d '{"kind":"Message","payload":{"text":"ping","context":"my-thread"}}' | jq -r .stream_id)
 
 # 3. poll until the correlated reply shows up
-curl -sS -H "$AUTH" "$H_MESH_URL/agents/api/messages?after=$CUR&limit=100" |
-  jq --arg sid "$SID" '.messages[] | select(.l2.source=="bob" and .in_reply_to==$sid) | .payload.text'
-#    (an empty after= simply reads from the start)
+await_reply bob "$SID" "$CUR"
 
 # or stream the mailbox as SSE and resume with ?after= / Last-Event-ID
 curl -sS -N -H "$AUTH" "$H_MESH_URL/agents/api/messages/stream?after=$CUR"
 ```
 
-Attachment (macOS `base64` has no `-w`; `tr -d '\n'` works on both):
+Attachment (macOS `base64` has no `-w`; `tr -d '\n'` works on both). Take a new
+mailbox snapshot **before** posting and correlate on the **Attachment's own**
+`stream_id` — not the one from an earlier message:
 
 ```sh
-jq -n --arg name photo.jpg --arg mime image/jpeg --arg cap 'what is this?' \
-      --rawfile b64 <(base64 < photo.jpg | tr -d '\n') \
+CUR=$(tail_cursor)                       # from the helpers above; bash/zsh only
+SID=$(jq -n --arg name photo.jpg --arg mime image/jpeg --arg cap 'what is this?' \
+        --rawfile b64 <(base64 < photo.jpg | tr -d '\n') \
   '{kind:"Attachment", payload:{filename:$name, mime_type:$mime, content_base64:$b64, caption:$cap}}' |
-curl -sS -X POST "$H_MESH_URL/agents/bob/envelopes" -H "$AUTH" \
-  -H 'Content-Type: application/json' --data-binary @-
-# → 202 {"stream_id": "...", "correlation_id": "..."}; read the reply as above
+  curl -sS -X POST "$H_MESH_URL/agents/bob/envelopes" -H "$AUTH" \
+    -H 'Content-Type: application/json' --data-binary @- | jq -r .stream_id)
+# the response is 202 {"stream_id": "...", "correlation_id": "..."}
+await_reply bob "$SID" "$CUR"
 ```
 
-Office operations:
+Office operations (bash/zsh; each `until` loop needs a retry limit in real code):
 
 ```sh
+# Hire. 202 only means "queued for the host": wait until the agent exists.
 curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"name":"scout","cli":"claude","port_type":"headless"}' "$H_MESH_URL/agents"   # hire
+  -d '{"name":"scout","cli":"claude","port_type":"headless"}' "$H_MESH_URL/agents"
+until curl -fsS -o /dev/null -H "$AUTH" "$H_MESH_URL/agents/scout"; do sleep 1; done
+
+# Board: create (queues an AddTicket the agent applies — keep scout running,
+# a paused agent applies nothing), keep the id, wait for it to appear.
+TICKET_ID=$(curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"title":"Check logs","description":"Look at yesterday'"'"'s errors"}' \
+  "$H_MESH_URL/agents/scout/board" | jq -r .id)
+until curl -sS -H "$AUTH" "$H_MESH_URL/agents/scout/board" |
+      jq -e --arg id "$TICKET_ID" '[.todo[], .doing[], .hold[], .done[]] | any(.id == $id)' >/dev/null
+do sleep 1; done
+
+# Read, update, delete.
+curl -sS -H "$AUTH" "$H_MESH_URL/agents/scout/board"             # one agent's board
+curl -sS -H "$AUTH" "$H_MESH_URL/board"                          # every agent's board
+curl -sS -X PATCH -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"action":"note","text":"started"}' "$H_MESH_URL/agents/scout/board/$TICKET_ID"
+curl -sS -X DELETE -H "$AUTH" "$H_MESH_URL/agents/scout/board/$TICKET_ID"
+
+# Pause / resume (host envelopes); a paused agent's messages queue until resume.
 curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"kind":"PauseAgent","payload":{"agent":"scout"}}' "$H_MESH_URL/agents/host/envelopes"
 curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"title":"Check logs","description":"Look at yesterday'"'"'s errors"}' "$H_MESH_URL/agents/scout/board"
-curl -sS -X PATCH -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"action":"note","text":"started"}' "$H_MESH_URL/agents/scout/board/$TICKET_ID"
+  -d '{"kind":"ResumeAgent","payload":{"agent":"scout"}}' "$H_MESH_URL/agents/host/envelopes"
+
 curl -sS -N -H "$AUTH" "$H_MESH_URL/events/stream"            # whole office, one connection
 ```
 
-### Swift (macOS 12+ / iOS 15+, `Foundation` only)
+### Swift (macOS 12+ / iOS 15+, `Foundation` + `Security` + SwiftUI)
 
 A minimal AG-UI client: it streams a run with `URLSession.bytes(for:)`,
-captures the server's `X-H-Mesh-Stream-Id`, and cancels explicitly. No
-third-party packages. (Written for Swift 5.9; under strict concurrency checking
-make the callbacks `@Sendable` or wrap the client in an actor.)
+captures the server's `X-H-Mesh-Stream-Id`, and stops a run both ways — an
+explicit server `POST …/cancel` (once the id is known) *and* a local
+`Task.cancel()`. No third-party packages. Written for Swift 5.9 with strict
+concurrency in mind (events cross actors as `Sendable` values; UI state lives on
+`@MainActor`). The snippets are illustrative: they are not compiled by this
+repository's tests, so build them in your project before relying on them.
+
+The networking layer. It never touches UI state, and it never reports a run as
+successful unless the server said so: malformed event data or a connection that
+ends before `RUN_FINISHED`/`RUN_ERROR` **throws**.
 
 ```swift
 import Foundation
 
 struct MeshError: Error { let status: Int; let detail: String }
 
-final class MeshClient {
+enum MeshStreamError: Error {
+    case malformedEvent            // a `data:` line that is not a JSON object with a string "type"
+    case endedWithoutTerminalEvent // EOF before RUN_FINISHED / RUN_ERROR — outcome unknown
+}
+
+/// How a run that reached a terminal event ended.
+enum RunOutcome: Equatable, Sendable {
+    case success                                   // RUN_FINISHED, outcome.type "success"
+    case cancelled                                 // RUN_FINISHED, outcome.type "cancelled"
+    case failed(code: String, message: String)     // RUN_ERROR
+}
+
+/// The fields of an AG-UI event this client uses. `Sendable`, so it can cross to the main actor.
+struct AGUIEvent: Sendable {
+    let type: String
+    let delta: String?
+    let code: String?
+    let message: String?
+    let outcome: String?
+
+    init?(json: [String: Any]) {
+        guard let type = json["type"] as? String else { return nil }
+        self.type = type
+        delta = json["delta"] as? String
+        code = json["code"] as? String
+        message = json["message"] as? String
+        outcome = (json["outcome"] as? [String: Any])?["type"] as? String
+    }
+}
+
+final class MeshClient: Sendable {
     let base: URL            // e.g. URL(string: "https://office.example:8080")!
     let token: String        // operator token — keep it in the Keychain
-    let session: URLSession  // use PinnedCADelegate below for a private CA
+    let session: URLSession  // injected: e.g. the PinnedCADelegate session below
 
-    init(base: URL, token: String, session: URLSession = .shared) {
+    init(base: URL, token: String, session: URLSession) {
         self.base = base; self.token = token; self.session = session
     }
 
@@ -728,13 +908,14 @@ final class MeshClient {
         return req
     }
 
-    /// Streams one AG-UI run. `onStreamId` fires as soon as the headers arrive —
-    /// that id (NOT `runId`) is what `cancel` needs. Returns after RUN_FINISHED /
-    /// RUN_ERROR or when the connection closes. Cancelling the surrounding Task
-    /// closes the connection, which the server treats as a cancel too.
+    /// Streams one AG-UI run and returns how it ended. `onStreamId` fires as soon as
+    /// the headers arrive — that id (NOT `runId`) is what `cancel` needs.
+    /// Throws `CancellationError`/`URLError(.cancelled)` if the task is cancelled
+    /// (also before the headers arrive), `MeshError` for a non-200 answer, and
+    /// `MeshStreamError` if the stream is malformed or ends without a terminal event.
     func run(agent: String, threadId: String, text: String,
-             onStreamId: (String) -> Void,
-             onEvent: ([String: Any]) -> Void) async throws {
+             onStreamId: @MainActor @Sendable (String) -> Void,
+             onEvent: @MainActor @Sendable (AGUIEvent) -> Void) async throws -> RunOutcome {
         let runId = UUID().uuidString
         let body: [String: Any] = [
             "threadId": threadId,
@@ -753,31 +934,40 @@ final class MeshClient {
         }
         guard http.statusCode == 200 else {
             var data = Data()
-            for try await byte in bytes { data.append(byte) }
+            for try await byte in bytes where data.count < 65_536 { data.append(byte) }
+            // `detail` is a string for most errors but an ARRAY for framework 422s.
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             throw MeshError(status: http.statusCode,
                             detail: (json?["detail"] as? String) ?? "HTTP \(http.statusCode)")
         }
-        if let sid = http.value(forHTTPHeaderField: "X-H-Mesh-Stream-Id") { onStreamId(sid) }
+        if let sid = http.value(forHTTPHeaderField: "X-H-Mesh-Stream-Id") { await onStreamId(sid) }
 
         // Each AG-UI event is exactly one "data: {json}" line. Comment lines
         // (": keepalive") and blank lines are skipped. (AsyncBytes.lines may drop
         // empty lines; that is harmless here because no event spans lines.)
         for try await line in bytes.lines {
+            try Task.checkCancellation()
             guard line.hasPrefix("data:") else { continue }
             var payload = line.dropFirst(5)
             if payload.first == " " { payload = payload.dropFirst() }
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(payload.utf8))
-                    as? [String: Any] else { continue }
-            onEvent(obj)
-            if let type = obj["type"] as? String, type == "RUN_FINISHED" || type == "RUN_ERROR" {
-                return
+            // Never skip a bad event silently: a broken stream is not a finished run.
+            guard let obj = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any],
+                  let event = AGUIEvent(json: obj) else {
+                throw MeshStreamError.malformedEvent
+            }
+            await onEvent(event)
+            switch event.type {
+            case "RUN_FINISHED": return event.outcome == "cancelled" ? .cancelled : .success
+            case "RUN_ERROR":    return .failed(code: event.code ?? "run_failed", message: event.message ?? "")
+            default:             continue
             }
         }
+        throw MeshStreamError.endedWithoutTerminalEvent   // do NOT treat EOF as success
     }
 
-    /// Explicit cancel. Expect 202 {"agent","run_id","status":"cancel_requested"};
-    /// the open stream then ends with RUN_FINISHED / outcome.type == "cancelled".
+    /// Explicit cancel. Expect 202 {"agent","run_id","status":"cancel_requested"}.
+    /// That only records the request: the outcome is whatever terminal event the
+    /// open stream ends with (outcome.type "cancelled" means it took effect).
     func cancel(agent: String, streamId: String) async throws {
         let (data, response) = try await session.data(
             for: request("POST", "agents/\(agent)/runs/\(streamId)/cancel"))
@@ -789,42 +979,122 @@ final class MeshClient {
 }
 ```
 
-Using it from SwiftUI-side code:
+The SwiftUI side. All UI-visible state is `@MainActor`; the callbacks the client
+invokes are `@MainActor` closures, so a nonisolated `async` run can never mutate
+UI state off the main thread. Each run carries a token so a stale run cannot
+touch the state of a newer one:
 
 ```swift
-let client = MeshClient(base: URL(string: "https://office.example:8080")!, token: token)
-var streamId: String?
-var answer = ""                                   // last assistant message wins
+import SwiftUI
 
-let task = Task {
-    try await client.run(agent: "bob", threadId: "conversation-42", text: "hello",
-        onStreamId: { streamId = $0 },
-        onEvent: { event in
-            switch event["type"] as? String {
-            case "TEXT_MESSAGE_START":   answer = ""                        // a new message replaces drafts
-            case "TEXT_MESSAGE_CONTENT": answer += (event["delta"] as? String) ?? ""
-            case "RUN_ERROR":            print("error:", event["code"] ?? "", event["message"] ?? "")
-            default: break
+@MainActor
+final class ChatModel: ObservableObject {
+    @Published var answer = ""          // the last assistant message wins
+    @Published var status = "Idle"
+    @Published var isRunning = false
+
+    private let client: MeshClient
+    private let agent: String
+    private let threadId: String
+    private var runTask: Task<Void, Never>?
+    private var currentRun: UUID?
+    private var streamId: String?       // set once the response headers arrive
+
+    init(client: MeshClient, agent: String, threadId: String) {
+        self.client = client; self.agent = agent; self.threadId = threadId
+    }
+
+    func send(_ text: String) {
+        guard runTask == nil else { return }               // one run at a time
+        let token = UUID()
+        currentRun = token; streamId = nil                 // clear any stale ids
+        answer = ""; status = "Running…"; isRunning = true
+        runTask = Task { [weak self] in await self?.execute(text, token: token) }
+    }
+
+    /// Stop button: ask the server to cancel (possible only once the stream id is
+    /// known), then ALWAYS cancel the local task, which drops the connection — the
+    /// server also treats a disconnect as a cancel request. If the headers have not
+    /// arrived yet, `bytes(for:)` itself is cancelled and the local cancel is all
+    /// there is; both are best effort (section 4).
+    func stop() {
+        guard let task = runTask else { return }
+        let client = self.client, agent = self.agent, sid = streamId
+        Task {
+            if let sid { try? await client.cancel(agent: agent, streamId: sid) }
+            task.cancel()
+        }
+    }
+
+    private func execute(_ text: String, token: UUID) async {
+        do {
+            let outcome = try await client.run(
+                agent: agent, threadId: threadId, text: text,
+                onStreamId: { [weak self] sid in
+                    guard let self, self.currentRun == token else { return }
+                    self.streamId = sid
+                },
+                onEvent: { [weak self] event in
+                    guard let self, self.currentRun == token else { return }
+                    switch event.type {
+                    case "TEXT_MESSAGE_START":   self.answer = ""             // a new message replaces drafts
+                    case "TEXT_MESSAGE_CONTENT": self.answer += event.delta ?? ""
+                    default: break
+                    }
+                })
+            switch outcome {
+            case .success:                  finish(token, "Done")
+            case .cancelled:                finish(token, "Cancelled by the server — the text above is partial")
+            case .failed(let code, let m):  finish(token, "Error \(code): \(m)")
             }
-        })
+        } catch is CancellationError {
+            finish(token, "Stopped")
+        } catch let error as URLError where error.code == .cancelled {
+            finish(token, "Stopped")                       // cancelled before or during the request
+        } catch let error as MeshError {
+            finish(token, "HTTP \(error.status): \(error.detail)")
+        } catch {
+            // Malformed stream, EOF without a terminal event, timeout, offline …: the run's
+            // fate is UNKNOWN. Do not show "Done". The reply may still arrive in the api
+            // mailbox: look it up with the saved stream id (section 5).
+            finish(token, "Connection lost — the answer may still arrive")
+        }
+    }
+
+    private func finish(_ token: UUID, _ message: String) {
+        guard currentRun == token else { return }          // a newer run owns the state now
+        status = message
+        isRunning = false
+        runTask = nil; currentRun = nil; streamId = nil     // clear stale ids
+    }
 }
 
-// Stop button:
-if let sid = streamId { try await client.cancel(agent: "bob", streamId: sid) }
-// Leaving the screen:  task.cancel()   // closes the connection → server cancels the run
+// Leaving the screen:  model.stop()  — or cancel the task in `.onDisappear`.
 ```
 
 (The `answer = ""` on every `TEXT_MESSAGE_START` implements "the last assistant
-message is the answer"; a UI that wants to show earlier messages keeps one
+message is the answer" **for a successful run**; after `.cancelled` or an error
+the text is a partial draft. A UI that wants to show earlier messages keeps one
 buffer per `messageId` instead.)
 
 Trusting a private CA (an office with its own certificate authority) without
-turning verification off — anchor the trust evaluation to your CA only:
+turning verification off — anchor the trust evaluation to your CA only. The
+session is built once and **injected** into `MeshClient`; a bad CA file stops
+you instead of silently falling back to the system trust store:
 
 ```swift
+import Foundation
+import Security
+
 final class PinnedCADelegate: NSObject, URLSessionDelegate {
     private let anchor: SecCertificate
-    init(caDER: Data) { anchor = SecCertificateCreateWithData(nil, caDER as CFData)! }  // DER, not PEM
+
+    /// `caDER` is the CA certificate in DER form (not PEM); returns nil if it is not valid DER.
+    init?(caDER: Data) {
+        guard let certificate = SecCertificateCreateWithData(nil, caDER as CFData) else { return nil }
+        anchor = certificate
+        super.init()
+    }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -832,18 +1102,27 @@ final class PinnedCADelegate: NSObject, URLSessionDelegate {
               let trust = challenge.protectionSpace.serverTrust else {
             completionHandler(.performDefaultHandling, nil); return
         }
-        SecTrustSetAnchorCertificates(trust, [anchor] as CFArray)
-        SecTrustSetAnchorCertificatesOnly(trust, true)        // ONLY this CA; host name is still checked
-        if SecTrustEvaluateWithError(trust, nil) {
+        // Both calls must succeed before the evaluation means anything.
+        let setAnchors = SecTrustSetAnchorCertificates(trust, [anchor] as CFArray)
+        let anchorsOnly = SecTrustSetAnchorCertificatesOnly(trust, true)   // ONLY this CA; host name is still checked
+        if setAnchors == errSecSuccess, anchorsOnly == errSecSuccess,
+           SecTrustEvaluateWithError(trust, nil) {
             completionHandler(.useCredential, URLCredential(trust: trust))
         } else {
             completionHandler(.cancelAuthenticationChallenge, nil)
         }
     }
 }
-let session = URLSession(configuration: .default,
-                         delegate: PinnedCADelegate(caDER: caDER), delegateQueue: nil)
+
+func makeClient(caDER: Data, token: String) -> MeshClient? {
+    guard let delegate = PinnedCADelegate(caDER: caDER) else { return nil }   // invalid CA file
+    let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+    return MeshClient(base: URL(string: "https://office.example:8080")!, token: token, session: session)
+}
 ```
+
+(A `URLSession` keeps its delegate alive until it is invalidated; call
+`session.finishTasksAndInvalidate()` when you discard the client.)
 
 Convert the office CA once with `openssl x509 -in office-ca.pem -outform der
 -out office-ca.der` and ship or import the `.der`.
@@ -858,8 +1137,9 @@ Convert the office CA once with `openssl x509 -in office-ca.pem -outform der
   stream with `?after=`/`Last-Event-ID`) returns everything missed. Persist the
   last cursor you processed (it is a plain string). Cursors only work while
   the server still retains the entries (about 1000 per mailbox).
-- **An AG-UI run dies with its connection.** Closing the stream cancels the
-  run (section 4). If the user may leave mid-answer, send with
+- **An AG-UI run is tied to its connection.** Closing the stream asks the
+  server to cancel the run — best effort, and not once the run has completed
+  (section 4). If the user may leave mid-answer, send with
   `POST …/envelopes` (section 5) and collect the reply from the mailbox
   later, or ask for a brief background grace period
   (`UIApplication.beginBackgroundTask`) and cancel/resume deliberately —
@@ -887,7 +1167,7 @@ Convert the office CA once with `openssl x509 -in office-ca.pem -outform der
   that ends without `RUN_FINISHED`/`RUN_ERROR` has no cursor to resume from:
   fall back to the mailbox using the saved stream id.
 - **Foreground-only is fine for chat:** one `ag-ui` request per user turn, a
-  stable `threadId` per conversation, a stop button that calls `cancel`, and a
+  stable `threadId` per conversation, a stop button that calls `cancel` and then cancels the local task, and a
   delete-conversation action that calls `DELETE …/contexts/{context}`.
 - **Large attachments:** a 10 MiB file is about 14 MB of base64 in one JSON
   request. Use a generous request timeout, check the size client-side before
