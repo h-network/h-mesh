@@ -373,7 +373,7 @@ validate_telegram_chat_id() {
             return 1
         fi
     else
-        if ! [[ "$chat_id" =~ ^[[:blank:]]*-?[0-9]{1,20}[[:blank:]]*$ ]]; then
+        if ! [[ "$chat_id" =~ ^-?[0-9]{1,20}$ ]]; then
             echo "error: invalid TELEGRAM_CHAT_ID: classic Telegram mode requires a single base-10 integer TELEGRAM_CHAT_ID" >&2
             return 1
         fi
@@ -892,7 +892,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
     _cur_tg_token="${EXISTING_TG_TOKEN:-$ENV_TG_TOKEN}"
     _cur_tg_chat="${EXISTING_TG_CHAT:-$ENV_TG_CHAT}"
     _cur_tg_voice="${EXISTING_TG_VOICE:-$ENV_TG_VOICE}"
-    _cur_tg_mode_raw="${ENV_TG_MODE:-$EXISTING_TG_MODE}"
+    _cur_tg_mode_raw="${EXISTING_TG_MODE:-$ENV_TG_MODE}"
     read -rp "Run the Telegram bot? [y/N]: " WANT_TELEGRAM
     if check_bool "$WANT_TELEGRAM" "n"; then
         if ! _tg_mode_cur="$(normalize_telegram_mode "$_cur_tg_mode_raw")"; then
@@ -1321,13 +1321,9 @@ run_status_all() {
         err="$(cat "$err_file")"
         [ -n "$out" ] && printf '%s\n' "$out"
         [ -n "$err" ] && printf '%s\n' "$err" >&2
-        if [ "$rc" -ne 0 ]; then
-            if [ "$rc" -eq 1 ] && [ -n "$out" ] && [ -z "$err" ]; then
-                : # normal signed-out status reported cleanly on stdout
-            else
-                printf '  (status check failed, exit %d)\n' "$rc" >&2
-                had_error=1
-            fi
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+            printf '  (status check failed, exit %d)\n' "$rc" >&2
+            had_error=1
         fi
     done
     rm -f "$err_file"

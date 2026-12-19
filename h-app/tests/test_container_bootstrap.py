@@ -1304,9 +1304,10 @@ def test_bootstrap_generates_login_helper_for_direct_status_interactive_and_vali
     assert r_status_one.returncode == 0, r_status_one.stderr
     assert log.read_text().splitlines()[-1].rstrip().endswith("exec -T h-mesh h-agent account status claude work")
 
-    # Explicit ./login.sh status must NOT swallow Docker/container errors as exit 0,
-    # while signed-out status (exit 1 with stdout message and no stderr) stays exit 0,
-    # and interactive mode still proceeds to login even when status reports an error.
+    # Explicit ./login.sh status treats ONLY rc=0 (signed in) and rc=3 (not signed in,
+    # per upstream h-agent account status) as non-fatal; any other non-zero rc (including
+    # rc=1 with stdout-only output or rc=127) fails non-zero, while interactive mode
+    # still proceeds to login prompts.
     err_bin = tmp_path / "err_docker_bin"
     err_bin.mkdir()
     err_docker = err_bin / "docker"
@@ -1314,12 +1315,24 @@ def test_bootstrap_generates_login_helper_for_direct_status_interactive_and_vali
         "#!/usr/bin/env bash\n"
         f'echo "$@" >> "{log}"\n'
         'if [[ "$*" == *"account status"* ]]; then\n'
-        '    if [ "${FAKE_DOCKER_MODE:-}" = "signed_out" ]; then\n'
-        '        echo "not signed in"\n'
-        '        exit 1\n'
-        '    fi\n'
-        '    echo "service h-mesh is not running" >&2\n'
-        '    exit 1\n'
+        '    case "${FAKE_DOCKER_MODE:-}" in\n'
+        '        signed_out)\n'
+        '            echo "no usable local login detected" >&2\n'
+        '            exit 3\n'
+        '            ;;\n'
+        '        stdout_err)\n'
+        '            echo "container unavailable"\n'
+        '            exit 1\n'
+        '            ;;\n'
+        '        missing_cli)\n'
+        '            echo "cli not found" >&2\n'
+        '            exit 127\n'
+        '            ;;\n'
+        '        *)\n'
+        '            echo "service h-mesh is not running" >&2\n'
+        '            exit 1\n'
+        '            ;;\n'
+        '    esac\n'
         'fi\n'
         'exit 0\n'
     )
@@ -1329,9 +1342,16 @@ def test_bootstrap_generates_login_helper_for_direct_status_interactive_and_vali
     assert r_status_fail.returncode != 0
     assert "service h-mesh is not running" in r_status_fail.stderr
 
+    r_status_stdout_err = _run_login(["status"], run_env={**err_env, "FAKE_DOCKER_MODE": "stdout_err"})
+    assert r_status_stdout_err.returncode != 0
+    assert "container unavailable" in r_status_stdout_err.stdout
+
+    r_status_missing = _run_login(["status"], run_env={**err_env, "FAKE_DOCKER_MODE": "missing_cli"})
+    assert r_status_missing.returncode != 0
+
     r_status_signed_out = _run_login(["status"], run_env={**err_env, "FAKE_DOCKER_MODE": "signed_out"})
     assert r_status_signed_out.returncode == 0, r_status_signed_out.stderr
-    assert "not signed in" in r_status_signed_out.stdout
+    assert "no usable local login detected" in r_status_signed_out.stderr
 
     # Interactive mode: checks all 4 statuses with -T (even if status errors), prompts, then execs login.
     r_inter = _run_login([], stdin_text="codex\nwork\n", run_env=err_env)
@@ -1393,8 +1413,11 @@ def test_bootstrap_interactive_headless_telegram_mode_switching_and_explicit_dis
     assert "**Telegram:** enabled (headless mode)" in summary_hl
     assert "tg-headless-tok" not in summary_hl and "123, -55" not in summary_hl
 
-    # 2. Blank Enter at Telegram prompt preserves existing headless settings on rerun.
-    out_blank, code_blank = _bootstrap_wizard(env_file, env, [*pre_tg, ""])
+    # 2. Blank Enter at Telegram prompt preserves existing headless CSV settings on rerun,
+    # even when an ambient TELEGRAM_MODE=classic is present in the caller's shell.
+    out_blank, code_blank = _bootstrap_wizard(
+        env_file, {**env, "TELEGRAM_MODE": "classic"}, [*pre_tg, ""]
+    )
     assert code_blank == 0, out_blank
     assert "TELEGRAM_MODE=headless" in env_file.read_text()
     assert "TELEGRAM_CHAT_ID=123, -55" in env_file.read_text()
@@ -1446,23 +1469,24 @@ def test_bootstrap_interactive_headless_telegram_mode_switching_and_explicit_dis
     assert "TELEGRAM_MODE=headless" in env_file.read_text()
     assert "TELEGRAM_MODE=off" not in env_file.read_text()
 
-    # 6. Existing .env with TELEGRAM_MODE=bogus fails closed on blank Enter and 'y',
-    # while explicit 'n' is still allowed to clear Telegram cleanly to TELEGRAM_MODE=off.
+    # 6. Existing .env with TELEGRAM_MODE=bogus fails closed on blank Enter and 'y'
+    # (even with ambient TELEGRAM_MODE=classic), while explicit 'n' clears to TELEGRAM_MODE=off.
     env_file.write_text(
         env_file.read_text().replace("TELEGRAM_MODE=headless", "TELEGRAM_MODE=bogus")
     )
+    ambient_classic_env = {**env, "TELEGRAM_MODE": "classic"}
     log.write_text("")
-    out_bogus_blank, code_bogus_blank = _bootstrap_wizard(env_file, env, [*pre_tg, ""])
+    out_bogus_blank, code_bogus_blank = _bootstrap_wizard(env_file, ambient_classic_env, [*pre_tg, ""])
     assert code_bogus_blank == 2, out_bogus_blank
     assert "invalid TELEGRAM_MODE" in out_bogus_blank
     assert "up -d" not in log.read_text()
 
-    out_bogus_y, code_bogus_y = _bootstrap_wizard(env_file, env, [*pre_tg, "y", "", "", ""])
+    out_bogus_y, code_bogus_y = _bootstrap_wizard(env_file, ambient_classic_env, [*pre_tg, "y", "", "", ""])
     assert code_bogus_y == 2, out_bogus_y
     assert "invalid TELEGRAM_MODE" in out_bogus_y
     assert "up -d" not in log.read_text()
 
-    out_bogus_n, code_bogus_n = _bootstrap_wizard(env_file, env, [*pre_tg, "n"])
+    out_bogus_n, code_bogus_n = _bootstrap_wizard(env_file, ambient_classic_env, [*pre_tg, "n"])
     assert code_bogus_n == 0, out_bogus_n
     assert "TELEGRAM_MODE=off" in env_file.read_text()
     assert "TELEGRAM_BOT_TOKEN=" not in env_file.read_text()
@@ -1544,6 +1568,8 @@ def test_bootstrap_noninteractive_headless_telegram_mode_and_validation(tmp_path
         ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "9" * 21, "TELEGRAM_MODE": "headless"}, "invalid TELEGRAM_CHAT_ID"),
         ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "9" * 4500, "TELEGRAM_MODE": "headless"}, "invalid TELEGRAM_CHAT_ID"),
         ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "   ", "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": " 123 ", "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
+        ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "\t-55", "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
         ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "n/a", "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
         ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "9" * 21, "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
         ({"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "123,456", "TELEGRAM_MODE": "classic"}, "invalid TELEGRAM_CHAT_ID"),
