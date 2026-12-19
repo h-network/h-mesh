@@ -76,6 +76,7 @@ See the [h-mesh Wiki](https://github.com/h-network/h-mesh/wiki) for the step-by-
 | [Setup & Host Installation](docs/setup.md) | `install.sh`, `setup.sh` wizard & non-interactive flags, vendor models, agent modes (`tmux` / `headless` / `openshell`), local providers, headless memory, and dev/test setup (`python -m tools.run_tests`). |
 | [Container Deployment](docs/container.md) | Docker Compose bootstrap, shared office networks, TLS staging, persistent volumes, and attaching to container tmux. |
 | [Upgrading & Daemons](docs/upgrading.md) | `h-mesh-upgrade`, `h-mesh-start`, container upgrades, and daemon lifecycle guarantees. |
+| [Building External Clients](docs/building-clients.md) | Developer guide for apps outside this repo (native macOS/iOS, web, bots): auth/TLS/CORS, AG-UI 1.0 streaming and cancellation, attachments and correlated replies, the full REST v2 reference, curl and Swift examples, and mobile notes. |
 | [Inter-Office Guide](docs/inter-office.md) | Pairing and messaging across separate offices over HTTPS or lab HTTP. |
 | [Demo Recording](docs/demo/README.md) | Re-running and recording the live walkthrough (`walkthrough.sh`, `record_demo.sh`). |
 | [CI & Testing](docs/ci.md) | Authoritative test suite and `test_nodeids.txt` manifest policy. |
