@@ -143,6 +143,102 @@ def test_post_update_start_failure_repeats_transport_enablement(post_update_env,
     assert config.env['API_TOKEN'] not in error
 
 
+def test_post_update_invalid_telegram_mode_never_stops_or_starts_daemons(post_update_env, capsys):
+    config, calls = post_update_env
+    config.env.update(
+        TELEGRAM_BOT_TOKEN='fake-bot',
+        TELEGRAM_CHAT_ID='123',
+        TELEGRAM_MODE='bogus',
+    )
+    with pytest.raises(SystemExit) as exc:
+        upgrade._post_update(config)
+    assert exc.value.code == 1
+    assert calls == []
+    error = capsys.readouterr().err
+    assert 'invalid TELEGRAM_MODE' in error
+
+
+def test_post_update_failed_stop_never_starts_replacement_daemons(post_update_env, monkeypatch, capsys):
+    config, calls = post_update_env
+    seen_strict = []
+
+    def fail_stop(*_args, **kwargs):
+        seen_strict.append(kwargs.get('strict'))
+        calls.append('stop')
+        raise DaemonError('failed to stop daemon(s): telegram_bot: cannot verify pid 123')
+
+    monkeypatch.setattr(upgrade, 'stop_daemons', fail_stop)
+    with pytest.raises(SystemExit) as exc:
+        upgrade._post_update(config)
+    assert exc.value.code == 1
+    assert seen_strict == [True]
+    assert calls == ['stop']
+    error = capsys.readouterr().err
+    assert 'failed to stop daemon(s)' in error
+
+
+def test_post_update_incomplete_identity_and_corrupt_pidfile_abort_before_start(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('H_MESH_STATE_DIR', str(tmp_path / 'state'))
+    run_dir = tmp_path / 'run'
+    run_dir.mkdir()
+    config = DaemonConfig(
+        'testpod', 'proof', 'redis://127.0.0.1:1/0', 'proof',
+        tmp_path / 'tmux', str(tmp_path / 'tmux.sock'),
+        Path(sys.executable), run_dir,
+        {'POD': 'testpod', 'TENANT': 'proof', 'API_BIND': '127.0.0.1', 'SESSION_BIND': '127.0.0.1'},
+    )
+    started = []
+    monkeypatch.setattr(upgrade, 'persist_venv_on_path', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(upgrade, 'install_tmux_conf', lambda **_kwargs: None)
+    monkeypatch.setattr(upgrade, 'install_statusline', lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(upgrade, 'start_daemons', lambda **kwargs: started.append(kwargs))
+
+    live = subprocess.Popen(
+        [sys.executable, '-c', 'import time; time.sleep(60)'],
+        start_new_session=True,
+    )
+    pidfile = run_dir / 'telegram_bot.pid'
+    identity_file = run_dir / 'telegram_bot.pid.identity'
+    try:
+        # Case 1: syntactically valid but incomplete identity JSON ("{}") with live PID
+        pidfile.write_text(f'{live.pid}\n')
+        identity_file.write_text('{}')
+        with pytest.raises(SystemExit) as exc1:
+            upgrade._post_update(config)
+        assert exc1.value.code == 1
+        assert started == []
+        assert live.poll() is None
+        assert pidfile.exists() and identity_file.exists()
+        assert 'failed to stop daemon(s)' in capsys.readouterr().err
+
+        # Case 2: corrupt pidfile alongside intact identity evidence
+        pidfile.write_text('not-a-pid\n')
+        identity_file.write_text(json.dumps({
+            'v': 1,
+            'pid': live.pid,
+            'name': 'telegram_bot',
+            'module': 'services.telegram_bot',
+            'start_time': '99999',
+        }))
+        with pytest.raises(SystemExit) as exc2:
+            upgrade._post_update(config)
+        assert exc2.value.code == 1
+        assert started == []
+        assert live.poll() is None
+        assert pidfile.read_text() == 'not-a-pid\n'
+        assert identity_file.exists()
+        assert 'corrupt' in capsys.readouterr().err
+    finally:
+        if live.poll() is None:
+            live.kill()
+        live.wait(timeout=5)
+
+
 @pytest.mark.parametrize('failure', ['pull', 'install'])
 def test_failed_update_never_enters_restart_or_exec(post_update_env, monkeypatch, failure):
     config, calls = post_update_env

@@ -67,7 +67,14 @@ def _no_ambient_claude_for_guide_decision(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _scrub_ambient_telegram_and_api_env(monkeypatch):
-    for var in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_VOICE", "API_TOKEN"):
+    for var in (
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "TELEGRAM_VOICE",
+        "TELEGRAM_MODE",
+        "TELEGRAM_ALLOWED_CHAT_IDS",
+        "API_TOKEN",
+    ):
         monkeypatch.delenv(var, raising=False)
 
 

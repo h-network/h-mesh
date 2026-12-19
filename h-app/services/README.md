@@ -20,8 +20,14 @@ Nothing per-request (e.g. `agentlifecycle`) and nothing CLI-invoked (e.g.
 
 `services.daemons` enables the REST API when `API_TOKEN` is non-empty, even
 without Telegram. A complete `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` pair also
-enables the API and continues to gate the Telegram bot and session daemon.
-An API-only opt-in does not start those companions or relax API bind/TLS checks.
+enables the API and selects which Telegram client runs via `TELEGRAM_MODE`:
+empty or `classic` (default) starts `telegram_bot` and `session`; `headless`
+starts `telegram_headless` only (no `telegram_bot` or `session`); any other
+non-empty value fails closed with `DaemonError`. Both `setup.sh` and `h-mesh start`
+call `stop_disabled_daemons()` before starting the enabled set so switching
+modes stops the previous Telegram daemon(s) cleanly without two bots polling
+`getUpdates` against the same token. An API-only opt-in does not start those
+companions or relax API bind/TLS checks.
 
 `services.daemons` writes a numeric `.pid` file for compatibility and a paired
 `.pid.identity` record containing the process's Linux `/proc` start time. Stop
@@ -52,7 +58,8 @@ itself at import from the same variable.
 |---|---|
 | `api.py` | Loads API settings and runs the module's FastAPI application with uvicorn. |
 | `tmux_reconciler.py` | Loads tmux configuration and runs `TmuxReconciler.run_forever()`. |
-| `telegram_bot.py` | `clients.telegram.bot.TelegramBot` polling client |
+| `telegram_bot.py` | `clients.telegram.bot.TelegramBot` classic polling client (`TELEGRAM_MODE=classic`/unset) |
+| `telegram_headless.py` | `clients.telegram_headless` AG-UI streaming polling client (`TELEGRAM_MODE=headless`) |
 | `web_console.py` | `clients.web.server.WebConsoleServer` HTTP/WS proxy server |
 | `interoffice_relay.py` | Always-on idle supervisor for recorded offices' reply SSE streams; see `modules/interoffice/README.md`. |
 | `session.py` | `modules.session.app` WebSocket daemon (tmux control-mode session door) |

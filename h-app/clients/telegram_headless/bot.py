@@ -47,7 +47,7 @@ from lib.attachment_schema import ATTACHMENT_MAX_BYTES, MIME_TYPE_REGEX
 from lib.tls_context import TlsConfigError, check_ca_file, resolve_ca_file
 
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
-_CHAT_ID_INT_RE = re.compile(r"^-?[0-9]+$")
+_CHAT_ID_INT_RE = re.compile(r"^-?[0-9]{1,20}$")
 _SAFE_BASENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _EMPTY_KEYBOARD: dict[str, Any] = {"inline_keyboard": []}
 
@@ -77,6 +77,8 @@ def parse_allowed_chat_ids(raw: str | None) -> frozenset[int]:
         raise ConfigError(
             "TELEGRAM_ALLOWED_CHAT_IDS is required and must list one or more integer chat IDs"
         )
+    if "\n" in raw or "\r" in raw:
+        raise ConfigError("TELEGRAM_ALLOWED_CHAT_IDS must be single-line")
     parts = [part.strip() for part in raw.split(",")]
     if not parts or any(not p for p in parts):
         raise ConfigError("TELEGRAM_ALLOWED_CHAT_IDS contains an empty entry")
@@ -84,7 +86,10 @@ def parse_allowed_chat_ids(raw: str | None) -> frozenset[int]:
     for part in parts:
         if not _CHAT_ID_INT_RE.fullmatch(part):
             raise ConfigError("TELEGRAM_ALLOWED_CHAT_IDS must contain only base-10 integer chat IDs")
-        ids.add(int(part, 10))
+        try:
+            ids.add(int(part, 10))
+        except ValueError:
+            raise ConfigError("TELEGRAM_ALLOWED_CHAT_IDS contains an out-of-range integer chat ID") from None
     if not ids:
         raise ConfigError("TELEGRAM_ALLOWED_CHAT_IDS must contain at least one chat ID")
     return frozenset(ids)
@@ -296,7 +301,7 @@ class HeadlessTelegramBot:
         self._mesh = mesh_api
         self._log = logger or logging.getLogger("h_mesh.telegram_headless")
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._active_agent: dict[int, str] = {}
         self._thread_gen: dict[tuple[int, str], int] = {}
         self._active_runs: dict[int, _ActiveRun] = {}
@@ -1093,10 +1098,14 @@ class HeadlessTelegramBot:
 
     def poll_once(self, *, timeout: int | None = None) -> int:
         """Fetch one batch of updates via ``getUpdates`` and route each update."""
+        if self._stop_event.is_set():
+            return 0
         poll_timeout = self._config.poll_timeout_s if timeout is None else int(timeout)
         updates = self._tg.get_updates(offset=self._offset, timeout=poll_timeout)
         processed = 0
         for update in updates:
+            if self._stop_event.is_set():
+                break
             uid = update.get("update_id")
             if isinstance(uid, int) and not isinstance(uid, bool):
                 if self._offset is None or uid >= self._offset:
@@ -1106,8 +1115,11 @@ class HeadlessTelegramBot:
         return processed
 
     def stop(self) -> None:
-        """Signal the poll loop to exit and cancel any active runs."""
+        """Signal the poll loop to exit, interrupt any in-flight poll, and cancel active runs."""
         self._stop_event.set()
+        abort_poll = getattr(self._tg, "abort_poll", None)
+        if callable(abort_poll):
+            abort_poll()
         with self._lock:
             chat_ids = list(self._active_runs.keys())
         for cid in chat_ids:
@@ -1134,10 +1146,14 @@ class HeadlessTelegramBot:
                 self.poll_once()
                 backoff = 1.0
             except (TelegramApiError, MeshApiError) as exc:
+                if self._stop_event.is_set():
+                    break
                 self._log.warning("poll error: %s", self._scrub(str(exc)))
                 self._stop_event.wait(backoff)
                 backoff = min(backoff * 2.0, 15.0)
             except Exception as exc:
+                if self._stop_event.is_set():
+                    break
                 self._log.warning("unexpected poll error: %s", self._scrub(str(exc)))
                 self._stop_event.wait(backoff)
                 backoff = min(backoff * 2.0, 15.0)

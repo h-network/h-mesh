@@ -529,6 +529,7 @@ def test_wizard_persists_telegram_config_and_generates_an_api_token(wizard_env, 
         "y",                    # Run the Telegram bot? -> y
         "fake-bot-token-123",   # Telegram Bot Token
         "555444333",            # Telegram Chat ID
+        "",                     # headless Telegram mode -> n (default classic)
         "",                     # voice replies -> n (default)
     ]
     output, code = _run_wizard(
@@ -544,12 +545,15 @@ def test_wizard_persists_telegram_config_and_generates_an_api_token(wizard_env, 
     persisted = read_tenant_env(ctx["tenant"])
     assert persisted.get("TELEGRAM_BOT_TOKEN") == "fake-bot-token-123"
     assert persisted.get("TELEGRAM_CHAT_ID") == "555444333"
+    assert "TELEGRAM_MODE" not in persisted
     assert "TELEGRAM_VOICE" not in persisted
     assert persisted.get("API_TOKEN"), "an API_TOKEN should have been generated"
 
     modules = enabled_daemon_modules(persisted)
     assert "api" in modules
     assert "telegram_bot" in modules
+    assert "session" in modules
+    assert "telegram_headless" not in modules
 
 
 def test_wizard_requires_both_bot_token_and_chat_id(wizard_env, monkeypatch):
@@ -1021,3 +1025,429 @@ def test_declining_plaintext_withdraws_an_earlier_consent_and_the_prompt_disclos
     assert "H_MESH_ALLOW_PLAINTEXT" not in persisted
     assert "also relaxes the session and relay doors" in output
     assert "[Y/n]" in output                      # the rerun defaulted to the consent already given
+
+
+def _register_dummy_daemon(run_dir: Path, name: str) -> subprocess.Popen:
+    import json
+    from services.daemons import ALL_DAEMON_MODULES, _identity_path, _process_start_time
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    start_time = _process_start_time(proc.pid)
+    assert start_time is not None
+    pidfile = run_dir / f"{name}.pid"
+    pidfile.write_text(f"{proc.pid}\n")
+    _identity_path(pidfile).write_text(json.dumps({
+        "v": 1,
+        "pid": proc.pid,
+        "name": name,
+        "module": ALL_DAEMON_MODULES[name],
+        "start_time": start_time,
+    }, separators=(",", ":")) + "\n")
+    return proc
+
+
+def test_wizard_persists_headless_telegram_mode_and_skips_voice_prompt(wizard_env, monkeypatch):
+    ctx = wizard_env
+    answers = [
+        "", "", "", "", "", "", "", "", "", "", "",  # defaults through local provider
+        "y",                        # Run the Telegram bot? -> y
+        "fake-bot-token-headless",  # Telegram Bot Token
+        "555444333",                # Telegram Chat ID
+        "y",                        # Use headless Telegram mode? -> y (skips voice prompt)
+    ]
+    output, code = _run_wizard(
+        cwd=str(REPO_ROOT),
+        args=_NO_DAEMONS_ARGS,
+        env=ctx["env"],
+        answers=answers,
+    )
+    assert code == 0, f"setup.sh exited {code}:\n{output}"
+    assert "Use headless Telegram mode" in output
+    assert "Enable spoken voice replies?" not in output
+    assert "Telegram bot: enabled (headless mode), chat id 555444333" in output
+
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted.get("TELEGRAM_BOT_TOKEN") == "fake-bot-token-headless"
+    assert persisted.get("TELEGRAM_CHAT_ID") == "555444333"
+    assert persisted.get("TELEGRAM_MODE") == "headless"
+    assert "TELEGRAM_VOICE" not in persisted
+
+    modules = enabled_daemon_modules(persisted)
+    assert "api" in modules
+    assert "telegram_headless" in modules
+    assert "telegram_bot" not in modules
+    assert "session" not in modules
+
+
+def test_wizard_switches_telegram_mode_stops_old_daemons_and_overrides_ambient_env(
+    wizard_env, tmp_path, monkeypatch
+):
+    import json
+    from services.daemons import pid_alive
+
+    ctx = wizard_env
+    run_dir = Path(ctx["run_dir"])
+    env, args, _ = _with_fake_daemons(ctx, tmp_path)
+    mods_out = tmp_path / "mods.json"
+    env["FAKE_DAEMONS_MODULES_OUT"] = str(mods_out)
+
+    # Step 1: switch classic -> headless even when ambient TELEGRAM_MODE=classic is set.
+    keep_switch = _register_dummy_daemon(run_dir, "switch")
+    old_bot = _register_dummy_daemon(run_dir, "telegram_bot")
+    old_session = _register_dummy_daemon(run_dir, "session")
+    old_headless = None
+    try:
+        env_to_headless = dict(env, TELEGRAM_MODE="classic", TELEGRAM_VOICE="1")
+        answers_to_headless = [
+            "", "", "", "", "", "", "", "", "", "", "",
+            "y",
+            "fake-bot-token-switch",
+            "555444333",
+            "y",  # headless mode (skips voice)
+        ]
+        output1, code1 = _run_wizard(
+            cwd=str(REPO_ROOT),
+            args=args,
+            env=env_to_headless,
+            answers=answers_to_headless,
+            timeout=120,
+        )
+        assert code1 == 0, f"setup.sh (to headless) exited {code1}:\n{output1}"
+        assert "Telegram bot: enabled (headless mode), chat id 555444333" in output1
+
+        persisted1 = _persisted(ctx, monkeypatch)
+        assert persisted1.get("TELEGRAM_MODE") == "headless"
+        assert "TELEGRAM_VOICE" not in persisted1
+
+        started1 = json.loads(mods_out.read_text())
+        assert started1["TELEGRAM_MODE"] == "headless"
+        assert started1["TELEGRAM_VOICE"] is None
+        assert "telegram_headless" in started1["modules"]
+        assert "telegram_bot" not in started1["modules"]
+        assert "session" not in started1["modules"]
+
+        old_bot.wait(timeout=5)
+        old_session.wait(timeout=5)
+        assert not pid_alive(old_bot.pid)
+        assert not pid_alive(old_session.pid)
+        assert not (run_dir / "telegram_bot.pid").exists()
+        assert not (run_dir / "session.pid").exists()
+        assert pid_alive(keep_switch.pid)
+
+        # Step 2: switch headless -> classic even when ambient TELEGRAM_MODE=headless is set.
+        old_headless = _register_dummy_daemon(run_dir, "telegram_headless")
+        env_to_classic = dict(env, TELEGRAM_MODE="headless")
+        answers_to_classic = [
+            "", "", "", "", "", "", "", "", "", "", "",
+            "y",
+            "",   # keep existing token
+            "",   # keep existing chat id
+            "n",  # switch back from [Y/n] headless to classic
+            "",   # voice replies -> n (default)
+        ]
+        output2, code2 = _run_wizard(
+            cwd=str(REPO_ROOT),
+            args=args,
+            env=env_to_classic,
+            answers=answers_to_classic,
+            timeout=120,
+        )
+        assert code2 == 0, f"setup.sh (to classic) exited {code2}:\n{output2}"
+        assert "Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [Y/n]:" in output2
+        assert "Telegram bot: enabled, chat id 555444333" in output2
+
+        persisted2 = _persisted(ctx, monkeypatch)
+        assert "TELEGRAM_MODE" not in persisted2
+
+        started2 = json.loads(mods_out.read_text())
+        assert started2["TELEGRAM_MODE"] is None
+        assert "telegram_bot" in started2["modules"]
+        assert "session" in started2["modules"]
+        assert "telegram_headless" not in started2["modules"]
+
+        old_headless.wait(timeout=5)
+        assert not pid_alive(old_headless.pid)
+        assert not (run_dir / "telegram_headless.pid").exists()
+        assert pid_alive(keep_switch.pid)
+    finally:
+        for proc in (keep_switch, old_bot, old_session, old_headless):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def test_noninteractive_persists_headless_telegram_mode_and_clears_voice(wizard_env, monkeypatch):
+    ctx = wizard_env
+    env = dict(
+        ctx["env"],
+        TELEGRAM_BOT_TOKEN="fake-bot-token-ni",
+        TELEGRAM_CHAT_ID="999888777",
+        TELEGRAM_MODE=" HEADLESS ",
+        TELEGRAM_VOICE="1",
+    )
+    res = subprocess.run(
+        [str(SETUP_SH), "--host", "--non-interactive", *_NO_DAEMONS_ARGS],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    output = res.stdout + res.stderr
+    assert res.returncode == 0, f"setup.sh exited {res.returncode}:\n{output}"
+    assert "Telegram bot: enabled (headless mode), chat id 999888777" in output
+
+    persisted = _persisted(ctx, monkeypatch)
+    assert persisted.get("TELEGRAM_BOT_TOKEN") == "fake-bot-token-ni"
+    assert persisted.get("TELEGRAM_CHAT_ID") == "999888777"
+    assert persisted.get("TELEGRAM_MODE") == "headless"
+    assert "TELEGRAM_VOICE" not in persisted
+
+    modules = enabled_daemon_modules(persisted)
+    assert "api" in modules
+    assert "telegram_headless" in modules
+    assert "telegram_bot" not in modules
+    assert "session" not in modules
+
+
+def test_noninteractive_rejects_invalid_telegram_mode(wizard_env, monkeypatch):
+    ctx = wizard_env
+    env = dict(
+        ctx["env"],
+        TELEGRAM_BOT_TOKEN="fake-bot-token-bad",
+        TELEGRAM_CHAT_ID="999888777",
+        TELEGRAM_MODE="bogus",
+    )
+    res = subprocess.run(
+        [str(SETUP_SH), "--host", "--non-interactive", *_NO_DAEMONS_ARGS],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    output = res.stdout + res.stderr
+    assert res.returncode == 2, f"expected exit 2, got {res.returncode}:\n{output}"
+    assert "invalid TELEGRAM_MODE" in output
+    assert _persisted(ctx, monkeypatch) == {}
+
+    bad_chat_env = dict(
+        ctx["env"],
+        TELEGRAM_BOT_TOKEN="fake-bot-token-bad",
+        TELEGRAM_CHAT_ID="not-an-integer",
+        TELEGRAM_MODE="headless",
+    )
+    res_chat = subprocess.run(
+        [str(SETUP_SH), "--host", "--non-interactive", *_NO_DAEMONS_ARGS],
+        cwd=str(REPO_ROOT),
+        env=bad_chat_env,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    chat_output = res_chat.stdout + res_chat.stderr
+    assert res_chat.returncode == 2, f"expected exit 2, got {res_chat.returncode}:\n{chat_output}"
+    assert "invalid TELEGRAM_CHAT_ID" in chat_output
+    assert _persisted(ctx, monkeypatch) == {}
+
+
+def test_wizard_explicit_no_disables_telegram_clears_ambient_and_stops_poller(
+    wizard_env, tmp_path, monkeypatch
+):
+    import json
+    from services.daemons import pid_alive
+
+    ctx = wizard_env
+    run_dir = Path(ctx["run_dir"])
+
+    # Seed an existing headless Telegram configuration first.
+    seed_answers = [
+        "", "", "", "", "", "", "", "", "", "", "",
+        "y",
+        "fake-bot-token-existing",
+        "555444333",
+        "y",  # headless mode (skips voice)
+    ]
+    out_seed, code_seed = _run_wizard(
+        cwd=str(REPO_ROOT),
+        args=_NO_DAEMONS_ARGS,
+        env=ctx["env"],
+        answers=seed_answers,
+    )
+    assert code_seed == 0, out_seed
+    assert _persisted(ctx, monkeypatch).get("TELEGRAM_MODE") == "headless"
+
+    # Blank Enter at "Run the Telegram bot?" preserves existing persisted settings.
+    out_blank, code_blank = _run_wizard(
+        cwd=str(REPO_ROOT),
+        args=_NO_DAEMONS_ARGS,
+        env=ctx["env"],
+        answers=list(DEFAULT_PATH_ANSWERS),
+    )
+    assert code_blank == 0, out_blank
+    persisted_blank = _persisted(ctx, monkeypatch)
+    assert persisted_blank.get("TELEGRAM_BOT_TOKEN") == "fake-bot-token-existing"
+    assert persisted_blank.get("TELEGRAM_CHAT_ID") == "555444333"
+    assert persisted_blank.get("TELEGRAM_MODE") == "headless"
+
+    # Explicit "n" disables Telegram, clears persisted + ambient settings, and
+    # stops the live headless poller without stopping unrelated daemons.
+    env, args, _ = _with_fake_daemons(ctx, tmp_path)
+    mods_out = tmp_path / "mods_disabled.json"
+    env["FAKE_DAEMONS_MODULES_OUT"] = str(mods_out)
+    env.update(
+        TELEGRAM_BOT_TOKEN="ambient-bot-token",
+        TELEGRAM_CHAT_ID="999111222",
+        TELEGRAM_MODE="headless",
+        TELEGRAM_VOICE="1",
+        TELEGRAM_ALLOWED_CHAT_IDS="111,222",
+        TELEGRAM_API_BASE="http://127.0.0.1:19999",
+        TELEGRAM_POLL_TIMEOUT_S="5",
+    )
+
+    keep_switch = _register_dummy_daemon(run_dir, "switch")
+    old_headless = _register_dummy_daemon(run_dir, "telegram_headless")
+    try:
+        decline_answers = [
+            "", "", "", "", "", "", "", "", "", "", "",  # defaults through local provider
+            "n",                                         # explicit decline at Run the Telegram bot?
+        ]
+        out_no, code_no = _run_wizard(
+            cwd=str(REPO_ROOT),
+            args=args,
+            env=env,
+            answers=decline_answers,
+            timeout=120,
+        )
+        assert code_no == 0, f"setup.sh exited {code_no}:\n{out_no}"
+        assert "Telegram bot: not enabled" in out_no
+
+        persisted_after = _persisted(ctx, monkeypatch)
+        assert "TELEGRAM_BOT_TOKEN" not in persisted_after
+        assert "TELEGRAM_CHAT_ID" not in persisted_after
+        assert "TELEGRAM_MODE" not in persisted_after
+        assert "TELEGRAM_VOICE" not in persisted_after
+
+        started = json.loads(mods_out.read_text())
+        assert started["TELEGRAM_MODE"] is None
+        assert started["TELEGRAM_VOICE"] is None
+        assert started["telegram_env_keys"] == []
+        assert "telegram_headless" not in started["modules"]
+        assert "telegram_bot" not in started["modules"]
+        assert "session" not in started["modules"]
+
+        old_headless.wait(timeout=5)
+        assert not pid_alive(old_headless.pid)
+        assert not (run_dir / "telegram_headless.pid").exists()
+        assert pid_alive(keep_switch.pid)
+    finally:
+        for proc in (keep_switch, old_headless):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def test_wizard_headless_csv_to_classic_switch_requires_single_chat_id(wizard_env, monkeypatch):
+    ctx = wizard_env
+
+    # Seed headless mode with a valid CSV chat ID list.
+    seed_answers = [
+        "", "", "", "", "", "", "", "", "", "", "",
+        "y",
+        "fake-bot-token-csv",
+        "123, -55",
+        "y",  # headless mode
+    ]
+    out_seed, code_seed = _run_wizard(
+        cwd=str(REPO_ROOT),
+        args=_NO_DAEMONS_ARGS,
+        env=ctx["env"],
+        answers=seed_answers,
+    )
+    assert code_seed == 0, out_seed
+    assert _persisted(ctx, monkeypatch).get("TELEGRAM_CHAT_ID") == "123, -55"
+    assert _persisted(ctx, monkeypatch).get("TELEGRAM_MODE") == "headless"
+
+    # Non-interactive classic mode with CSV chat ID must fail closed without overwriting config.
+    res_ni = subprocess.run(
+        [str(SETUP_SH), "--host", "--non-interactive", *_NO_DAEMONS_ARGS],
+        cwd=str(REPO_ROOT),
+        env=dict(ctx["env"], TELEGRAM_MODE="classic"),
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    assert res_ni.returncode == 2, res_ni.stdout + res_ni.stderr
+    assert "single TELEGRAM_CHAT_ID" in res_ni.stdout + res_ni.stderr
+    assert _persisted(ctx, monkeypatch).get("TELEGRAM_MODE") == "headless"
+
+    # Interactive switch to classic leaving single-ID re-prompt blank fails closed.
+    bad_switch_answers = [
+        "", "", "", "", "", "", "", "", "", "", "",
+        "y",
+        "",   # keep token
+        "",   # keep CSV chat ID
+        "n",  # switch from [Y/n] headless to classic
+        "",   # blank at Single Telegram Chat ID re-prompt -> still CSV -> exit 2
+    ]
+    out_bad, code_bad = _run_wizard(
+        cwd=str(REPO_ROOT),
+        args=_NO_DAEMONS_ARGS,
+        env=ctx["env"],
+        answers=bad_switch_answers,
+    )
+    assert code_bad == 2, out_bad
+    assert "Single Telegram Chat ID for classic mode" in out_bad
+    assert _persisted(ctx, monkeypatch).get("TELEGRAM_MODE") == "headless"
+
+    # Interactive switch to classic supplying a single chat ID succeeds cleanly.
+    ok_switch_answers = [
+        "", "", "", "", "", "", "", "", "", "", "",
+        "y",
+        "",     # keep token
+        "",     # keep CSV chat ID initially
+        "n",    # switch to classic
+        "123",  # Single Telegram Chat ID for classic mode
+        "",     # voice replies -> n
+    ]
+    out_ok, code_ok = _run_wizard(
+        cwd=str(REPO_ROOT),
+        args=_NO_DAEMONS_ARGS,
+        env=ctx["env"],
+        answers=ok_switch_answers,
+    )
+    assert code_ok == 0, out_ok
+    persisted_ok = _persisted(ctx, monkeypatch)
+    assert persisted_ok.get("TELEGRAM_CHAT_ID") == "123"
+    assert "TELEGRAM_MODE" not in persisted_ok
+
+
+def test_noninteractive_rejects_multiline_and_oversized_telegram_chat_ids(wizard_env, monkeypatch):
+    ctx = wizard_env
+    for bad_chat_id in ("123,\n456", "123,\r456", "9" * 4500):
+        res = subprocess.run(
+            [str(SETUP_SH), "--host", "--non-interactive", *_NO_DAEMONS_ARGS],
+            cwd=str(REPO_ROOT),
+            env=dict(
+                ctx["env"],
+                TELEGRAM_BOT_TOKEN="fake-bot-token-bad",
+                TELEGRAM_CHAT_ID=bad_chat_id,
+                TELEGRAM_MODE="headless",
+            ),
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
+        output = res.stdout + res.stderr
+        assert res.returncode == 2, f"expected exit 2 for {bad_chat_id[:20]!r}, got {res.returncode}:\n{output}"
+        assert "invalid TELEGRAM_CHAT_ID" in output
+        assert _persisted(ctx, monkeypatch) == {}

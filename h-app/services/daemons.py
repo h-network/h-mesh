@@ -17,7 +17,7 @@ exactly one of three buckets, and it's worth checking a new one against
 these before assuming it's covered:
   - a background daemon that belongs here (DAEMON_MODULES or
     OPTIONAL_DAEMON_MODULES) -- switch, tmux_reconciler, watchdog, api,
-    telegram_bot, session.
+    telegram_bot, telegram_headless, session, openshell_reconciler.
   - a short-lived, per-message process the reconciler spawns on demand, not
     a persistent daemon at all -- modules.tmux.port and
     modules.openshell.port (see modules/office/port.py's own
@@ -45,12 +45,13 @@ to catch a third instance before a user does.
 import argparse
 import json
 import os
+import re
 import select
 import signal
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -59,6 +60,8 @@ from services.tenant_config import read_tenant_env
 from services.daemon_identity import identity_arg
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_ASCII_DECIMAL_RE = re.compile(r"^[0-9]+$")
+_MAX_PID = 2_147_483_647
 
 # Add here if setup.sh's own daemon-start step ever grows another one.
 # ⚠ watchdog needs no credentials -- just POD/TENANT/REDIS_URL, same as
@@ -88,6 +91,7 @@ DAEMON_MODULES = {
 OPTIONAL_DAEMON_MODULES = {
     "api": "services.api",
     "telegram_bot": "services.telegram_bot",
+    "telegram_headless": "services.telegram_headless",
     "session": "services.session",
     "openshell_reconciler": "services.openshell_reconciler",
 }
@@ -99,25 +103,50 @@ OPTIONAL_DAEMON_MODULES = {
 ALL_DAEMON_MODULES = {**DAEMON_MODULES, **OPTIONAL_DAEMON_MODULES}
 
 
+class DaemonError(RuntimeError):
+    """A daemon failed to start cleanly."""
+
+
+def _normalize_telegram_mode(raw: object) -> str:
+    """Normalize TELEGRAM_MODE: '' / 'classic' -> '', 'headless' -> 'headless'."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic' or 'headless'")
+    mode = raw.strip().lower()
+    if mode in ("", "classic"):
+        return ""
+    if mode == "headless":
+        return "headless"
+    raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic' or 'headless'")
+
+
 def enabled_daemon_modules(env: dict) -> dict[str, str]:
     """The daemons this run should have running: the always-on set, plus the
     optional ones whose required config is actually present in env.
 
     A non-empty API_TOKEN explicitly enables the REST API independently of
-    Telegram. A configured Telegram bot also enables the API it talks to;
-    the bot and session daemon still require both Telegram settings.
-    A non-empty OPENSHELL_GATEWAY_ENDPOINT enables `openshell_reconciler`.
+    Telegram. A configured Telegram bot also enables the API it talks to:
+    - ``TELEGRAM_MODE`` unset/empty or ``classic`` -> ``telegram_bot`` + ``session``.
+    - ``TELEGRAM_MODE=headless`` -> ``telegram_headless`` only (no ``telegram_bot``
+      or ``session``).
+    - Any unknown non-empty ``TELEGRAM_MODE`` fails closed with ``DaemonError``.
+    A non-empty OPENSHELL_GATEWAY_ENDPOINT enables ``openshell_reconciler``.
     """
     modules = dict(DAEMON_MODULES)
     telegram_enabled = bool(env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID"))
     if env.get("API_TOKEN") or telegram_enabled:
         modules["api"] = OPTIONAL_DAEMON_MODULES["api"]
     if telegram_enabled:
-        modules["telegram_bot"] = OPTIONAL_DAEMON_MODULES["telegram_bot"]
-        # session backs the bot's "watch" command -- needs API_TOKEN, which
-        # is generated when Telegram is configured. An API-only opt-in does
-        # not enable the bot's terminal-streaming companion.
-        modules["session"] = OPTIONAL_DAEMON_MODULES["session"]
+        mode = _normalize_telegram_mode(env.get("TELEGRAM_MODE"))
+        if mode == "headless":
+            modules["telegram_headless"] = OPTIONAL_DAEMON_MODULES["telegram_headless"]
+        else:
+            modules["telegram_bot"] = OPTIONAL_DAEMON_MODULES["telegram_bot"]
+            # session backs the classic bot's "watch" command -- needs API_TOKEN,
+            # which is generated when Telegram is configured. An API-only opt-in
+            # or headless Telegram mode does not enable the tmux session door.
+            modules["session"] = OPTIONAL_DAEMON_MODULES["session"]
     if (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip():
         modules["openshell_reconciler"] = OPTIONAL_DAEMON_MODULES["openshell_reconciler"]
     return modules
@@ -125,10 +154,6 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
 STOP_TIMEOUT_SECONDS = 10
 HEALTH_CHECK_SECONDS = 3
 HEALTH_POLL_SECONDS = 0.1
-
-
-class DaemonError(RuntimeError):
-    """A daemon failed to start cleanly."""
 
 
 def pid_alive(pid: int) -> bool:
@@ -174,6 +199,7 @@ class PidRead:
 
     pid: int | None
     corrupt: bool = False
+    unreadable: bool = False
 
 
 def _read_pid(pidfile: Path) -> PidRead:
@@ -193,17 +219,32 @@ def _read_pid(pidfile: Path) -> PidRead:
     atomic snapshot against concurrent content writes.
     """
     try:
-        text = pidfile.read_text()
+        text = pidfile.read_text(encoding="utf-8")
     except FileNotFoundError:
         return PidRead(pid=None)
-    try:
-        return PidRead(pid=int(text.strip()))
-    except ValueError:
+    except UnicodeDecodeError:
         return PidRead(pid=None, corrupt=True)
+    except OSError:
+        return PidRead(pid=None, unreadable=True)
+    stripped = text.strip()
+    if not stripped or len(stripped) > 10 or not _ASCII_DECIMAL_RE.fullmatch(stripped):
+        return PidRead(pid=None, corrupt=True)
+    pid = int(stripped, 10)
+    if pid < 1 or pid > _MAX_PID:
+        return PidRead(pid=None, corrupt=True)
+    return PidRead(pid=pid)
 
 
 def _identity_path(pidfile: Path) -> Path:
     return pidfile.with_suffix(pidfile.suffix + ".identity")
+
+
+def _has_identity_file(pidfile: Path) -> bool:
+    id_path = _identity_path(pidfile)
+    try:
+        return id_path.exists() or id_path.is_symlink()
+    except OSError:
+        return True
 
 
 def _process_start_time(pid: int) -> str | None:
@@ -256,18 +297,27 @@ def _owned_start_time(
         start_time = _legacy_start_time(pid, name, env)
         return (start_time, "owned" if start_time is not None else "unverified")
     try:
-        identity = json.loads(identity_path.read_text())
-    except (OSError, ValueError, TypeError):
+        identity = json.loads(identity_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError):
         return None, "unverified"
+    expected_module = ALL_DAEMON_MODULES.get(name)
+    v = identity.get("v") if isinstance(identity, dict) else None
+    id_pid = identity.get("pid") if isinstance(identity, dict) else None
+    mod = identity.get("module") if isinstance(identity, dict) else None
+    start_time = identity.get("start_time") if isinstance(identity, dict) else None
     if not isinstance(identity, dict) or (
-        identity.get("v") != 1
-        or identity.get("pid") != pid
+        type(v) is not int
+        or v != 1
+        or type(id_pid) is not int
+        or id_pid != pid
         or identity.get("name") != name
-        or not isinstance(identity.get("module"), str)
-        or not identity.get("module")
-        or not isinstance(identity.get("start_time"), str)
+        or not isinstance(mod, str)
+        or not mod
+        or (expected_module is not None and mod != expected_module)
+        or not isinstance(start_time, str)
+        or not _ASCII_DECIMAL_RE.fullmatch(start_time)
     ):
-        return None, "mismatch"
+        return None, "unverified"
     current_start_time = _process_start_time(pid)
     if current_start_time is None:
         return None, "unverified"
@@ -291,7 +341,7 @@ def _open_owned_pidfd(
         pidfd = os.pidfd_open(pid)
     except ProcessLookupError:
         return None, "stale"
-    except (AttributeError, OSError):
+    except (AttributeError, OSError, OverflowError, ValueError):
         return None, "unverified"
     try:
         _start_time, status = _owned_start_time(pid, name, pidfile, env)
@@ -327,33 +377,46 @@ def _stop_one(
     *,
     log: Callable[[str], None],
     env: dict | None = None,
-) -> None:
+    quiet_if_absent: bool = False,
+    strict: bool = False,
+) -> str | None:
+    """Stop one daemon by pidfile. Returns ``None`` on success, or an error
+    reason if the process could not be verified or stopped."""
     pid_read = _read_pid(pidfile)
     if pid_read.pid is None:
-        # Decided from pid_read.corrupt, not a second pidfile.exists() call
+        # Decided from pid_read.unreadable/corrupt, not a second pidfile.exists() call
         # -- re-checking existence here would reopen the exact TOCTOU
         # window _read_pid's single read attempt exists to close.
+        if pid_read.unreadable:
+            reason = f"{name}: pidfile {pidfile} is unreadable; refusing to remove or replace unverified daemon"
+            log(f"  • {reason}")
+            return reason
         if pid_read.corrupt:
+            if strict:
+                reason = f"{name}: pidfile {pidfile} is corrupt; refusing to remove or replace unverified daemon"
+                log(f"  • {reason}")
+                return reason
             log(f"  • {name}: pidfile {pidfile} did not contain a pid, removing")
             _remove_pidfiles(pidfile)
-        else:
+        elif not quiet_if_absent:
             log(f"  • {name}: not running (no pidfile)")
-        return
+        return None
     pid = pid_read.pid
     pidfd, identity_status = _open_owned_pidfd(pid, name, pidfile, env)
     if identity_status == "stale":
         log(f"  • {name}: pidfile stale (pid {pid} not running), removing")
         _remove_pidfiles(pidfile)
-        return
+        return None
     if identity_status == "mismatch":
         log(
             f"  • {name}: not running (stale pid {pid} belongs to another process), removing"
         )
         _remove_pidfiles(pidfile)
-        return
+        return None
     if identity_status != "owned" or pidfd is None:
-        log(f"  • {name}: cannot verify pid {pid} is this daemon; refusing to signal")
-        return
+        reason = f"{name}: cannot verify pid {pid} is this daemon; refusing to signal"
+        log(f"  • {reason}")
+        return reason
     try:
         log(f"  • {name}: stopping pid {pid}...")
         try:
@@ -361,10 +424,11 @@ def _stop_one(
         except ProcessLookupError:
             _reap_if_child(pid)
             _remove_pidfiles(pidfile)
-            return
+            return None
         except (AttributeError, OSError):
-            log(f"  • {name}: cannot safely signal pid {pid}; leaving it running")
-            return
+            reason = f"{name}: cannot safely signal pid {pid}; leaving it running"
+            log(f"  • {reason}")
+            return reason
         deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
         exited = False
         while time.monotonic() < deadline:
@@ -379,16 +443,19 @@ def _stop_one(
             except ProcessLookupError:
                 exited = True
             except (AttributeError, OSError):
-                log(f"  • {name}: cannot safely send SIGKILL to pid {pid}; leaving it running")
-                return
+                reason = f"{name}: cannot safely send SIGKILL to pid {pid}; leaving it running"
+                log(f"  • {reason}")
+                return reason
             if not exited:
                 readable, _, _ = select.select([pidfd], [], [], STOP_TIMEOUT_SECONDS)
                 exited = bool(readable)
             if not exited:
-                log(f"  • {name}: cannot verify pid {pid} exited after SIGKILL")
-                return
+                reason = f"{name}: cannot verify pid {pid} exited after SIGKILL"
+                log(f"  • {reason}")
+                return reason
         _reap_if_child(pid)
         _remove_pidfiles(pidfile)
+        return None
     finally:
         os.close(pidfd)
 
@@ -398,12 +465,14 @@ def stop_daemons(
     *,
     log: Callable[[str], None] = print,
     env: dict | None = None,
-) -> None:
+    strict: bool = False,
+) -> list[str]:
     """Stop every known daemon found via a live pidfile under run_dir.
 
     Checks ALL_DAEMON_MODULES, not just the always-on set -- an optional
-    daemon (api, telegram_bot) enabled in a previous run but not this one
-    still gets stopped here, rather than left running unmanaged.
+    daemon (api, telegram_bot, telegram_headless) enabled in a previous run
+    but not this one still gets stopped here, rather than left running
+    unmanaged.
 
     Idempotent: a daemon that isn't running (no pidfile, or a stale one left
     behind by a crash) is left alone, not an error -- safe to call whether or
@@ -411,9 +480,49 @@ def stop_daemons(
     before authentication, binding evidence and signalling to one process
     lifetime even if its numeric PID is reused. Missing, unreadable, malformed,
     or mismatched identity fails closed: an unproven process is never signalled.
+
+    Returns a list of error reasons for any daemons that could not be verified
+    or stopped. When ``strict=True``, raises :class:`DaemonError` if any stop
+    was refused or failed.
     """
+    failures: list[str] = []
     for name in ALL_DAEMON_MODULES:
-        _stop_one(name, run_dir / f"{name}.pid", log=log, env=env)
+        err = _stop_one(name, run_dir / f"{name}.pid", log=log, env=env, strict=strict)
+        if err is not None:
+            failures.append(err)
+    if strict and failures:
+        raise DaemonError("failed to stop daemon(s): " + "; ".join(failures))
+    return failures
+
+
+def stop_disabled_daemons(
+    run_dir: Path,
+    enabled: Mapping[str, str] | Collection[str],
+    *,
+    log: Callable[[str], None] = print,
+    env: dict | None = None,
+) -> None:
+    """Stop every known daemon NOT in ``enabled`` without touching enabled ones.
+
+    Used by ``setup.sh`` and ``h-mesh start`` so switching modes (e.g. classic
+    <-> headless Telegram, or disabling Telegram) cleanly stops the previously
+    active optional daemon(s) without restarting unrelated healthy daemons.
+    Fails closed with :class:`DaemonError` if any disabled daemon cannot be
+    verified or stopped (never signalling an unverified process, and preventing
+    a replacement daemon from starting alongside it).
+    """
+    enabled_names = set(enabled.keys()) if isinstance(enabled, Mapping) else set(enabled)
+    failures: list[str] = []
+    for name in ALL_DAEMON_MODULES:
+        if name in enabled_names:
+            continue
+        err = _stop_one(
+            name, run_dir / f"{name}.pid", log=log, env=env, quiet_if_absent=True, strict=True,
+        )
+        if err is not None:
+            failures.append(err)
+    if failures:
+        raise DaemonError("failed to stop disabled daemon(s): " + "; ".join(failures))
 
 
 def _start_one(name: str, module: str, python: Path, run_dir: Path, env: dict) -> int:
@@ -507,10 +616,20 @@ def start_daemons(
     try:
         for name, module in daemon_modules.items():
             pidfile = run_dir / f"{name}.pid"
-            # A corrupt pidfile and an absent one are treated alike here
-            # (start fresh either way) -- only _stop_one's log/cleanup
-            # decision needs the distinction PidRead.corrupt carries.
-            existing_pid = _read_pid(pidfile).pid
+            pid_read = _read_pid(pidfile)
+            if pid_read.unreadable:
+                raise DaemonError(
+                    f"pidfile {pidfile} for {name} is unreadable; "
+                    "refusing to start a duplicate daemon"
+                )
+            if pid_read.corrupt and _has_identity_file(pidfile):
+                raise DaemonError(
+                    f"pidfile {pidfile} for {name} is corrupt while identity evidence exists; "
+                    "refusing to start a duplicate daemon"
+                )
+            # A bare corrupt pidfile (with no identity evidence) and an absent
+            # one are treated alike here (start fresh either way).
+            existing_pid = pid_read.pid
             if existing_pid is not None:
                 existing_pidfd, identity_status = _open_owned_pidfd(
                     existing_pid, name, pidfile, env
@@ -684,9 +803,11 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     print(f"Starting daemons (logs written to {config.run_dir})...")
     try:
+        enabled = enabled_daemon_modules(config.env)
+        stop_disabled_daemons(config.run_dir, enabled=enabled, env=config.env)
         start_daemons(
             python=config.python, run_dir=config.run_dir, env=config.env,
-            daemon_modules=enabled_daemon_modules(config.env),
+            daemon_modules=enabled,
         )
     except DaemonError as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -21,6 +21,28 @@ h-mesh-telegram-headless
 python3 -m clients.telegram_headless
 ```
 
+## Managed Setup (`setup.sh` / `h-mesh` daemons)
+
+You can also run the headless Telegram client as a managed h-mesh daemon by
+choosing headless mode during `./setup.sh` (or setting `TELEGRAM_MODE=headless`
+alongside `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` for non-interactive runs):
+
+```bash
+TELEGRAM_BOT_TOKEN="<telegram-bot-token>" \
+TELEGRAM_CHAT_ID="123456789" \
+TELEGRAM_MODE="headless" \
+./setup.sh --non-interactive
+```
+
+When `TELEGRAM_MODE=headless` is persisted in the tenant config, `services.daemons`
+(`setup.sh`, `h-mesh start`, `h-mesh stop`, `h-mesh upgrade`) launches
+`services.telegram_headless` alongside `api` instead of the classic `telegram_bot`
+and `session` daemons, deriving `API_URL` automatically from `API_BIND`/`API_PORT`
+(and `API_TLS_CERT`/`API_TLS_KEY`) and falling back to `TELEGRAM_CHAT_ID` for
+`TELEGRAM_ALLOWED_CHAT_IDS`. Switching between `classic` and `headless` in
+`./setup.sh` or `h-mesh start` automatically stops the previously active Telegram
+daemon(s) first so only one poller uses the bot token at a time.
+
 ## Configuration
 
 | Environment Variable | CLI Flag | Required | Default | Description |
