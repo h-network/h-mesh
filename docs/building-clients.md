@@ -726,7 +726,7 @@ curl -sS -H "$AUTH" "$H_MESH_URL/agents/bob"
 # stops the background curl, whichever way it exits. (bash/zsh: uses [[ … =~ … ]].)
 (
   HDR=$(mktemp); CURL_PID=
-  trap 'rm -f "$HDR"; [ -n "$CURL_PID" ] && kill "$CURL_PID" 2>/dev/null' EXIT
+  trap 'rm -f "$HDR"; if [ -n "${CURL_PID:-}" ] && kill -0 "$CURL_PID" 2>/dev/null; then kill "$CURL_PID"; fi' EXIT
   curl -sS -N -D "$HDR" -X POST "$H_MESH_URL/agents/bob/ag-ui" \
     -H "$AUTH" -H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
     -d '{"threadId":"demo-1","runId":"run-1","protocolVersion":"1.0",
@@ -753,12 +753,23 @@ curl -sS -H "$AUTH" "$H_MESH_URL/agents/bob"
   # asks the server to cancel as well.
   curl -sS --max-time 10 -X POST -H "$AUTH" "$H_MESH_URL/agents/bob/runs/$STREAM_ID/cancel"
 
-  # Give the stream up to 10 s to end by itself, then fall back to killing curl.
+  # Give the stream up to 10 s to end by itself.
   for _ in $(seq 100); do kill -0 "$CURL_PID" 2>/dev/null || break; sleep 0.1; done
-  kill "$CURL_PID" 2>/dev/null
+  if kill -0 "$CURL_PID" 2>/dev/null; then       # still streaming: stalled, so fail
+    kill "$CURL_PID"; wait "$CURL_PID" 2>/dev/null || true; CURL_PID=""
+    echo "stream did not end within 10 s after cancel" >&2
+    exit 1
+  fi
+  wait "$CURL_PID"; rc=$?; CURL_PID=""           # ended by itself: curl's own exit status
+  exit "$rc"
 )
+```
 
-# Forget the conversation: the context is "agui-" + first 24 hex of sha256(threadId).
+Optionally forget the conversation afterwards — kept in its own block so a failed
+or stalled run above can never trigger it. The context is
+"agui-" + first 24 hex of sha256(threadId):
+
+```sh
 CTX=agui-$(printf %s demo-1 | shasum -a 256 | cut -c1-24)     # Linux: sha256sum
 curl -sS -X DELETE -H "$AUTH" "$H_MESH_URL/agents/bob/contexts/$CTX"
 ```
