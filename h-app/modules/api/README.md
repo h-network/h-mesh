@@ -28,6 +28,11 @@ exact subprocess against a real Redis to catch that class of regression --
 a unit test of `deliver_api()` alone, or a mock asserting the right argv was
 Popen'd, cannot.
 
+Building an app against these routes from outside the repository? Start with the
+[external client developer guide](../../../docs/building-clients.md) (auth, TLS,
+CORS, AG-UI streaming and cancellation, attachments, curl and Swift examples);
+this README stays the module reference.
+
 The external route contract intentionally preserves the predecessor's API so
 Telegram and web clients remain ordinary API consumers. Internally it uses h-mesh names:
 `core.channels`, `core.envelope`, `core.keys`, and `core.registry`.
