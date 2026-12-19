@@ -719,28 +719,44 @@ curl -sS -H "$AUTH" "$H_MESH_URL/whoami"
 curl -sS -H "$AUTH" "$H_MESH_URL/agents"
 curl -sS -H "$AUTH" "$H_MESH_URL/agents/bob"
 
-# Stream one AG-UI run. -N disables curl's buffering; -D "$HDR" writes the
-# response headers (including X-H-Mesh-Stream-Id) to a file as soon as they
-# arrive. The run goes to the background so this shell can cancel it.
-HDR=$(mktemp)
-curl -sS -N -D "$HDR" -X POST "$H_MESH_URL/agents/bob/ag-ui" \
-  -H "$AUTH" -H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
-  -d '{"threadId":"demo-1","runId":"run-1","protocolVersion":"1.0",
-       "messages":[{"id":"m1","role":"user","content":"Summarise the open tickets."}]}' &
-CURL_PID=$!
+# Stream one AG-UI run, then cancel it. -N disables curl's buffering and
+# -D "$HDR" writes the response headers (including X-H-Mesh-Stream-Id) to a file
+# as soon as they arrive. The run goes to the background so this shell can cancel
+# it. Everything is in a subshell so the `trap` always removes the header file and
+# stops the background curl, whichever way it exits. (bash/zsh: uses [[ … =~ … ]].)
+(
+  HDR=$(mktemp); CURL_PID=
+  trap 'rm -f "$HDR"; [ -n "$CURL_PID" ] && kill "$CURL_PID" 2>/dev/null' EXIT
+  curl -sS -N -D "$HDR" -X POST "$H_MESH_URL/agents/bob/ag-ui" \
+    -H "$AUTH" -H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
+    -d '{"threadId":"demo-1","runId":"run-1","protocolVersion":"1.0",
+         "messages":[{"id":"m1","role":"user","content":"Summarise the open tickets."}]}' &
+  CURL_PID=$!
 
-# Read the server's stream id from the saved header (NOT your runId).
-STREAM_ID=
-until [ -n "$STREAM_ID" ]; do
-  sleep 0.2
-  STREAM_ID=$(tr -d '\r' < "$HDR" | awk 'tolower($1)=="x-h-mesh-stream-id:" {print $2}')
-done
+  # Read the server's stream id (NOT your runId) from the saved header: at most
+  # 50 tries x 0.1 s, and stop early if curl has already exited (HTTP error, no stream).
+  get_sid() { tr -d '\r' < "$HDR" | awk 'tolower($1)=="x-h-mesh-stream-id:" {print $2}'; }
+  STREAM_ID=
+  for _ in $(seq 50); do
+    STREAM_ID=$(get_sid)
+    [ -n "$STREAM_ID" ] && break
+    if ! kill -0 "$CURL_PID" 2>/dev/null; then STREAM_ID=$(get_sid); break; fi
+    sleep 0.1
+  done
+  if ! [[ $STREAM_ID =~ ^[0-9a-f]{32}$ ]]; then
+    echo "no valid X-H-Mesh-Stream-Id (status line: $(head -n1 "$HDR" | tr -d '\r'))" >&2
+    exit 1                                   # the trap cleans up
+  fi
 
-# Cancel it (best effort — see section 4). The stream's final event tells you
-# what actually happened. Alternatively just `kill $CURL_PID`: disconnecting
-# asks the server to cancel as well.
-curl -sS -X POST -H "$AUTH" "$H_MESH_URL/agents/bob/runs/$STREAM_ID/cancel"
-wait $CURL_PID
+  # Cancel it (best effort — see section 4). The stream's final event tells you
+  # what actually happened. Alternatively just `kill $CURL_PID`: disconnecting
+  # asks the server to cancel as well.
+  curl -sS --max-time 10 -X POST -H "$AUTH" "$H_MESH_URL/agents/bob/runs/$STREAM_ID/cancel"
+
+  # Give the stream up to 10 s to end by itself, then fall back to killing curl.
+  for _ in $(seq 100); do kill -0 "$CURL_PID" 2>/dev/null || break; sleep 0.1; done
+  kill "$CURL_PID" 2>/dev/null
+)
 
 # Forget the conversation: the context is "agui-" + first 24 hex of sha256(threadId).
 CTX=agui-$(printf %s demo-1 | shasum -a 256 | cut -c1-24)     # Linux: sha256sum
@@ -848,7 +864,7 @@ curl -sS -N -H "$AUTH" "$H_MESH_URL/events/stream"            # whole office, on
 A minimal AG-UI client: it streams a run with `URLSession.bytes(for:)`,
 captures the server's `X-H-Mesh-Stream-Id`, and stops a run both ways — an
 explicit server `POST …/cancel` (once the id is known) *and* a local
-`Task.cancel()`. No third-party packages. Written for Swift 5.9 with strict
+`Task.cancel()` that is never held up by it. No third-party packages. Written for Swift 5.9 with strict
 concurrency in mind (events cross actors as `Sendable` values; UI state lives on
 `@MainActor`). The snippets are illustrative: they are not compiled by this
 repository's tests, so build them in your project before relying on them.
@@ -957,7 +973,12 @@ final class MeshClient: Sendable {
             }
             await onEvent(event)
             switch event.type {
-            case "RUN_FINISHED": return event.outcome == "cancelled" ? .cancelled : .success
+            case "RUN_FINISHED":
+                switch event.outcome {                    // never default an unknown outcome to success
+                case "success":   return .success
+                case "cancelled": return .cancelled
+                default:          throw MeshStreamError.malformedEvent
+                }
             case "RUN_ERROR":    return .failed(code: event.code ?? "run_failed", message: event.message ?? "")
             default:             continue
             }
@@ -1012,18 +1033,17 @@ final class ChatModel: ObservableObject {
         runTask = Task { [weak self] in await self?.execute(text, token: token) }
     }
 
-    /// Stop button: ask the server to cancel (possible only once the stream id is
-    /// known), then ALWAYS cancel the local task, which drops the connection — the
-    /// server also treats a disconnect as a cancel request. If the headers have not
-    /// arrived yet, `bytes(for:)` itself is cancelled and the local cancel is all
-    /// there is; both are best effort (section 4).
+    /// Stop button: cancel the local task IMMEDIATELY — that drops the connection,
+    /// which the server also treats as a cancel request, and works before the
+    /// headers arrive (`bytes(for:)` itself is cancelled). In parallel, when the
+    /// stream id is known, fire the explicit `POST …/cancel` from a separate task so
+    /// a slow or stuck request can never delay the local cancellation. Both are
+    /// best effort (section 4).
     func stop() {
         guard let task = runTask else { return }
         let client = self.client, agent = self.agent, sid = streamId
-        Task {
-            if let sid { try? await client.cancel(agent: agent, streamId: sid) }
-            task.cancel()
-        }
+        task.cancel()
+        if let sid { Task.detached { try? await client.cancel(agent: agent, streamId: sid) } }
     }
 
     private func execute(_ text: String, token: UUID) async {
