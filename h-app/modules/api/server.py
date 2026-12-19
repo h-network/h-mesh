@@ -38,8 +38,9 @@ from lib import provider_config
 from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
 from core.receipts import trace as trace_delivery
 from modules.office.usage_report import collect_usage, finite_number, load_record as _json_record, parse_timestamp
-from . import schemas, wave3
+from . import capabilities, schemas, wave3
 from .agui import (
+    MAX_PROMPT_BYTES as AGUI_MAX_PROMPT_BYTES,
     AgUiEventTranslator,
     AgUiInputError,
     format_agui_sse,
@@ -118,6 +119,7 @@ _HIRE_KEYS = frozenset({"name", "cli", "port_type", "provider", "profile", "mode
 _COOP_POST_RE = re.compile(r"^/agents/([^/]+)/envelopes$")
 _COOP_READ_RE = re.compile(r"^/agents/([^/]+)/messages(?:/stream)?$")
 WHOAMI_PATH = "/whoami"
+CAPABILITIES_PATH = "/capabilities"
 WHOAMI_API_VERSION = 1
 
 
@@ -395,8 +397,12 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "desc": "Action audit (#27). POST stores one JSON record of what the agent did (secrets masked server-side, 8 KiB cap, 202 {id}); GET reads them (`?after=<cursor>`, `limit`). Not tamper-evident: see the README.",
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -d \'{"tool":"Bash","args":"ls","exit":0}\' http://localhost:8080/agents/sme-2/audit',
         },
+        "/capabilities": {
+            "desc": "What this office and this token can do, with no side effects: `{backend: \"mesh\", api_version, office, instance_id, session_scope: \"target\", caller: {role, participant, kinds}, grants: {office_grants, target_grants_by_port_type}, limits}`. `limits` carries the real byte caps (prompt, envelope, attachment, document) and the memory-history bounds for the office-wide token; a cooperation token gets only `envelope_bytes` and nulls, and only `submit` grants (and only if its kinds include `Message`). A cooperation token whose participant is no longer enrolled gets 401 with a top-level `reason` of `participant_not_enrolled`. Also reachable with a cooperation token.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/capabilities',
+        },
         "/agents": {
-            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent -- never a provider URL or token). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
+            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, delivery_unverified, model, effort and capabilities (the delivery paths and what a target supports; null for non-colleague participants) -- never a provider URL or token). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents',
         },
         "/providers": {
@@ -715,7 +721,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
         <br><code>Authorization: Bearer &lt;API_TOKEN&gt;</code>
       </p>
       <p style="margin-bottom:0;">
-        A <strong>cooperation token</strong> (<code>Authorization: Bearer coop.&lt;token-id&gt;.&lt;secret&gt;</code>) lets one remote office act as one enrolled api participant, and is accepted only on <code>POST /agents/{{agent}}/envelopes</code> (kind <code>Message</code>, <code>as</code> forced to its participant, never to <code>all</code>/<code>host</code>/<code>api</code>) on its own participant's <code>/agents/&lt;participant&gt;/messages</code> and <code>/messages/stream</code>, and on <code>GET /whoami</code> (a refusal there carries a top-level <code>reason</code>: <code>revoked</code>, <code>unknown_token</code> or <code>participant_not_enrolled</code>). Every other route returns 403 for it, and a revoked token fails on the next request. Use TLS; the office-wide <code>API_TOKEN</code> must never be shared with another office.
+        A <strong>cooperation token</strong> (<code>Authorization: Bearer coop.&lt;token-id&gt;.&lt;secret&gt;</code>) lets one remote office act as one enrolled api participant, and is accepted only on <code>POST /agents/{{agent}}/envelopes</code> (kind <code>Message</code>, <code>as</code> forced to its participant, never to <code>all</code>/<code>host</code>/<code>api</code>) on its own participant's <code>/agents/&lt;participant&gt;/messages</code> and <code>/messages/stream</code>, and on <code>GET /whoami</code> and <code>GET /capabilities</code> (a refusal there carries a top-level <code>reason</code>: <code>revoked</code>, <code>unknown_token</code> or <code>participant_not_enrolled</code>). Every other route returns 403 for it, and a revoked token fails on the next request. Use TLS; the office-wide <code>API_TOKEN</code> must never be shared with another office.
       </p>
     </div>
 
@@ -981,12 +987,12 @@ def bearer_token(request: Request) -> str:
 
 
 def _authorize_coop_route(request: Request, principal: dict[str, Any]) -> None:
-    """A cooperation token reaches exactly three things: POST envelopes (as its
-    participant), GET its own participant's mailbox, and GET /whoami (what the
-    token is bound to). Everything else is 403,
-    decided here before any handler runs."""
+    """A cooperation token reaches exactly four things: POST envelopes (as its
+    participant), GET its own participant's mailbox, GET /whoami (what the
+    token is bound to) and GET /capabilities (what it may do). Everything
+    else is 403, decided here before any handler runs."""
     path = request.url.path
-    if request.method == "GET" and path == WHOAMI_PATH:
+    if request.method == "GET" and path in (WHOAMI_PATH, CAPABILITIES_PATH):
         return
     if request.method == "POST" and _COOP_POST_RE.fullmatch(path):
         return
@@ -1179,6 +1185,8 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     ) -> None:
         request.state.coop = None
         whoami = request.method == "GET" and request.url.path == WHOAMI_PATH
+        # /capabilities answers a bad cooperation token with the same reasoned 401 as /whoami.
+        whoami = whoami or (request.method == "GET" and request.url.path == CAPABILITIES_PATH)
 
         def unauthorized(reason: str) -> HTTPException:
             # Only /whoami says why; every other route keeps an
@@ -1260,22 +1268,40 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get(WHOAMI_PATH, response_model=schemas.WhoamiResponse)
-    def whoami(request: Request) -> dict[str, Any]:
+    def _caller(request: Request) -> tuple[dict[str, Any] | None, str | None, list[str]]:
+        """``(coop principal, participant, kinds)`` for the request's token.
+
+        A cooperation token whose participant is no longer an enrolled ``api``
+        participant is a ``401 participant_not_enrolled``.
+        """
         coop = getattr(request.state, "coop", None)
         if coop is None:
             # The office-wide token (or an open API) is not bound to anyone.
-            participant, kinds = None, ["*"]
-        else:
-            participant, kinds = coop["participant"], list(coop["kinds"])
-            try:
-                enrolled = port_type(client, pod=settings.pod, tenant=settings.tenant, agent=participant) == "api"
-            except (KeyError, TypeError):
-                enrolled = False
-            if not enrolled:
-                raise ReasonedHTTPException(
-                    status.HTTP_401_UNAUTHORIZED, "unauthorized", "participant_not_enrolled"
-                )
+            return None, None, ["*"]
+        participant, kinds = coop["participant"], list(coop["kinds"])
+        try:
+            enrolled = port_type(client, pod=settings.pod, tenant=settings.tenant, agent=participant) == "api"
+        except (KeyError, TypeError):
+            enrolled = False
+        if not enrolled:
+            raise ReasonedHTTPException(
+                status.HTTP_401_UNAUTHORIZED, "unauthorized", "participant_not_enrolled"
+            )
+        return coop, participant, kinds
+
+    @app.get(CAPABILITIES_PATH, response_model=schemas.CapabilitiesResponse)
+    def get_capabilities(request: Request) -> dict[str, Any]:
+        """Static office limits, the caller's grants and its role. Pure config: no Redis read but the enrolment check."""
+        coop, participant, kinds = _caller(request)
+        return capabilities.capabilities_response(
+            pod=settings.pod, tenant=settings.tenant, coop=coop, participant=participant, kinds=kinds,
+            prompt_bytes=AGUI_MAX_PROMPT_BYTES, envelope_bytes=DEFAULT_ENVELOPE_MAX_BYTES,
+            attachment_bytes=ATTACHMENT_MAX_BYTES, document_bytes=ATTACHMENT_MAX_BYTES,
+        )
+
+    @app.get(WHOAMI_PATH, response_model=schemas.WhoamiResponse)
+    def whoami(request: Request) -> dict[str, Any]:
+        _, participant, kinds = _caller(request)
         return {
             "office": f"{settings.pod}/{settings.tenant}",
             "participant": participant,
@@ -1291,19 +1317,62 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         value = _decode(raw).strip() if raw else ""
         return value or None
 
+    def _presence(agent: str) -> dict[str, str]:
+        """`{state, since, last_activity}`; a missing or unexpected state reads `unknown`, never `offline`."""
+        try:
+            raw = client.hgetall(prefix(settings.pod, settings.tenant, agent, "presence")) or {}
+        except Exception:
+            raw = {}
+
+        def field(name: str) -> str:
+            return _decode(raw.get(name.encode()) or raw.get(name)) or ""
+
+        state = field("state")
+        return {
+            "state": state if state in ("working", "idle", "unknown") else "unknown",
+            "since": field("since"),
+            "last_activity": field("last_activity"),
+        }
+
+    def _delivery_unverified(agent: str) -> bool:
+        """True while the agent has a `blocked` record (an unverified earlier delivery); False if unreadable."""
+        try:
+            return bool(client.hgetall(prefix(settings.pod, settings.tenant, agent, "blocked")))
+        except Exception:
+            return False
+
+    def _provider_models() -> dict[str, str]:
+        """Provider NAME -> its non-secret model name. Addresses and tokens are never read out of here."""
+        try:
+            listed = provider_config.list_providers(settings.tenant)
+        except Exception:
+            return {}  # an unreadable store means "model unknown", not a failed roster
+        return {item["name"]: item["model"] for item in listed if isinstance(item.get("model"), str) and item["model"].strip()}
+
     @app.get("/agents", response_model=schemas.AgentsResponse)
     def agents() -> dict[str, Any]:
         names = sorted(_decode(agent) for agent in members(client, pod=settings.pod, tenant=settings.tenant))
+        provider_models = _provider_models()
         details = []
         for name in names:
             kind = port_type(client, pod=settings.pod, tenant=settings.tenant, agent=name)
             colleague = kind in COLLEAGUE_PORT_TYPES
+            cli = _agent_setting(name, "launch") if colleague else None
+            provider = _agent_setting(name, "provider") if colleague else None
+            model = None
+            if colleague:
+                model = _agent_setting(name, "model") or provider_models.get(provider_config.normalize_name(provider or ""))
             details.append({
                 "agent": name,
                 "port_type": kind,
                 # The provider's NAME only: its address and token never leave the host.
-                "cli": _agent_setting(name, "launch") if colleague else None,
-                "provider": _agent_setting(name, "provider") if colleague else None,
+                "cli": cli,
+                "provider": provider,
+                "presence": _presence(name),
+                "delivery_unverified": _delivery_unverified(name),
+                "model": model,
+                "effort": _agent_setting(name, "effort") if colleague else None,
+                "capabilities": capabilities.target_capabilities(kind, cli, model) if colleague else None,
             })
         return {"agents": names, "agent_details": details}
 

@@ -60,13 +60,97 @@ class WhoamiResponse(BaseModel):
     api: int
 
 
+class CapabilitiesCaller(BaseModel):
+    role: Literal["operator", "coop"]
+    participant: str | None = Field(description="the bound participant for a cooperation token, else null")
+    kinds: list[str] = Field(description="envelope kinds the caller may post; `[\"*\"]` for the office-wide token")
+
+
+class CapabilityGrants(BaseModel):
+    office_grants: list[str]
+    target_grants_by_port_type: dict[str, list[str]]
+
+
+class LimitWindow(BaseModel):
+    default: int
+    max: int
+
+
+class CapabilityLimits(BaseModel):
+    prompt_bytes: int | None
+    envelope_bytes: int | None
+    attachment_bytes: int | None
+    document_bytes: int | None
+    history_turns: LimitWindow | None
+    history_age_seconds: LimitWindow | None
+    history_budget_bytes: int | None
+
+
+class CapabilitiesResponse(BaseModel):
+    backend: Literal["mesh"]
+    api_version: str
+    office: str = Field(description="`<pod>/<tenant>`")
+    instance_id: str = Field(description="`<pod>/<tenant>`")
+    session_scope: Literal["target"]
+    caller: CapabilitiesCaller
+    grants: CapabilityGrants
+    limits: CapabilityLimits
+
+
 # --- agents ---------------------------------------------------------------
+
+class CapabilityPath(BaseModel):
+    path_id: Literal["ag_ui", "envelope"]
+    supports_streaming: bool
+    text_granularity: Literal["delta", "message", "both", "none"]
+    supports_activity: bool
+    supports_cancel: bool
+    supports_reattach: bool
+    supports_feed_resume: bool
+    status_lookup: Literal["delivery"]
+
+
+class ModelTuning(BaseModel):
+    mode: Literal["fixed", "none"] = Field(description="`fixed` only with a non-empty `fixed` name; `none` has `fixed: null`")
+    fixed: str | None
+    choices: list[str]
+
+
+class TargetTuning(BaseModel):
+    model: ModelTuning
+    efforts: list[str]
+    accounts: list[str]
+    profile_fixed: bool
+    profiles: list[str]
+
+
+class TargetCapabilities(BaseModel):
+    paths: list[CapabilityPath]
+    selected_path: Literal["ag_ui", "envelope"]
+    supports_history: bool
+    supports_named_sessions: bool
+    supports_new_session: bool
+    supports_attachments: bool
+    supports_attachment_context: bool
+    tuning: TargetTuning
+
+
+class AgentPresence(BaseModel):
+    state: str
+    since: str
+    last_activity: str
+
 
 class AgentDetail(BaseModel):
     agent: str
     port_type: str | None
     cli: str | None = Field(description="launch CLI of a colleague agent, else null")
     provider: str | None = Field(description="the provider's name only, never its address or token")
+    presence: AgentPresence = Field(description="same shape as `GET /agents/{agent}`; `state` is `working`, `idle` or `unknown`, never `offline`")
+    delivery_unverified: bool = Field(description="true while the agent has an unverified earlier delivery; false if none or unreadable")
+    model: str | None = Field(description="colleague agents: the agent's own `model` setting, else its bound provider's model name, else null; never an address or token")
+    effort: str | None = Field(description="colleague agents: the agent's `effort` setting, else null")
+    capabilities: TargetCapabilities | None = Field(description="null for `api`, `host`, `office`, `relay` and any unknown port type")
 
 
 class AgentsResponse(BaseModel):
@@ -102,12 +186,6 @@ class AgentQueueDepths(BaseModel):
     ingress: int
     egress: int
     dead: int
-
-
-class AgentPresence(BaseModel):
-    state: str
-    since: str
-    last_activity: str
 
 
 class AgentStatusResponse(BaseModel):
