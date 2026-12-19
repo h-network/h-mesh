@@ -68,6 +68,10 @@ PROVIDER_AGENTS_ARG=""
 PROVIDER_EXPLICIT=0
 [ -n "$PROVIDER_LOCAL_URL" ] || [ -n "$PROVIDER_LOCAL_MODEL" ] || [ -n "$AGENT_PROVIDERS" ] && PROVIDER_EXPLICIT=1
 NO_PROVIDER=0
+ENV_TG_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+ENV_TG_CHAT="${TELEGRAM_CHAT_ID:-}"
+ENV_TG_VOICE="${TELEGRAM_VOICE:-}"
+ENV_TG_MODE="${TELEGRAM_MODE:-}"
 
 usage() {
     cat <<EOF
@@ -80,8 +84,8 @@ Claude account names and OAuth tokens, optional local model provider config,
 optional Telegram bot config, and a TLS-or-plaintext decision when the API
 is reachable via an office network or published host port),
 writes it to offices/<pod>/<tenant>/.env (alongside an optional
-compose.network.yaml, a regenerated SUMMARY.md, and an executable attach.sh
-containing no secrets), then runs
+compose.network.yaml, a regenerated SUMMARY.md, and executable attach.sh
+and login.sh helpers containing no secrets), then runs
 'docker compose -p h-mesh-<pod>-<tenant> up --build' -- setup.sh's own
 non-interactive path runs inside the container from there (see
 container/entrypoint.sh).
@@ -292,6 +296,7 @@ EXISTING_AGENT_PROVIDERS="$(env_file_get AGENT_PROVIDERS)"
 EXISTING_TG_TOKEN="$(env_file_get TELEGRAM_BOT_TOKEN)"
 EXISTING_TG_CHAT="$(env_file_get TELEGRAM_CHAT_ID)"
 EXISTING_TG_VOICE="$(env_file_get TELEGRAM_VOICE)"
+EXISTING_TG_MODE="$(env_file_get TELEGRAM_MODE)"
 TLS_CERT="${API_TLS_CERT:-$(env_file_get API_TLS_CERT)}"
 TLS_KEY="${API_TLS_KEY:-$(env_file_get API_TLS_KEY)}"
 SESSION_CERT="${SESSION_TLS_CERT:-$(env_file_get SESSION_TLS_CERT)}"
@@ -342,6 +347,51 @@ for _os_val in "$OPENSHELL_GATEWAY_ENDPOINT" "$OPENSHELL_SANDBOX_IMAGE"; do
         *[[:space:]]*) echo "error: OpenShell gateway/image values must not contain whitespace" >&2; exit 1 ;;
     esac
 done
+
+normalize_telegram_mode() {
+    local raw="$1"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+    case "$raw" in
+        ""|classic) printf '%s' "classic" ;;
+        headless)   printf '%s' "headless" ;;
+        *)          return 1 ;;
+    esac
+}
+
+validate_telegram_chat_id() {
+    local chat_id="$1" mode="$2"
+    if [[ "$chat_id" == *$'\n'* || "$chat_id" == *$'\r'* ]]; then
+        echo "error: invalid TELEGRAM_CHAT_ID (must be single-line)" >&2
+        return 1
+    fi
+    if [ "$mode" = "headless" ]; then
+        if ! [[ "$chat_id" =~ ^[[:blank:]]*-?[0-9]{1,20}([[:blank:]]*,[[:blank:]]*-?[0-9]{1,20})*[[:blank:]]*$ ]]; then
+            echo "error: invalid TELEGRAM_CHAT_ID for headless mode (expected single-line base-10 integer or comma-separated integers)" >&2
+            return 1
+        fi
+    elif [[ "$chat_id" == *,* ]]; then
+        echo "error: classic Telegram mode supports a single TELEGRAM_CHAT_ID, not a comma-separated list" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Validate non-interactive Telegram mode/chat ID BEFORE writing anything to
+# .env so malformed inputs fail closed with no partial persistence.
+if [ "$INTERACTIVE" -eq 0 ]; then
+    _ni_tg_mode_raw="${ENV_TG_MODE:-$EXISTING_TG_MODE}"
+    if ! _ni_tg_mode="$(normalize_telegram_mode "$_ni_tg_mode_raw")"; then
+        echo "error: invalid TELEGRAM_MODE '$_ni_tg_mode_raw' (must be 'classic' or 'headless')" >&2
+        exit 2
+    fi
+    _ni_tg_tok="${ENV_TG_TOKEN:-$EXISTING_TG_TOKEN}"
+    _ni_tg_chat="${ENV_TG_CHAT:-$EXISTING_TG_CHAT}"
+    if [ -n "$_ni_tg_tok" ] && [ -n "$_ni_tg_chat" ]; then
+        validate_telegram_chat_id "$_ni_tg_chat" "$_ni_tg_mode" || exit 2
+    fi
+fi
 
 # ⚠ Upsert, not overwrite -- TELEGRAM_*/CLAUDE_OAUTH_TOKEN_*/API_TOKEN/etc.
 # an operator already added directly to the env file must survive a re-run
@@ -643,7 +693,9 @@ resolve_token() {
 TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
 TELEGRAM_VOICE=""
+TELEGRAM_MODE=""
 WANT_TELEGRAM_PERSIST=0
+DISABLE_TELEGRAM=0
 if [ "$INTERACTIVE" -eq 1 ]; then
     read -rp "Use more than one account? [y/N]: " USE_PROFILES
     if check_bool "$USE_PROFILES" "n"; then
@@ -834,30 +886,88 @@ else
 fi
 
 if [ "$INTERACTIVE" -eq 1 ]; then
+    _cur_tg_token="${EXISTING_TG_TOKEN:-$ENV_TG_TOKEN}"
+    _cur_tg_chat="${EXISTING_TG_CHAT:-$ENV_TG_CHAT}"
+    _cur_tg_voice="${EXISTING_TG_VOICE:-$ENV_TG_VOICE}"
+    _cur_tg_mode_raw="${ENV_TG_MODE:-$EXISTING_TG_MODE}"
     read -rp "Run the Telegram bot? [y/N]: " WANT_TELEGRAM
     if check_bool "$WANT_TELEGRAM" "n"; then
-        if [ -n "$EXISTING_TG_TOKEN" ]; then
+        if [ -n "$_cur_tg_token" ]; then
             read -rsp "  Telegram Bot Token [keep existing]: " IN_TG_TOKEN; echo
         else
             read -rsp "  Telegram Bot Token (required, blank to skip): " IN_TG_TOKEN; echo
         fi
-        TELEGRAM_BOT_TOKEN="${IN_TG_TOKEN:-$EXISTING_TG_TOKEN}"
-        read -rp "  Telegram Chat ID (required)${EXISTING_TG_CHAT:+ [$EXISTING_TG_CHAT]}: " IN_TG_CHAT
-        TELEGRAM_CHAT_ID="${IN_TG_CHAT:-$EXISTING_TG_CHAT}"
+        TELEGRAM_BOT_TOKEN="${IN_TG_TOKEN:-$_cur_tg_token}"
+        read -rp "  Telegram Chat ID (required)${_cur_tg_chat:+ [$_cur_tg_chat]}: " IN_TG_CHAT
+        TELEGRAM_CHAT_ID="${IN_TG_CHAT:-$_cur_tg_chat}"
         if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-            if [ "$EXISTING_TG_VOICE" = "1" ]; then
-                read -rp "  Enable spoken voice replies? [Y/n]: " WANT_VOICE
-                check_bool "$WANT_VOICE" "y" && TELEGRAM_VOICE=1 || TELEGRAM_VOICE=0
+            _tg_mode_cur="$(normalize_telegram_mode "$_cur_tg_mode_raw" 2>/dev/null || printf 'classic')"
+            if [ "$_tg_mode_cur" = "headless" ]; then
+                read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [Y/n]: " WANT_TG_HEADLESS
+                if check_bool "$WANT_TG_HEADLESS" "y"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE="classic"; fi
             else
-                read -rp "  Enable spoken voice replies? [y/N]: " WANT_VOICE
-                check_bool "$WANT_VOICE" "n" && TELEGRAM_VOICE=1 || TELEGRAM_VOICE=0
+                read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [y/N]: " WANT_TG_HEADLESS
+                if check_bool "$WANT_TG_HEADLESS" "n"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE="classic"; fi
+            fi
+            if [ "$TELEGRAM_MODE" = "headless" ]; then
+                validate_telegram_chat_id "$TELEGRAM_CHAT_ID" "headless" || exit 2
+                TELEGRAM_VOICE=""
+            else
+                if [[ "$TELEGRAM_CHAT_ID" == *,* ]]; then
+                    echo "  note: classic Telegram mode requires a single Chat ID (not a comma-separated list)."
+                    read -rp "  Single Telegram Chat ID for classic mode: " IN_TG_CHAT_CLASSIC
+                    TELEGRAM_CHAT_ID="${IN_TG_CHAT_CLASSIC:-$TELEGRAM_CHAT_ID}"
+                fi
+                validate_telegram_chat_id "$TELEGRAM_CHAT_ID" "classic" || exit 2
+                if [ "$_cur_tg_voice" = "1" ]; then
+                    read -rp "  Enable spoken voice replies? [Y/n]: " WANT_VOICE
+                    check_bool "$WANT_VOICE" "y" && TELEGRAM_VOICE=1 || TELEGRAM_VOICE=0
+                else
+                    read -rp "  Enable spoken voice replies? [y/N]: " WANT_VOICE
+                    check_bool "$WANT_VOICE" "n" && TELEGRAM_VOICE=1 || TELEGRAM_VOICE=0
+                fi
             fi
             WANT_TELEGRAM_PERSIST=1
         else
             echo "  ⚠ Both a Telegram Bot Token and Chat ID are required -- Telegram bot not enabled." >&2
             TELEGRAM_BOT_TOKEN=""
             TELEGRAM_CHAT_ID=""
+            TELEGRAM_MODE=""
+            TELEGRAM_VOICE=""
         fi
+    elif [ -n "${WANT_TELEGRAM//[[:space:]]/}" ]; then
+        # Explicit decline (n/no): remove persisted Telegram settings from .env.
+        # Blank Enter preserves existing rerun settings unchanged.
+        DISABLE_TELEGRAM=1
+        TELEGRAM_BOT_TOKEN=""
+        TELEGRAM_CHAT_ID=""
+        TELEGRAM_MODE=""
+        TELEGRAM_VOICE=""
+    fi
+else
+    _ni_tg_mode_raw="${ENV_TG_MODE:-$EXISTING_TG_MODE}"
+    _ni_tg_mode="$(normalize_telegram_mode "$_ni_tg_mode_raw")" || {
+        echo "error: invalid TELEGRAM_MODE '$_ni_tg_mode_raw' (must be 'classic' or 'headless')" >&2
+        exit 2
+    }
+    _ni_tg_tok="${ENV_TG_TOKEN:-$EXISTING_TG_TOKEN}"
+    _ni_tg_chat="${ENV_TG_CHAT:-$EXISTING_TG_CHAT}"
+    _ni_tg_voice="${ENV_TG_VOICE:-$EXISTING_TG_VOICE}"
+    if [ -n "$_ni_tg_tok" ] && [ -n "$_ni_tg_chat" ]; then
+        validate_telegram_chat_id "$_ni_tg_chat" "$_ni_tg_mode" || exit 2
+        if [ -n "$ENV_TG_TOKEN" ] || [ -n "$ENV_TG_CHAT" ] || [ -n "$ENV_TG_MODE" ] || [ -n "$ENV_TG_VOICE" ]; then
+            TELEGRAM_BOT_TOKEN="$_ni_tg_tok"
+            TELEGRAM_CHAT_ID="$_ni_tg_chat"
+            TELEGRAM_MODE="$_ni_tg_mode"
+            if [ "$TELEGRAM_MODE" = "headless" ]; then
+                TELEGRAM_VOICE=""
+            else
+                TELEGRAM_VOICE="$_ni_tg_voice"
+            fi
+            WANT_TELEGRAM_PERSIST=1
+        fi
+    elif [ -n "$ENV_TG_TOKEN" ] || [ -n "$ENV_TG_CHAT" ]; then
+        echo "  ⚠ Both a Telegram Bot Token and Chat ID are required -- Telegram bot not enabled." >&2
     fi
 fi
 
@@ -923,10 +1033,25 @@ elif [ "$WANT_PROVIDER_PERSIST" -eq 1 ]; then
     upsert_env_line AGENT_PROVIDERS "${AGENT_PROVIDERS:-none}" || exit 1
     [ -z "$PROVIDER_LOCAL_TOKEN" ] || upsert_env_line PROVIDER_LOCAL_TOKEN "$PROVIDER_LOCAL_TOKEN" || exit 1
 fi
-if [ "$WANT_TELEGRAM_PERSIST" -eq 1 ]; then
+if [ "$DISABLE_TELEGRAM" -eq 1 ]; then
+    remove_env_line TELEGRAM_BOT_TOKEN
+    remove_env_line TELEGRAM_CHAT_ID
+    remove_env_line TELEGRAM_MODE
+    remove_env_line TELEGRAM_VOICE
+elif [ "$WANT_TELEGRAM_PERSIST" -eq 1 ]; then
     upsert_env_line TELEGRAM_BOT_TOKEN "$TELEGRAM_BOT_TOKEN" || exit 1
     upsert_env_line TELEGRAM_CHAT_ID "$TELEGRAM_CHAT_ID" || exit 1
-    upsert_env_line TELEGRAM_VOICE "$TELEGRAM_VOICE" || exit 1
+    if [ "$TELEGRAM_MODE" = "headless" ]; then
+        upsert_env_line TELEGRAM_MODE "headless" || exit 1
+        remove_env_line TELEGRAM_VOICE
+    else
+        # Explicit TELEGRAM_MODE=classic overrides any stale TELEGRAM_MODE=headless
+        # left in the persisted tenant state volume across container restarts.
+        upsert_env_line TELEGRAM_MODE "classic" || exit 1
+        if [ -n "$TELEGRAM_VOICE" ]; then
+            upsert_env_line TELEGRAM_VOICE "$TELEGRAM_VOICE" || exit 1
+        fi
+    fi
 fi
 source "$SCRIPT_DIR/tls.sh"
 stage_tls || exit 1
@@ -992,8 +1117,17 @@ fi
 echo "  Local model:  $SUMMARY_LOCAL_PROVIDER"
 SUMMARY_TG_TOKEN="$(env_file_get TELEGRAM_BOT_TOKEN)"
 SUMMARY_TG_CHAT="$(env_file_get TELEGRAM_CHAT_ID)"
+SUMMARY_TG_MODE="$(normalize_telegram_mode "$(env_file_get TELEGRAM_MODE)" 2>/dev/null || printf 'classic')"
 SUMMARY_API_TOKEN="$(env_file_get API_TOKEN)"
-echo "  Telegram:     $([ -n "$SUMMARY_TG_TOKEN" ] && [ -n "$SUMMARY_TG_CHAT" ] && echo "enabled, chat id $SUMMARY_TG_CHAT" || echo "not enabled")"
+if [ -n "$SUMMARY_TG_TOKEN" ] && [ -n "$SUMMARY_TG_CHAT" ]; then
+    if [ "$SUMMARY_TG_MODE" = "headless" ]; then
+        echo "  Telegram:     enabled (headless mode), chat id $SUMMARY_TG_CHAT"
+    else
+        echo "  Telegram:     enabled, chat id $SUMMARY_TG_CHAT"
+    fi
+else
+    echo "  Telegram:     not enabled"
+fi
 if { [ -n "$SUMMARY_TG_TOKEN" ] && [ -n "$SUMMARY_TG_CHAT" ]; } || [ -n "$SUMMARY_API_TOKEN" ]; then
     if [ -n "$TLS_CERT" ] && [ -n "$TLS_KEY" ]; then
         echo "  API/session:  TLS ($(env_file_get API_TLS_CERT))"
@@ -1010,6 +1144,7 @@ echo
 OFFICE_DIR="$(dirname "$ENV_FILE")"
 SUMMARY_FILE="$OFFICE_DIR/SUMMARY.md"
 ATTACH_SCRIPT="$OFFICE_DIR/attach.sh"
+LOGIN_SCRIPT="$OFFICE_DIR/login.sh"
 NETWORK_COMPOSE_FILE="$OFFICE_DIR/compose.network.yaml"
 mkdir -p "$OFFICE_DIR"
 
@@ -1058,7 +1193,11 @@ else
 fi
 
 if [ -n "$SUMMARY_TG_TOKEN" ] && [ -n "$SUMMARY_TG_CHAT" ]; then
-    SUMMARY_TELEGRAM="enabled"
+    if [ "$SUMMARY_TG_MODE" = "headless" ]; then
+        SUMMARY_TELEGRAM="enabled (headless mode)"
+    else
+        SUMMARY_TELEGRAM="enabled"
+    fi
 else
     SUMMARY_TELEGRAM="not enabled (disabled)"
 fi
@@ -1085,6 +1224,131 @@ exec docker compose -p "$PROJECT_NAME" $COMPOSE_FILES --env-file "$ENV_FILE" \\
     exec h-mesh sh -c 'exec env TMUX_TMPDIR="\$HOME/.h-mesh/tmux" tmux attach -t "\$1"' -- "$TENANT"
 EOF
 chmod 0755 "$ATTACH_SCRIPT"
+
+COMPOSE_BASE_ARGS=(-p "$PROJECT_NAME" -f "$SCRIPT_DIR/compose.yaml")
+[ "$H_MESH_BIND_PORTS" -eq 0 ] || COMPOSE_BASE_ARGS+=(-f "$SCRIPT_DIR/compose.ports.yaml")
+[ "$TLS_MOUNT" -eq 0 ] || COMPOSE_BASE_ARGS+=(-f "$SCRIPT_DIR/compose.tls.yaml")
+[ -z "$H_MESH_OFFICE_NETWORK" ] || COMPOSE_BASE_ARGS+=(-f "$NETWORK_COMPOSE_FILE")
+COMPOSE_BASE_ARGS+=(--env-file "$ENV_FILE")
+LOGIN_COMPOSE_ARRAY=""
+for _ca in "${COMPOSE_BASE_ARGS[@]}"; do
+    LOGIN_COMPOSE_ARRAY+=" $(printf '%q' "$_ca")"
+done
+LOGIN_DEFAULT_CLI_Q="$(printf '%q' "$DEFAULT_CLI")"
+
+{
+    cat <<EOF
+#!/usr/bin/env bash
+# Log in to vendor CLIs (claude, codex, grok, agy) inside the h-mesh office
+# container for pod=$POD tenant=$TENANT. Contains zero secrets.
+set -euo pipefail
+
+COMPOSE_ARGS=(${LOGIN_COMPOSE_ARRAY# })
+OFFICE_DEFAULT_CLI=$LOGIN_DEFAULT_CLI_Q
+EOF
+    cat <<'LOGIN_BODY'
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  ./login.sh                                   Interactive helper: check status & log in
+  ./login.sh <cli> [account] [extra args...]   Direct login (cli: claude|codex|grok|agy)
+  ./login.sh status [cli] [account]            Check login status inside the container
+  ./login.sh -h | --help                       Show this help
+
+Examples:
+  ./login.sh codex
+  ./login.sh codex --device-auth
+  ./login.sh claude work
+  ./login.sh status
+  ./login.sh status claude work
+USAGE
+}
+
+validate_cli() {
+    case "$1" in
+        claude|codex|grok|agy) return 0 ;;
+        *)
+            echo "error: unsupported CLI '$1' (expected claude, codex, grok, or agy)" >&2
+            return 2 ;;
+    esac
+}
+
+validate_account() {
+    local cli="$1" acct="$2"
+    if [[ ! "$acct" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$ ]]; then
+        echo "error: invalid account name '$acct' (must be 1-63 alphanumeric/dot/underscore/hyphen chars, not starting with '-')" >&2
+        return 2
+    fi
+    if [ "$cli" = "agy" ] && [ "$acct" != "default" ]; then
+        echo "error: agy only supports the 'default' account (got: '$acct')" >&2
+        return 2
+    fi
+    return 0
+}
+
+run_status_all() {
+    local c
+    for c in claude codex grok agy; do
+        printf '=== %s (default) ===\n' "$c"
+        docker compose "${COMPOSE_ARGS[@]}" exec h-mesh h-agent account status "$c" default </dev/null || true
+    done
+}
+
+if [ $# -eq 0 ]; then
+    run_status_all
+    echo
+    read -rp "Provider (claude/codex/grok/agy) [$OFFICE_DEFAULT_CLI]: " _cli_in || exit 1
+    CLI="${_cli_in:-$OFFICE_DEFAULT_CLI}"
+    validate_cli "$CLI" || exit $?
+    if [ "$CLI" = "agy" ]; then
+        ACCOUNT="default"
+        echo "  (agy uses the 'default' account)"
+    else
+        read -rp "Account name [default]: " _acct_in || exit 1
+        ACCOUNT="${_acct_in:-default}"
+        validate_account "$CLI" "$ACCOUNT" || exit $?
+    fi
+    exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh h-agent account login "$CLI" "$ACCOUNT"
+fi
+
+case "$1" in
+    -h|--help)
+        usage
+        exit 0 ;;
+    status)
+        shift
+        if [ $# -eq 0 ]; then
+            run_status_all
+            exit 0
+        fi
+        if [ $# -gt 2 ]; then
+            echo "error: usage: $0 status [cli] [account]" >&2
+            exit 2
+        fi
+        CLI="$1"
+        ACCOUNT="${2:-default}"
+        validate_cli "$CLI" || exit $?
+        validate_account "$CLI" "$ACCOUNT" || exit $?
+        exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh h-agent account status "$CLI" "$ACCOUNT" ;;
+esac
+
+CLI="$1"
+shift
+validate_cli "$CLI" || exit $?
+
+if [ $# -eq 0 ] || [[ "$1" == -* ]]; then
+    ACCOUNT="default"
+else
+    ACCOUNT="$1"
+    shift
+fi
+validate_account "$CLI" "$ACCOUNT" || exit $?
+
+exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh h-agent account login "$CLI" "$ACCOUNT" "$@"
+LOGIN_BODY
+} > "$LOGIN_SCRIPT"
+chmod 0755 "$LOGIN_SCRIPT"
 
 cat > "$SUMMARY_FILE" <<EOF
 # h-mesh Office Summary ($POD / $TENANT)
@@ -1114,6 +1378,14 @@ $ATTACH_SCRIPT
 $SCRIPT_DIR/bootstrap.sh --pod $POD --tenant $TENANT --attach
 # or directly:
 docker compose -p $PROJECT_NAME $COMPOSE_FILES --env-file $ENV_FILE exec h-mesh env TMUX_TMPDIR="\$HOME/.h-mesh/tmux" tmux attach -t $TENANT
+\`\`\`
+
+### Provider login
+\`\`\`bash
+$LOGIN_SCRIPT                    # interactive: check status & log in
+$LOGIN_SCRIPT status             # check login status for all CLIs
+$LOGIN_SCRIPT codex              # direct login (default account)
+$LOGIN_SCRIPT claude work        # direct login (named account)
 \`\`\`
 
 ### Tail logs
@@ -1157,6 +1429,7 @@ echo "  Summary: $SUMMARY_FILE"
 echo "  Attach:  $ATTACH_SCRIPT"
 echo "           (or: $SCRIPT_DIR/bootstrap.sh --pod $POD --tenant $TENANT --attach)"
 echo "           (or directly: docker compose -p $PROJECT_NAME $COMPOSE_FILES --env-file $ENV_FILE exec h-mesh env TMUX_TMPDIR=\"\$HOME/.h-mesh/tmux\" tmux attach -t $TENANT)"
+echo "  Login:   $LOGIN_SCRIPT"
 echo "  Logs:    docker compose -p $PROJECT_NAME $COMPOSE_FILES --env-file $ENV_FILE logs -f"
 echo "  Status:  docker ps --filter name=$PROJECT_NAME"
 echo "  Stop:    docker compose -p $PROJECT_NAME $COMPOSE_FILES --env-file $ENV_FILE down       # keeps state"
