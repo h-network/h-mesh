@@ -2749,4 +2749,5 @@ h-app/tests/test_api_capabilities.py::AgentDetailTests::test_presence_is_exactly
 h-app/tests/test_api_capabilities.py::AgentDetailTests::test_presence_matches_the_per_agent_status_route
 h-app/tests/test_api_capabilities.py::AgentDetailTests::test_delivery_unverified_is_a_boolean
 h-app/tests/test_api_capabilities.py::AgentDetailTests::test_unreadable_agent_state_degrades_to_defaults
+h-app/tests/test_api_capabilities.py::AgentDetailTests::test_unreadable_stored_values_cost_only_their_own_field
 h-app/tests/test_api_capabilities.py::AgentDetailTests::test_the_roster_stays_operator_only
