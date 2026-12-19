@@ -14,5 +14,13 @@ if _out:
         keys = ("API_BIND", "API_PORT", "API_TLS_CERT", "API_TLS_KEY", "H_MESH_ALLOW_PLAINTEXT")
         with open(_out, "w") as handle:
             json.dump({key: env.get(key) for key in keys}, handle)
+        mods_out = os.environ.get("FAKE_DAEMONS_MODULES_OUT")
+        if mods_out:
+            with open(mods_out, "w") as handle:
+                json.dump({
+                    "modules": sorted(daemon_modules),
+                    "TELEGRAM_MODE": env.get("TELEGRAM_MODE"),
+                    "TELEGRAM_VOICE": env.get("TELEGRAM_VOICE"),
+                }, handle)
 
     _daemons.start_daemons = _record

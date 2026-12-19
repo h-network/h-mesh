@@ -17,7 +17,7 @@ exactly one of three buckets, and it's worth checking a new one against
 these before assuming it's covered:
   - a background daemon that belongs here (DAEMON_MODULES or
     OPTIONAL_DAEMON_MODULES) -- switch, tmux_reconciler, watchdog, api,
-    telegram_bot, session.
+    telegram_bot, telegram_headless, session, openshell_reconciler.
   - a short-lived, per-message process the reconciler spawns on demand, not
     a persistent daemon at all -- modules.tmux.port and
     modules.openshell.port (see modules/office/port.py's own
@@ -50,7 +50,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -88,6 +88,7 @@ DAEMON_MODULES = {
 OPTIONAL_DAEMON_MODULES = {
     "api": "services.api",
     "telegram_bot": "services.telegram_bot",
+    "telegram_headless": "services.telegram_headless",
     "session": "services.session",
     "openshell_reconciler": "services.openshell_reconciler",
 }
@@ -99,25 +100,50 @@ OPTIONAL_DAEMON_MODULES = {
 ALL_DAEMON_MODULES = {**DAEMON_MODULES, **OPTIONAL_DAEMON_MODULES}
 
 
+class DaemonError(RuntimeError):
+    """A daemon failed to start cleanly."""
+
+
+def _normalize_telegram_mode(raw: object) -> str:
+    """Normalize TELEGRAM_MODE: '' / 'classic' -> '', 'headless' -> 'headless'."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic' or 'headless'")
+    mode = raw.strip().lower()
+    if mode in ("", "classic"):
+        return ""
+    if mode == "headless":
+        return "headless"
+    raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic' or 'headless'")
+
+
 def enabled_daemon_modules(env: dict) -> dict[str, str]:
     """The daemons this run should have running: the always-on set, plus the
     optional ones whose required config is actually present in env.
 
     A non-empty API_TOKEN explicitly enables the REST API independently of
-    Telegram. A configured Telegram bot also enables the API it talks to;
-    the bot and session daemon still require both Telegram settings.
-    A non-empty OPENSHELL_GATEWAY_ENDPOINT enables `openshell_reconciler`.
+    Telegram. A configured Telegram bot also enables the API it talks to:
+    - ``TELEGRAM_MODE`` unset/empty or ``classic`` -> ``telegram_bot`` + ``session``.
+    - ``TELEGRAM_MODE=headless`` -> ``telegram_headless`` only (no ``telegram_bot``
+      or ``session``).
+    - Any unknown non-empty ``TELEGRAM_MODE`` fails closed with ``DaemonError``.
+    A non-empty OPENSHELL_GATEWAY_ENDPOINT enables ``openshell_reconciler``.
     """
     modules = dict(DAEMON_MODULES)
     telegram_enabled = bool(env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID"))
     if env.get("API_TOKEN") or telegram_enabled:
         modules["api"] = OPTIONAL_DAEMON_MODULES["api"]
     if telegram_enabled:
-        modules["telegram_bot"] = OPTIONAL_DAEMON_MODULES["telegram_bot"]
-        # session backs the bot's "watch" command -- needs API_TOKEN, which
-        # is generated when Telegram is configured. An API-only opt-in does
-        # not enable the bot's terminal-streaming companion.
-        modules["session"] = OPTIONAL_DAEMON_MODULES["session"]
+        mode = _normalize_telegram_mode(env.get("TELEGRAM_MODE"))
+        if mode == "headless":
+            modules["telegram_headless"] = OPTIONAL_DAEMON_MODULES["telegram_headless"]
+        else:
+            modules["telegram_bot"] = OPTIONAL_DAEMON_MODULES["telegram_bot"]
+            # session backs the classic bot's "watch" command -- needs API_TOKEN,
+            # which is generated when Telegram is configured. An API-only opt-in
+            # or headless Telegram mode does not enable the tmux session door.
+            modules["session"] = OPTIONAL_DAEMON_MODULES["session"]
     if (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip():
         modules["openshell_reconciler"] = OPTIONAL_DAEMON_MODULES["openshell_reconciler"]
     return modules
@@ -125,10 +151,6 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
 STOP_TIMEOUT_SECONDS = 10
 HEALTH_CHECK_SECONDS = 3
 HEALTH_POLL_SECONDS = 0.1
-
-
-class DaemonError(RuntimeError):
-    """A daemon failed to start cleanly."""
 
 
 def pid_alive(pid: int) -> bool:
@@ -327,6 +349,7 @@ def _stop_one(
     *,
     log: Callable[[str], None],
     env: dict | None = None,
+    quiet_if_absent: bool = False,
 ) -> None:
     pid_read = _read_pid(pidfile)
     if pid_read.pid is None:
@@ -336,7 +359,7 @@ def _stop_one(
         if pid_read.corrupt:
             log(f"  • {name}: pidfile {pidfile} did not contain a pid, removing")
             _remove_pidfiles(pidfile)
-        else:
+        elif not quiet_if_absent:
             log(f"  • {name}: not running (no pidfile)")
         return
     pid = pid_read.pid
@@ -414,6 +437,26 @@ def stop_daemons(
     """
     for name in ALL_DAEMON_MODULES:
         _stop_one(name, run_dir / f"{name}.pid", log=log, env=env)
+
+
+def stop_disabled_daemons(
+    run_dir: Path,
+    enabled: Mapping[str, str] | Collection[str],
+    *,
+    log: Callable[[str], None] = print,
+    env: dict | None = None,
+) -> None:
+    """Stop every known daemon NOT in ``enabled`` without touching enabled ones.
+
+    Used by ``setup.sh`` and ``h-mesh start`` so switching modes (e.g. classic
+    <-> headless Telegram, or disabling Telegram) cleanly stops the previously
+    active optional daemon(s) without restarting unrelated healthy daemons.
+    """
+    enabled_names = set(enabled.keys()) if isinstance(enabled, Mapping) else set(enabled)
+    for name in ALL_DAEMON_MODULES:
+        if name in enabled_names:
+            continue
+        _stop_one(name, run_dir / f"{name}.pid", log=log, env=env, quiet_if_absent=True)
 
 
 def _start_one(name: str, module: str, python: Path, run_dir: Path, env: dict) -> int:
@@ -684,9 +727,11 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     print(f"Starting daemons (logs written to {config.run_dir})...")
     try:
+        enabled = enabled_daemon_modules(config.env)
+        stop_disabled_daemons(config.run_dir, enabled=enabled, env=config.env)
         start_daemons(
             python=config.python, run_dir=config.run_dir, env=config.env,
-            daemon_modules=enabled_daemon_modules(config.env),
+            daemon_modules=enabled,
         )
     except DaemonError as exc:
         print(f"error: {exc}", file=sys.stderr)

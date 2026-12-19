@@ -14,6 +14,7 @@ import redis
 from core.keys import prefix
 from core.registry import port_type
 from services.daemons import (
+    ALL_DAEMON_MODULES,
     DAEMON_MODULES,
     OPTIONAL_DAEMON_MODULES,
     DaemonError,
@@ -24,6 +25,7 @@ from services.daemons import (
     resolve_config,
     start_daemons,
     stop_daemons,
+    stop_disabled_daemons,
 )
 from services.tenant_config import write_tenant_env
 
@@ -498,6 +500,7 @@ def test_delayed_process_failure_rolls_back_live_sibling(monkeypatch, tmp_path):
         ("services.tmux_reconciler.main", "services.tmux_reconciler.TmuxReconciler"),
         ("modules.watchdog.service.main", "modules.watchdog.service.Watchdog"),
         ("services.telegram_bot.main", "services.telegram_bot.MeshClient"),
+        ("services.telegram_headless.main", "services.telegram_headless.headless_main"),
         ("services.interoffice_relay.main", "services.interoffice_relay.InterofficeRelay"),
         ("core.service.main", "core.service.Switch"),
     ),
@@ -760,3 +763,99 @@ def test_session_daemon_starts_when_telegram_is_configured_not_otherwise(managed
 
 def test_session_daemon_absent_without_telegram_config():
     assert "session" not in enabled_daemon_modules({})
+
+
+def test_enabled_daemon_modules_headless_telegram_mode():
+    for raw_mode in ("headless", " HEADLESS "):
+        env = {
+            "TELEGRAM_BOT_TOKEN": "x",
+            "TELEGRAM_CHAT_ID": "12345",
+            "TELEGRAM_MODE": raw_mode,
+        }
+        modules = enabled_daemon_modules(env)
+        assert set(modules) == set(DAEMON_MODULES) | {"api", "telegram_headless"}
+        assert modules["telegram_headless"] == OPTIONAL_DAEMON_MODULES["telegram_headless"]
+        assert "telegram_bot" not in modules
+        assert "session" not in modules
+
+    classic = enabled_daemon_modules({
+        "TELEGRAM_BOT_TOKEN": "x",
+        "TELEGRAM_CHAT_ID": "12345",
+        "TELEGRAM_MODE": "CLASSIC",
+    })
+    assert set(classic) == set(DAEMON_MODULES) | {"api", "telegram_bot", "session"}
+    assert "telegram_headless" not in classic
+
+
+def test_enabled_daemon_modules_rejects_invalid_telegram_mode():
+    with pytest.raises(DaemonError, match="invalid TELEGRAM_MODE"):
+        enabled_daemon_modules({
+            "TELEGRAM_BOT_TOKEN": "x",
+            "TELEGRAM_CHAT_ID": "12345",
+            "TELEGRAM_MODE": "unsupported",
+        })
+
+
+def test_stop_disabled_daemons_stops_only_disabled_daemons(tmp_path):
+    from services.daemons import _identity_path, _process_start_time
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+
+    def _spawn(name: str) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+        start_time = _process_start_time(proc.pid)
+        assert start_time is not None
+        pidfile = run_dir / f"{name}.pid"
+        pidfile.write_text(f"{proc.pid}\n")
+        _identity_path(pidfile).write_text(json.dumps({
+            "v": 1,
+            "pid": proc.pid,
+            "name": name,
+            "module": ALL_DAEMON_MODULES[name],
+            "start_time": start_time,
+        }, separators=(",", ":")) + "\n")
+        return proc
+
+    keep_switch = _spawn("switch")
+    old_bot = _spawn("telegram_bot")
+    old_session = _spawn("session")
+    old_headless = None
+    try:
+        headless_enabled = enabled_daemon_modules({
+            "TELEGRAM_BOT_TOKEN": "x",
+            "TELEGRAM_CHAT_ID": "12345",
+            "TELEGRAM_MODE": "headless",
+        })
+        logs: list[str] = []
+        stop_disabled_daemons(run_dir, headless_enabled, log=logs.append)
+
+        old_bot.wait(timeout=5)
+        old_session.wait(timeout=5)
+        assert not pid_alive(old_bot.pid)
+        assert not pid_alive(old_session.pid)
+        assert not (run_dir / "telegram_bot.pid").exists()
+        assert not (run_dir / "session.pid").exists()
+        assert pid_alive(keep_switch.pid)
+        assert (run_dir / "switch.pid").exists()
+
+        old_headless = _spawn("telegram_headless")
+        classic_enabled = enabled_daemon_modules({
+            "TELEGRAM_BOT_TOKEN": "x",
+            "TELEGRAM_CHAT_ID": "12345",
+            "TELEGRAM_MODE": "classic",
+        })
+        stop_disabled_daemons(run_dir, classic_enabled, log=logs.append)
+
+        old_headless.wait(timeout=5)
+        assert not pid_alive(old_headless.pid)
+        assert not (run_dir / "telegram_headless.pid").exists()
+        assert pid_alive(keep_switch.pid)
+    finally:
+        for proc in (keep_switch, old_bot, old_session, old_headless):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)

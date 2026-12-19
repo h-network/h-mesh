@@ -698,7 +698,20 @@ LOCAL_KIND="$(ENV_TENANT_GET "${PROVIDER_KEY_PREFIX}_KIND" vllm)"
 TELEGRAM_BOT_TOKEN="$(ENV_TENANT_GET TELEGRAM_BOT_TOKEN "")"
 TELEGRAM_CHAT_ID="$(ENV_TENANT_GET TELEGRAM_CHAT_ID "")"
 TELEGRAM_VOICE="$(ENV_TENANT_GET TELEGRAM_VOICE "")"
+TELEGRAM_MODE="$(ENV_TENANT_GET TELEGRAM_MODE "")"
 RESOLVED_API_TOKEN="$(ENV_TENANT_GET API_TOKEN "")"
+
+normalize_telegram_mode() {
+    local raw="$1"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+    case "$raw" in
+        ""|classic) printf '%s' "" ;;
+        headless)   printf '%s' "headless" ;;
+        *)          return 1 ;;
+    esac
+}
 
 # Shared by both modes -- interactive only reaches this after a human opts
 # in via "Run the Telegram bot?"; non-interactive has no such prompt, so it
@@ -706,16 +719,33 @@ RESOLVED_API_TOKEN="$(ENV_TENANT_GET API_TOKEN "")"
 # elif (not else): a genuinely unconfigured pair (both blank) is not an
 # error, just "not using Telegram" -- only a *partial* pair warns.
 finalize_telegram() {
+    local norm_mode=""
+    if ! norm_mode="$(normalize_telegram_mode "$TELEGRAM_MODE")"; then
+        echo "error: invalid TELEGRAM_MODE '$TELEGRAM_MODE' (must be 'classic' or 'headless')" >&2
+        exit 2
+    fi
+    TELEGRAM_MODE="$norm_mode"
     if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+        if [ "$TELEGRAM_MODE" = "headless" ]; then
+            if ! [[ "$TELEGRAM_CHAT_ID" =~ ^[[:space:]]*-?[0-9]+([[:space:]]*,[[:space:]]*-?[0-9]+)*[[:space:]]*$ ]]; then
+                echo "error: invalid TELEGRAM_CHAT_ID for headless mode (expected base-10 integer or comma-separated integers)" >&2
+                exit 2
+            fi
+            TELEGRAM_VOICE=""
+        fi
         # ⚠ The bot talks to h-mesh's own REST API (see
-        # clients/telegram/README.md) -- there's no separate "enable the
-        # API" setting, a configured bot enables both.
+        # clients/telegram/README.md and clients/telegram_headless/README.md) --
+        # there's no separate "enable the API" setting, a configured bot enables both.
         echo "  (h-mesh's REST API will be started too -- the Telegram bot talks to it)"
     elif [ -n "$TELEGRAM_BOT_TOKEN" ] || [ -n "$TELEGRAM_CHAT_ID" ]; then
         echo "  ⚠ Both a Telegram Bot Token and Chat ID are required -- Telegram bot not enabled." >&2
         TELEGRAM_BOT_TOKEN=""
         TELEGRAM_CHAT_ID=""
         TELEGRAM_VOICE=""
+        TELEGRAM_MODE=""
+    else
+        TELEGRAM_VOICE=""
+        TELEGRAM_MODE=""
     fi
 }
 
@@ -935,7 +965,17 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         TELEGRAM_CHAT_ID="${IN_TG_CHAT:-$TELEGRAM_CHAT_ID}"
 
         if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-            if [ "$TELEGRAM_VOICE" = "1" ]; then
+            _tg_mode_cur="$(normalize_telegram_mode "$TELEGRAM_MODE" 2>/dev/null || printf '')"
+            if [ "$_tg_mode_cur" = "headless" ]; then
+                read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [Y/n]: " WANT_TG_HEADLESS
+                if check_bool "$WANT_TG_HEADLESS" "y"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE=""; fi
+            else
+                read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [y/N]: " WANT_TG_HEADLESS
+                if check_bool "$WANT_TG_HEADLESS" "n"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE=""; fi
+            fi
+            if [ "$TELEGRAM_MODE" = "headless" ]; then
+                TELEGRAM_VOICE=0
+            elif [ "$TELEGRAM_VOICE" = "1" ]; then
                 read -rp "  Enable spoken voice replies? [Y/n]: " WANT_VOICE
                 if check_bool "$WANT_VOICE" "y"; then TELEGRAM_VOICE=1; else TELEGRAM_VOICE=0; fi
             else
@@ -1156,6 +1196,7 @@ if [ -n "$LOCAL_URL" ]; then
 fi
 [ -n "$TELEGRAM_BOT_TOKEN" ] && persist_line TELEGRAM_BOT_TOKEN "$TELEGRAM_BOT_TOKEN"
 [ -n "$TELEGRAM_CHAT_ID" ] && persist_line TELEGRAM_CHAT_ID "$TELEGRAM_CHAT_ID"
+[ "$TELEGRAM_MODE" = "headless" ] && persist_line TELEGRAM_MODE "headless"
 [ "$TELEGRAM_VOICE" = "1" ] && persist_line TELEGRAM_VOICE "1"
 persist_line API_TOKEN "$RESOLVED_API_TOKEN"
 # The API door's bind/port are carried across the whole-config rewrite (and set
@@ -1207,6 +1248,20 @@ export DEFAULT_MODEL AGENT_MODELS
 # stale value exported by the caller would otherwise win over the answer.
 [ -z "$OPENSHELL_ENDPOINT" ] || export OPENSHELL_GATEWAY_ENDPOINT="$OPENSHELL_ENDPOINT"
 [ -z "$OPENSHELL_IMAGE" ] || export OPENSHELL_SANDBOX_IMAGE="$OPENSHELL_IMAGE"
+# Export/unset Telegram mode (and cleared settings) before starting daemons so
+# an ambient TELEGRAM_MODE cannot silently override the wizard's choice.
+if [ "$TELEGRAM_MODE" = "headless" ]; then
+    export TELEGRAM_MODE="headless"
+else
+    unset TELEGRAM_MODE
+fi
+if [ "$TELEGRAM_VOICE" = "1" ]; then
+    export TELEGRAM_VOICE="1"
+else
+    unset TELEGRAM_VOICE
+fi
+[ -n "$TELEGRAM_BOT_TOKEN" ] || unset TELEGRAM_BOT_TOKEN
+[ -n "$TELEGRAM_CHAT_ID" ] || unset TELEGRAM_CHAT_ID
 
 echo
 printf '  %-16s %-8s %-10s %-10s\n' AGENT CLI MODE ACCOUNT
@@ -1214,10 +1269,14 @@ for a in "${AGENTS[@]}"; do
     printf '  %-16s %-8s %-10s %-10s\n' "$a" "$(mget CLI "$a")" "$(mget PORT "$a")" "$(mget PROF "$a")"
 done
 echo
-if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-    voice_note=""
-    [ "$TELEGRAM_VOICE" = "1" ] && voice_note=" (voice replies enabled)"
-    echo "  Telegram bot: enabled, chat id ${TELEGRAM_CHAT_ID}${voice_note}"
+if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
+    if [ "${TELEGRAM_MODE:-}" = "headless" ]; then
+        echo "  Telegram bot: enabled (headless mode), chat id ${TELEGRAM_CHAT_ID}"
+    else
+        voice_note=""
+        [ "${TELEGRAM_VOICE:-}" = "1" ] && voice_note=" (voice replies enabled)"
+        echo "  Telegram bot: enabled, chat id ${TELEGRAM_CHAT_ID}${voice_note}"
+    fi
 else
     echo "  Telegram bot: not enabled"
 fi
@@ -1343,13 +1402,22 @@ if [ "$NO_DAEMONS" -eq 0 ]; then
 import os, sys
 sys.path.insert(0, "h-app")
 from pathlib import Path
-from services.daemons import DaemonError, enabled_daemon_modules, merged_daemon_env, start_daemons
+from services.daemons import (
+    DaemonError,
+    enabled_daemon_modules,
+    merged_daemon_env,
+    start_daemons,
+    stop_disabled_daemons,
+)
 
 env = merged_daemon_env(os.environ["TENANT"])
+run_dir = Path(os.environ["H_MESH_SETUP_RUN_DIR"])
 try:
+    enabled = enabled_daemon_modules(env)
+    stop_disabled_daemons(run_dir, enabled=enabled, env=env)
     start_daemons(
-        python=Path(sys.executable), run_dir=Path(os.environ["H_MESH_SETUP_RUN_DIR"]), env=env,
-        daemon_modules=enabled_daemon_modules(env),
+        python=Path(sys.executable), run_dir=run_dir, env=env,
+        daemon_modules=enabled,
     )
 except DaemonError as exc:
     print(f"error: {exc}", file=sys.stderr)
