@@ -992,3 +992,156 @@ def test_strict_stop_fails_closed_on_incomplete_identity_and_corrupt_pidfile_wit
         if live.poll() is None:
             live.kill()
         live.wait(timeout=5)
+
+
+def test_strict_stop_rejects_bad_identity_types_non_numeric_start_time_binary_and_overflow_pidfiles(
+    tmp_path,
+):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    live = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    pidfile = run_dir / "telegram_bot.pid"
+    identity_file = run_dir / "telegram_bot.pid.identity"
+    headless_env = {
+        "POD": "p",
+        "TENANT": "t",
+        "TELEGRAM_BOT_TOKEN": "tok",
+        "TELEGRAM_CHAT_ID": "12345",
+        "TELEGRAM_MODE": "headless",
+    }
+    headless_enabled = enabled_daemon_modules(headless_env)
+    try:
+        # 1. Boolean/float v and non-canonical start_time must fail closed as unverified.
+        for bad_identity in (
+            {"v": True, "pid": live.pid, "name": "telegram_bot", "module": "services.telegram_bot", "start_time": "0"},
+            {"v": 1.0, "pid": live.pid, "name": "telegram_bot", "module": "services.telegram_bot", "start_time": "0"},
+            {"v": 1, "pid": live.pid, "name": "telegram_bot", "module": "services.telegram_bot", "start_time": "unknown"},
+            {"v": 1, "pid": live.pid, "name": "telegram_bot", "module": "services.telegram_bot", "start_time": " "},
+            {"v": 1, "pid": live.pid, "name": "telegram_bot", "module": "services.telegram_bot", "start_time": "١٢٣"},
+        ):
+            pidfile.write_text(f"{live.pid}\n")
+            identity_file.write_text(json.dumps(bad_identity))
+            with pytest.raises(DaemonError, match="failed to stop disabled daemon"):
+                stop_disabled_daemons(run_dir, headless_enabled, env=headless_env)
+            assert live.poll() is None
+            assert pidfile.exists() and identity_file.exists()
+
+        # 2. Invalid UTF-8 bytes and 24-digit overflow PIDs classify as corrupt without crashing.
+        valid_identity = json.dumps({
+            "v": 1,
+            "pid": live.pid,
+            "name": "telegram_bot",
+            "module": "services.telegram_bot",
+            "start_time": "0",
+        })
+        for raw_pid_bytes in (b"\xff", b"9" * 24 + b"\n", b"2147483648\n"):
+            pidfile.write_bytes(raw_pid_bytes)
+            identity_file.write_text(valid_identity)
+            with pytest.raises(DaemonError, match="pidfile.*corrupt"):
+                stop_disabled_daemons(run_dir, headless_enabled, env=headless_env)
+            assert live.poll() is None
+            assert pidfile.read_bytes() == raw_pid_bytes
+            assert identity_file.exists()
+
+        # 3. Canonical numeric start_time="0" with exact int v=1 still proves PID reuse and cleans up.
+        pidfile.write_text(f"{live.pid}\n")
+        identity_file.write_text(valid_identity)
+        stop_disabled_daemons(run_dir, headless_enabled, env=headless_env)
+        assert live.poll() is None
+        assert not pidfile.exists() and not identity_file.exists()
+    finally:
+        if live.poll() is None:
+            live.kill()
+        live.wait(timeout=5)
+
+
+def test_module_mismatch_unreadable_pidfile_and_corrupt_pidfile_with_identity_fail_closed(
+    tmp_path, monkeypatch
+):
+    import services.daemons as daemons_mod
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    live = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    start_time = daemons_mod._process_start_time(live.pid)
+    assert start_time is not None
+    pidfile = run_dir / "telegram_bot.pid"
+    identity_file = run_dir / "telegram_bot.pid.identity"
+    headless_env = {
+        "POD": "p",
+        "TENANT": "t",
+        "TELEGRAM_BOT_TOKEN": "tok",
+        "TELEGRAM_CHAT_ID": "12345",
+        "TELEGRAM_MODE": "headless",
+    }
+    headless_enabled = enabled_daemon_modules(headless_env)
+    try:
+        # 1. Registered daemon identity naming a different module fails closed as unverified.
+        pidfile.write_text(f"{live.pid}\n")
+        identity_file.write_text(json.dumps({
+            "v": 1,
+            "pid": live.pid,
+            "name": "telegram_bot",
+            "module": "services.telegram_headless",
+            "start_time": start_time,
+        }))
+        with pytest.raises(DaemonError, match="failed to stop disabled daemon"):
+            stop_disabled_daemons(run_dir, headless_enabled, env=headless_env)
+        assert live.poll() is None, "mismatched module record must never be signalled"
+        assert pidfile.exists() and identity_file.exists()
+
+        # 2. Unreadable pidfile (PermissionError): never deleted even in non-strict
+        # stop_daemons, raises DaemonError in strict/disabled stop and start_daemons.
+        real_read_text = Path.read_text
+
+        def deny_pidfile(self, *args, **kwargs):
+            if self == pidfile:
+                raise PermissionError("permission denied")
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", deny_pidfile)
+        non_strict_failures = stop_daemons(run_dir, env=headless_env)
+        assert any("unreadable" in msg for msg in non_strict_failures)
+        assert pidfile.exists() and identity_file.exists()
+        assert live.poll() is None
+
+        with pytest.raises(DaemonError, match="unreadable"):
+            stop_disabled_daemons(run_dir, headless_enabled, env=headless_env)
+        assert pidfile.exists() and identity_file.exists()
+
+        with patch.object(daemons_mod, "_start_one") as mock_start_one:
+            with pytest.raises(DaemonError, match="unreadable"):
+                start_daemons(
+                    python=Path(sys.executable),
+                    run_dir=run_dir,
+                    env=headless_env,
+                    daemon_modules={"telegram_bot": OPTIONAL_DAEMON_MODULES["telegram_bot"]},
+                )
+            mock_start_one.assert_not_called()
+        assert pidfile.exists() and identity_file.exists()
+        monkeypatch.setattr(Path, "read_text", real_read_text)
+
+        # 3. Corrupt pidfile alongside intact identity refuses startup in start_daemons
+        # and retains both files instead of launching a duplicate instance.
+        pidfile.write_text("not-a-pid\n")
+        with patch.object(daemons_mod, "_start_one") as mock_start_one:
+            with pytest.raises(DaemonError, match="corrupt while identity evidence exists"):
+                start_daemons(
+                    python=Path(sys.executable),
+                    run_dir=run_dir,
+                    env=headless_env,
+                    daemon_modules={"telegram_bot": OPTIONAL_DAEMON_MODULES["telegram_bot"]},
+                )
+            mock_start_one.assert_not_called()
+        assert pidfile.read_text() == "not-a-pid\n"
+        assert identity_file.exists()
+    finally:
+        if live.poll() is None:
+            live.kill()
+        live.wait(timeout=5)

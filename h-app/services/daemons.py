@@ -45,6 +45,7 @@ to catch a third instance before a user does.
 import argparse
 import json
 import os
+import re
 import select
 import signal
 import subprocess
@@ -59,6 +60,8 @@ from services.tenant_config import read_tenant_env
 from services.daemon_identity import identity_arg
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_ASCII_DECIMAL_RE = re.compile(r"^[0-9]+$")
+_MAX_PID = 2_147_483_647
 
 # Add here if setup.sh's own daemon-start step ever grows another one.
 # ⚠ watchdog needs no credentials -- just POD/TENANT/REDIS_URL, same as
@@ -196,6 +199,7 @@ class PidRead:
 
     pid: int | None
     corrupt: bool = False
+    unreadable: bool = False
 
 
 def _read_pid(pidfile: Path) -> PidRead:
@@ -215,22 +219,32 @@ def _read_pid(pidfile: Path) -> PidRead:
     atomic snapshot against concurrent content writes.
     """
     try:
-        text = pidfile.read_text()
+        text = pidfile.read_text(encoding="utf-8")
     except FileNotFoundError:
         return PidRead(pid=None)
+    except UnicodeDecodeError:
+        return PidRead(pid=None, corrupt=True)
     except OSError:
+        return PidRead(pid=None, unreadable=True)
+    stripped = text.strip()
+    if not stripped or len(stripped) > 10 or not _ASCII_DECIMAL_RE.fullmatch(stripped):
         return PidRead(pid=None, corrupt=True)
-    try:
-        pid = int(text.strip())
-    except ValueError:
-        return PidRead(pid=None, corrupt=True)
-    if pid <= 0:
+    pid = int(stripped, 10)
+    if pid < 1 or pid > _MAX_PID:
         return PidRead(pid=None, corrupt=True)
     return PidRead(pid=pid)
 
 
 def _identity_path(pidfile: Path) -> Path:
     return pidfile.with_suffix(pidfile.suffix + ".identity")
+
+
+def _has_identity_file(pidfile: Path) -> bool:
+    id_path = _identity_path(pidfile)
+    try:
+        return id_path.exists() or id_path.is_symlink()
+    except OSError:
+        return True
 
 
 def _process_start_time(pid: int) -> str | None:
@@ -283,19 +297,25 @@ def _owned_start_time(
         start_time = _legacy_start_time(pid, name, env)
         return (start_time, "owned" if start_time is not None else "unverified")
     try:
-        identity = json.loads(identity_path.read_text())
-    except (OSError, ValueError, TypeError):
+        identity = json.loads(identity_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, RecursionError):
         return None, "unverified"
+    expected_module = ALL_DAEMON_MODULES.get(name)
+    v = identity.get("v") if isinstance(identity, dict) else None
+    id_pid = identity.get("pid") if isinstance(identity, dict) else None
+    mod = identity.get("module") if isinstance(identity, dict) else None
+    start_time = identity.get("start_time") if isinstance(identity, dict) else None
     if not isinstance(identity, dict) or (
-        identity.get("v") != 1
-        or not isinstance(identity.get("pid"), int)
-        or isinstance(identity.get("pid"), bool)
-        or identity.get("pid") != pid
+        type(v) is not int
+        or v != 1
+        or type(id_pid) is not int
+        or id_pid != pid
         or identity.get("name") != name
-        or not isinstance(identity.get("module"), str)
-        or not identity.get("module")
-        or not isinstance(identity.get("start_time"), str)
-        or not identity.get("start_time")
+        or not isinstance(mod, str)
+        or not mod
+        or (expected_module is not None and mod != expected_module)
+        or not isinstance(start_time, str)
+        or not _ASCII_DECIMAL_RE.fullmatch(start_time)
     ):
         return None, "unverified"
     current_start_time = _process_start_time(pid)
@@ -321,7 +341,7 @@ def _open_owned_pidfd(
         pidfd = os.pidfd_open(pid)
     except ProcessLookupError:
         return None, "stale"
-    except (AttributeError, OSError):
+    except (AttributeError, OSError, OverflowError, ValueError):
         return None, "unverified"
     try:
         _start_time, status = _owned_start_time(pid, name, pidfile, env)
@@ -364,9 +384,13 @@ def _stop_one(
     reason if the process could not be verified or stopped."""
     pid_read = _read_pid(pidfile)
     if pid_read.pid is None:
-        # Decided from pid_read.corrupt, not a second pidfile.exists() call
+        # Decided from pid_read.unreadable/corrupt, not a second pidfile.exists() call
         # -- re-checking existence here would reopen the exact TOCTOU
         # window _read_pid's single read attempt exists to close.
+        if pid_read.unreadable:
+            reason = f"{name}: pidfile {pidfile} is unreadable; refusing to remove or replace unverified daemon"
+            log(f"  • {reason}")
+            return reason
         if pid_read.corrupt:
             if strict:
                 reason = f"{name}: pidfile {pidfile} is corrupt; refusing to remove or replace unverified daemon"
@@ -592,10 +616,20 @@ def start_daemons(
     try:
         for name, module in daemon_modules.items():
             pidfile = run_dir / f"{name}.pid"
-            # A corrupt pidfile and an absent one are treated alike here
-            # (start fresh either way) -- only _stop_one's log/cleanup
-            # decision needs the distinction PidRead.corrupt carries.
-            existing_pid = _read_pid(pidfile).pid
+            pid_read = _read_pid(pidfile)
+            if pid_read.unreadable:
+                raise DaemonError(
+                    f"pidfile {pidfile} for {name} is unreadable; "
+                    "refusing to start a duplicate daemon"
+                )
+            if pid_read.corrupt and _has_identity_file(pidfile):
+                raise DaemonError(
+                    f"pidfile {pidfile} for {name} is corrupt while identity evidence exists; "
+                    "refusing to start a duplicate daemon"
+                )
+            # A bare corrupt pidfile (with no identity evidence) and an absent
+            # one are treated alike here (start fresh either way).
+            existing_pid = pid_read.pid
             if existing_pid is not None:
                 existing_pidfd, identity_status = _open_owned_pidfd(
                     existing_pid, name, pidfile, env
