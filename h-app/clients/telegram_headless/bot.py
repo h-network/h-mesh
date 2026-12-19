@@ -47,7 +47,7 @@ from lib.attachment_schema import ATTACHMENT_MAX_BYTES, MIME_TYPE_REGEX
 from lib.tls_context import TlsConfigError, check_ca_file, resolve_ca_file
 
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
-_CHAT_ID_INT_RE = re.compile(r"^-?[0-9]+$")
+_CHAT_ID_INT_RE = re.compile(r"^-?[0-9]{1,20}$")
 _SAFE_BASENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _EMPTY_KEYBOARD: dict[str, Any] = {"inline_keyboard": []}
 

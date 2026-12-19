@@ -918,3 +918,77 @@ def test_stop_disabled_daemons_raises_and_h_mesh_start_refuses_replacement_on_un
         if unverified.poll() is None:
             unverified.kill()
         unverified.wait(timeout=5)
+
+
+def test_strict_stop_fails_closed_on_incomplete_identity_and_corrupt_pidfile_with_intact_identity(
+    tmp_path,
+):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    live = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    pidfile = run_dir / "telegram_bot.pid"
+    identity_file = run_dir / "telegram_bot.pid.identity"
+    headless_env = {
+        "POD": "p",
+        "TENANT": "t",
+        "TELEGRAM_BOT_TOKEN": "tok",
+        "TELEGRAM_CHAT_ID": "12345",
+        "TELEGRAM_MODE": "headless",
+    }
+    headless_enabled = enabled_daemon_modules(headless_env)
+    try:
+        # 1. Incomplete/empty JSON identity with a live PID must be treated as unverified,
+        # never deleted as a proven mismatch, and must fail closed.
+        for bad_identity in (
+            {},
+            {"v": 1, "pid": live.pid, "name": "telegram_bot", "module": "services.telegram_bot"},
+            {"v": 1, "pid": live.pid, "name": "telegram_bot", "module": "services.telegram_bot", "start_time": ""},
+        ):
+            pidfile.write_text(f"{live.pid}\n")
+            identity_file.write_text(json.dumps(bad_identity))
+            with pytest.raises(DaemonError, match="failed to stop disabled daemon"):
+                stop_disabled_daemons(run_dir, headless_enabled, env=headless_env)
+            with pytest.raises(DaemonError, match="failed to stop daemon"):
+                stop_daemons(run_dir, env=headless_env, strict=True)
+            assert live.poll() is None, "unverified process must never be signalled"
+            assert pidfile.exists()
+            assert identity_file.exists()
+
+        # 2. Corrupt pidfile alongside an intact identity file must fail closed and retain both.
+        pidfile.write_text("not-a-pid\n")
+        identity_file.write_text(json.dumps({
+            "v": 1,
+            "pid": live.pid,
+            "name": "telegram_bot",
+            "module": "services.telegram_bot",
+            "start_time": "12345",
+        }))
+        with pytest.raises(DaemonError, match="pidfile.*corrupt"):
+            stop_disabled_daemons(run_dir, headless_enabled, env=headless_env)
+        with pytest.raises(DaemonError, match="pidfile.*corrupt"):
+            stop_daemons(run_dir, env=headless_env, strict=True)
+        assert live.poll() is None
+        assert pidfile.read_text() == "not-a-pid\n"
+        assert identity_file.exists()
+
+        # 3. Proven PID reuse (complete valid identity with non-matching start_time)
+        # still cleans up stale files cleanly without signalling the unrelated process.
+        pidfile.write_text(f"{live.pid}\n")
+        identity_file.write_text(json.dumps({
+            "v": 1,
+            "pid": live.pid,
+            "name": "telegram_bot",
+            "module": "services.telegram_bot",
+            "start_time": "0",
+        }))
+        stop_disabled_daemons(run_dir, headless_enabled, env=headless_env)
+        assert live.poll() is None
+        assert not pidfile.exists()
+        assert not identity_file.exists()
+    finally:
+        if live.poll() is None:
+            live.kill()
+        live.wait(timeout=5)

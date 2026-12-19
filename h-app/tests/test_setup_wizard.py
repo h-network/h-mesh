@@ -1307,6 +1307,9 @@ def test_wizard_explicit_no_disables_telegram_clears_ambient_and_stops_poller(
         TELEGRAM_CHAT_ID="999111222",
         TELEGRAM_MODE="headless",
         TELEGRAM_VOICE="1",
+        TELEGRAM_ALLOWED_CHAT_IDS="111,222",
+        TELEGRAM_API_BASE="http://127.0.0.1:19999",
+        TELEGRAM_POLL_TIMEOUT_S="5",
     )
 
     keep_switch = _register_dummy_daemon(run_dir, "switch")
@@ -1335,6 +1338,7 @@ def test_wizard_explicit_no_disables_telegram_clears_ambient_and_stops_poller(
         started = json.loads(mods_out.read_text())
         assert started["TELEGRAM_MODE"] is None
         assert started["TELEGRAM_VOICE"] is None
+        assert started["telegram_env_keys"] == []
         assert "telegram_headless" not in started["modules"]
         assert "telegram_bot" not in started["modules"]
         assert "session" not in started["modules"]

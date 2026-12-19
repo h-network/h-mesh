@@ -375,6 +375,22 @@ class TestTelegramHeadlessLauncher(unittest.TestCase):
         self.assertIn("configuration error", res.stderr)
         self.assertNotIn("Traceback", res.stderr)
 
+    def test_parse_allowed_chat_ids_enforces_20_digit_bound_independent_of_int_max_str_digits(self) -> None:
+        from clients.telegram_headless import ConfigError, parse_allowed_chat_ids
+
+        prev_limit = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(0)
+            self.assertEqual(
+                parse_allowed_chat_ids(f"{'9' * 20}, -{'9' * 20}"),
+                frozenset({int("9" * 20), -int("9" * 20)}),
+            )
+            for oversized in ("9" * 21, "-" + "9" * 21, "9" * 4500, f"123,{'9' * 21}"):
+                with self.assertRaises(ConfigError):
+                    parse_allowed_chat_ids(oversized)
+        finally:
+            sys.set_int_max_str_digits(prev_limit)
+
 
 if __name__ == "__main__":
     unittest.main()

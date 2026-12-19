@@ -1275,20 +1275,24 @@ export DEFAULT_MODEL AGENT_MODELS
 # stale value exported by the caller would otherwise win over the answer.
 [ -z "$OPENSHELL_ENDPOINT" ] || export OPENSHELL_GATEWAY_ENDPOINT="$OPENSHELL_ENDPOINT"
 [ -z "$OPENSHELL_IMAGE" ] || export OPENSHELL_SANDBOX_IMAGE="$OPENSHELL_IMAGE"
-# Export/unset Telegram mode (and cleared settings) before starting daemons so
-# an ambient TELEGRAM_MODE cannot silently override the wizard's choice.
-if [ "$TELEGRAM_MODE" = "headless" ]; then
-    export TELEGRAM_MODE="headless"
+# Export/unset Telegram settings before starting daemons so an ambient
+# TELEGRAM_* variable cannot silently override the wizard's choice.
+if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+    if [ "$TELEGRAM_MODE" = "headless" ]; then
+        export TELEGRAM_MODE="headless"
+    else
+        unset TELEGRAM_MODE
+    fi
+    if [ "$TELEGRAM_VOICE" = "1" ]; then
+        export TELEGRAM_VOICE="1"
+    else
+        unset TELEGRAM_VOICE
+    fi
 else
-    unset TELEGRAM_MODE
+    while IFS= read -r _tg_var; do
+        [ -n "$_tg_var" ] && unset "$_tg_var"
+    done < <(compgen -v TELEGRAM_ || true)
 fi
-if [ "$TELEGRAM_VOICE" = "1" ]; then
-    export TELEGRAM_VOICE="1"
-else
-    unset TELEGRAM_VOICE
-fi
-[ -n "$TELEGRAM_BOT_TOKEN" ] || unset TELEGRAM_BOT_TOKEN
-[ -n "$TELEGRAM_CHAT_ID" ] || unset TELEGRAM_CHAT_ID
 
 echo
 printf '  %-16s %-8s %-10s %-10s\n' AGENT CLI MODE ACCOUNT

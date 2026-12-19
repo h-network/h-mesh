@@ -21,6 +21,7 @@ if _out:
                     "modules": sorted(daemon_modules),
                     "TELEGRAM_MODE": env.get("TELEGRAM_MODE"),
                     "TELEGRAM_VOICE": env.get("TELEGRAM_VOICE"),
+                    "telegram_env_keys": sorted(k for k in env if k.startswith("TELEGRAM_")),
                 }, handle)
 
     _daemons.start_daemons = _record

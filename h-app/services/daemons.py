@@ -218,10 +218,15 @@ def _read_pid(pidfile: Path) -> PidRead:
         text = pidfile.read_text()
     except FileNotFoundError:
         return PidRead(pid=None)
+    except OSError:
+        return PidRead(pid=None, corrupt=True)
     try:
-        return PidRead(pid=int(text.strip()))
+        pid = int(text.strip())
     except ValueError:
         return PidRead(pid=None, corrupt=True)
+    if pid <= 0:
+        return PidRead(pid=None, corrupt=True)
+    return PidRead(pid=pid)
 
 
 def _identity_path(pidfile: Path) -> Path:
@@ -283,13 +288,16 @@ def _owned_start_time(
         return None, "unverified"
     if not isinstance(identity, dict) or (
         identity.get("v") != 1
+        or not isinstance(identity.get("pid"), int)
+        or isinstance(identity.get("pid"), bool)
         or identity.get("pid") != pid
         or identity.get("name") != name
         or not isinstance(identity.get("module"), str)
         or not identity.get("module")
         or not isinstance(identity.get("start_time"), str)
+        or not identity.get("start_time")
     ):
-        return None, "mismatch"
+        return None, "unverified"
     current_start_time = _process_start_time(pid)
     if current_start_time is None:
         return None, "unverified"
@@ -350,6 +358,7 @@ def _stop_one(
     log: Callable[[str], None],
     env: dict | None = None,
     quiet_if_absent: bool = False,
+    strict: bool = False,
 ) -> str | None:
     """Stop one daemon by pidfile. Returns ``None`` on success, or an error
     reason if the process could not be verified or stopped."""
@@ -359,6 +368,10 @@ def _stop_one(
         # -- re-checking existence here would reopen the exact TOCTOU
         # window _read_pid's single read attempt exists to close.
         if pid_read.corrupt:
+            if strict:
+                reason = f"{name}: pidfile {pidfile} is corrupt; refusing to remove or replace unverified daemon"
+                log(f"  • {reason}")
+                return reason
             log(f"  • {name}: pidfile {pidfile} did not contain a pid, removing")
             _remove_pidfiles(pidfile)
         elif not quiet_if_absent:
@@ -450,7 +463,7 @@ def stop_daemons(
     """
     failures: list[str] = []
     for name in ALL_DAEMON_MODULES:
-        err = _stop_one(name, run_dir / f"{name}.pid", log=log, env=env)
+        err = _stop_one(name, run_dir / f"{name}.pid", log=log, env=env, strict=strict)
         if err is not None:
             failures.append(err)
     if strict and failures:
@@ -479,7 +492,9 @@ def stop_disabled_daemons(
     for name in ALL_DAEMON_MODULES:
         if name in enabled_names:
             continue
-        err = _stop_one(name, run_dir / f"{name}.pid", log=log, env=env, quiet_if_absent=True)
+        err = _stop_one(
+            name, run_dir / f"{name}.pid", log=log, env=env, quiet_if_absent=True, strict=True,
+        )
         if err is not None:
             failures.append(err)
     if failures:
