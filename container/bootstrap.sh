@@ -905,7 +905,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
             read -rsp "  Telegram Bot Token (required, blank to skip): " IN_TG_TOKEN; echo
         fi
         TELEGRAM_BOT_TOKEN="${IN_TG_TOKEN:-$_cur_tg_token}"
-        read -rp "  Telegram Chat ID (required)${_cur_tg_chat:+ [$_cur_tg_chat]}: " IN_TG_CHAT
+        IFS= read -rp "  Telegram Chat ID (required)${_cur_tg_chat:+ [$_cur_tg_chat]}: " IN_TG_CHAT
         TELEGRAM_CHAT_ID="${IN_TG_CHAT:-$_cur_tg_chat}"
         if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
             if [ "$_tg_mode_cur" = "headless" ]; then
@@ -921,7 +921,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
             else
                 if [[ "$TELEGRAM_CHAT_ID" == *,* ]]; then
                     echo "  note: classic Telegram mode requires a single Chat ID (not a comma-separated list)."
-                    read -rp "  Single Telegram Chat ID for classic mode: " IN_TG_CHAT_CLASSIC
+                    IFS= read -rp "  Single Telegram Chat ID for classic mode: " IN_TG_CHAT_CLASSIC
                     TELEGRAM_CHAT_ID="${IN_TG_CHAT_CLASSIC:-$TELEGRAM_CHAT_ID}"
                 fi
                 validate_telegram_chat_id "$TELEGRAM_CHAT_ID" "classic" || exit 2

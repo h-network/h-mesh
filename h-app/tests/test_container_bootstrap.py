@@ -1422,15 +1422,28 @@ def test_bootstrap_interactive_headless_telegram_mode_switching_and_explicit_dis
     assert "TELEGRAM_MODE=headless" in env_file.read_text()
     assert "TELEGRAM_CHAT_ID=123, -55" in env_file.read_text()
 
-    # 3. Switching headless (CSV) -> classic leaving single-ID re-prompt blank fails closed.
+    # 3. Switching headless (CSV) -> classic leaving single-ID re-prompt blank or padded fails closed.
     log.write_text("")
-    out_bad_sw, code_bad_sw = _bootstrap_wizard(
-        env_file, env, [*pre_tg, "y", "", "", "n", ""]
-    )
-    assert code_bad_sw == 2, out_bad_sw
-    assert "Single Telegram Chat ID for classic mode" in out_bad_sw
-    assert "up -d" not in log.read_text()
-    assert "TELEGRAM_MODE=headless" in env_file.read_text()
+    for bad_reprompt in ("", " 123 ", "\t-55", "123\t"):
+        out_bad_sw, code_bad_sw = _bootstrap_wizard(
+            env_file, env, [*pre_tg, "y", "", "", "n", bad_reprompt]
+        )
+        assert code_bad_sw == 2, f"{bad_reprompt!r}: {out_bad_sw}"
+        assert "Single Telegram Chat ID for classic mode" in out_bad_sw
+        assert "up -d" not in log.read_text()
+        assert "TELEGRAM_MODE=headless" in env_file.read_text()
+        assert "TELEGRAM_CHAT_ID=123, -55" in env_file.read_text()
+
+    # Initial Chat ID prompt in classic mode also rejects space/tab-padded inputs via PTY.
+    for bad_initial in (" 123 ", "\t-55", "123\t", "   "):
+        out_bad_init, code_bad_init = _bootstrap_wizard(
+            env_file, env, [*pre_tg, "y", "", bad_initial, "n"]
+        )
+        assert code_bad_init == 2, f"{bad_initial!r}: {out_bad_init}"
+        assert "invalid TELEGRAM_CHAT_ID" in out_bad_init
+        assert "up -d" not in log.read_text()
+        assert "TELEGRAM_MODE=headless" in env_file.read_text()
+        assert "TELEGRAM_CHAT_ID=123, -55" in env_file.read_text()
 
     # 4. Switching headless (CSV) -> classic supplying a single chat ID writes explicit TELEGRAM_MODE=classic.
     out_ok_sw, code_ok_sw = _bootstrap_wizard(
