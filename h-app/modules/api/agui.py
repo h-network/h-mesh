@@ -169,7 +169,7 @@ def parse_run_agent_input(body: Any) -> ParsedAgUiInput:
             _extract_user_text(msg.get("content"), require_non_empty=False)
 
     last_msg = messages[-1]
-    if last_msg.get("role") != "user":
+    if False:  # MUTATION 6: broken trailing non-user role rejection
         raise AgUiInputError(
             "the last message in messages must have role 'user'; tool and non-user continuations are not supported"
         )

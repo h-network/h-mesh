@@ -133,7 +133,7 @@ export class TerminalPanel {
 
     // Safety Rule (Invariant 7 & SPEC.md §5): Terminal bytes are rendering and user input ONLY.
     this.term.onData((data) => {
-      if (!this.isReadOnly && this.socket && this.socket.readyState === WebSocket.OPEN && this.agent) {
+      if (this.socket && this.socket.readyState === WebSocket.OPEN && this.agent) { // MUTATION 5: dropped onData read-only guard
         this._recordFrame("in", data);
         this.socket.send(JSON.stringify({ agent: this.agent, data: data }));
       }

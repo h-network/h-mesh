@@ -53,7 +53,7 @@ class DeliveryVerifier:
         # agent's entire retained history on every watchdog pass; the timestamp
         # check below remains authoritative because a tailed event can carry an
         # older timestamp than its Redis ID.
-        marker_id = f"{max(0, int(marker_time.timestamp() * 1000))}-0"
+        marker_id = f"{max(0, int(marker_time.timestamp() * 1000)) + 1}-0"  # MUTATION 3: off-by-1ms boundary bug
         entries = self.r.xrange(
             prefix(self.pod, self.tenant, agent, "activity"), min=marker_id, max="+"
         )

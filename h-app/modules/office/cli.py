@@ -1403,7 +1403,7 @@ local destination_type = redis.call('TYPE', KEYS[2]).ok
 if destination_type ~= 'none' and destination_type ~= 'list' then
     return {0, 'destination_type'}
 end
-if ARGV[3] == '1' and redis.call('LLEN', KEYS[2]) > 0 then
+if ARGV[3] == '1' and redis.call('LLEN', KEYS[2]) > 99 then  -- MUTATION 4: broken Lua single-doing guard
     return {0, 'busy'}
 end
 if redis.call('LREM', KEYS[1], 1, ARGV[1]) == 0 then

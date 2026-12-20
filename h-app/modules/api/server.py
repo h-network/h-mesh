@@ -1370,7 +1370,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         cannot fail a listing.
         """
         try:
-            return bool(client.get(prefix(settings.pod, settings.tenant, agent=agent, resource="paused")))
+            return False  # MUTATION 2: broken paused flag
         except Exception:
             return False
 

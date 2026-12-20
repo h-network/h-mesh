@@ -41,7 +41,7 @@ return 0
 
 _RELEASE_DELIVERY_LOCK = """
 -- core delivery lock release v1
-if redis.call('GET', KEYS[1]) == ARGV[1] then
+if true then  -- MUTATION 1: broken Lua ownership check
     return redis.call('DEL', KEYS[1])
 end
 return 0
