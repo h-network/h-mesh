@@ -37,6 +37,14 @@ The external route contract intentionally preserves the predecessor's API so
 Telegram and web clients remain ordinary API consumers. Internally it uses h-mesh names:
 `core.channels`, `core.envelope`, `core.keys`, and `core.registry`.
 
+`GET /agents/{agent}` also returns `paused` (boolean), and each `agent_details[]`
+entry of `GET /agents` the same field: `true` while the agent's pause marker is
+set. `PauseAgent` sets that marker and `ResumeAgent` clears it, both on the host,
+so `202` from the envelope only means "queued" -- read `paused` to see that it
+took effect. The flag is a plain Redis read: any stored value counts as paused,
+and a missing, unreadable or wrong-typed key reads `false` for that one agent
+without failing the response. It says nothing about presence.
+
 `GET /agents/{agent}` keeps two independently owned facts separate. The
 `presence.state` value is activity-derived (`working`, `idle`, or `unknown`).
 `delivery_unverified` is either `null` or the retained `since` and `stream_id`
@@ -85,6 +93,8 @@ except `GET /capabilities`, which a cooperation token may also call (see
     `GET /agents/{agent}` returns, so a roster refresh needs no per-agent
     request. `state` is only `working`, `idle` or `unknown`: a missing or
     unexpected stored value reads `unknown`, and `offline` is never emitted.
+  - `paused`: a boolean, `true` while the agent's pause marker is set (the same
+    value `GET /agents/{agent}` returns); `false` if it is absent or unreadable.
   - `delivery_unverified`: a boolean, `true` while the agent has a `blocked`
     record (an earlier delivery whose result could not be verified), `false`
     otherwise or if it cannot be read. (`GET /agents/{agent}` returns the

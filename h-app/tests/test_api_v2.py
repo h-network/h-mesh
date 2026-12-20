@@ -632,7 +632,7 @@ class CoopAndOpenApiTests(unittest.TestCase):
         self.assertEqual(get("/whoami"), {"office": "test/office", "participant": None, "kinds": ["*"], "api": 1})
         self.assertEqual(sorted(get("/agents")), ["agent_details", "agents"])
         status = get("/agents/bob")
-        self.assertEqual(sorted(status), ["agent", "delivery_unverified", "depths", "ingress_stalled", "port_type", "presence"])
+        self.assertEqual(sorted(status), ["agent", "delivery_unverified", "depths", "ingress_stalled", "paused", "port_type", "presence"])
         self.assertEqual(sorted(status["depths"]), ["dead", "egress", "ingress"])
 
 
