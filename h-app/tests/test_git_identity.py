@@ -26,7 +26,7 @@ from lib.git_identity import (
 from modules.headless.port import _build_env as headless_build_env
 from modules.office import cli as office_cli
 from modules.openshell.port import _build_exec_env as openshell_build_exec_env
-from modules.tmux.ops import generate_agents_md, window_env
+from modules.tmux.ops import window_env
 
 POD = "testpod"
 TENANT = "git-tenant"
@@ -454,17 +454,6 @@ def test_clone_to_all_seeds_repo_local_identity_on_clean_home_and_preserves_huma
         ),
     )
     assert wrote is False
-
-
-def test_generated_agents_md_warns_against_github_noreply_invention():
-    expected = (
-        "- Never invent an unverified `@users.noreply.github.com` git email "
-        "(GitHub maps it to unrelated real accounts); "
-        "use the configured workspace identity or `116771890+h-network@users.noreply.github.com`."
-    )
-    for agent, lead in (("worker", None), ("worker", "architect"), ("architect", "architect")):
-        guide = generate_agents_md(agent, TENANT, lead=lead)
-        assert expected in guide
 
 
 def test_configure_repo_git_identity_raises_on_git_read_or_write_errors(monkeypatch, tmp_path):

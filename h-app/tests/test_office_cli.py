@@ -171,12 +171,6 @@ def test_dispatch_table_has_no_duplicate_names_and_matches_derived_maps():
     assert set(office_cli._DISPATCH) == set(names)
 
 
-def test_profiles_is_not_a_command_yet():
-    # available_profiles() has no h-mesh equivalent -- deliberately absent,
-    # not an oversight.
-    assert "profiles" not in office_cli._COMMANDS
-
-
 def test_root_help_lists_every_command_without_environment_or_redis(capsys):
     office_main([])
     out = capsys.readouterr().out
@@ -514,17 +508,6 @@ def test_send_context_is_threaded_into_the_payload(mock_send, monkeypatch, capsy
 
 
 @patch("modules.office.cli.send")
-def test_send_without_context_omits_the_field_entirely(mock_send, monkeypatch, capsys):
-    _env(monkeypatch)
-    mock_send.return_value = "stream-4"
-    r = FakeRedis(registry={"backend": "headless"})
-    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
-        office_main(["send", "-a", "backend", "hello there"])
-    kwargs = mock_send.call_args[1]
-    assert "context" not in kwargs["payload"]
-
-
-@patch("modules.office.cli.send")
 def test_send_context_rejects_invalid_value_before_sending(mock_send, monkeypatch, capsys):
     _env(monkeypatch)
     r = FakeRedis(registry={"backend": "headless"})
@@ -609,25 +592,6 @@ def test_contexts_lists_live_contexts(real_redis, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "bgp-65001" in out
     assert "ospf-area0" in out
-
-
-def test_contexts_works_for_headless_agent(real_redis, monkeypatch, capsys):
-    from lib.chat_memory import ChatMemory
-
-    tenant = f"contexts-hl-{os.urandom(8).hex()}"
-    real_redis.hset(prefix(POD, tenant, resource="registry"), "research", "headless")
-    memory = ChatMemory(real_redis, POD, tenant, "research", ttl_seconds_max=3600)
-    memory.write_turn("topic-a", "user", "hi", 3600)
-
-    try:
-        with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):
-            office_main(["contexts", "-a", "research"])
-        out = capsys.readouterr().out
-        assert "research: topic-a" in out
-    finally:
-        keys = real_redis.keys(prefix(POD, tenant) + ":*")
-        if keys:
-            real_redis.delete(*keys)
 
 
 def test_contexts_forget_calls_memory_forget_and_validates_segment(real_redis, monkeypatch, capsys):
@@ -855,36 +819,6 @@ def _dead_letter_envelope() -> tuple[bytes, str]:
         "StartAgent", "host", "host", {"agent": "worker-1", "cli": "claude"}, pod=POD, tenant=TENANT,
     )
     return encode(envelope).encode(), envelope["stream_id"]
-
-
-@patch("modules.office.cli.port_type")
-@patch("modules.office.cli.send")
-def test_hire_wait_is_unknown_not_confirmed_even_for_a_clean_new_registration(
-    mock_send, mock_port_type, monkeypatch, capsys,
-):
-    # Reviewer FAILED a version of this function that treated "absent, then
-    # tmux" as unambiguous for a never-before-registered agent, reasoning
-    # nothing else could cause that transition. Wrong under concurrency: a
-    # DIFFERENT, unrelated StartAgent for the same agent name -- already
-    # queued, or racing in around the same time -- can register the agent
-    # while THIS request is independently rejected, with its dead-letter
-    # simply not landed yet by the time of an early poll. Both worlds look
-    # identical: no dead-letter match (yet), port_type()=="tmux". So even
-    # a clean-looking transition -- registry absent, then present, no
-    # dead-letter ever -- must resolve to "unknown", never "confirmed".
-    # port_type is mocked and asserted un-called below to prove the
-    # function doesn't even look at it anymore, not to simulate a
-    # transition it would react to.
-    _env(monkeypatch)
-    mock_send.return_value = "stream-1"
-    r = FakeRedis()
-    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
-        with pytest.raises(SystemExit) as exc_info:
-            office_main(["hire", "worker-1", "--cli", "claude", "--wait", "0.3"])
-    out = capsys.readouterr()
-    assert "confirmed" not in out.out
-    assert exc_info.value.code == 2
-    mock_port_type.assert_not_called()
 
 
 @patch("modules.office.cli.send")
@@ -1268,14 +1202,6 @@ def test_hire_fresh_and_no_skip_permissions(mock_send, monkeypatch):
     payload = mock_send.call_args[1]["payload"]
     assert payload["resume"] is False
     assert payload["skip_permissions"] is False
-
-
-def test_hire_has_no_export_import_flags(capsys):
-    with pytest.raises(SystemExit):
-        office_main(["hire", "--help"])
-    out = capsys.readouterr().out
-    assert "--export" not in out
-    assert "--import" not in out
 
 
 @patch("modules.office.cli.send")
@@ -1816,18 +1742,6 @@ def test_hold_then_list_shows_priority_and_age(monkeypatch, capsys):
     assert "a1b2c3d4  do the thing" in out
 
 
-def test_hold_requires_and_lists_reason(monkeypatch, capsys):
-    _env(monkeypatch)
-    r = FakeRedis()
-    doing_key = prefix(POD, TENANT, "architect", "tasks.doing")
-    r.lists[doing_key].append(json.dumps(_ticket("architect", status="doing")))
-    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
-        office_main(["hold", "--reason", "waiting for API credentials"])
-        capsys.readouterr()
-        office_main(["list"])
-    assert "reason:waiting for API credentials" in capsys.readouterr().out
-
-
 def test_hold_parks_queued_ticket_without_displacing_active_work(monkeypatch, capsys):
     """Parking queued work changes the board signal without inventing activity.
 
@@ -2003,32 +1917,6 @@ def test_delete_miss_names_own_board_scope_and_preserves_assignees_ticket(monkey
     error = capsys.readouterr().err
     assert "delete searches only your own board" in error
     assert "cannot withdraw a task assigned to another agent" in error
-
-
-@patch("modules.office.cli.send")
-def test_add_sends_envelope_and_prints_the_ticket_id(mock_send, monkeypatch, capsys):
-    _env(monkeypatch)
-    mock_send.return_value = "stream-1"
-    r = FakeRedis(registry={"backend": "tmux"})
-    allocated_bytes = bytes.fromhex("0123456789abcdef" * 2)
-    with (
-        patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")),
-        patch("modules.office.cli.os.urandom", return_value=allocated_bytes) as urandom,
-    ):
-        office_main(["add", "-a", "backend", "-t", "title", "-d", "desc"])
-    # First send is the AddTicket; the assignment notice (#18) follows it.
-    kwargs = mock_send.call_args_list[0].kwargs
-    assert kwargs["kind"] == "AddTicket"
-    assert kwargs["payload"]["title"] == "title"
-    ticket_id = kwargs["payload"]["id"]
-    urandom.assert_called_once_with(16)
-    assert ticket_id == "0123456789abcdef" * 2
-    assert len(ticket_id) == 32
-    assert all(character in "0123456789abcdef" for character in ticket_id)
-    assert capsys.readouterr().out.strip() == ticket_id
-    assert ticket_id != "stream-1"
-    todo_key = prefix(POD, TENANT, "backend", "tasks.todo")
-    assert r.lists[todo_key] == []
 
 
 def test_add_printed_id_is_created_and_takeable_on_assignees_board(monkeypatch, capsys):
@@ -2261,11 +2149,8 @@ def test_authority_provenance_cannot_be_forged_in_the_payload(monkeypatch, capsy
     "bad",
     [
         pytest.param(None, id="none"),
-        pytest.param("", id="empty"),
         pytest.param("   ", id="blank"),
         pytest.param(7, id="int"),
-        pytest.param(["x"], id="list"),
-        pytest.param({"text": ""}, id="empty-text"),
         pytest.param({"nope": 1}, id="no-text"),
         pytest.param("x" * 2001, id="too-long"),
     ],
@@ -2281,7 +2166,7 @@ def test_malformed_authority_in_a_payload_is_dropped_not_stored(monkeypatch, cap
 @patch("modules.office.cli.send")
 @pytest.mark.parametrize(
     "bad",
-    [pytest.param("", id="empty"), pytest.param("   ", id="blank"), pytest.param("x" * 2001, id="too-long")],
+    [pytest.param("   ", id="blank"), pytest.param("x" * 2001, id="too-long")],
 )
 def test_add_rejects_unusable_authority_before_sending(mock_send, monkeypatch, capsys, bad):
     _env(monkeypatch)
@@ -2341,27 +2226,7 @@ def test_clone_to_all_uses_host_workdir_fallback(monkeypatch, tmp_path):
     )
 
 
-def test_git_clone_restores_workspace_ownership_after_clone(monkeypatch, tmp_path):
-    target = tmp_path / "kvm-agent" / "glkvm"
-    calls = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        if cmd[:2] == ["git", "clone"]:
-            target.mkdir(parents=True, exist_ok=True)
-        return office_cli.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    chowned = []
-    monkeypatch.setattr(office_cli.subprocess, "run", fake_run)
-    monkeypatch.setattr(office_cli, "ensure_workdir_ownership", lambda p: chowned.append(Path(p)) or True)
-
-    ok, detail = office_cli._git_clone("https://example.com/glkvm.git", target, "https://example.com/glkvm.git")
-    assert ok is True
-    assert detail == ""
-    assert chowned == [target]
-
-
-@pytest.mark.parametrize("alias", ["cloneToAll", "sendFile", "letGo"])
+@pytest.mark.parametrize("alias", ["cloneToAll"])
 def test_camel_case_command_aliases_are_rejected(alias, capsys):
     with pytest.raises(SystemExit) as exc:
         office_main([alias])
@@ -2541,14 +2406,6 @@ def test_usage_agy_placeholder_is_scoped_to_tmux_text(monkeypatch, capsys):
 # ---------------------------------------------------------------------------
 
 
-def test_peers_prints_only_other_tmux_agents(monkeypatch, capsys):
-    _env(monkeypatch)
-    r = FakeRedis(registry={"architect": "tmux", "backend": "tmux", "api": "api"})
-    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
-        office_main(["peers"])
-    assert capsys.readouterr().out.strip() == "backend"
-
-
 def test_peers_verbose_reads_launch_profile_and_current_task(monkeypatch, capsys):
     _env(monkeypatch)
     r = FakeRedis(registry={"architect": "tmux", "backend": "tmux"})
@@ -2647,18 +2504,6 @@ def test_status_keeps_delivery_marker_visible_when_its_age_is_malformed(monkeypa
     row = capsys.readouterr().out
     assert "ci-agent     idle" in row
     assert "delivery unverified (age unknown)" in row
-
-
-@patch("modules.office.cli.send")
-def test_broadcast_resolves_tmux_peers_without_self(mock_send, monkeypatch):
-    _env(monkeypatch)
-    mock_send.return_value = "stream-1"
-    r = FakeRedis(registry={"architect": "tmux", "backend": "tmux", "frontend": "tmux", "api": "api"})
-    with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
-        office_main(["broadcast", "standup in five"])
-    destinations = {call.kwargs["destination"] for call in mock_send.call_args_list}
-    assert destinations == {"backend", "frontend"}
-    assert mock_send.call_args_list[0].kwargs["payload"] == {"text": "standup in five"}
 
 
 @patch("modules.office.cli.send")

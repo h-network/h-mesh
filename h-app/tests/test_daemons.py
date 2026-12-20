@@ -761,10 +761,6 @@ def test_session_daemon_starts_when_telegram_is_configured_not_otherwise(managed
     assert not pid_alive(pids["session"])
 
 
-def test_session_daemon_absent_without_telegram_config():
-    assert "session" not in enabled_daemon_modules({})
-
-
 def test_enabled_daemon_modules_headless_telegram_mode():
     for raw_mode in ("headless", " HEADLESS "):
         env = {

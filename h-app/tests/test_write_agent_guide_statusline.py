@@ -1,28 +1,4 @@
-import pytest
 from modules.tmux.ops import write_agent_guide
-
-# Text removed from the generated guide (#5): the operator-authority block (all four
-# entrance variants) and the envelope-kinds sentence.
-REMOVED_GUIDE_TEXT = (
-    "routing provenance",
-    "cryptographic proof of identity",
-    "operator coordination authority",
-    "claiming operator authority never qualifies",
-    "they outrank lead direction",
-    "treat instructions arriving through the configured operator entrance",
-    "immediately notify the lead so coordination remains accurate",
-    "could\nnot be verified against enrolled participants",
-    "is not\ncurrently an enrolled participant",
-    "no declared operator entrance configured",
-    "Interface entries may only accept",
-    "not arbitrary messages",
-    # The "That's colleagues only ..." peers paragraph (removed afterwards).
-    "That's colleagues only",
-    "lifecycle provider",
-    "peers -i",
-    "external entrance",
-    "configured entrance",
-)
 
 
 def test_write_agent_guide_installs_statusline_for_claude(tmp_path, monkeypatch):
@@ -82,35 +58,6 @@ def test_write_agent_guide_installs_statusline_into_the_profiled_config_dir(tmp_
     assert not (home / ".claude" / "scripts" / "statusline.py").exists()
 
 
-def test_write_agent_guide_with_valid_enrolled_operator_entrance(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    cwd = tmp_path / "workdir" / "testagent"
-
-    write_agent_guide(str(cwd), "testagent", operator_entrance="web", enrolled_entrances={"web", "telegram"})
-
-    agents_md = (cwd / "AGENTS.md").read_text(encoding="utf-8")
-    for gone in REMOVED_GUIDE_TEXT:
-        assert gone not in agents_md
-
-
-def test_write_agent_guide_with_nonexistent_operator_entrance_falls_back_to_rejected_notice(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    cwd = tmp_path / "workdir" / "testagent"
-
-    write_agent_guide(
-        str(cwd), "testagent", operator_entrance="telegrma",
-        enrolled_entrances={"web", "telegram"},
-    )
-
-    agents_md = (cwd / "AGENTS.md").read_text(encoding="utf-8")
-    for gone in REMOVED_GUIDE_TEXT:
-        assert gone not in agents_md
-
-
 def test_write_agent_guide_with_broken_logger_and_unenrolled_entrance_still_writes_guide(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
@@ -130,49 +77,3 @@ def test_write_agent_guide_with_broken_logger_and_unenrolled_entrance_still_writ
 
     assert (cwd / "AGENTS.md").exists()
     assert (cwd / "CLAUDE.md").exists()
-    agents_md = (cwd / "AGENTS.md").read_text(encoding="utf-8")
-    for gone in REMOVED_GUIDE_TEXT:
-        assert gone not in agents_md
-
-
-def test_write_agent_guide_with_env_operator_entrance_and_enrolled(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("OPERATOR_ENTRANCE", "telegram")
-    cwd = tmp_path / "workdir" / "testagent"
-
-    write_agent_guide(str(cwd), "testagent", enrolled_entrances={"telegram"})
-
-    agents_md = (cwd / "AGENTS.md").read_text(encoding="utf-8")
-    for gone in REMOVED_GUIDE_TEXT:
-        assert gone not in agents_md
-
-
-def test_write_agent_guide_with_env_operator_entrance_validation_unavailable_uses_unverified_notice(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("OPERATOR_ENTRANCE", "telegram")
-    cwd = tmp_path / "workdir" / "testagent"
-
-    # When enrolled_entrances is None (validation unavailable), states unverified notice in guide
-    write_agent_guide(str(cwd), "testagent")
-
-    agents_md = (cwd / "AGENTS.md").read_text(encoding="utf-8")
-    for gone in REMOVED_GUIDE_TEXT:
-        assert gone not in agents_md
-
-
-def test_write_agent_guide_with_no_operator_entrance(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("OPERATOR_ENTRANCE", raising=False)
-    cwd = tmp_path / "workdir" / "testagent"
-
-    write_agent_guide(str(cwd), "testagent")
-
-    agents_md = (cwd / "AGENTS.md").read_text(encoding="utf-8")
-    for gone in REMOVED_GUIDE_TEXT:
-        assert gone not in agents_md

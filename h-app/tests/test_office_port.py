@@ -50,55 +50,40 @@ def test_late_validation_rejection_writes_nothing_and_is_dead_letterable():
 
 
 @patch("modules.office.port.receive")
-def test_deliver_office_registers_all_lifecycle_openers(mock_receive):
+@patch("modules.office.port.start_agent")
+@patch("modules.office.port.run_tmux", return_value=(0, "", ""))
+@patch("modules.office.port.resume_agent")
+def test_deliver_office_wires_lifecycle_openers(mock_resume, mock_tmux, mock_start, mock_receive):
     r = MagicMock()
-    port.deliver_office(r, pod=POD, tenant=TENANT, agent="host")
+    r.hget.return_value = None
+    port.deliver_office(
+        r, pod=POD, tenant=TENANT, agent="host", session_name="session", socket="sock"
+    )
 
     kwargs = mock_receive.call_args.kwargs
-    assert set(kwargs["openers"]) == {
-        "StartAgent", "StopAgent", "PauseAgent", "ResumeAgent"
-    }
+    openers = kwargs["openers"]
+    assert set(openers) == {"StartAgent", "StopAgent", "PauseAgent", "ResumeAgent"}
     assert kwargs["module"] == "office"
     assert kwargs["timeout"] == 0
     assert kwargs["blocking"] is False
 
-
-@patch("modules.office.port.receive")
-@patch("modules.office.port.start_agent")
-def test_start_opener_injects_catalog_and_replace_window(mock_start, mock_receive):
-    r = MagicMock()
-    port.deliver_office(
-        r, pod=POD, tenant=TENANT, agent="host", session_name="session", socket="sock"
-    )
-    envelope = {"kind": "StartAgent", "payload": {"agent": "new-agent"}}
-    mock_receive.call_args.kwargs["openers"]["StartAgent"](envelope)
-
-    kwargs = mock_start.call_args.kwargs
-    assert kwargs["envelope"] is envelope
-    assert kwargs["available_profiles"](POD, TENANT) is None
+    start_env = {"kind": "StartAgent", "payload": {"agent": "new-agent"}}
+    openers["StartAgent"](start_env)
+    start_kw = mock_start.call_args.kwargs
+    assert start_kw["envelope"] is start_env
+    assert start_kw["available_profiles"](POD, TENANT) is None
     with patch("modules.office.port.kill_window", return_value=(0, "", "")) as kill:
-        kwargs["replace_window"]("new-agent")
+        start_kw["replace_window"]("new-agent")
     kill.assert_called_once_with("session", "new-agent", socket="sock")
 
-
-@patch("modules.office.port.receive")
-@patch("modules.office.port.run_tmux", return_value=(0, "", ""))
-@patch("modules.office.port.resume_agent")
-def test_resume_opener_injects_tmux_resume_and_kick(mock_resume, mock_tmux, mock_receive):
-    r = MagicMock()
-    port.deliver_office(
-        r, pod=POD, tenant=TENANT, agent="host", session_name="session", socket="sock"
-    )
-    envelope = {"kind": "ResumeAgent", "payload": {"agent": "bob"}}
-    mock_receive.call_args.kwargs["openers"]["ResumeAgent"](envelope)
-
-    kwargs = mock_resume.call_args.kwargs
-    kwargs["resume_window"]("bob")
+    openers["ResumeAgent"]({"kind": "ResumeAgent", "payload": {"agent": "bob"}})
+    resume_kw = mock_resume.call_args.kwargs
+    resume_kw["resume_window"]("bob")
     mock_tmux.assert_called_once_with(
         "send-keys", "-t", "session:bob", "startAgent --resume", "Enter", socket="sock"
     )
     with patch("modules.office.port.subprocess.Popen") as popen:
-        kwargs["kick_agent"]("bob")
+        resume_kw["kick_agent"]("bob")
     popen.assert_called_once_with([sys.executable, "-m", "modules.tmux.port", "bob"])
 
 

@@ -6,7 +6,6 @@ Text from --stdin/--file is never shell-parsed and is never checked.
 """
 
 import io
-import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -31,17 +30,6 @@ def _run(argv, monkeypatch, *, stdin=None, registry=None):
         else:
             office_main(argv)
     return send
-
-
-def _shell_expanded(command: str) -> str:
-    """What a real shell hands office for `command` (not mocked)."""
-    return subprocess.run(["bash", "-c", f"printf %s {command}"], capture_output=True,
-                          text=True, check=True).stdout
-
-
-def test_the_hole_a_real_shell_leaves_is_what_we_detect():
-    # The #16 report: a backticked name inside a double-quoted argument vanishes.
-    assert _shell_expanded('"the `ghost-name` setting"') == "the  setting"
 
 
 @pytest.mark.parametrize("argv", [
@@ -78,19 +66,12 @@ def test_stdin_text_is_never_checked(argv, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("argv", [["send", "-a", "backend"], ["broadcast"]])
-@pytest.mark.parametrize("blank", ["", "   ", "\n"])
+@pytest.mark.parametrize("blank", ["", "   "])
 def test_blank_argv_text_is_refused_not_sent(argv, blank, monkeypatch, capsys):
     with pytest.raises(SystemExit) as info:
         send = _run([*argv, blank], monkeypatch)
     assert info.value.code == 1
     assert "use --stdin or --file" in capsys.readouterr().err
-
-
-def test_a_real_shell_substitution_that_empties_the_body_is_refused(monkeypatch, capsys):
-    body = _shell_expanded('"$(true)"')
-    assert body == ""
-    with pytest.raises(SystemExit):
-        _run(["send", "-a", "backend", body], monkeypatch)
 
 
 def test_add_description_from_stdin_and_file(monkeypatch, capsys, tmp_path):

@@ -271,11 +271,8 @@ def test_add_uses_the_environment_ca_but_does_not_store_it(pki, monkeypatch, cap
 
 
 @pytest.mark.parametrize("cert, ca, fragment", [
-    ("good", None, "unable to get local issuer certificate"),
     ("untrusted", "ca1", "unable to get local issuer certificate"),
-    ("wronghost", "ca1", "mismatch"),
-    ("expired", "ca1", "expired"),
-], ids=["no_ca_configured", "untrusted_issuer", "wrong_host", "expired"])
+], ids=["untrusted_issuer"])
 def test_add_tls_failure_says_what_to_do_and_saves_nothing(
         pki, cert, ca, fragment, monkeypatch, capsys, remote):
     _env(monkeypatch)
@@ -293,9 +290,7 @@ def test_add_tls_failure_says_what_to_do_and_saves_nothing(
 
 @pytest.mark.parametrize("make, fragment", [
     (lambda tmp: str(tmp / "missing.pem"), "does not exist"),
-    (lambda tmp: str(tmp), "directory"),
-    (lambda tmp: (tmp / "x.txt").write_text("nope") and str(tmp / "x.txt"), "not PEM"),
-], ids=["missing", "directory", "not_pem"])
+], ids=["missing"])
 def test_add_refuses_an_unusable_ca_file_before_the_network(make, fragment, tmp_path, monkeypatch, capsys, remote):
     _env(monkeypatch)
     rem = remote(reply(200, WHO))

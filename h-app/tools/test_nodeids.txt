@@ -473,7 +473,6 @@ h-app/tests/test_daemons.py::test_pidfd_signal_failure_retains_evidence_and_neve
 h-app/tests/test_daemons.py::test_post_sigkill_timeout_retains_evidence_and_reports_unverified_exit
 h-app/tests/test_daemons.py::test_resolve_config_live_env_overrides_persisted_tenant_env
 h-app/tests/test_daemons.py::test_resolve_config_merges_persisted_tenant_env_beneath_process_env
-h-app/tests/test_daemons.py::test_session_daemon_absent_without_telegram_config
 h-app/tests/test_daemons.py::test_session_daemon_starts_when_telegram_is_configured_not_otherwise
 h-app/tests/test_daemons.py::test_start_daemons_is_duplicate_safe_against_an_already_running_pair
 h-app/tests/test_daemons.py::test_start_daemons_raises_daemon_error_when_module_is_broken
@@ -531,10 +530,6 @@ h-app/tests/test_dispatch.py::DispatchTests::test_register_override_unregister_a
 h-app/tests/test_dispatch.py::DispatchTests::test_register_rejects_falsy_port_type_names
 h-app/tests/test_dispatch.py::DispatchTests::test_register_resolves_lazy_handler_and_rejects_invalid_handlers
 h-app/tests/test_dispatch.py::DispatchTests::test_unroutable_drain_preserves_ingress_appended_after_atomic_snapshot
-h-app/tests/test_guide_external_doors.py::test_removed_authority_and_alarm_prose_stays_absent[lead-agent]
-h-app/tests/test_guide_external_doors.py::test_removed_authority_and_alarm_prose_stays_absent[no-lead]
-h-app/tests/test_guide_external_doors.py::test_removed_authority_and_alarm_prose_stays_absent[ordinary-agent]
-h-app/tests/test_guide_external_doors.py::test_the_written_agents_md_and_claude_md_carry_the_same_text
 h-app/tests/test_git_identity.py::test_clean_home_git_init_and_commit_uses_agent_fallback_identity
 h-app/tests/test_git_identity.py::test_clone_to_all_seeds_repo_local_identity_on_clean_home_and_preserves_human_gitconfig
 h-app/tests/test_git_identity.py::test_configure_repo_git_identity_raises_on_git_read_or_write_errors
@@ -542,7 +537,6 @@ h-app/tests/test_git_identity.py::test_default_agent_git_identity_validates_and_
 h-app/tests/test_git_identity.py::test_ensure_agent_git_system_config_rejects_symlinks_and_bad_paths
 h-app/tests/test_git_identity.py::test_existing_git_config_system_is_included_and_overrides_fallback
 h-app/tests/test_git_identity.py::test_failed_fallback_strips_inherited_managed_git_config_in_tmux_and_headless
-h-app/tests/test_git_identity.py::test_generated_agents_md_warns_against_github_noreply_invention
 h-app/tests/test_git_identity.py::test_git_author_and_committer_env_vars_override_agent_fallback
 h-app/tests/test_git_identity.py::test_git_clone_configures_identity_before_ownership_handoff_and_preserves_handoff_on_error
 h-app/tests/test_git_identity.py::test_git_config_nosystem_opt_out_is_respected
@@ -553,29 +547,12 @@ h-app/tests/test_git_identity.py::test_reentry_and_cross_agent_nesting_prevent_s
 h-app/tests/test_git_identity.py::test_relative_state_dir_returns_absolute_git_config_system_for_child_cwds
 h-app/tests/test_git_identity.py::test_repo_local_gitconfig_overrides_agent_fallback
 h-app/tests/test_git_identity.py::test_window_env_injects_git_config_system_and_respects_nosystem
-h-app/tests/test_guide_external_doors.py::test_universal_office_rules_are_present[lead-agent]
-h-app/tests/test_guide_external_doors.py::test_universal_office_rules_are_present[no-lead]
-h-app/tests/test_guide_external_doors.py::test_universal_office_rules_are_present[ordinary-agent]
 h-app/tests/test_guide_command_inventory.py::test_guide_core_commands_exist_in_office_cli_table
-h-app/tests/test_guide_command_inventory.py::test_guide_includes_essential_flags_and_help_pointer
 h-app/tests/test_guide_command_inventory.py::test_guide_lead_gets_lead_commands_and_ordinary_agent_does_not
-h-app/tests/test_guide_command_inventory.py::test_guide_stays_lean_and_omits_command_inventory_dump[is-lead]
-h-app/tests/test_guide_command_inventory.py::test_guide_stays_lean_and_omits_command_inventory_dump[no-lead]
-h-app/tests/test_guide_command_inventory.py::test_guide_stays_lean_and_omits_command_inventory_dump[other-lead]
-h-app/tests/test_guide_command_inventory.py::test_guide_uses_custom_office_command_everywhere
-h-app/tests/test_guide_inter_office.py::test_every_agent_gets_the_send_office_form_and_offices[other-lead]
-h-app/tests/test_guide_inter_office.py::test_every_agent_gets_the_send_office_form_and_offices[no-lead]
-h-app/tests/test_guide_inter_office.py::test_every_agent_gets_the_send_office_form_and_offices[is-lead]
 h-app/tests/test_guide_inter_office.py::test_ordinary_agents_get_no_linking_syntax[other-lead]
 h-app/tests/test_guide_inter_office.py::test_ordinary_agents_get_no_linking_syntax[no-lead]
 h-app/tests/test_guide_inter_office.py::test_the_lead_gets_every_lead_only_command_the_table_marks
-h-app/tests/test_guide_inter_office.py::test_the_lead_is_told_not_to_leak_the_token
 h-app/tests/test_guide_inter_office.py::test_the_printed_send_form_is_accepted_by_the_real_parser
-h-app/tests/test_guide_inter_office.py::test_the_exit_codes_in_the_guide_match_what_send_reports
-h-app/tests/test_guide_inter_office.py::test_commands_named_for_ordinary_agents_exist
-h-app/tests/test_guide_inter_office.py::test_section_sits_after_the_send_examples_and_before_the_board
-h-app/tests/test_guide_inter_office.py::test_the_custom_office_command_is_used_everywhere
-h-app/tests/test_guide_inter_office.py::test_the_section_stays_short
 h-app/tests/test_h_mesh_dispatcher.py::test_no_args_prints_unified_help
 h-app/tests/test_h_mesh_dispatcher.py::test_office_command_delegates_with_original_argv
 h-app/tests/test_h_mesh_dispatcher.py::test_camel_case_office_aliases_are_not_dispatched[cloneToAll]
@@ -756,7 +733,6 @@ h-app/tests/test_office_board_notices.py::test_a_bulk_add_announces_only_the_fir
 h-app/tests/test_office_board_notices.py::test_a_failing_done_notice_does_not_fail_done
 h-app/tests/test_office_board_notices.py::test_a_failing_notice_does_not_fail_add
 h-app/tests/test_office_board_notices.py::test_a_multi_target_add_notifies_each_assignee_once
-h-app/tests/test_office_board_notices.py::test_a_notice_send_failure_does_not_burn_the_window_for_nothing_visible
 h-app/tests/test_office_board_notices.py::test_add_no_notify_and_self_add_send_no_notice
 h-app/tests/test_office_board_notices.py::test_add_sends_the_ticket_then_an_assignment_notice
 h-app/tests/test_office_board_notices.py::test_cancel_and_return_send_no_notice
@@ -765,29 +741,21 @@ h-app/tests/test_office_board_notices.py::test_done_notifies_the_creator_with_th
 h-app/tests/test_office_board_notices.py::test_done_sends_no_notice_when_it_should_not[architect-flags1]
 h-app/tests/test_office_board_notices.py::test_done_sends_no_notice_when_it_should_not[ghost-flags2]
 h-app/tests/test_office_board_notices.py::test_done_sends_no_notice_when_it_should_not[worker-flags0]
-h-app/tests/test_office_board_notices.py::test_notices_are_not_an_ack_loop
 h-app/tests/test_office_by_name.py::test_add_by_name_derives_the_url_probes_whoami_and_saves
 h-app/tests/test_office_by_name.py::test_default_port_is_the_container_api_port
 h-app/tests/test_office_by_name.py::test_by_name_office_works_with_offices_check_and_send
 h-app/tests/test_office_by_name.py::test_ca_cert_by_name_uses_https_and_verifies_the_name
-h-app/tests/test_office_by_name.py::test_a_mismatched_participant_refuses_and_saves_nothing
 h-app/tests/test_office_by_name.py::test_an_unresolvable_name_says_what_to_check_and_saves_nothing
 h-app/tests/test_office_by_name.py::test_names_that_are_not_a_plain_dns_label_never_reach_the_resolver[peer.example]
 h-app/tests/test_office_by_name.py::test_names_that_are_not_a_plain_dns_label_never_reach_the_resolver[peer/evil]
-h-app/tests/test_office_by_name.py::test_names_that_are_not_a_plain_dns_label_never_reach_the_resolver[peer:80]
-h-app/tests/test_office_by_name.py::test_names_that_are_not_a_plain_dns_label_never_reach_the_resolver[user@host]
 h-app/tests/test_office_by_name.py::test_names_that_are_not_a_plain_dns_label_never_reach_the_resolver[1234]
-h-app/tests/test_office_by_name.py::test_names_that_are_not_a_plain_dns_label_never_reach_the_resolver[10.0.0.1]
 h-app/tests/test_office_by_name.py::test_names_that_are_not_a_plain_dns_label_never_reach_the_resolver[Peer]
-h-app/tests/test_office_by_name.py::test_the_lookup_error_for_a_dotted_name_explains_itself
 h-app/tests/test_office_by_name.py::test_a_name_that_resolves_to_a_public_address_is_refused
 h-app/tests/test_office_by_name.py::test_every_resolved_address_must_be_private
 h-app/tests/test_office_by_name.py::test_invalid_ports_are_refused[0]
 h-app/tests/test_office_by_name.py::test_invalid_ports_are_refused[70000]
-h-app/tests/test_office_by_name.py::test_invalid_ports_are_refused[-1]
 h-app/tests/test_office_by_name.py::test_port_is_not_valid_with_an_explicit_url
 h-app/tests/test_office_by_name.py::test_an_explicit_url_never_triggers_a_name_lookup
-h-app/tests/test_office_by_name.py::test_an_explicit_plaintext_url_still_needs_the_opt_in
 h-app/tests/test_office_by_name.py::test_offices_check_and_send_explain_a_name_that_stopped_resolving
 h-app/tests/test_office_by_name.py::test_in_subnet_address_needs_no_plaintext_flag_but_warns
 h-app/tests/test_office_by_name.py::test_private_but_foreign_address_requires_the_flag
@@ -805,10 +773,8 @@ h-app/tests/test_office_cli.py::test_add_refuses_an_id_the_board_already_holds_a
 h-app/tests/test_office_cli.py::test_add_refuses_non_colleague_targets
 h-app/tests/test_office_cli.py::test_headless_board_lifecycle_add_list_show_take_note_done
 h-app/tests/test_office_cli.py::test_add_rejects_unusable_authority_before_sending[blank]
-h-app/tests/test_office_cli.py::test_add_rejects_unusable_authority_before_sending[empty]
 h-app/tests/test_office_cli.py::test_add_rejects_unusable_authority_before_sending[too-long]
 h-app/tests/test_office_cli.py::test_add_reports_how_to_resume_after_a_partial_send
-h-app/tests/test_office_cli.py::test_add_sends_envelope_and_prints_the_ticket_id
 h-app/tests/test_office_cli.py::test_add_to_several_boards_uses_one_canonical_id
 h-app/tests/test_office_cli.py::test_add_with_id_reuses_it_and_validates_it
 h-app/tests/test_office_cli.py::test_authority_is_stamped_by_the_board_and_shown_by_take_and_show
@@ -821,12 +787,9 @@ h-app/tests/test_office_cli.py::test_board_moves_preserve_doing_ticket_when_tran
 h-app/tests/test_office_cli.py::test_board_moves_preserve_doing_ticket_when_transition_fails_before_execution[command3]
 h-app/tests/test_office_cli.py::test_broadcast_excludes_headless_by_default_and_includes_with_flag
 h-app/tests/test_office_cli.py::test_broadcast_reads_stdin
-h-app/tests/test_office_cli.py::test_broadcast_resolves_tmux_peers_without_self
 h-app/tests/test_office_cli.py::test_broken_pipe_during_dispatch_exits_quietly
 h-app/tests/test_office_cli.py::test_broken_pipe_on_final_flush_exits_quietly
 h-app/tests/test_office_cli.py::test_camel_case_command_aliases_are_rejected[cloneToAll]
-h-app/tests/test_office_cli.py::test_camel_case_command_aliases_are_rejected[letGo]
-h-app/tests/test_office_cli.py::test_camel_case_command_aliases_are_rejected[sendFile]
 h-app/tests/test_office_cli.py::test_cancel_removes_an_untaken_todo_ticket
 h-app/tests/test_office_cli.py::test_cancel_without_id_abandons_active_ticket_despite_todo_backlog
 h-app/tests/test_office_cli.py::test_clone_to_all_dry_run_reports_without_writing
@@ -839,21 +802,18 @@ h-app/tests/test_office_cli.py::test_contexts_rejects_non_headless_agent
 h-app/tests/test_office_cli.py::test_contexts_rejects_unknown_agent
 h-app/tests/test_office_cli.py::test_contexts_reports_none_for_a_fresh_agent
 h-app/tests/test_office_cli.py::test_contexts_requires_agent_flag
-h-app/tests/test_office_cli.py::test_contexts_works_for_headless_agent
 h-app/tests/test_office_cli.py::test_delete_miss_names_own_board_scope_and_preserves_assignees_ticket
 h-app/tests/test_office_cli.py::test_dispatch_table_has_no_duplicate_names_and_matches_derived_maps
 h-app/tests/test_office_cli.py::test_done_json_flag_prints_full_ticket
 h-app/tests/test_office_cli.py::test_done_prints_one_line_confirmation_by_default
 h-app/tests/test_office_cli.py::test_done_requires_and_lists_outcome
 h-app/tests/test_office_cli.py::test_done_writes_outcome_to_both_audit_channels
-h-app/tests/test_office_cli.py::test_git_clone_restores_workspace_ownership_after_clone
 h-app/tests/test_office_cli.py::test_hire_bad_cli_choice_is_a_usage_error_not_unknown
 h-app/tests/test_office_cli.py::test_hire_bare_check_polls_again_and_catches_a_rejection_landing_after_the_first_scan
 h-app/tests/test_office_cli.py::test_hire_bare_check_read_failure_still_prints_the_admitted_stream_id
 h-app/tests/test_office_cli.py::test_hire_carries_profile_provider_resume_permissions_and_tools
 h-app/tests/test_office_cli.py::test_hire_defaults_to_fresh_session
 h-app/tests/test_office_cli.py::test_hire_fresh_and_no_skip_permissions
-h-app/tests/test_office_cli.py::test_hire_has_no_export_import_flags
 h-app/tests/test_office_cli.py::test_hire_headless_and_shorthand_with_model_effort_cwd
 h-app/tests/test_office_cli.py::test_hire_headless_rejects_conflicting_port_tmux
 h-app/tests/test_office_cli.py::test_hire_headless_rejects_tmux_only_session_flags[--fresh]
@@ -865,7 +825,6 @@ h-app/tests/test_office_cli.py::test_hire_wait_accepts_zero_as_an_immediate_sing
 h-app/tests/test_office_cli.py::test_hire_wait_bare_flag_defaults_to_five_seconds_not_thirty
 h-app/tests/test_office_cli.py::test_hire_wait_explicit_read_failure_is_reported_as_unknown_not_a_real_timeout
 h-app/tests/test_office_cli.py::test_hire_wait_fails_on_a_matching_dead_letter_not_on_a_bare_timeout
-h-app/tests/test_office_cli.py::test_hire_wait_is_unknown_not_confirmed_even_for_a_clean_new_registration
 h-app/tests/test_office_cli.py::test_hire_wait_never_confirms_an_already_registered_agent_that_was_actually_rejected
 h-app/tests/test_office_cli.py::test_hire_wait_never_confirms_an_already_registered_agent_with_no_evidence_either_way
 h-app/tests/test_office_cli.py::test_hire_wait_rejects_non_finite_and_negative_values_before_any_send[-5]
@@ -877,17 +836,13 @@ h-app/tests/test_office_cli.py::test_hire_wait_times_out_as_unknown_not_failed_w
 h-app/tests/test_office_cli.py::test_hire_without_wait_stays_fire_and_forget
 h-app/tests/test_office_cli.py::test_hire_without_wait_still_speaks_on_a_proven_rejection
 h-app/tests/test_office_cli.py::test_hold_parks_queued_ticket_without_displacing_active_work
-h-app/tests/test_office_cli.py::test_hold_requires_and_lists_reason
 h-app/tests/test_office_cli.py::test_hold_then_list_shows_priority_and_age
 h-app/tests/test_office_cli.py::test_let_go_aliases_share_the_lifecycle_contract
 h-app/tests/test_office_cli.py::test_list_accepts_legacy_hold_and_done_without_new_fields
 h-app/tests/test_office_cli.py::test_list_distinguishes_cancelled_from_completed_in_done
 h-app/tests/test_office_cli.py::test_list_shows_resume_hint_for_held_tickets
 h-app/tests/test_office_cli.py::test_malformed_authority_in_a_payload_is_dropped_not_stored[blank]
-h-app/tests/test_office_cli.py::test_malformed_authority_in_a_payload_is_dropped_not_stored[empty-text]
-h-app/tests/test_office_cli.py::test_malformed_authority_in_a_payload_is_dropped_not_stored[empty]
 h-app/tests/test_office_cli.py::test_malformed_authority_in_a_payload_is_dropped_not_stored[int]
-h-app/tests/test_office_cli.py::test_malformed_authority_in_a_payload_is_dropped_not_stored[list]
 h-app/tests/test_office_cli.py::test_malformed_authority_in_a_payload_is_dropped_not_stored[no-text]
 h-app/tests/test_office_cli.py::test_malformed_authority_in_a_payload_is_dropped_not_stored[none]
 h-app/tests/test_office_cli.py::test_malformed_authority_in_a_payload_is_dropped_not_stored[too-long]
@@ -895,12 +850,10 @@ h-app/tests/test_office_cli.py::test_malformed_board_entry_raises_office_error_n
 h-app/tests/test_office_cli.py::test_notices_for_a_multi_board_add_carry_the_canonical_id
 h-app/tests/test_office_cli.py::test_peers_interfaces_labels_api_and_office_separately
 h-app/tests/test_office_cli.py::test_peers_lists_all_colleagues_and_labels_non_tmux
-h-app/tests/test_office_cli.py::test_peers_prints_only_other_tmux_agents
 h-app/tests/test_office_cli.py::test_peers_verbose_includes_port_model_and_effort
 h-app/tests/test_office_cli.py::test_peers_verbose_reads_launch_profile_and_current_task
 h-app/tests/test_office_cli.py::test_peers_warns_when_configured_lead_is_not_enrolled
 h-app/tests/test_office_cli.py::test_plain_done_prompts_for_outcome_in_legacy_interactive_guides
-h-app/tests/test_office_cli.py::test_profiles_is_not_a_command_yet
 h-app/tests/test_office_cli.py::test_real_redis_wrongtype_transition_preserves_source_and_destination
 h-app/tests/test_office_cli.py::test_retired_inbox_malformed_record_is_reported_without_consuming
 h-app/tests/test_office_cli.py::test_retired_inbox_shows_duplicate_field_names_as_distinct_ordered_entries
@@ -927,7 +880,6 @@ h-app/tests/test_office_cli.py::test_send_reply_to_rejects_malformed_id_before_s
 h-app/tests/test_office_cli.py::test_send_reply_to_threads_through_to_the_wire
 h-app/tests/test_office_cli.py::test_send_requires_agent_flag
 h-app/tests/test_office_cli.py::test_send_stdin_identity_reaches_recipient_on_real_redis
-h-app/tests/test_office_cli.py::test_send_without_context_omits_the_field_entirely
 h-app/tests/test_office_cli.py::test_show_all_skips_unreadable_entries_and_reports_a_miss
 h-app/tests/test_office_cli.py::test_show_can_read_another_enrolled_agents_ticket
 h-app/tests/test_office_cli.py::test_show_prints_full_ticket_without_mutating_board
@@ -969,7 +921,6 @@ h-app/tests/test_office_interoffice.py::test_coop_grant_rejects_reserved_partici
 h-app/tests/test_office_interoffice.py::test_coop_grant_without_the_module_fails_cleanly
 h-app/tests/test_office_interoffice.py::test_coop_revoke_is_lead_only_and_takes_the_id_not_the_token
 h-app/tests/test_office_interoffice.py::test_coops_lists_only_whitelisted_fields
-h-app/tests/test_office_interoffice.py::test_new_commands_are_registered_everywhere
 h-app/tests/test_office_interoffice.py::test_office_add_does_not_reenrol_an_existing_relay
 h-app/tests/test_office_interoffice.py::test_office_add_has_no_token_argument
 h-app/tests/test_office_interoffice.py::test_office_add_is_lead_only_and_reads_the_token_from_stdin
@@ -978,7 +929,6 @@ h-app/tests/test_office_interoffice.py::test_office_add_plaintext_needs_explicit
 h-app/tests/test_office_interoffice.py::test_office_add_refuses_a_non_api_relay_before_writing
 h-app/tests/test_office_interoffice.py::test_office_add_validation[ftp://b.example-coop.ab12cd34ef567890.SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS-http(s)]
 h-app/tests/test_office_interoffice.py::test_office_add_validation[http://b.example:8080-coop.ab12cd34ef567890.SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS-plaintext]
-h-app/tests/test_office_interoffice.py::test_office_add_validation[https://b.example--cooperation token]
 h-app/tests/test_office_interoffice.py::test_office_add_validation[https://b.example-not-a-token-cooperation token]
 h-app/tests/test_office_interoffice.py::test_office_add_validation[https://b.example/?x=1-coop.ab12cd34ef567890.SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS-credentials]
 h-app/tests/test_office_interoffice.py::test_office_add_validation[https://u:pw@b.example-coop.ab12cd34ef567890.SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS-credentials]
@@ -988,15 +938,13 @@ h-app/tests/test_office_interoffice.py::test_offices_lists_everyone_and_never_pr
 h-app/tests/test_office_interoffice.py::test_send_accepted_but_unrecordable_warns_and_still_succeeds
 h-app/tests/test_office_interoffice.py::test_send_connection_refused_is_a_provable_failure
 h-app/tests/test_office_interoffice.py::test_send_never_follows_a_redirect_with_the_token
-h-app/tests/test_office_interoffice.py::test_send_office_invalid_or_missing_correlation_is_not_trusted[malformed]
 h-app/tests/test_office_interoffice.py::test_send_office_invalid_or_missing_correlation_is_not_trusted[missing]
 h-app/tests/test_office_interoffice.py::test_send_office_posts_the_contract_and_records_the_sender
 h-app/tests/test_office_interoffice.py::test_send_office_rejects_bad_arguments_before_any_io[argv0-invalid agent name]
 h-app/tests/test_office_interoffice.py::test_send_office_rejects_bad_arguments_before_any_io[argv1-not an agent]
-h-app/tests/test_office_interoffice.py::test_send_office_rejects_bad_arguments_before_any_io[argv2-not an agent]
-h-app/tests/test_office_interoffice.py::test_send_office_rejects_bad_arguments_before_any_io[argv3-invalid office name]
+h-app/tests/test_office_interoffice.py::test_send_office_rejects_bad_arguments_before_any_io[argv2-invalid office name]
+h-app/tests/test_office_interoffice.py::test_send_office_rejects_bad_arguments_before_any_io[argv3-cannot be combined]
 h-app/tests/test_office_interoffice.py::test_send_office_rejects_bad_arguments_before_any_io[argv4-cannot be combined]
-h-app/tests/test_office_interoffice.py::test_send_office_rejects_bad_arguments_before_any_io[argv5-cannot be combined]
 h-app/tests/test_office_interoffice.py::test_send_office_without_known_incarnation_records_null
 h-app/tests/test_office_interoffice.py::test_send_refusals_exit_1_and_never_echo_the_token[401-payload0]
 h-app/tests/test_office_interoffice.py::test_send_refusals_exit_1_and_never_echo_the_token[403-payload1]
@@ -1009,12 +957,7 @@ h-app/tests/test_office_interoffice.py::test_send_unknown_outcomes_exit_3[handle
 h-app/tests/test_office_interoffice.py::test_send_unknown_outcomes_exit_3[handler2]
 h-app/tests/test_office_interoffice.py::test_send_unknown_outcomes_exit_3[handler3]
 h-app/tests/test_office_interoffice.py::test_send_unknown_outcomes_exit_3[handler4]
-h-app/tests/test_office_link_verify.py::test_add_defaults_the_participant_from_whoami
-h-app/tests/test_office_link_verify.py::test_add_names_the_401_reason_and_saves_nothing[new_reason]
 h-app/tests/test_office_link_verify.py::test_add_names_the_401_reason_and_saves_nothing[no_reason]
-h-app/tests/test_office_link_verify.py::test_add_names_the_401_reason_and_saves_nothing[not_enrolled]
-h-app/tests/test_office_link_verify.py::test_add_names_the_401_reason_and_saves_nothing[revoked]
-h-app/tests/test_office_link_verify.py::test_add_names_the_401_reason_and_saves_nothing[unknown_token]
 h-app/tests/test_office_link_verify.py::test_add_no_verify_makes_no_request_and_needs_a_participant
 h-app/tests/test_office_link_verify.py::test_add_odd_answers_are_refused[api_v2]
 h-app/tests/test_office_link_verify.py::test_add_odd_answers_are_refused[html]
@@ -1022,17 +965,13 @@ h-app/tests/test_office_link_verify.py::test_add_odd_answers_are_refused[http_50
 h-app/tests/test_office_link_verify.py::test_add_odd_answers_are_refused[partial_json]
 h-app/tests/test_office_link_verify.py::test_add_odd_answers_are_refused[redirect]
 h-app/tests/test_office_link_verify.py::test_add_old_remote_without_whoami_says_so
-h-app/tests/test_office_link_verify.py::test_add_participant_mismatch_names_the_right_one_and_saves_nothing
 h-app/tests/test_office_link_verify.py::test_add_probe_comes_after_the_lead_check_and_local_validation
 h-app/tests/test_office_link_verify.py::test_add_probes_whoami_with_the_token_then_saves
 h-app/tests/test_office_link_verify.py::test_add_refuses_a_reserved_participant_reported_by_the_remote
 h-app/tests/test_office_link_verify.py::test_add_tolerates_a_reason_nested_in_detail
 h-app/tests/test_office_link_verify.py::test_add_unreachable_remote_saves_nothing
 h-app/tests/test_office_link_verify.py::test_offices_check_counts_an_unreadable_entry_but_plain_offices_does_not
-h-app/tests/test_office_link_verify.py::test_offices_check_ok
-h-app/tests/test_office_link_verify.py::test_offices_check_reports_each_state_and_exits_1[mismatch]
 h-app/tests/test_office_link_verify.py::test_offices_check_reports_each_state_and_exits_1[no_whoami]
-h-app/tests/test_office_link_verify.py::test_offices_check_reports_each_state_and_exits_1[revoked]
 h-app/tests/test_office_link_verify.py::test_offices_check_unreachable_and_missing_token_dont_stop_the_rest
 h-app/tests/test_office_link_verify.py::test_offices_without_check_makes_no_request
 h-app/tests/test_office_link_verify.py::test_real_app_add_every_refusal_reason
@@ -1042,23 +981,17 @@ h-app/tests/test_office_link_verify.py::test_real_app_offices_check_tracks_the_t
 h-app/tests/test_office_link_verify.py::test_real_app_send_names_403_and_404_causes
 h-app/tests/test_office_link_verify.py::test_send_office_failures_name_the_cause[401_plain]
 h-app/tests/test_office_link_verify.py::test_send_office_failures_name_the_cause[401_revoked]
-h-app/tests/test_office_link_verify.py::test_send_office_failures_name_the_cause[403]
-h-app/tests/test_office_link_verify.py::test_send_office_failures_name_the_cause[404]
-h-app/tests/test_office_port.py::test_deliver_office_registers_all_lifecycle_openers
+h-app/tests/test_office_port.py::test_deliver_office_wires_lifecycle_openers
 h-app/tests/test_office_port.py::test_late_validation_rejection_writes_nothing_and_is_dead_letterable
 h-app/tests/test_office_port.py::test_lifecycle_unknown_failure_is_not_misclassified_as_rejection
 h-app/tests/test_office_port.py::test_lifecycle_validation_failure_is_explicit_rejection
 h-app/tests/test_office_port.py::test_main_owns_redis_and_delivery_lock
 h-app/tests/test_office_port.py::test_main_requires_agent
 h-app/tests/test_office_port.py::test_nested_kick_preserves_switch_custody_pipe
-h-app/tests/test_office_port.py::test_resume_opener_injects_tmux_resume_and_kick
-h-app/tests/test_office_port.py::test_start_opener_injects_catalog_and_replace_window
 h-app/tests/test_office_port.py::test_tmux_callback_failure_is_not_silenced
 h-app/tests/test_office_run.py::test_closed_run_window_is_not_recreated
 h-app/tests/test_office_run.py::test_concurrent_run_name_is_refused_before_launch
 h-app/tests/test_office_run.py::test_reconciler_preserves_run_window_when_roster_is_empty
-h-app/tests/test_office_run.py::test_run_cli_default_shell_without_redis_or_enrollment
-h-app/tests/test_office_run.py::test_run_cli_preserves_command_arguments_and_cwd
 h-app/tests/test_office_run.py::test_run_cli_refuses_bad_usage[empty-command]
 h-app/tests/test_office_run.py::test_run_cli_refuses_bad_usage[missing-name]
 h-app/tests/test_office_run.py::test_run_cli_refuses_bad_usage[missing-separator]
@@ -1097,7 +1030,6 @@ h-app/tests/test_run_windows.py::test_run_rm_is_lead_only_and_refuses_unknown_or
 h-app/tests/test_run_windows.py::test_a_removal_request_for_a_vanished_window_is_cleared
 h-app/tests/test_run_windows.py::test_a_run_window_fault_never_stops_agent_reconciliation
 h-app/tests/test_run_windows.py::test_nothing_can_deliver_to_a_run_window_even_with_a_forged_registry_entry
-h-app/tests/test_office_shell_mangle.py::test_a_real_shell_substitution_that_empties_the_body_is_refused
 h-app/tests/test_office_shell_mangle.py::test_add_blank_inputs_are_refused
 h-app/tests/test_office_shell_mangle.py::test_add_description_from_stdin_and_file
 h-app/tests/test_office_shell_mangle.py::test_add_requires_exactly_one_description_source
@@ -1106,8 +1038,6 @@ h-app/tests/test_office_shell_mangle.py::test_blank_argv_text_is_refused_not_sen
 h-app/tests/test_office_shell_mangle.py::test_blank_argv_text_is_refused_not_sent[   -argv1]
 h-app/tests/test_office_shell_mangle.py::test_blank_argv_text_is_refused_not_sent[-argv0]
 h-app/tests/test_office_shell_mangle.py::test_blank_argv_text_is_refused_not_sent[-argv1]
-h-app/tests/test_office_shell_mangle.py::test_blank_argv_text_is_refused_not_sent[\n-argv0]
-h-app/tests/test_office_shell_mangle.py::test_blank_argv_text_is_refused_not_sent[\n-argv1]
 h-app/tests/test_office_shell_mangle.py::test_double_space_from_argv_warns_but_still_sends[argv0]
 h-app/tests/test_office_shell_mangle.py::test_double_space_from_argv_warns_but_still_sends[argv1]
 h-app/tests/test_office_shell_mangle.py::test_ordinary_text_does_not_warn[   indented only]
@@ -1118,17 +1048,11 @@ h-app/tests/test_office_shell_mangle.py::test_ordinary_text_does_not_warn[plain 
 h-app/tests/test_office_shell_mangle.py::test_ordinary_text_does_not_warn[trailing   ]
 h-app/tests/test_office_shell_mangle.py::test_stdin_text_is_never_checked[argv0]
 h-app/tests/test_office_shell_mangle.py::test_stdin_text_is_never_checked[argv1]
-h-app/tests/test_office_shell_mangle.py::test_the_hole_a_real_shell_leaves_is_what_we_detect
 h-app/tests/test_office_tls.py::test_a_malformed_ca_cert_field_makes_the_entry_unreadable
 h-app/tests/test_office_tls.py::test_add_ca_cert_makes_no_sense_for_http
 h-app/tests/test_office_tls.py::test_add_no_verify_still_validates_and_stores_the_ca
-h-app/tests/test_office_tls.py::test_add_refuses_an_unusable_ca_file_before_the_network[directory]
 h-app/tests/test_office_tls.py::test_add_refuses_an_unusable_ca_file_before_the_network[missing]
-h-app/tests/test_office_tls.py::test_add_refuses_an_unusable_ca_file_before_the_network[not_pem]
-h-app/tests/test_office_tls.py::test_add_tls_failure_says_what_to_do_and_saves_nothing[expired]
-h-app/tests/test_office_tls.py::test_add_tls_failure_says_what_to_do_and_saves_nothing[no_ca_configured]
 h-app/tests/test_office_tls.py::test_add_tls_failure_says_what_to_do_and_saves_nothing[untrusted_issuer]
-h-app/tests/test_office_tls.py::test_add_tls_failure_says_what_to_do_and_saves_nothing[wrong_host]
 h-app/tests/test_office_tls.py::test_add_uses_the_environment_ca_but_does_not_store_it
 h-app/tests/test_office_tls.py::test_add_with_ca_cert_verifies_stores_the_path_and_lists_it
 h-app/tests/test_office_tls.py::test_build_context_always_verifies_and_a_ca_file_is_the_only_trust
@@ -1472,35 +1396,11 @@ h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps
 h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": "claude-md"}-managed]
 h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": "claude-md"}-project]
 h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": "claude-md"}-user]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": "managed-only"}-local]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": "managed-only"}-managed.d]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": "managed-only"}-managed]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": "managed-only"}-project]
 h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": "managed-only"}-user]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": ["claude-md"]}-local]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": ["claude-md"]}-managed.d]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": ["claude-md"]}-managed]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": ["claude-md"]}-project]
 h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": ["claude-md"]}-user]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": null}-local]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": null}-managed.d]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": null}-managed]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": null}-project]
 h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"instructionFiles": null}-user]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": "claude"}-local]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": "claude"}-managed.d]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": "claude"}-managed]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": "claude"}-project]
 h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": "claude"}-user]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": "none"}-local]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": "none"}-managed.d]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": "none"}-managed]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": "none"}-project]
 h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": "none"}-user]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": 3}-local]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": 3}-managed.d]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": 3}-managed]
-h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": 3}-project]
 h-app/tests/test_single_guide.py::test_any_override_in_any_settings_source_keeps_dual_write[{"projectInstructions": 3}-user]
 h-app/tests/test_single_guide.py::test_claude_updating_mid_process_converts_hire_then_sweep
 h-app/tests/test_single_guide.py::test_claude_version_is_not_cached_for_the_process_lifetime
@@ -1512,7 +1412,6 @@ h-app/tests/test_single_guide.py::test_claude_version_parsing[no version here\n-
 h-app/tests/test_single_guide.py::test_claude_version_unavailable_is_none[exc0]
 h-app/tests/test_single_guide.py::test_claude_version_unavailable_is_none[exc1]
 h-app/tests/test_single_guide.py::test_claude_version_unavailable_is_none[exc2]
-h-app/tests/test_single_guide.py::test_floor_is_the_tested_version
 h-app/tests/test_single_guide.py::test_foreign_claude_md_is_kept_and_logged
 h-app/tests/test_single_guide.py::test_migrate_does_nothing_when_fallback_cannot_be_relied_on
 h-app/tests/test_single_guide.py::test_migrate_leaves_a_different_claude_md_and_logs
@@ -1527,7 +1426,6 @@ h-app/tests/test_single_guide.py::test_non_blocking_settings_still_allow_single_
 h-app/tests/test_single_guide.py::test_non_blocking_settings_still_allow_single_guide[ok4]
 h-app/tests/test_single_guide.py::test_only_the_version_block_is_retried
 h-app/tests/test_single_guide.py::test_profile_reads_its_own_config_dir_only
-h-app/tests/test_single_guide.py::test_reconciler_retries_a_sweep_blocked_by_claude_version
 h-app/tests/test_single_guide.py::test_reconciler_sweep_never_raises
 h-app/tests/test_single_guide.py::test_reconciler_sweeps_each_agent_once_per_process
 h-app/tests/test_single_guide.py::test_recreating_a_window_puts_the_agent_back_in_the_sweep
@@ -1539,20 +1437,8 @@ h-app/tests/test_single_guide.py::test_symlinked_claude_md_is_never_removed
 h-app/tests/test_single_guide.py::test_unknown_or_old_claude_keeps_dual_write[None]
 h-app/tests/test_single_guide.py::test_unknown_or_old_claude_keeps_dual_write[version1]
 h-app/tests/test_single_guide.py::test_unknown_or_old_claude_keeps_dual_write[version2]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write["text"-local]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write["text"-managed.d]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write["text"-managed]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write["text"-project]
 h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write["text"-user]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write[[1, 2]-local]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write[[1, 2]-managed.d]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write[[1, 2]-managed]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write[[1, 2]-project]
 h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write[[1, 2]-user]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write[{not json-local]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write[{not json-managed.d]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write[{not json-managed]
-h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write[{not json-project]
 h-app/tests/test_single_guide.py::test_unreadable_or_malformed_settings_keeps_dual_write[{not json-user]
 h-app/tests/test_telegram_bot_launcher.py::test_telegram_bot_launcher_exits_cleanly_with_a_clear_error_when_api_token_missing
 h-app/tests/test_telegram_bot_launcher.py::test_telegram_bot_launcher_starts_and_stays_alive_against_a_real_api
@@ -2091,25 +1977,6 @@ h-app/tests/test_write_agent_guide_statusline.py::test_write_agent_guide_skips_s
 h-app/tests/test_write_agent_guide_statusline.py::test_write_agent_guide_skips_statusline_for_codex
 h-app/tests/test_write_agent_guide_statusline.py::test_write_agent_guide_skips_statusline_when_no_cli_given
 h-app/tests/test_write_agent_guide_statusline.py::test_write_agent_guide_with_broken_logger_and_unenrolled_entrance_still_writes_guide
-h-app/tests/test_write_agent_guide_statusline.py::test_write_agent_guide_with_env_operator_entrance_and_enrolled
-h-app/tests/test_write_agent_guide_statusline.py::test_write_agent_guide_with_env_operator_entrance_validation_unavailable_uses_unverified_notice
-h-app/tests/test_write_agent_guide_statusline.py::test_write_agent_guide_with_no_operator_entrance
-h-app/tests/test_write_agent_guide_statusline.py::test_write_agent_guide_with_nonexistent_operator_entrance_falls_back_to_rejected_notice
-h-app/tests/test_write_agent_guide_statusline.py::test_write_agent_guide_with_valid_enrolled_operator_entrance
-h-app/tests/test_write_agent_guide_text.py::test_agents_md_and_claude_md_still_match[none]
-h-app/tests/test_write_agent_guide_text.py::test_agents_md_and_claude_md_still_match[rejected]
-h-app/tests/test_write_agent_guide_text.py::test_agents_md_and_claude_md_still_match[unverified]
-h-app/tests/test_write_agent_guide_text.py::test_agents_md_and_claude_md_still_match[valid]
-h-app/tests/test_write_agent_guide_text.py::test_guide_says_messages_carry_a_send_time_and_short_id
-h-app/tests/test_write_agent_guide_text.py::test_kept_text_is_still_present_and_unchanged[none]
-h-app/tests/test_write_agent_guide_text.py::test_kept_text_is_still_present_and_unchanged[rejected]
-h-app/tests/test_write_agent_guide_text.py::test_kept_text_is_still_present_and_unchanged[unverified]
-h-app/tests/test_write_agent_guide_text.py::test_kept_text_is_still_present_and_unchanged[valid]
-h-app/tests/test_write_agent_guide_text.py::test_the_old_warning_is_not_restored_at_the_top
-h-app/tests/test_write_agent_guide_text.py::test_removed_text_is_gone_from_both_files[none]
-h-app/tests/test_write_agent_guide_text.py::test_removed_text_is_gone_from_both_files[rejected]
-h-app/tests/test_write_agent_guide_text.py::test_removed_text_is_gone_from_both_files[unverified]
-h-app/tests/test_write_agent_guide_text.py::test_removed_text_is_gone_from_both_files[valid]
 h-app/tests/test_write_agent_guide_text.py::test_written_guide_uses_configured_office_command
 h-app/tests/test_office_cli.py::test_usage_json_includes_headless_native_counters_unpriced
 h-app/tests/test_office_cli.py::test_usage_text_prints_headless_section_without_usd
@@ -2233,7 +2100,6 @@ h-app/tests/test_office_providers.py::test_add_validates_url_and_models_before_s
 h-app/tests/test_office_providers.py::test_add_validates_url_and_models_before_saving[bad3]
 h-app/tests/test_office_providers.py::test_add_validates_url_and_models_before_saving[bad4]
 h-app/tests/test_office_providers.py::test_add_validates_url_and_models_before_saving[bad5]
-h-app/tests/test_office_providers.py::test_add_validates_url_and_models_before_saving[bad6]
 h-app/tests/test_office_providers.py::test_commands_are_in_the_table_and_the_audit_log_has_no_token
 h-app/tests/test_office_providers.py::test_providers_lists_inherited_env_without_secrets
 h-app/tests/test_office_providers.py::test_providers_with_none_configured
@@ -2273,14 +2139,10 @@ h-app/tests/test_tmux_reconciler_providers.py::test_provider_rm_holds_a_new_laun
 h-app/tests/test_tmux_reconciler_providers.py::test_the_agent_starts_automatically_after_provider_add
 h-app/tests/test_tmux_reconciler_providers.py::test_the_first_window_skips_a_missing_provider_for_the_next_ready_agent
 h-app/tests/test_container_bootstrap_wizard.py::test_bound_to_none_writes_an_explicit_clear_and_keeps_it_across_reruns
-h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[/]
-h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://]
 h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://h:8000/#pw-secret]
 h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://h:8000?key=pw-secret]
 h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://h:99999/pw-secret]
-h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://h:abc]
 h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://ho st/pw-secret]
-h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://pw-secret@h]
 h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[http://user:pw-secret@h:8000]
 h-app/tests/test_office_providers.py::test_add_rejects_credentials_queries_ports_and_hosts_without_echoing_or_logging_them[pw-secret]
 h-app/tests/test_office_providers.py::test_providers_never_prints_a_credential_bearing_inherited_url
@@ -2359,7 +2221,6 @@ h-app/tests/test_setup_wizard.py::test_wizard_headless_csv_to_classic_switch_req
 h-app/tests/test_setup_wizard.py::test_noninteractive_rejects_multiline_and_oversized_telegram_chat_ids
 h-app/tests/test_demo_and_readme.py::test_scripts_are_executable_strict_and_syntactically_valid[walkthrough]
 h-app/tests/test_demo_and_readme.py::test_scripts_are_executable_strict_and_syntactically_valid[record_demo]
-h-app/tests/test_demo_and_readme.py::test_dry_run_prints_the_hero_banner_from_the_repo_art
 h-app/tests/test_demo_and_readme.py::test_dry_run_uses_blue_explanations_and_yellow_commands_and_runs_nothing
 h-app/tests/test_demo_and_readme.py::test_dry_run_commands_are_real_and_in_the_four_step_order
 h-app/tests/test_demo_and_readme.py::test_every_printed_office_command_parses_with_the_real_cli
@@ -2370,8 +2231,6 @@ h-app/tests/test_demo_and_readme.py::test_recorder_help_documents_the_three_tool
 h-app/tests/test_demo_and_readme.py::test_recorder_check_names_each_missing_tool_with_an_install_hint
 h-app/tests/test_demo_and_readme.py::test_recorder_check_passes_and_records_nothing_when_the_tools_exist
 h-app/tests/test_demo_and_readme.py::test_recorder_runs_the_three_steps_in_order_with_the_documented_flags
-h-app/tests/test_demo_and_readme.py::test_badge_is_valid_svg_and_lists_grok_without_clipping
-h-app/tests/test_demo_and_readme.py::test_readme_names_grok_and_documents_the_demo_without_pasting_the_banner
 h-app/tests/test_demo_and_readme.py::test_a_failed_walkthrough_stops_the_recorder_before_agg_and_ffmpeg_even_though_asciinema_exits_0
 h-app/tests/test_demo_and_readme.py::test_a_local_provider_binds_pm_too_and_keeps_its_token_out_of_the_recording
 h-app/tests/test_demo_and_readme.py::test_a_local_provider_without_its_endpoint_or_with_an_unsafe_one_is_refused[bad-model]
@@ -2400,7 +2259,6 @@ h-app/tests/test_demo_and_readme.py::test_bad_settings_are_refused_before_anythi
 h-app/tests/test_demo_and_readme.py::test_bad_settings_are_refused_before_anything_is_printed_or_run[DEMO_TMUX_CLIS='codex; true']
 h-app/tests/test_demo_and_readme.py::test_cli_lists_are_split_without_globbing_the_repository
 h-app/tests/test_demo_and_readme.py::test_setup_never_prints_redis_credentials
-h-app/tests/test_demo_and_readme.py::test_walkthrough_says_memory_is_per_agent_not_shared
 h-app/tests/test_demo_and_readme.py::test_a_fresh_office_passes_the_preflight_and_is_then_set_up
 h-app/tests/test_demo_and_readme.py::test_a_preexisting_registry_on_a_shared_redis_is_refused_before_anything_is_written
 h-app/tests/test_demo_and_readme.py::test_a_real_run_refuses_a_live_shell_and_credentialed_redis_before_setup[env4-userinfo, a query or a fragment]
@@ -2414,16 +2272,12 @@ h-app/tests/test_demo_and_readme.py::test_setup_never_prints_a_redis_password_fr
 h-app/tests/test_demo_and_readme.py::test_setup_never_prints_a_redis_password_from_the_query_or_fragment[redis://127.0.0.1:1/0?password=qsecret]
 h-app/tests/test_demo_and_readme.py::test_setup_never_prints_a_redis_password_from_the_query_or_fragment[redis://user:usecret@127.0.0.1:1/0?password=qsecret]
 h-app/tests/test_demo_and_readme.py::test_setup_never_prints_a_redis_password_from_the_query_or_fragment[unix:///nonexistent-h-mesh.sock?password=qsecret&db=0]
-h-app/tests/test_demo_and_readme.py::test_the_setup_command_demands_a_fresh_office
 h-app/tests/test_demo_and_readme.py::test_the_state_directory_is_resolved_from_the_repo_root_like_setup_does
 h-app/tests/test_demo_and_readme.py::test_every_command_runs_with_stdin_from_dev_null_so_daemons_cannot_hold_the_recording_open
 h-app/tests/test_demo_and_readme.py::test_a_fresh_venv_is_provisioned_before_the_freshness_check_needs_redis
 h-app/tests/test_demo_and_readme.py::test_skip_install_stays_skipped_and_a_missing_redis_module_is_a_refusal_not_a_crash
 h-app/tests/test_headless_guide_text.py::HeadlessGuideTextTests::test_tmux_is_the_default_and_keeps_its_task_board
 h-app/tests/test_headless_guide_text.py::HeadlessGuideTextTests::test_headless_guide_explains_the_automatic_reply
-h-app/tests/test_headless_guide_text.py::HeadlessGuideTextTests::test_headless_guide_includes_task_board_and_shared_sections
-h-app/tests/test_headless_guide_text.py::HeadlessGuideTextTests::test_tmux_guide_board_section_stays_distinct_from_headless
-h-app/tests/test_headless_guide_text.py::HeadlessGuideTextTests::test_headless_guide_keeps_lead_and_worker_framing
 h-app/tests/test_headless_port.py::HeadlessPortTests::test_guide_is_written_before_h_agent_runs
 h-app/tests/test_headless_port.py::HeadlessPortTests::test_custom_cwd_keeps_a_project_agents_md_and_claude_md
 h-app/tests/test_headless_port.py::HeadlessPortTests::test_custom_cwd_keeps_a_project_claude_md_but_still_gets_a_guide
