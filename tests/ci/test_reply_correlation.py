@@ -125,11 +125,19 @@ class ReplyCorrelationTests(unittest.TestCase):
         with patch.object(reply_correlation, "DELIVERED_TTL_SECONDS", 60):
             record_delivered(self.r, pod=self.pod, tenant=self.tenant, agent="bob", stream_id=VALID_ID, source="telegram")
             key = _key(self.pod, self.tenant, "bob", VALID_ID)
-            # Push the key close to expiry via PEXPIRE, then re-deliver and assert PTTL refreshed.
-            self.r.pexpire(key, 500)
-            self.assertLessEqual(self.r.pttl(key), 500)
+            # Push the key close to expiry via PEXPIRE, verify positive bounded PTTL,
+            # then re-deliver and assert BOTH refreshed PTTL and lookup success.
+            self.assertTrue(self.r.pexpire(key, 500))
+            before_pttl = self.r.pttl(key)
+            self.assertGreater(before_pttl, 0)
+            self.assertLessEqual(before_pttl, 500)
             record_delivered(self.r, pod=self.pod, tenant=self.tenant, agent="bob", stream_id=VALID_ID, source="telegram")
-            self.assertGreater(self.r.pttl(key), 30_000)
+            after_pttl = self.r.pttl(key)
+            self.assertGreater(after_pttl, before_pttl)
+            self.assertGreater(after_pttl, 30_000)
+            self.assertTrue(
+                was_delivered(self.r, pod=self.pod, tenant=self.tenant, agent="bob", stream_id=VALID_ID, source="telegram")
+            )
 
     def test_a_wrong_typed_existing_key_does_not_break_the_write_and_self_heals(self):
         self._incarnate("bob")

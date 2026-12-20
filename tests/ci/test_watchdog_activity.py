@@ -77,11 +77,11 @@ class ActivityTailerTests(unittest.TestCase):
         key = prefix(POD, self.tenant, agent, "activity")
         return [json.loads(fields["event"]) for _, fields in self.r.xrange(key, min="-", max="+")]
 
-    def _all_stream_text(self, *agents: str) -> str:
+    def _all_stream_text(self, *_agents: str) -> str:
         out = []
-        for agent in agents or ("sme-2",):
-            key = prefix(POD, self.tenant, agent, "activity")
-            out.extend(self.r.xrange(key, min="-", max="+"))
+        for key in sorted(self.r.scan_iter(f"pod:{POD}:tenant:{self.tenant}:*")):
+            if self.r.type(key) in ("stream", b"stream"):
+                out.extend(self.r.xrange(key, min="-", max="+"))
         return json.dumps(out)
 
     def test_claude_tailer_reads_only_new_bytes_and_never_emits_content(self):

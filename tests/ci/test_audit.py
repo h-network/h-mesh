@@ -172,8 +172,16 @@ def test_a_broken_mirror_never_fails_the_record(real_redis, tmp_path, monkeypatc
 def test_no_mirror_without_the_env_var(real_redis, monkeypatch):
     r, tenant = real_redis
     monkeypatch.delenv(audit.MIRROR_ENV, raising=False)
-    with patch("builtins.open", side_effect=AssertionError("mirror sink must not open any file")):
+    opened = []
+    real_open = open
+
+    def spy_open(*args, **kwargs):
+        opened.append(args)
+        return real_open(*args, **kwargs)
+
+    with patch("builtins.open", side_effect=spy_open):
         entry_id = audit.append(r, POD, tenant, "alice", {"tool": "Bash"}, now=NOW)
+    assert opened == []
     (row,) = audit.read(r, POD, tenant, "alice")
     assert row["cursor"] == entry_id
 

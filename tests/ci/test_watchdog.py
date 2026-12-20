@@ -10,6 +10,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -185,19 +186,33 @@ class _StreamsView:
         return entries
 
 
-_ACTIVE_CLIENTS: list[redis.Redis] = []
+_ACTIVE_CLIENTS: list[tuple[str, redis.Redis]] = []
 
 
-def _cleanup_active_clients() -> None:
-    while _ACTIVE_CLIENTS:
-        client = _ACTIVE_CLIENTS.pop()
-        try:
-            keys = list(client.scan_iter(f"pod:{POD}:tenant:{TENANT}:*"))
-            if keys:
-                client.delete(*keys)
-            client.close()
-        except Exception:
-            pass
+def _cleanup_tenant(tenant: str) -> None:
+    remaining = []
+    for t, client in _ACTIVE_CLIENTS:
+        if t == tenant:
+            try:
+                keys = list(client.scan_iter(f"pod:{POD}:tenant:{tenant}:*"))
+                if keys:
+                    client.delete(*keys)
+                client.close()
+            except Exception:
+                pass
+        else:
+            remaining.append((t, client))
+    _ACTIVE_CLIENTS[:] = remaining
+
+
+class _IsolatedWatchdogCase(unittest.TestCase):
+    """Give every watchdog test its own unique tenant namespace and deterministic
+    cleanup (even on failures and on the very last test)."""
+
+    def setUp(self):
+        global TENANT
+        TENANT = f"hq-{uuid.uuid4().hex[:8]}"
+        self.addCleanup(_cleanup_tenant, TENANT)
 
 
 class RealTestRedis:
@@ -209,16 +224,17 @@ class RealTestRedis:
         url = os.environ.get("REDIS_URL")
         if not url:
             raise unittest.SkipTest("REDIS_URL not set")
-        _cleanup_active_clients()
+        tenant = TENANT
+        _cleanup_tenant(tenant)
         client = redis.Redis.from_url(url, decode_responses=True)
         try:
             client.ping()
         except redis.RedisError as exc:
             raise unittest.SkipTest(f"Redis not reachable: {exc}") from exc
-        keys = list(client.scan_iter(f"pod:{POD}:tenant:{TENANT}:*"))
+        keys = list(client.scan_iter(f"pod:{POD}:tenant:{tenant}:*"))
         if keys:
             client.delete(*keys)
-        _ACTIVE_CLIENTS.append(client)
+        _ACTIVE_CLIENTS.append((tenant, client))
         self._client = client
         self.lists = _ListsView(client)
         self.hashes = _HashesView(client)
@@ -584,7 +600,7 @@ class LeadAlertLoggingStructureTests(unittest.TestCase):
             )
 
 
-class AdmissionErrorCategoryTests(unittest.TestCase):
+class AdmissionErrorCategoryTests(_IsolatedWatchdogCase):
     """Counterfixtures for _admission_error_category itself -- the closed
     mapping that replaced `detail=str(exc)` after reviewer's exact
     reproduction (`_log_lead_alert('unknown', ..., detail='REMOTE_SECRET_
@@ -634,7 +650,7 @@ class AdmissionErrorCategoryTests(unittest.TestCase):
         self.assertEqual(category, "connection_error")
 
 
-class ErrorCategoryTests(unittest.TestCase):
+class ErrorCategoryTests(_IsolatedWatchdogCase):
     """Counterfixtures for _error_category -- the closed classifier that
     replaced _error()'s f"{type(exc).__name__}: {exc}" across all 14
     call sites. Architect's exact finding: it emitted BOTH halves of the
@@ -852,8 +868,9 @@ def _no_kick():
     return fake_deliver_tmux
 
 
-class WatchdogTests(unittest.TestCase):
+class WatchdogTests(_IsolatedWatchdogCase):
     def setUp(self):
+        super().setUp()
         self._live_patches = []
 
     def tearDown(self):
@@ -1933,8 +1950,9 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(errors, [("activity", "nope")], "the failing job is named, not just its class")
 
 
-class WatchdogCredentialTests(unittest.TestCase):
+class WatchdogCredentialTests(_IsolatedWatchdogCase):
     def setUp(self):
+        super().setUp()
         self._live_patches = []
         self.tmp_path = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp_path, ignore_errors=True)
@@ -2207,8 +2225,9 @@ class WatchdogCredentialTests(unittest.TestCase):
         self.assertNotIn(prefix(POD, TENANT, resource="alerts"), r.streams)
 
 
-class WatchdogFailureIsolationTests(unittest.TestCase):
+class WatchdogFailureIsolationTests(_IsolatedWatchdogCase):
     def setUp(self):
+        super().setUp()
         self._live_patches = []
 
     def tearDown(self):
@@ -2243,8 +2262,9 @@ class WatchdogFailureIsolationTests(unittest.TestCase):
         self.assertTrue(any(record.get("kind") == "blocked" for record in output))
 
 
-class WatchdogMainLoopTests(unittest.TestCase):
+class WatchdogMainLoopTests(_IsolatedWatchdogCase):
     def setUp(self):
+        super().setUp()
         self._live_patches = []
 
     def tearDown(self):
