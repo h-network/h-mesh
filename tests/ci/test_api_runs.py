@@ -17,9 +17,9 @@ from lib.coop_tokens import grant
 from lib.run_control import cancel_key
 from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
-from tests import test_api_v2 as base
-from tests.test_api import FakeRedis, request
-from tests.test_api_webui import StreamRedis
+import test_api_v2 as base
+from test_api import FakeRedis, request
+from test_api_webui import StreamRedis
 
 TOKEN = "secret"
 A, B = "a" * 32, "b" * 32

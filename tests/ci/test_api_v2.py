@@ -21,8 +21,8 @@ from lib.chat_memory import ChatMemory
 from lib.coop_tokens import grant
 from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
-from tests.test_api import FakeRedis, request
-from tests.test_api_webui import StreamRedis
+from test_api import FakeRedis, request
+from test_api_webui import StreamRedis
 
 TOKEN = "secret"
 SECRET_URL_PW = "hunter2-url-password"

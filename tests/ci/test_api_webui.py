@@ -16,8 +16,8 @@ from core.service import Switch
 from lib.chat_memory import ChatMemory
 from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
-from tests.test_api import FakeRedis, request
-from tests import test_channels
+from test_api import FakeRedis, request
+import test_channels
 
 POD, TENANT = "test", "office"
 FEED = prefix(POD, TENANT, resource="feed")

@@ -17,7 +17,7 @@ from lib.coop_tokens import grant
 from modules.api import capabilities
 from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
-from tests.test_api import FakeRedis, request
+from test_api import FakeRedis, request
 
 POD, TENANT, TOKEN = "test", "office", "secret"
 PROVIDER_URL = "http://10.9.8.7:8000"

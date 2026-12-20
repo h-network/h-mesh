@@ -19,7 +19,7 @@ from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
 from modules.api import agui
 from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
-from tests.test_api import FakeRedis, request
+from test_api import FakeRedis, request
 
 POD, TENANT, TOKEN = "test", "office", "secret"
 

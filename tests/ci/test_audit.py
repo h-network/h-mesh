@@ -14,7 +14,7 @@ if str(H_APP) not in sys.path:
 from core.keys import prefix
 from lib import audit
 from modules.office.cli import main as office_main
-from tests.test_api import FakeRedis as ApiFakeRedis
+from test_api import FakeRedis as ApiFakeRedis
 from test_office_cli import POD, TENANT, FakeRedis, _env
 
 NOW = datetime(2026, 11, 5, 12, 0, 0, tzinfo=timezone.utc)

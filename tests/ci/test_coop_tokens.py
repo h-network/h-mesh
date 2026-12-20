@@ -8,7 +8,7 @@ if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
 from lib.coop_tokens import coop_tokens_key, diagnose, grant, list_tokens, revoke, verify
-from tests.test_api import FakeRedis
+from test_api import FakeRedis
 
 
 class CoopTokensTests(unittest.TestCase):

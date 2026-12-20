@@ -31,8 +31,10 @@ python -m tools.run_tests
 ```
 
 Report both the collection count and the pass count. Do not substitute
-`pytest tests/`, `unittest discover`, or another explicit subtree; those
-commands collect less than the complete suite.
+`pytest tests/`, `unittest discover`, or another explicit subtree: explicit
+`pytest tests/` collects both tiers (`tests/ci/` and `tests/offline/`) and
+bypasses the manifest and suite-completion attestation, while other subtrees
+collect less than the reviewed CI suite.
 
 The complete-suite runner accepts no additional pytest arguments. Paths,
 selectors, verbosity flags, and configuration overrides are all refused because

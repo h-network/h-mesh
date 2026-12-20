@@ -186,7 +186,7 @@ def _wait_for_ready_line(proc: subprocess.Popen, timeout: float) -> tuple[bool, 
 
 def test_orphan_from_a_killed_process_is_fully_reaped_by_the_next_session(tmp_path):
     script_path = tmp_path / "victim.py"
-    script_path.write_text(_VICTIM_SCRIPT.format(tests_dir=str(REPO_ROOT / "h-app" / "tests")))
+    script_path.write_text(_VICTIM_SCRIPT.format(tests_dir=str(REPO_ROOT / "tests")))
 
     victim_tmpdir = _owned_scratch_tmpdir("h_mesh_test_leak_harm_victim_")
 
@@ -1417,7 +1417,7 @@ def test_dead_claimant_is_recovered_without_a_timeout():
         "print(claim, flush=True)"
     )
     claimer = subprocess.run(
-        [sys.executable, "-c", script, str(REPO_ROOT / "h-app" / "tests"), str(entry)],
+        [sys.executable, "-c", script, str(REPO_ROOT / "tests"), str(entry)],
         capture_output=True,
         text=True,
         check=True,
@@ -1451,7 +1451,7 @@ def test_live_claimant_is_not_stolen():
         "print(claim, flush=True); time.sleep(60)"
     )
     claimer = subprocess.Popen(
-        [sys.executable, "-c", script, str(REPO_ROOT / "h-app" / "tests"), str(entry)],
+        [sys.executable, "-c", script, str(REPO_ROOT / "tests"), str(entry)],
         stdout=subprocess.PIPE,
         text=True,
     )
