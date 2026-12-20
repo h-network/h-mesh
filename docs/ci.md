@@ -31,8 +31,10 @@ python -m tools.run_tests
 ```
 
 Report both the collection count and the pass count. Do not substitute
-`pytest tests/`, `unittest discover`, or another explicit subtree; those
-commands collect less than the complete suite.
+`pytest tests/`, `unittest discover`, or another explicit subtree: explicit
+`pytest tests/` collects both tiers (`tests/ci/` and `tests/offline/`) and
+bypasses the manifest and suite-completion attestation, while other subtrees
+collect less than the reviewed CI suite.
 
 The complete-suite runner accepts no additional pytest arguments. Paths,
 selectors, verbosity flags, and configuration overrides are all refused because
@@ -80,9 +82,20 @@ completing its check cannot produce the success pair, although the harness does
 not diagnose why the process ended.
 
 The runner removes external `PYTEST_ADDOPTS` and `PYTEST_PLUGINS`, disables
-ambient plugin autoloading, overrides repository `addopts`, and rejects parsed
+ambient plugin autoloading, overrides repository `addopts`, passes
+`--durations=50` so CI logs exact per-test timings, and rejects parsed
 zero-runtest modes. This prevents a collect-only or setup-only invocation from
 being reported as a successful suite.
+
+`h-mesh` separates tests into two repo-root tiers that share `tests/conftest.py`
+(private Redis/HOME guards, `managed_tmpdir`, orphan reaping, and env scrubbing):
+
+- **CI tier (`tests/ci/`)** — run via `make test` (`python -m tools.run_tests`),
+  discovered by `pyproject.toml` (`testpaths = ["tests/ci"]`), and strictly
+  enforced against `h-app/tools/test_nodeids.txt`.
+- **Offline lab tier (`tests/offline/`)** — run explicitly on dedicated lab VMs
+  via `make test-offline` (`python -m tools.run_tests --offline`), keeping the
+  exact same Redis/HOME/reaper isolation while bypassing the CI manifest check.
 
 Any test addition, removal, or rename makes the harness fail with separately
 labeled `added` and `missing` node IDs. `missing` means a previously reviewed
