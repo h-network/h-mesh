@@ -178,6 +178,7 @@ class ApiTests(unittest.TestCase):
     def test_auth_and_health(self):
         self.assertEqual(request(self.app, "GET", "/health")[0], 401)
         self.assertEqual(request(self.app, "GET", "/health", token="secret"), (200, {"status": "ok"}))
+        self.assertEqual(request(self.app, "GET", "/messages")[0], 401)
 
     def test_restdoc_session_auth_text_matches_the_session_service(self):
         """The /restdoc session section once said header-only; the service also takes ?token=."""
@@ -478,12 +479,15 @@ class ApiTests(unittest.TestCase):
                 "payload": {},
             }, separators=(",", ":")),
         ]
+        dead = prefix("test", "office", "telegram", "dead")
         for raw in malformed_raws:
             self.redis.lists[ingress] = [raw]
+            self.redis.lists[dead] = []
             out = io.StringIO()
             with redirect_stdout(out):
                 deliver_api(r=self.redis, pod="test", tenant="office", agent="telegram")
             self.assertNotIn(marker, out.getvalue())
+            self.assertEqual(self.redis.lists[dead], [raw])  # dead-lettered with its original identity
             self.assertLessEqual(reasons_from(out.getvalue()), closed_reasons)
 
         # "no l2 source" branch: unreachable through the wire/parse() path
@@ -702,10 +706,14 @@ class ApiTests(unittest.TestCase):
             with self.subTest(in_reply_to=bad):
                 envelope = build("Message", "alice", "telegram", {"text": "reply"}, pod="test", tenant="office")
                 self.redis.lists[ingress] = [self._tamper_in_reply_to(envelope, bad)]
+                before = len(self.redis.streams.get(inbox, []))
 
                 deliver_api(r=self.redis, pod="test", tenant="office", agent="telegram")
 
+                # exactly this case's envelope was appended, not a leftover from an earlier case
+                self.assertEqual(len(self.redis.streams[inbox]), before + 1)
                 stored = json.loads(self.redis.streams[inbox][-1][1]["envelope"])
+                self.assertEqual(stored["stream_id"], envelope["stream_id"])
                 self.assertNotIn("in_reply_to", stored)
 
     def test_deliver_api_leaves_absent_in_reply_to_untouched(self):
@@ -891,7 +899,7 @@ class CoopTokenApiTests(unittest.TestCase):
         paths = [
             "/agents", "/agents/alice", "/agents/coop-a", "/agents/alice/board", "/agents/alice/activity",
             "/agents/alice/activity/stream", "/agents/alice/contexts", "/agents/coop-a/activity", "/board", "/alerts",
-            "/alerts/stream", "/restdoc", "/docs", "/redoc", "/openapi.json", "/health",
+            "/alerts/stream", "/restdoc", "/docs", "/redoc", "/openapi.json", "/health", "/messages",
         ]
         for path in paths:
             self.assertEqual(request(self.app, "GET", path, token=self.token)[0], 403, path)
@@ -943,8 +951,8 @@ class CoopTokenApiTests(unittest.TestCase):
         self.assertNotIn(secret, json.dumps(outputs))
         self.assertNotIn(secret, json.dumps(self.redis.hashes, default=str))
 
-    def whoami(self, token):
-        return request(self.app, "GET", "/whoami", token=token)
+    def whoami(self, token, path="/whoami"):
+        return request(self.app, "GET", path, token=token)
 
     def test_whoami_reports_the_bound_participant(self):
         status, body = self.whoami(self.token)
@@ -959,33 +967,41 @@ class CoopTokenApiTests(unittest.TestCase):
         self.assertIsInstance(body["kinds"], list)
 
     def test_whoami_says_why_a_token_is_refused(self):
+        # /whoami and /capabilities share the one reasoned-401 predicate in
+        # authorize(); both are held to the same refusal matrix.
         secret = self.token.rsplit(".", 1)[1]
         wrong = f"coop.{self.token_id}.{'B' * 43}"
-        for token, reason in (
-            (wrong, "unknown_token"),
-            (f"coop.{'0' * 16}.{secret}", "unknown_token"),
-            ("coop.x.y", "unknown_token"),
-            ("nonsense", "unknown_token"),
-            (None, "unknown_token"),
-        ):
-            status, body = self.whoami(token)
-            self.assertEqual((status, body.get("reason")), (401, reason), token)
-            self.assertIsInstance(body["detail"], str)
+        paths = ("/whoami", "/capabilities")
+        for path in paths:
+            with self.subTest(path=path, case="bad tokens"):
+                for token in (wrong, f"coop.{'0' * 16}.{secret}", "coop.x.y", "nonsense", None):
+                    status, body = self.whoami(token, path)
+                    self.assertEqual((status, body.get("reason")), (401, "unknown_token"), token)
+                    self.assertIsInstance(body["detail"], str)
+                    self.assertNotIn(secret, json.dumps(body))
         # participant not enrolled (any more) as an api participant
         del self.redis.registry["coop-a"]
-        status, body = self.whoami(self.token)
-        self.assertEqual((status, body["reason"]), (401, "participant_not_enrolled"))
+        for path in paths:
+            with self.subTest(path=path, case="not enrolled"):
+                status, body = self.whoami(self.token, path)
+                self.assertEqual((status, body["reason"]), (401, "participant_not_enrolled"))
         self.redis.registry["coop-a"] = "tmux"
-        self.assertEqual(self.whoami(self.token)[1]["reason"], "participant_not_enrolled")
+        for path in paths:
+            with self.subTest(path=path, case="enrolled as a non-api type"):
+                self.assertEqual(self.whoami(self.token, path)[1]["reason"], "participant_not_enrolled")
         self.redis.registry["coop-a"] = "api"
-        self.assertEqual(self.whoami(self.token)[0], 200)
+        for path in paths:
+            with self.subTest(path=path, case="enrollment restored"):
+                self.assertEqual(self.whoami(self.token, path)[0], 200)
         # revoked is reported only to the holder of the real secret
         self.assertTrue(revoke(self.redis, "test", "office", self.token_id))
-        status, body = self.whoami(self.token)
-        self.assertEqual((status, body["reason"]), (401, "revoked"))
-        self.assertEqual(self.whoami(wrong)[1]["reason"], "unknown_token")
-        self.assertNotIn(secret, json.dumps(body))
-        # only whoami explains a refusal; every other route stays reasonless
+        for path in paths:
+            with self.subTest(path=path, case="revoked"):
+                status, body = self.whoami(self.token, path)
+                self.assertEqual((status, body["reason"]), (401, "revoked"))
+                self.assertNotIn(secret, json.dumps(body))
+                self.assertEqual(self.whoami(wrong, path)[1]["reason"], "unknown_token")
+        # only /whoami and /capabilities explain a refusal; every other route stays reasonless
         status, body = request(self.app, "GET", "/agents", token="coop.x.y")
         self.assertEqual(status, 401)
         self.assertNotIn("reason", body)

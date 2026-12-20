@@ -339,6 +339,13 @@ class MalformedRecordTests(RealRedisCase):
         self.assertEqual(second["next_cursor"], ids[3].decode())
         _, third = self.call("GET", f"/messages?limit=2&after={second['next_cursor']}")
         self.assertEqual([m["text"] for m in third["messages"]], ["late"])
+        # a clean feed still pages by limit/after: full page, then the remainder
+        self.feed(self.good("m0"), self.good("m1"), self.good("m2"))
+        _, page = self.call("GET", f"/messages?limit=2&after={third['next_cursor']}")
+        self.assertEqual([m["text"] for m in page["messages"]], ["m0", "m1"])
+        self.assertEqual(page["next_cursor"], page["messages"][-1]["cursor"])
+        _, rest = self.call("GET", f"/messages?after={page['next_cursor']}")
+        self.assertEqual([m["text"] for m in rest["messages"]], ["m2"])
 
     def test_sse_reads_past_a_full_page_of_bad_entries(self):
         self.feed(*["[1]"] * 150)
@@ -615,6 +622,59 @@ class CoopAndOpenApiTests(unittest.TestCase):
         self.assertEqual(schemas["HireRequest"]["required"], ["name"])
         self.assertFalse(schemas["HireRequest"]["additionalProperties"])
         self.assertEqual(sorted(schemas["ProviderWriteRequest"]["required"]), ["model", "name", "url"])
+
+        paths = spec["paths"]
+        # Wave 3 routes and their request/response models
+        for path, methods in (
+            ("/documents", {"get", "post"}),
+            ("/documents/{ref}", {"get"}),
+            ("/documents/{ref}/raw", {"get"}),
+            ("/coops", {"get", "post"}),
+            ("/coops/{token_id}", {"delete"}),
+            ("/offices", {"get", "post"}),
+            ("/offices/{name}", {"delete"}),
+            ("/agents/{agent}/board", {"get", "post"}),
+            ("/agents/{agent}/board/{ticket_id}", {"patch", "delete"}),
+        ):
+            self.assertIn(path, paths, path)
+            self.assertTrue(methods <= set(paths[path]), (path, sorted(paths[path])))
+        for name in (
+            "DocumentCreateRequest", "DocumentCreateResponse", "DocumentsListResponse", "DocumentDetailResponse",
+            "CoopGrantRequest", "CoopsListResponse", "CoopGrantResponse", "CoopRevokeResponse",
+            "OfficeWriteRequest", "OfficesListResponse", "OfficeInfo", "OfficeRemoveResponse",
+            "BoardTicketCreateRequest", "BoardTicketQueuedResponse", "BoardTicketPatchRequest",
+            "BoardTicketMutationResponse", "BoardTicketDeleteResponse",
+        ):
+            self.assertIn(name, schemas, name)
+        # the raw document body is octet-stream only
+        raw_200 = paths["/documents/{ref}/raw"]["get"]["responses"]["200"]
+        self.assertEqual(set(raw_200["content"]), {"application/octet-stream"})
+        # run cancel: typed 202 with the fixed status literal
+        cancel = paths["/agents/{agent}/runs/{run_id}/cancel"]["post"]["responses"]["202"]
+        self.assertEqual(
+            cancel["content"]["application/json"]["schema"], {"$ref": "#/components/schemas/RunCancelResponse"}
+        )
+        cancel_status = schemas["RunCancelResponse"]["properties"]["status"]
+        self.assertEqual(cancel_status.get("const", (cancel_status.get("enum") or [None])[0]), "cancel_requested")
+        # AG-UI: typed request, SSE response, required message fields
+        agui = paths["/agents/{agent}/ag-ui"]["post"]
+        self.assertEqual(
+            agui["requestBody"]["content"]["application/json"]["schema"],
+            {"$ref": "#/components/schemas/RunAgentInput"},
+        )
+        self.assertIn("text/event-stream", agui["responses"]["200"]["content"])
+        self.assertTrue({"id", "role"} <= set(schemas["AgUiMessage"]["required"]))
+        # capabilities
+        self.assertEqual(
+            paths["/capabilities"]["get"]["responses"]["200"]["content"]["application/json"]["schema"],
+            {"$ref": "#/components/schemas/CapabilitiesResponse"},
+        )
+        for name in ("CapabilitiesResponse", "TargetCapabilities", "CapabilityGrants", "CapabilityLimits"):
+            self.assertIn(name, schemas, name)
+        # paused is a required boolean on both agent models
+        for name in ("AgentDetail", "AgentStatusResponse"):
+            self.assertEqual(schemas[name]["properties"]["paused"]["type"], "boolean", name)
+            self.assertIn("paused", schemas[name]["required"], name)
 
         def refs(node):
             if isinstance(node, dict):
