@@ -243,7 +243,11 @@ class DispatchTests(unittest.TestCase):
             self.redis, pod=POD, tenant=self.tenant, agent=AGENT,
             lease_ms=100, acquire_timeout=0.5, poll_interval=0.005,
         ):
-            self.assertNotEqual(self.redis.get(key), b"dead-holder")
+            held = self.redis.get(key)
+            # a live replacement token, not the dead holder's and not an absent key
+            self.assertIsInstance(held, bytes)
+            self.assertTrue(held)
+            self.assertNotEqual(held, b"dead-holder")
 
         self.assertIsNone(self.redis.get(key))
 
@@ -259,46 +263,62 @@ class DispatchTests(unittest.TestCase):
 
     def test_delivery_lock_renews_while_live_holder_is_running(self):
         key = prefix(POD, self.tenant, agent=AGENT, resource="delivering")
+        lease_ms = 300  # the holder renews every lease/3 = 100 ms
+        bound = 10  # every wait, acquire and join below is bounded by this many seconds
+        contended = ContentionRedis(self.redis)
         first_entered = threading.Event()
         release_first = threading.Event()
         second_entered = threading.Event()
+        errors = []
 
         def hold_first():
-            with delivery_lock(
-                self.redis, pod=POD, tenant=self.tenant, agent=AGENT,
-                lease_ms=30, acquire_timeout=0.5, poll_interval=0.002,
-            ):
-                first_entered.set()
-                release_first.wait(timeout=5)
+            try:
+                with delivery_lock(
+                    self.redis, pod=POD, tenant=self.tenant, agent=AGENT,
+                    lease_ms=lease_ms, acquire_timeout=bound, poll_interval=0.005,
+                ):
+                    first_entered.set()
+                    release_first.wait(timeout=bound)
+            except BaseException as exc:
+                errors.append(exc)
 
         def enter_second():
-            with delivery_lock(
-                self.redis, pod=POD, tenant=self.tenant, agent=AGENT,
-                lease_ms=30, acquire_timeout=0.5, poll_interval=0.002,
-            ):
-                second_entered.set()
+            try:
+                with delivery_lock(
+                    contended, pod=POD, tenant=self.tenant, agent=AGENT,
+                    lease_ms=lease_ms, acquire_timeout=bound, poll_interval=0.005,
+                ):
+                    second_entered.set()
+            except BaseException as exc:
+                errors.append(exc)
 
         first = threading.Thread(target=hold_first)
         second = threading.Thread(target=enter_second)
-        first.start()
-        self.assertTrue(first_entered.wait(timeout=1))
-        second.start()
-        # Watch the real lease being renewed: its TTL jumps back up each time the
-        # holder's renewal thread extends it (every lease/3), twice over.
-        renewals = 0
-        last_ttl = self.redis.pttl(key)
-        deadline = time.monotonic() + 2
-        while renewals < 2 and time.monotonic() < deadline:
-            ttl = self.redis.pttl(key)
-            if ttl > last_ttl:
-                renewals += 1
-            last_ttl = ttl
-            time.sleep(0.002)
-        self.assertGreaterEqual(renewals, 2)
-        self.assertFalse(second_entered.is_set())
-        release_first.set()
-        first.join(timeout=1)
-        second.join(timeout=1)
+        try:
+            first.start()
+            self.assertTrue(first_entered.wait(timeout=bound))
+            token = self.redis.get(key)
+            self.assertTrue(token)
+            started = time.monotonic()
+            second.start()
+            # the second contender really met the held lease
+            self.assertTrue(contended.setnx_contention.wait(timeout=bound))
+            # The same token must stay in place with a positive TTL for longer
+            # than two original leases: only the holder's renewals can do that.
+            while time.monotonic() - started < 2 * lease_ms / 1000:
+                self.assertEqual(self.redis.get(key), token)
+                self.assertGreater(self.redis.pttl(key), 0)
+                self.assertFalse(second_entered.is_set())
+                time.sleep(0.005)
+            self.assertEqual(self.redis.get(key), token)
+        finally:
+            release_first.set()
+            first.join(timeout=bound)
+            if second.is_alive() or second.ident is not None:
+                second.join(timeout=bound)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
         self.assertTrue(second_entered.is_set())
 
     def test_delivery_lock_acquire_is_bounded_and_diagnostic(self):

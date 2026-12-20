@@ -365,7 +365,7 @@ class SwitchPoppedFrameTests(RealRedisCase):
             patch("core.service._log_observation") as log,
         ):
             try:
-                switch.step(timeout=0)
+                switch.step(timeout=1)
                 error = None
             except Exception as exc:
                 error = exc
@@ -843,7 +843,7 @@ class ChannelTests(RealRedisCase):
             ),
         )
         with patch("core.service._emit_observation"), patch("core.service._log_observation"):
-            self.assertTrue(switch.step(timeout=0))
+            self.assertTrue(switch.step(timeout=1))
 
         opened = []
         receive(
@@ -872,7 +872,7 @@ class ChannelTests(RealRedisCase):
             ),
         )
         with patch("core.service._emit_observation"), patch("core.service._log_observation") as log:
-            self.assertTrue(switch.step(timeout=0))
+            self.assertTrue(switch.step(timeout=1))
         self.assertEqual(kicks, [
             ("bob", "tmux", stream_id),
             ("carol", "api", stream_id),
@@ -895,7 +895,7 @@ class ChannelTests(RealRedisCase):
         )
 
         with patch("core.service._emit_observation"), patch("core.service._log_observation") as log:
-            self.assertTrue(switch.step(timeout=0))
+            self.assertTrue(switch.step(timeout=1))
 
         self.assertEqual(kicks[0], ("bob", "tmux", stream_id))
         self.assertEqual(kicks[1][0:2], ("alice", "tmux"))
@@ -925,7 +925,7 @@ class ChannelTests(RealRedisCase):
             ),
         )
         with patch("core.service._emit_observation"), patch("core.service._log_observation"):
-            self.assertTrue(switch.step(timeout=0))
+            self.assertTrue(switch.step(timeout=1))
         dead = self.redis.lpop(prefix(POD, self.tenant, "alice", "dead"))
         self.assertEqual(parse(dead)["stream_id"], stream_id)
         self.assertEqual(kicks, [])
