@@ -329,7 +329,7 @@ The browser assets are source files under `clients/web/`: ES modules under
 generated distribution. This keeps the console inspectable, offline-capable and
 deployable in an air-gapped tenant.
 
-Automated checks live under `clients/web/tests/`. Product verification should
+Automated checks live under `tests/ci/test_web_*.py`. Product verification should
 also use a real tenant, exercise a terminal handshake, interrupt a live stream,
 and confirm that each affected panel reconnects without taking down the page.
 
