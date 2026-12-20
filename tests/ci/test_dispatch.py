@@ -1,10 +1,13 @@
+import os
 import sys
 import threading
 import time
 import unittest
-from collections import defaultdict, deque
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
+
+import redis
 
 
 H_APP = Path(__file__).resolve().parents[2] / "h-app"
@@ -28,119 +31,62 @@ TENANT = "office"
 AGENT = "worker"
 
 
-class DispatchRedis:
-    def __init__(self):
-        self.hashes = defaultdict(dict)
-        self.lists = defaultdict(deque)
-        self.values = {}
-        self.expiries = {}
-        self.lock = threading.Lock()
-        self.setnx_contention = threading.Event()
-        self.after_drain = None
-        self.eval_calls = 0
+class _RedisProxy:
+    """Delegates to a real Redis; subclasses add one narrow observation or race seam."""
 
-    def get(self, key):
-        with self.lock:
-            self._expire(key)
-            return self.values.get(key)
+    def __init__(self, real):
+        self._real = real
 
-    def set(self, key, value, nx=False, px=None):
-        with self.lock:
-            self._expire(key)
-            if nx and key in self.values:
-                self.setnx_contention.set()
-                return False
-            self.values[key] = value
-            if px is not None:
-                self.expiries[key] = time.monotonic() + px / 1000
-            else:
-                self.expiries.pop(key, None)
-            return True
+    def __getattr__(self, name):
+        return getattr(self._real, name)
 
-    def _expire(self, key):
-        expiry = self.expiries.get(key)
-        if expiry is not None and time.monotonic() >= expiry:
-            self.values.pop(key, None)
-            self.expiries.pop(key, None)
 
-    def hget(self, key, field):
-        with self.lock:
-            return self.hashes[key].get(field)
+class AfterDrainRedis(_RedisProxy):
+    """Runs a hook right after the real drain script, i.e. a writer racing the snapshot."""
 
-    def hset(self, key, field, value):
-        with self.lock:
-            self.hashes[key][field] = value
-
-    def hsetnx(self, key, field, value):
-        with self.lock:
-            if field in self.hashes[key]:
-                self.hsetnx_contention.set()
-                return 0
-            self.hashes[key][field] = value
-            return 1
-
-    def hdel(self, key, field):
-        with self.lock:
-            return int(self.hashes[key].pop(field, None) is not None)
-
-    def lrange(self, key, start, stop):
-        with self.lock:
-            values = list(self.lists[key])
-        return values[start:] if stop == -1 else values[start : stop + 1]
-
-    def delete(self, key):
-        with self.lock:
-            existed = key in self.lists or key in self.values or key in self.hashes
-            self.lists.pop(key, None)
-            self.values.pop(key, None)
-            self.expiries.pop(key, None)
-            self.hashes.pop(key, None)
-            return int(existed)
-
-    def rpush(self, key, *values):
-        with self.lock:
-            self.lists[key].extend(values)
-            return len(self.lists[key])
+    def __init__(self, real, after_drain):
+        super().__init__(real)
+        self.after_drain = after_drain
 
     def eval(self, script, key_count, *args):
-        if "core delivery lock renew" in script:
-            key, token, lease_ms = args
-            with self.lock:
-                self._expire(key)
-                if self.values.get(key) != token:
-                    return 0
-                self.expiries[key] = time.monotonic() + int(lease_ms) / 1000
-                return 1
-        if "core delivery lock release" in script:
-            key, token = args
-            with self.lock:
-                self._expire(key)
-                if self.values.get(key) != token:
-                    return 0
-                self.values.pop(key, None)
-                self.expiries.pop(key, None)
-                return 1
-        self.assert_drain_script(script, key_count)
-        key = args[0]
-        with self.lock:
-            self.eval_calls += 1
-            items = list(self.lists.pop(key, ()))
-        if self.after_drain is not None:
+        result = self._real.eval(script, key_count, *args)
+        if "core unroutable ingress drain" in script:
             self.after_drain()
-        return items
+        return result
 
-    @staticmethod
-    def assert_drain_script(script, key_count):
-        if "core unroutable ingress drain" not in script or key_count != 1:
-            raise AssertionError("unexpected Redis script")
+
+class ContentionRedis(_RedisProxy):
+    """Signals when a SET NX is refused, i.e. a second dispatch met the held lease."""
+
+    def __init__(self, real):
+        super().__init__(real)
+        self.setnx_contention = threading.Event()
+
+    def set(self, key, value, *args, **kwargs):
+        result = self._real.set(key, value, *args, **kwargs)
+        if kwargs.get("nx") and not result:
+            self.setnx_contention.set()
+        return result
 
 
 class DispatchTests(unittest.TestCase):
     def setUp(self):
         reset_registry()
         self.addCleanup(reset_registry)
-        self.redis = DispatchRedis()
-        self.registry = prefix(POD, TENANT, resource="registry")
+        self.redis = redis.Redis.from_url(os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"))
+        try:
+            self.redis.ping()
+        except Exception:
+            self.skipTest("real Redis server not available at REDIS_URL")
+        self.tenant = f"dispatch-{uuid4().hex[:12]}"
+        self.addCleanup(self._drop_tenant_keys)
+        self.registry = prefix(POD, self.tenant, resource="registry")
+
+    def _drop_tenant_keys(self):
+        keys = self.redis.keys(prefix(POD, self.tenant) + ":*")
+        if keys:
+            self.redis.delete(*keys)
+        self.redis.close()
 
     def test_dispatch_calls_registered_handler_with_destination_context(self):
         calls = []
@@ -150,42 +96,41 @@ class DispatchTests(unittest.TestCase):
 
         register_type("example", handler)
         self.redis.hset(self.registry, AGENT, b"example")
-        dispatch_ingress(self.redis, pod=POD, tenant=TENANT, agent=AGENT)
+        dispatch_ingress(self.redis, pod=POD, tenant=self.tenant, agent=AGENT)
         self.assertEqual(
             calls,
-            [{"r": self.redis, "pod": POD, "tenant": TENANT, "agent": AGENT}],
+            [{"r": self.redis, "pod": POD, "tenant": self.tenant, "agent": AGENT}],
         )
 
     def test_missing_handler_moves_all_current_ingress_to_dead_letter(self):
         self.redis.hset(self.registry, AGENT, "unknown")
-        ingress = prefix(POD, TENANT, AGENT, "ingress")
-        dead = prefix(POD, TENANT, AGENT, "dead")
+        ingress = prefix(POD, self.tenant, AGENT, "ingress")
+        dead = prefix(POD, self.tenant, AGENT, "dead")
         self.redis.rpush(ingress, b"first", b"second")
-        dispatch_ingress(self.redis, pod=POD, tenant=TENANT, agent=AGENT)
-        self.assertEqual(self.redis.eval_calls, 1)
-        self.assertEqual(list(self.redis.lists[ingress]), [])
-        self.assertEqual(list(self.redis.lists[dead]), [b"first", b"second"])
+        dispatch_ingress(self.redis, pod=POD, tenant=self.tenant, agent=AGENT)
+        self.assertEqual(self.redis.lrange(ingress, 0, -1), [])
+        self.assertEqual(self.redis.lrange(dead, 0, -1), [b"first", b"second"])
 
     def test_unroutable_drain_preserves_ingress_appended_after_atomic_snapshot(self):
         self.redis.hset(self.registry, AGENT, "unknown")
-        ingress = prefix(POD, TENANT, AGENT, "ingress")
-        dead = prefix(POD, TENANT, AGENT, "dead")
+        ingress = prefix(POD, self.tenant, AGENT, "ingress")
+        dead = prefix(POD, self.tenant, AGENT, "dead")
         self.redis.rpush(ingress, b"snapshot")
-        self.redis.after_drain = lambda: self.redis.rpush(ingress, b"concurrent")
-        dispatch_ingress(self.redis, pod=POD, tenant=TENANT, agent=AGENT)
-        self.assertEqual(list(self.redis.lists[dead]), [b"snapshot"])
-        self.assertEqual(list(self.redis.lists[ingress]), [b"concurrent"])
+        racing = AfterDrainRedis(self.redis, lambda: self.redis.rpush(ingress, b"concurrent"))
+        dispatch_ingress(racing, pod=POD, tenant=self.tenant, agent=AGENT)
+        self.assertEqual(self.redis.lrange(dead, 0, -1), [b"snapshot"])
+        self.assertEqual(self.redis.lrange(ingress, 0, -1), [b"concurrent"])
 
     def test_paused_destination_is_not_dispatched_or_dead_lettered(self):
         calls = []
         register_type("example", lambda **kwargs: calls.append(kwargs))
         self.redis.hset(self.registry, AGENT, "example")
-        self.redis.set(prefix(POD, TENANT, AGENT, "paused"), "1")
-        ingress = prefix(POD, TENANT, AGENT, "ingress")
+        self.redis.set(prefix(POD, self.tenant, AGENT, "paused"), "1")
+        ingress = prefix(POD, self.tenant, AGENT, "ingress")
         self.redis.rpush(ingress, "waiting")
-        dispatch_ingress(self.redis, pod=POD, tenant=TENANT, agent=AGENT)
+        dispatch_ingress(self.redis, pod=POD, tenant=self.tenant, agent=AGENT)
         self.assertEqual(calls, [])
-        self.assertEqual(list(self.redis.lists[ingress]), ["waiting"])
+        self.assertEqual(self.redis.lrange(ingress, 0, -1), [b"waiting"])
 
     def test_register_override_unregister_and_reset_registry(self):
         first = lambda **kwargs: None
@@ -262,19 +207,20 @@ class DispatchTests(unittest.TestCase):
 
         def kick():
             try:
-                run_delivery_kick(AGENT, pod=POD, tenant=TENANT, r=self.redis)
+                run_delivery_kick(AGENT, pod=POD, tenant=self.tenant, r=contended)
             except BaseException as exc:
                 errors.append(exc)
 
         register_type("example", handler)
         self.redis.hset(self.registry, AGENT, "example")
+        contended = ContentionRedis(self.redis)
         first = threading.Thread(target=kick)
         second = threading.Thread(target=kick)
         first.start()
         self.assertTrue(entered_first.wait(timeout=1))
         second.start()
         try:
-            self.assertTrue(self.redis.setnx_contention.wait(timeout=1))
+            self.assertTrue(contended.setnx_contention.wait(timeout=1))
             self.assertEqual(calls, 1, "second dispatch entered while busy tag was held")
         finally:
             release_first.set()
@@ -286,71 +232,103 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(calls, 2)
         self.assertEqual(max_active, 1)
-        delivering = prefix(POD, TENANT, agent=AGENT, resource="delivering")
+        delivering = prefix(POD, self.tenant, agent=AGENT, resource="delivering")
         self.assertIsNone(self.redis.get(delivering))
 
     def test_delivery_lock_recovers_after_dead_holders_lease_expires(self):
-        key = prefix(POD, TENANT, agent=AGENT, resource="delivering")
+        key = prefix(POD, self.tenant, agent=AGENT, resource="delivering")
         self.redis.set(key, "dead-holder", nx=True, px=20)
 
         with delivery_lock(
-            self.redis, pod=POD, tenant=TENANT, agent=AGENT,
+            self.redis, pod=POD, tenant=self.tenant, agent=AGENT,
             lease_ms=100, acquire_timeout=0.5, poll_interval=0.005,
         ):
-            self.assertNotEqual(self.redis.get(key), "dead-holder")
+            held = self.redis.get(key)
+            # a live replacement token, not the dead holder's and not an absent key
+            self.assertIsInstance(held, bytes)
+            self.assertTrue(held)
+            self.assertNotEqual(held, b"dead-holder")
 
         self.assertIsNone(self.redis.get(key))
 
     def test_delivery_lock_release_does_not_delete_successors_lease(self):
-        key = prefix(POD, TENANT, agent=AGENT, resource="delivering")
+        key = prefix(POD, self.tenant, agent=AGENT, resource="delivering")
         with delivery_lock(
-            self.redis, pod=POD, tenant=TENANT, agent=AGENT,
+            self.redis, pod=POD, tenant=self.tenant, agent=AGENT,
             lease_ms=1000, acquire_timeout=0.1, poll_interval=0.005,
         ):
             self.redis.set(key, "successor", px=1000)
 
-        self.assertEqual(self.redis.get(key), "successor")
+        self.assertEqual(self.redis.get(key), b"successor")
 
     def test_delivery_lock_renews_while_live_holder_is_running(self):
+        key = prefix(POD, self.tenant, agent=AGENT, resource="delivering")
+        lease_ms = 300  # the holder renews every lease/3 = 100 ms
+        bound = 10  # every wait, acquire and join below is bounded by this many seconds
+        contended = ContentionRedis(self.redis)
         first_entered = threading.Event()
         release_first = threading.Event()
         second_entered = threading.Event()
+        errors = []
 
         def hold_first():
-            with delivery_lock(
-                self.redis, pod=POD, tenant=TENANT, agent=AGENT,
-                lease_ms=30, acquire_timeout=0.5, poll_interval=0.002,
-            ):
-                first_entered.set()
-                release_first.wait(timeout=1)
+            try:
+                with delivery_lock(
+                    self.redis, pod=POD, tenant=self.tenant, agent=AGENT,
+                    lease_ms=lease_ms, acquire_timeout=bound, poll_interval=0.005,
+                ):
+                    first_entered.set()
+                    release_first.wait(timeout=bound)
+            except BaseException as exc:
+                errors.append(exc)
 
         def enter_second():
-            with delivery_lock(
-                self.redis, pod=POD, tenant=TENANT, agent=AGENT,
-                lease_ms=30, acquire_timeout=0.5, poll_interval=0.002,
-            ):
-                second_entered.set()
+            try:
+                with delivery_lock(
+                    contended, pod=POD, tenant=self.tenant, agent=AGENT,
+                    lease_ms=lease_ms, acquire_timeout=bound, poll_interval=0.005,
+                ):
+                    second_entered.set()
+            except BaseException as exc:
+                errors.append(exc)
 
         first = threading.Thread(target=hold_first)
         second = threading.Thread(target=enter_second)
-        first.start()
-        self.assertTrue(first_entered.wait(timeout=1))
-        second.start()
-        time.sleep(0.08)  # More than two unrenewed lease periods.
-        self.assertFalse(second_entered.is_set())
-        release_first.set()
-        first.join(timeout=1)
-        second.join(timeout=1)
+        try:
+            first.start()
+            self.assertTrue(first_entered.wait(timeout=bound))
+            token = self.redis.get(key)
+            self.assertTrue(token)
+            started = time.monotonic()
+            second.start()
+            # the second contender really met the held lease
+            self.assertTrue(contended.setnx_contention.wait(timeout=bound))
+            # The same token must stay in place with a positive TTL for longer
+            # than two original leases: only the holder's renewals can do that.
+            while time.monotonic() - started < 2 * lease_ms / 1000:
+                self.assertEqual(self.redis.get(key), token)
+                self.assertGreater(self.redis.pttl(key), 0)
+                self.assertFalse(second_entered.is_set())
+                time.sleep(0.005)
+            self.assertEqual(self.redis.get(key), token)
+        finally:
+            release_first.set()
+            first.join(timeout=bound)
+            if second.is_alive() or second.ident is not None:
+                second.join(timeout=bound)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(errors, [])
         self.assertTrue(second_entered.is_set())
 
     def test_delivery_lock_acquire_is_bounded_and_diagnostic(self):
-        key = prefix(POD, TENANT, agent=AGENT, resource="delivering")
+        key = prefix(POD, self.tenant, agent=AGENT, resource="delivering")
         self.redis.set(key, "live-holder", nx=True, px=1000)
 
         with patch("core.dispatch.log_record") as record:
             with self.assertRaisesRegex(TimeoutError, "acquisition timed out"):
                 with delivery_lock(
-                    self.redis, pod=POD, tenant=TENANT, agent=AGENT,
+                    self.redis, pod=POD, tenant=self.tenant, agent=AGENT,
                     lease_ms=100, acquire_timeout=0.02, poll_interval=0.005,
                 ):
                     pass

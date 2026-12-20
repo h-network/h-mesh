@@ -1,8 +1,11 @@
+import os
 import sys
 import unittest
-from collections import defaultdict, deque
 from copy import deepcopy
 from pathlib import Path
+from uuid import uuid4
+
+import redis
 
 
 H_APP = Path(__file__).resolve().parents[2] / "h-app"
@@ -41,27 +44,6 @@ from core.queues import admit_ingress
 
 POD = "mesh"
 TENANT = "office"
-
-
-class QueueRedis:
-    """Execute the admission script's externally visible operation atomically."""
-
-    def __init__(self):
-        self.lists = defaultdict(deque)
-
-    def eval(self, script, key_count, *args):
-        self.last_script = script
-        keys = args[:key_count]
-        limit, raw = int(args[key_count]), args[key_count + 1]
-        for index, key in enumerate(keys, start=1):
-            depth = len(self.lists[key])
-            if depth >= limit:
-                return [0, index, depth]
-        result = [1]
-        for key in keys:
-            self.lists[key].append(raw)
-            result.append(len(self.lists[key]))
-        return result
 
 
 class EnvelopeTests(unittest.TestCase):
@@ -336,71 +318,89 @@ class KeyTests(unittest.TestCase):
             self.assertNotIn(":agent:", key)
 
 
+class _NoRedisIo:
+    """Fails on any attribute access: proves validation happens before Redis is touched."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"unexpected Redis call: {name}")
+
+
 class QueueTests(unittest.TestCase):
+    """admit_ingress runs its real Lua script on a real Redis, in a throwaway tenant."""
+
+    def setUp(self):
+        self.redis = redis.Redis.from_url(os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"))
+        try:
+            self.redis.ping()
+        except Exception:
+            self.skipTest("real Redis server not available at REDIS_URL")
+        self.tenant = f"queues-{uuid4().hex[:12]}"
+        self.addCleanup(self._drop_tenant_keys)
+
+    def _drop_tenant_keys(self):
+        keys = self.redis.keys(prefix(POD, self.tenant) + ":*")
+        if keys:
+            self.redis.delete(*keys)
+        self.redis.close()
+
+    def ingress(self, agent):
+        return prefix(POD, self.tenant, agent, "ingress")
+
     def test_admits_when_depth_is_one_below_limit(self):
-        redis = QueueRedis()
-        key = prefix(POD, TENANT, "alice", "ingress")
-        redis.lists[key].extend(["first", "second"])
+        key = self.ingress("alice")
+        self.redis.rpush(key, "first", "second")
         self.assertEqual(
             admit_ingress(
-                redis, pod=POD, tenant=TENANT, destinations=["alice"],
+                self.redis, pod=POD, tenant=self.tenant, destinations=["alice"],
                 raw="third", limit=3,
             ),
             (True, None, None),
         )
-        self.assertEqual(list(redis.lists[key]), ["first", "second", "third"])
+        self.assertEqual(self.redis.lrange(key, 0, -1), [b"first", b"second", b"third"])
 
     def test_blocks_at_limit_without_appending(self):
-        redis = QueueRedis()
-        key = prefix(POD, TENANT, "alice", "ingress")
-        redis.lists[key].extend(["first", "second", "third"])
+        key = self.ingress("alice")
+        self.redis.rpush(key, "first", "second", "third")
         self.assertEqual(
             admit_ingress(
-                redis, pod=POD, tenant=TENANT, destinations=["alice"],
+                self.redis, pod=POD, tenant=self.tenant, destinations=["alice"],
                 raw="fourth", limit=3,
             ),
             (False, "alice", 3),
         )
-        self.assertEqual(list(redis.lists[key]), ["first", "second", "third"])
+        self.assertEqual(self.redis.lrange(key, 0, -1), [b"first", b"second", b"third"])
 
     def test_broadcast_is_all_or_none_when_one_destination_is_full(self):
-        redis = QueueRedis()
-        alice = prefix(POD, TENANT, "alice", "ingress")
-        bob = prefix(POD, TENANT, "bob", "ingress")
-        redis.lists[alice].append("existing")
-        before = {alice: list(redis.lists[alice]), bob: list(redis.lists[bob])}
+        alice = self.ingress("alice")
+        bob = self.ingress("bob")
+        self.redis.rpush(alice, "existing")
         self.assertEqual(
             admit_ingress(
-                redis, pod=POD, tenant=TENANT, destinations=["bob", "alice"],
+                self.redis, pod=POD, tenant=self.tenant, destinations=["bob", "alice"],
                 raw="broadcast", limit=1,
             ),
             (False, "alice", 1),
         )
-        self.assertEqual(list(redis.lists[alice]), before[alice])
-        self.assertEqual(list(redis.lists[bob]), before[bob])
+        self.assertEqual(self.redis.lrange(alice, 0, -1), [b"existing"])
+        self.assertEqual(self.redis.lrange(bob, 0, -1), [])
 
     def test_broadcast_appends_exactly_once_to_every_destination(self):
-        redis = QueueRedis()
         self.assertEqual(
             admit_ingress(
-                redis, pod=POD, tenant=TENANT,
+                self.redis, pod=POD, tenant=self.tenant,
                 destinations=["alice", "bob", "carol"], raw=b"frame", limit=2,
             ),
             (True, None, None),
         )
         for agent in ("alice", "bob", "carol"):
-            self.assertEqual(
-                list(redis.lists[prefix(POD, TENANT, agent, "ingress")]),
-                [b"frame"],
-            )
+            self.assertEqual(self.redis.lrange(self.ingress(agent), 0, -1), [b"frame"])
 
     def test_rejects_empty_destinations_and_nonpositive_limit_before_redis(self):
-        redis = QueueRedis()
+        no_io = _NoRedisIo()
         with self.assertRaisesRegex(ValueError, "destinations must not be empty"):
-            admit_ingress(redis, pod=POD, tenant=TENANT, destinations=[], raw="x", limit=1)
+            admit_ingress(no_io, pod=POD, tenant=self.tenant, destinations=[], raw="x", limit=1)
         with self.assertRaisesRegex(ValueError, "limit must be positive"):
-            admit_ingress(redis, pod=POD, tenant=TENANT, destinations=["alice"], raw="x", limit=0)
-        self.assertFalse(hasattr(redis, "last_script"))
+            admit_ingress(no_io, pod=POD, tenant=self.tenant, destinations=["alice"], raw="x", limit=0)
 
 
 if __name__ == "__main__":

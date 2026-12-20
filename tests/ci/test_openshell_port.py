@@ -45,7 +45,6 @@ from modules.openshell.port import (
     build_h_agent_run_command,
     deliver_openshell,
 )
-from test_tmux_port import FakeRedis
 
 POD = "testpod"
 TENANT = "testtenant"
@@ -142,57 +141,6 @@ def _wire_stream(client) -> None:
     client.exec_sandbox_stream.side_effect = stream
 
 
-class _FakePipeline:
-    def __init__(self, r):
-        self._r = r
-        self._ops = []
-
-    def lpush(self, key, *values):
-        self._ops.append(("lpush", key, values))
-        return self
-
-    def ltrim(self, key, start, stop):
-        self._ops.append(("ltrim", key, (start, stop)))
-        return self
-
-    def execute(self):
-        results = []
-        for op, key, args in self._ops:
-            if op == "lpush":
-                results.append(self._r.lpush(key, *args))
-            elif op == "ltrim":
-                results.append(self._r.ltrim(key, *args))
-        self._ops.clear()
-        return results
-
-
-class _TrimmingFakeRedis(FakeRedis):
-    def lpush(self, key, *values):
-        for val in values:
-            self.lists[key].appendleft(val)
-        return len(self.lists[key])
-
-    def lrange(self, key, start, stop):
-        items = list(self.lists[key])
-        n = len(items)
-        if start < 0:
-            start = max(n + start, 0)
-        if stop < 0:
-            stop = n + stop
-        if start > stop or start >= n or stop < 0:
-            return []
-        return items[start : stop + 1]
-
-    def ltrim(self, key, start, stop):
-        trimmed = self.lrange(key, start, stop)
-        self.lists[key].clear()
-        self.lists[key].extend(trimmed)
-        return True
-
-    def pipeline(self, transaction=True):
-        return _FakePipeline(self)
-
-
 class OpenShellPortTests(unittest.TestCase):
     def setUp(self):
         self.no_ambient_creds = patch.dict(
@@ -212,8 +160,14 @@ class OpenShellPortTests(unittest.TestCase):
         state_env = patch.dict(os.environ, {"H_MESH_STATE_DIR": state.name})
         state_env.start()
         self.addCleanup(state_env.stop)
-        self.redis = _TrimmingFakeRedis()
-        registry = prefix(POD, TENANT, resource="registry")
+        self.redis = redis.Redis.from_url(os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"))
+        try:
+            self.redis.ping()
+        except Exception:
+            self.skipTest("real Redis server not available at REDIS_URL")
+        self.tenant = f"os-port-{uuid4().hex[:12]}"
+        self.addCleanup(self._cleanup_redis)
+        registry = prefix(POD, self.tenant, resource="registry")
         self.redis.hset(registry, "alice", "tmux")
         self.redis.hset(registry, "bob", "openshell")
         self.client = MagicMock()
@@ -221,18 +175,24 @@ class OpenShellPortTests(unittest.TestCase):
         self.client.exec_sandbox.return_value = _json_result("reply")
         _wire_stream(self.client)
 
+    def _cleanup_redis(self):
+        keys = self.redis.keys(prefix(POD, self.tenant) + ":*")
+        if keys:
+            self.redis.delete(*keys)
+        self.redis.close()
+
     def queue(self, kind="Message", payload=None):
         stream_id = send(
             self.redis,
             pod=POD,
-            tenant=TENANT,
+            tenant=self.tenant,
             source="alice",
             destination="bob",
             kind=kind,
             payload=payload if payload is not None else {"text": "hello"},
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "alice", "egress"))
-        self.redis.rpush(prefix(POD, TENANT, "bob", "ingress"), raw)
+        raw = self.redis.lpop(prefix(POD, self.tenant, "alice", "egress"))
+        self.redis.rpush(prefix(POD, self.tenant, "bob", "ingress"), raw)
         return stream_id
 
     def test_headless_commands_and_names(self):
@@ -271,7 +231,7 @@ class OpenShellPortTests(unittest.TestCase):
     def test_message_executes_and_replies(self):
         stream_id = self.queue()
         deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
 
         calls = self.client.exec_sandbox.call_args_list
@@ -292,7 +252,7 @@ class OpenShellPortTests(unittest.TestCase):
                 "GIT_CONFIG_SYSTEM": "/sandbox/.h-mesh/git/bob.gitconfig",
             },
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "bob", "egress"))
+        raw = self.redis.lpop(prefix(POD, self.tenant, "bob", "egress"))
         reply = parse(raw)
         self.assertEqual(reply["payload"], {"text": "reply"})
         self.assertEqual(reply["correlation_id"], stream_id)
@@ -302,26 +262,26 @@ class OpenShellPortTests(unittest.TestCase):
         self.assertEqual(reply["in_reply_to"], stream_id)
 
     def test_reply_correlation_records_delivery_for_validation(self):
-        self.redis.set(incarnation_key(POD, TENANT, "bob"), "test-incarnation")
+        self.redis.set(incarnation_key(POD, self.tenant, "bob"), "test-incarnation")
         stream_id = self.queue()
         self.assertFalse(
             was_delivered(
                 self.redis,
                 pod=POD,
-                tenant=TENANT,
+                tenant=self.tenant,
                 agent="bob",
                 stream_id=stream_id,
                 source="alice",
             )
         )
         deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
         self.assertTrue(
             was_delivered(
                 self.redis,
                 pod=POD,
-                tenant=TENANT,
+                tenant=self.tenant,
                 agent="bob",
                 stream_id=stream_id,
                 source="alice",
@@ -331,7 +291,7 @@ class OpenShellPortTests(unittest.TestCase):
             was_delivered(
                 self.redis,
                 pod=POD,
-                tenant=TENANT,
+                tenant=self.tenant,
                 agent="bob",
                 stream_id=stream_id,
                 source="mallory",
@@ -341,7 +301,7 @@ class OpenShellPortTests(unittest.TestCase):
     def test_command_has_no_message_prefix(self):
         self.queue("Command", {"text": "git status"})
         deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
         self.assertEqual(
             self.client.exec_sandbox.call_args.kwargs["stdin"], b"git status"
@@ -352,45 +312,45 @@ class OpenShellPortTests(unittest.TestCase):
         self.client.exec_sandbox.side_effect = OpenShellUnavailable("response lost")
 
         deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
 
-        unresolved = self.redis.lists[prefix(POD, TENANT, resource="unresolved")]
+        unresolved = self.redis.lrange(prefix(POD, self.tenant, resource="unresolved"), 0, -1)
         self.assertEqual(
             [parse(json.loads(record)["envelope"])["stream_id"] for record in unresolved],
             [stream_id],
         )
-        self.assertEqual(list(self.redis.lists[prefix(POD, TENANT, "bob", "dead")]), [])
+        self.assertEqual(self.redis.lrange(prefix(POD, self.tenant, "bob", "dead"), 0, -1), [])
 
     def test_sandbox_lookup_failure_is_proven_dead_before_submission(self):
         stream_id = self.queue("Command", {"text": "never submitted"})
         self.client.get_sandbox.side_effect = OpenShellUnavailable("lookup failed")
 
         deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
 
-        dead = self.redis.lists[prefix(POD, TENANT, "bob", "dead")]
+        dead = self.redis.lrange(prefix(POD, self.tenant, "bob", "dead"), 0, -1)
         self.assertEqual([parse(raw)["stream_id"] for raw in dead], [stream_id])
         self.assertEqual(
-            list(self.redis.lists[prefix(POD, TENANT, resource="unresolved")]), []
+            self.redis.lrange(prefix(POD, self.tenant, resource="unresolved"), 0, -1), []
         )
         self.client.exec_sandbox.assert_not_called()
 
     def test_unsupported_cli_is_proven_dead_before_submission(self):
         stream_id = self.queue("Command", {"text": "never submitted"})
         self.redis.set(
-            prefix(POD, TENANT, agent="bob", resource="launch"), "unsupported"
+            prefix(POD, self.tenant, agent="bob", resource="launch"), "unsupported"
         )
 
         deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
 
-        dead = self.redis.lists[prefix(POD, TENANT, "bob", "dead")]
+        dead = self.redis.lrange(prefix(POD, self.tenant, "bob", "dead"), 0, -1)
         self.assertEqual([parse(raw)["stream_id"] for raw in dead], [stream_id])
         self.assertEqual(
-            list(self.redis.lists[prefix(POD, TENANT, resource="unresolved")]), []
+            self.redis.lrange(prefix(POD, self.tenant, resource="unresolved"), 0, -1), []
         )
         self.client.get_sandbox.assert_not_called()
         self.client.exec_sandbox.assert_not_called()
@@ -410,7 +370,7 @@ class OpenShellPortTests(unittest.TestCase):
             _json_result("received"),
         ]
         deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
 
         write = self.client.exec_sandbox.call_args_list[0]
@@ -422,7 +382,7 @@ class OpenShellPortTests(unittest.TestCase):
         self.assertIn(f"/sandbox/attachments/{stream_id}/note.txt", write.args[1])
         notice = self.client.exec_sandbox.call_args_list[2].kwargs["stdin"]
         self.assertIn(b"[attachment from alice]", notice)
-        raw = self.redis.lpop(prefix(POD, TENANT, "bob", "egress"))
+        raw = self.redis.lpop(prefix(POD, self.tenant, "bob", "egress"))
         self.assertEqual(parse(raw)["payload"], {"text": "received"})
 
     def test_codex_credential_is_written_and_wiped_after_failed_exec(self):
@@ -526,19 +486,19 @@ class OpenShellPortTests(unittest.TestCase):
         )
 
     def test_model_effort_skip_permissions_and_claude_tools_wiring(self):
-        self.redis.set(prefix(POD, TENANT, agent="bob", resource="launch"), "claude")
+        self.redis.set(prefix(POD, self.tenant, agent="bob", resource="launch"), "claude")
         self.redis.set(
-            prefix(POD, TENANT, agent="bob", resource="model"), "claude-sonnet-4-5"
+            prefix(POD, self.tenant, agent="bob", resource="model"), "claude-sonnet-4-5"
         )
-        self.redis.set(prefix(POD, TENANT, agent="bob", resource="effort"), "high")
+        self.redis.set(prefix(POD, self.tenant, agent="bob", resource="effort"), "high")
         self.redis.set(
-            prefix(POD, TENANT, agent="bob", resource="skip-permissions"), "0"
+            prefix(POD, self.tenant, agent="bob", resource="skip-permissions"), "0"
         )
-        self.redis.set(prefix(POD, TENANT, agent="bob", resource="claude-tools"), "")
+        self.redis.set(prefix(POD, self.tenant, agent="bob", resource="claude-tools"), "")
 
         self.queue()
         deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
 
         calls = self.client.exec_sandbox.call_args_list
@@ -572,14 +532,14 @@ class OpenShellPortTests(unittest.TestCase):
         )
 
     def test_local_provider_omits_model_and_vendor_creds(self):
-        self.redis.set(prefix(POD, TENANT, agent="bob", resource="launch"), "claude")
+        self.redis.set(prefix(POD, self.tenant, agent="bob", resource="launch"), "claude")
         self.redis.set(
-            prefix(POD, TENANT, agent="bob", resource="provider"), "local-gpu"
+            prefix(POD, self.tenant, agent="bob", resource="provider"), "local-gpu"
         )
         self.redis.set(
-            prefix(POD, TENANT, agent="bob", resource="model"), "should-be-omitted"
+            prefix(POD, self.tenant, agent="bob", resource="model"), "should-be-omitted"
         )
-        self.redis.set(prefix(POD, TENANT, agent="bob", resource="effort"), "medium")
+        self.redis.set(prefix(POD, self.tenant, agent="bob", resource="effort"), "medium")
 
         self.queue()
         with patch.dict(
@@ -594,7 +554,7 @@ class OpenShellPortTests(unittest.TestCase):
             clear=False,
         ):
             deliver_openshell(
-                self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+                self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
             )
 
         call = self.client.exec_sandbox.call_args
@@ -617,35 +577,35 @@ class OpenShellPortTests(unittest.TestCase):
 
     def test_missing_provider_url_dead_letters_pre_exec(self):
         self.redis.set(
-            prefix(POD, TENANT, agent="bob", resource="provider"), "missing-gpu"
+            prefix(POD, self.tenant, agent="bob", resource="provider"), "missing-gpu"
         )
         stream_id = self.queue()
         with patch.dict(os.environ, {"PROVIDER_MISSING_GPU_URL": ""}, clear=False):
             deliver_openshell(
-                self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+                self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
             )
-        dead = self.redis.lists[prefix(POD, TENANT, "bob", "dead")]
+        dead = self.redis.lrange(prefix(POD, self.tenant, "bob", "dead"), 0, -1)
         self.assertEqual([parse(raw)["stream_id"] for raw in dead], [stream_id])
         self.client.get_sandbox.assert_not_called()
         self.client.exec_sandbox.assert_not_called()
 
     def test_provider_add_and_rm_are_live_without_a_restart(self):
         from lib import provider_config
-        self.redis.set(prefix(POD, TENANT, agent="bob", resource="provider"), "late-gpu")
+        self.redis.set(prefix(POD, self.tenant, agent="bob", resource="provider"), "late-gpu")
         with patch.dict(os.environ, {"PROVIDER_LATE_GPU_URL": "http://stale:8000"}):
-            provider_config.add_provider(TENANT, "late-gpu", "http://fresh:9000/", "new-model", token="t2")
+            provider_config.add_provider(self.tenant, "late-gpu", "http://fresh:9000/", "new-model", token="t2")
             self.queue()
-            deliver_openshell(self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client)
+            deliver_openshell(self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client)
             env = self.client.exec_sandbox.call_args.kwargs["env"]
             self.assertEqual(env["AGENT_PROVIDER_URL"], "http://fresh:9000")
             self.assertEqual(env["AGENT_PROVIDER_MODEL"], "new-model")
             self.assertEqual(env["AGENT_PROVIDER_TOKEN"], "t2")
-            provider_config.remove_provider(TENANT, "late-gpu")
+            provider_config.remove_provider(self.tenant, "late-gpu")
             self.client.exec_sandbox.reset_mock()
             stream_id = self.queue()
-            deliver_openshell(self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client)
+            deliver_openshell(self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client)
         self.client.exec_sandbox.assert_not_called()
-        dead = self.redis.lists[prefix(POD, TENANT, "bob", "dead")]
+        dead = self.redis.lrange(prefix(POD, self.tenant, "bob", "dead"), 0, -1)
         self.assertEqual([parse(raw)["stream_id"] for raw in dead], [stream_id])
 
     def test_empty_text_and_invalid_context_dead_letter_pre_exec(self):
@@ -659,9 +619,9 @@ class OpenShellPortTests(unittest.TestCase):
         expected_ids = [self.queue("Message", payload) for payload in bad_payloads]
         for _ in bad_payloads:
             deliver_openshell(
-                self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+                self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
             )
-        dead = self.redis.lists[prefix(POD, TENANT, "bob", "dead")]
+        dead = self.redis.lrange(prefix(POD, self.tenant, "bob", "dead"), 0, -1)
         self.assertEqual([parse(raw)["stream_id"] for raw in dead], expected_ids)
         self.client.get_sandbox.assert_not_called()
         self.client.exec_sandbox.assert_not_called()
@@ -686,7 +646,7 @@ class OpenShellPortTests(unittest.TestCase):
                 _deliver_text(
                     self.redis,
                     POD,
-                    TENANT,
+                    self.tenant,
                     "bob",
                     envelope,
                     self.client,
@@ -723,7 +683,7 @@ class OpenShellPortTests(unittest.TestCase):
         )
 
     def test_usage_recorded_raw_on_completed_and_failed_capped_at_500(self):
-        usage_key = prefix(POD, TENANT, agent="bob", resource="headless.usage")
+        usage_key = prefix(POD, self.tenant, agent="bob", resource="headless.usage")
         for i in range(USAGE_MAX_ENTRIES + 5):
             self.redis.lpush(usage_key, json.dumps({"seq": i}))
 
@@ -735,7 +695,7 @@ class OpenShellPortTests(unittest.TestCase):
         )
         sid_ok = self.queue("Message", {"text": "first"})
         deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
 
         self.client.exec_sandbox.return_value = _json_result(
@@ -749,10 +709,10 @@ class OpenShellPortTests(unittest.TestCase):
         )
         sid_fail = self.queue("Message", {"text": "second"})
         deliver_openshell(
-            self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+            self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
 
-        entries = list(self.redis.lists[usage_key])
+        entries = self.redis.lrange(usage_key, 0, -1)
         self.assertEqual(len(entries), USAGE_MAX_ENTRIES)
         # Newest first (LPUSH + LTRIM 0..499), ISO-8601 UTC ts matching #56.
         newest_two = [json.loads(raw) for raw in entries[:2]]
@@ -775,7 +735,7 @@ class OpenShellPortTests(unittest.TestCase):
     def test_failed_and_cancelled_outcomes_reply_without_leaking_partial_cancelled_text(
         self,
     ):
-        self.redis.set(incarnation_key(POD, TENANT, "bob"), "inc-1")
+        self.redis.set(incarnation_key(POD, self.tenant, "bob"), "inc-1")
         bad_results = [
             # Failed run
             _json_result(
@@ -810,13 +770,13 @@ class OpenShellPortTests(unittest.TestCase):
             sid = self.queue("Message", {"text": f"try {idx}"})
             sids.append(sid)
             deliver_openshell(
-                self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+                self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
             )
             self.assertFalse(
                 was_delivered(
                     self.redis,
                     pod=POD,
-                    tenant=TENANT,
+                    tenant=self.tenant,
                     agent="bob",
                     stream_id=sid,
                     source="alice",
@@ -827,7 +787,7 @@ class OpenShellPortTests(unittest.TestCase):
         # model output, partial cancelled drafts, or raw malformed stdout.
         egress = []
         while True:
-            raw = self.redis.lpop(prefix(POD, TENANT, "bob", "egress"))
+            raw = self.redis.lpop(prefix(POD, self.tenant, "bob", "egress"))
             if raw is None:
                 break
             egress.append(parse(raw))
@@ -843,13 +803,13 @@ class OpenShellPortTests(unittest.TestCase):
                 "nonzero completed",
             ):
                 self.assertNotIn(forbidden, text)
-        dead = self.redis.lists[prefix(POD, TENANT, "bob", "dead")]
+        dead = self.redis.lrange(prefix(POD, self.tenant, "bob", "dead"), 0, -1)
         self.assertEqual([parse(raw)["stream_id"] for raw in dead], sids)
         # Raw usage from failed + contradictory runs is still preserved.
         usage_rows = [
             json.loads(raw)
             for raw in self.redis.lrange(
-                prefix(POD, TENANT, agent="bob", resource="headless.usage"), 0, -1
+                prefix(POD, self.tenant, agent="bob", resource="headless.usage"), 0, -1
             )
         ]
         self.assertEqual(len(usage_rows), 2)
@@ -871,7 +831,7 @@ class OpenShellPortTests(unittest.TestCase):
         for msg in ("one", "two", "three"):
             self.queue("Message", {"text": msg})
             deliver_openshell(
-                self.redis, pod=POD, tenant=TENANT, agent="bob", client=self.client
+                self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
             )
 
         calls = self.client.exec_sandbox.call_args_list

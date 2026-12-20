@@ -26,7 +26,11 @@ TENANT = "office"
 
 
 class FakeRedis:
-    """The Redis list/hash and Lua semantics exercised by core channels."""
+    """Hand-written Redis kept ONLY as the base of test_api_webui.StreamRedis.
+
+    Nothing in this module uses it any more: the channel, switch and receive
+    tests below run the real Lua scripts on a real Redis.
+    """
 
     def __init__(self):
         self.lists = defaultdict(deque)
@@ -141,34 +145,70 @@ class FakeRedis:
         raise AssertionError("unexpected Lua script")
 
 
+def _real_redis():
+    r = redis.Redis.from_url(os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"))
+    try:
+        r.ping()
+    except Exception:
+        return None
+    return r
+
+
+class RealRedisCase(unittest.TestCase):
+    """A real Redis and one throwaway tenant per test, so tests stay order-independent."""
+
+    def setUp(self):
+        self.redis = _real_redis()
+        if self.redis is None:
+            self.skipTest("real Redis server not available at REDIS_URL")
+        self.tenant = f"channels-{uuid4().hex[:12]}"
+        self.addCleanup(self._drop_tenant_keys)
+
+    def _drop_tenant_keys(self):
+        keys = self.redis.keys(prefix(POD, self.tenant) + ":*")
+        if keys:
+            self.redis.delete(*keys)
+        self.redis.close()
+
+
+class _RedisProxy:
+    """Delegates everything to a real Redis; subclasses inject one narrow fault."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
 BUSY = "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE."
 
 
-class FaultingRedis(FakeRedis):
-    """FakeRedis whose blocking pop raises the queued errors, then recovers."""
+class FaultingRedis(_RedisProxy):
+    """Real Redis whose blocking pop raises the queued errors, then recovers."""
 
-    def __init__(self, faults):
-        super().__init__()
+    def __init__(self, real, faults):
+        super().__init__(real)
         self.faults = list(faults)
 
     def blpop(self, keys, timeout=0):
         if self.faults:
             raise self.faults.pop(0)
-        return super().blpop(keys, timeout=timeout)
+        return self._real.blpop(keys, timeout=timeout)
 
 
-class SwitchRedisFaultTests(unittest.TestCase):
+class SwitchRedisFaultTests(RealRedisCase):
     def _run_until_delivered(self, r, sleeps):
-        r.hset(prefix(POD, TENANT, resource="registry"), "alice", "tmux")
-        r.hset(prefix(POD, TENANT, resource="registry"), "bob", "tmux")
-        send(r, pod=POD, tenant=TENANT, source="alice", destination="bob", payload={"text": "hi"})
+        r.hset(prefix(POD, self.tenant, resource="registry"), "alice", "tmux")
+        r.hset(prefix(POD, self.tenant, resource="registry"), "bob", "tmux")
+        send(r, pod=POD, tenant=self.tenant, source="alice", destination="bob", payload={"text": "hi"})
         delivered = []
 
         def kick(agent, port_type_name, envelope):
             delivered.append(agent)
             raise KeyboardInterrupt  # BaseException: ends run() once delivery starts
 
-        switch = Switch(r, pod=POD, tenant=TENANT, poll_seconds=1, kick=kick)
+        switch = Switch(r, pod=POD, tenant=self.tenant, poll_seconds=1, kick=kick)
         with (
             patch("core.service.time.sleep", side_effect=sleeps.append),
             patch("core.service._emit_observation") as emit,
@@ -180,7 +220,7 @@ class SwitchRedisFaultTests(unittest.TestCase):
     def test_switch_survives_busy_then_delivers(self):
         # The 23:04:30 incident: BUSY surfaced as a bare ResponseError and killed
         # the switch. It must back off, keep running and deliver after recovery.
-        r = FaultingRedis([redis.exceptions.ResponseError(BUSY)] * 2)
+        r = FaultingRedis(self.redis, [redis.exceptions.ResponseError(BUSY)] * 2)
         sleeps = []
         delivered, emit = self._run_until_delivered(r, sleeps)
 
@@ -190,19 +230,19 @@ class SwitchRedisFaultTests(unittest.TestCase):
         self.assertEqual(len(reasons), 2)
         self.assertIn("[busy]", reasons[0])
         self.assertIn("retrying in 0.2s", reasons[0])
-        self.assertEqual(r.lists[prefix(POD, TENANT, "alice", "dead")], deque())
+        self.assertEqual(r.llen(prefix(POD, self.tenant, "alice", "dead")), 0)
 
     def test_backoff_doubles_to_a_cap(self):
-        r = FaultingRedis([redis.exceptions.ConnectionError("down")] * 8)
+        r = FaultingRedis(self.redis, [redis.exceptions.ConnectionError("down")] * 8)
         sleeps = []
         self._run_until_delivered(r, sleeps)
         self.assertEqual(sleeps, [0.2, 0.4, 0.8, 1.6, 3.2, 5.0, 5.0, 5.0])
 
     def test_backoff_resets_after_a_successful_pass(self):
-        r = FaultingRedis([redis.exceptions.ResponseError(BUSY)] * 3)
+        r = FaultingRedis(self.redis, [redis.exceptions.ResponseError(BUSY)] * 3)
         sleeps = []
-        r.hset(prefix(POD, TENANT, resource="registry"), "alice", "tmux")
-        switch = Switch(r, pod=POD, tenant=TENANT, poll_seconds=1)
+        r.hset(prefix(POD, self.tenant, resource="registry"), "alice", "tmux")
+        switch = Switch(r, pod=POD, tenant=self.tenant, poll_seconds=1)
         # Three failures, then step() succeeds on an empty queue, then a new fault.
         calls = {"n": 0}
         real_step = switch.step
@@ -236,9 +276,9 @@ class SwitchRedisFaultTests(unittest.TestCase):
         )
         for error in fatal:
             with self.subTest(error=repr(error)):
-                r = FaultingRedis([error])
-                r.hset(prefix(POD, TENANT, resource="registry"), "alice", "tmux")
-                switch = Switch(r, pod=POD, tenant=TENANT, poll_seconds=1)
+                r = FaultingRedis(self.redis, [error])
+                r.hset(prefix(POD, self.tenant, resource="registry"), "alice", "tmux")
+                switch = Switch(r, pod=POD, tenant=self.tenant, poll_seconds=1)
                 with (
                     patch("core.service.time.sleep") as sleep,
                     patch("core.service._emit_observation"),
@@ -267,15 +307,15 @@ class SwitchRedisFaultTests(unittest.TestCase):
         self.assertIsNone(transient_redis_category(KeyError("x")))
 
 
-class AdmitFaultingRedis(FakeRedis):
-    """FakeRedis whose ingress admission raises scripted errors.
+class AdmitFaultingRedis(_RedisProxy):
+    """Real Redis whose ingress admission raises scripted errors.
 
     Each fault is (exception, executed): ``executed=True`` means the script ran
     and wrote before the connection failed, the ambiguous case.
     """
 
-    def __init__(self, admit_faults=(), hget_faults=(), rpush_faults=()):
-        super().__init__()
+    def __init__(self, real, admit_faults=(), hget_faults=(), rpush_faults=()):
+        super().__init__(real)
         self.admit_faults = list(admit_faults)
         self.hget_faults = list(hget_faults)
         self.rpush_faults = list(rpush_faults)
@@ -287,35 +327,33 @@ class AdmitFaultingRedis(FakeRedis):
             if self.admit_faults:
                 error, executed = self.admit_faults.pop(0)
                 if executed:
-                    super().eval(script, key_count, *args)
+                    self._real.eval(script, key_count, *args)
                 raise error
-        return super().eval(script, key_count, *args)
+        return self._real.eval(script, key_count, *args)
 
     def hget(self, key, field):
         if self.hget_faults:
             raise self.hget_faults.pop(0)
-        return super().hget(key, field)
+        return self._real.hget(key, field)
 
     def rpush(self, key, *values):
         if self.rpush_faults and key.endswith(":dead"):
             raise self.rpush_faults.pop(0)
-        return super().rpush(key, *values)
+        return self._real.rpush(key, *values)
 
 
-class SwitchPoppedFrameTests(unittest.TestCase):
+class SwitchPoppedFrameTests(RealRedisCase):
     """A frame popped from egress exists nowhere else; its fate is decided here."""
 
     def _switch(self, r, kicks, **kwargs):
-        r.hashes[prefix(POD, TENANT, resource="registry")].update(
-            {"alice": "tmux", "bob": "tmux"}
-        )
+        r.hset(prefix(POD, self.tenant, resource="registry"), mapping={"alice": "tmux", "bob": "tmux"})
         # Arm the scripted faults only after send(), which also reads and writes.
         armed = (r.admit_faults, r.hget_faults, r.rpush_faults)
         r.admit_faults, r.hget_faults, r.rpush_faults = [], [], []
-        send(r, pod=POD, tenant=TENANT, source="alice", destination="bob", payload={"text": "hi"})
+        send(r, pod=POD, tenant=self.tenant, source="alice", destination="bob", payload={"text": "hi"})
         r.admit_faults, r.hget_faults, r.rpush_faults = armed
         return Switch(
-            r, pod=POD, tenant=TENANT, poll_seconds=1,
+            r, pod=POD, tenant=self.tenant, poll_seconds=1,
             kick=lambda *args: kicks.append(args), **kwargs,
         )
 
@@ -327,7 +365,7 @@ class SwitchPoppedFrameTests(unittest.TestCase):
             patch("core.service._log_observation") as log,
         ):
             try:
-                switch.step(timeout=0)
+                switch.step(timeout=1)
                 error = None
             except Exception as exc:
                 error = exc
@@ -335,7 +373,7 @@ class SwitchPoppedFrameTests(unittest.TestCase):
 
     def test_busy_during_admit_then_recovery_delivers_the_frame_once(self):
         busy = redis.exceptions.ResponseError(BUSY)
-        r = AdmitFaultingRedis(admit_faults=[(busy, False), (busy, False)])
+        r = AdmitFaultingRedis(self.redis, admit_faults=[(busy, False), (busy, False)])
         kicks = []
         switch = self._switch(r, kicks)
         sleeps, emit, _, error = self._step(switch)
@@ -343,14 +381,14 @@ class SwitchPoppedFrameTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(sleeps, [0.2, 0.4])
         self.assertEqual(r.admit_calls, 3)
-        self.assertEqual(len(r.lists[prefix(POD, TENANT, "bob", "ingress")]), 1)
+        self.assertEqual(r.llen(prefix(POD, self.tenant, "bob", "ingress")), 1)
         self.assertEqual(len(kicks), 1)
-        self.assertEqual(len(r.lists[prefix(POD, TENANT, "alice", "dead")]), 0)
+        self.assertEqual(r.llen(prefix(POD, self.tenant, "alice", "dead")), 0)
         self.assertEqual(switch.unknown_outcomes, {})
 
     def test_persistent_busy_dead_letters_the_frame_with_a_closed_reason(self):
         busy = redis.exceptions.ResponseError(BUSY)
-        r = AdmitFaultingRedis(admit_faults=[(busy, False)] * 10)
+        r = AdmitFaultingRedis(self.redis, admit_faults=[(busy, False)] * 10)
         kicks = []
         switch = self._switch(r, kicks, frame_retry_attempts=3)
         sleeps, emit, _, error = self._step(switch)
@@ -358,9 +396,9 @@ class SwitchPoppedFrameTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(sleeps, [0.2, 0.4])
         self.assertEqual(r.admit_calls, 3)
-        self.assertEqual(len(r.lists[prefix(POD, TENANT, "bob", "ingress")]), 0)
+        self.assertEqual(r.llen(prefix(POD, self.tenant, "bob", "ingress")), 0)
         self.assertEqual(kicks, [])
-        self.assertEqual(len(r.lists[prefix(POD, TENANT, "alice", "dead")]), 1)
+        self.assertEqual(r.llen(prefix(POD, self.tenant, "alice", "dead")), 1)
         dead_events = [c for c in emit.call_args_list if c.args[0] == "dead_lettered"]
         self.assertEqual(len(dead_events), 1)
         self.assertIn("[busy] through 3 attempts", dead_events[0].args[2])
@@ -368,7 +406,7 @@ class SwitchPoppedFrameTests(unittest.TestCase):
     def test_connection_reset_mid_admit_is_not_retried_or_duplicated(self):
         # The script executed and the reply was lost: retrying would duplicate.
         reset = redis.exceptions.ConnectionError("connection reset by peer")
-        r = AdmitFaultingRedis(admit_faults=[(reset, True)])
+        r = AdmitFaultingRedis(self.redis, admit_faults=[(reset, True)])
         kicks = []
         switch = self._switch(r, kicks)
         sleeps, emit, _, error = self._step(switch)
@@ -376,8 +414,8 @@ class SwitchPoppedFrameTests(unittest.TestCase):
         self.assertIs(error, reset)  # run() survives it; step itself does not swallow
         self.assertEqual(r.admit_calls, 1)
         self.assertEqual(sleeps, [])
-        self.assertEqual(len(r.lists[prefix(POD, TENANT, "bob", "ingress")]), 1)
-        self.assertEqual(len(r.lists[prefix(POD, TENANT, "alice", "dead")]), 0)
+        self.assertEqual(r.llen(prefix(POD, self.tenant, "bob", "ingress")), 1)
+        self.assertEqual(r.llen(prefix(POD, self.tenant, "alice", "dead")), 0)
         self.assertEqual(switch.unknown_outcomes, {"connection": 1})
         unknown = [c for c in emit.call_args_list if c.args[0] == "forward_unknown"]
         self.assertEqual(len(unknown), 1)
@@ -385,7 +423,7 @@ class SwitchPoppedFrameTests(unittest.TestCase):
 
     def test_timeout_mid_admit_is_counted_under_its_own_category(self):
         r = AdmitFaultingRedis(
-            admit_faults=[(redis.exceptions.TimeoutError("slow"), False)]
+            self.redis, admit_faults=[(redis.exceptions.TimeoutError("slow"), False)]
         )
         switch = self._switch(r, [])
         self._step(switch)
@@ -395,6 +433,7 @@ class SwitchPoppedFrameTests(unittest.TestCase):
     def test_registry_read_is_retried_on_any_transient_error(self):
         # Repeating a read cannot duplicate anything, so even a reset is retried.
         r = AdmitFaultingRedis(
+            self.redis,
             hget_faults=[
                 redis.exceptions.ConnectionError("reset"),
                 redis.exceptions.ResponseError(BUSY),
@@ -406,11 +445,11 @@ class SwitchPoppedFrameTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(sleeps, [0.2, 0.4])
         self.assertEqual(len(kicks), 1)
-        self.assertEqual(len(r.lists[prefix(POD, TENANT, "bob", "ingress")]), 1)
+        self.assertEqual(r.llen(prefix(POD, self.tenant, "bob", "ingress")), 1)
 
     def test_dead_letter_write_that_stays_rejected_is_logged_as_lost(self):
         busy = redis.exceptions.ResponseError(BUSY)
-        r = AdmitFaultingRedis(admit_faults=[(busy, False)] * 10, rpush_faults=[busy] * 10)
+        r = AdmitFaultingRedis(self.redis, admit_faults=[(busy, False)] * 10, rpush_faults=[busy] * 10)
         switch = self._switch(r, [], frame_retry_attempts=2)
         _, _, log, error = self._step(switch)
 
@@ -421,10 +460,12 @@ class SwitchPoppedFrameTests(unittest.TestCase):
         self.assertIsInstance(lost[0].kwargs["stream_id"], str)
 
 
-class ChannelTests(unittest.TestCase):
+
+
+class ChannelTests(RealRedisCase):
     def setUp(self):
-        self.redis = FakeRedis()
-        self.registry = prefix(POD, TENANT, resource="registry")
+        super().setUp()
+        self.registry = prefix(POD, self.tenant, resource="registry")
         self.observations = patch("core.channels._emit_observation")
         self.recipient_observations = patch("core.channels._emit_for_recipient")
         self.emit_observation = self.observations.start()
@@ -440,16 +481,16 @@ class ChannelTests(unittest.TestCase):
         self.register(alice="tmux", bob="tmux")
         payload = {"text": "hello", "sequence": 7}
         stream_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="bob", payload=payload,
         )
-        egress = prefix(POD, TENANT, "alice", "egress")
+        egress = prefix(POD, self.tenant, "alice", "egress")
         raw = self.redis.lpop(egress)
         self.assertEqual(parse(raw)["stream_id"], stream_id)
-        self.redis.rpush(prefix(POD, TENANT, "bob", "ingress"), raw)
+        self.redis.rpush(prefix(POD, self.tenant, "bob", "ingress"), raw)
         opened = []
         receive(
-            self.redis, pod=POD, tenant=TENANT, agent="bob",
+            self.redis, pod=POD, tenant=self.tenant, agent="bob",
             openers={"Message": opened.append}, timeout=0, blocking=False,
         )
         self.assertEqual(opened[0]["payload"], payload)
@@ -458,32 +499,33 @@ class ChannelTests(unittest.TestCase):
         self.register(alice="tmux", bob="tmux")
         target = "c" * 32
         send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="bob", payload={"text": "reply"}, in_reply_to=target,
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "alice", "egress"))
+        raw = self.redis.lpop(prefix(POD, self.tenant, "alice", "egress"))
         self.assertEqual(parse(raw)["in_reply_to"], target)
 
     def test_send_without_in_reply_to_leaves_it_absent(self):
         self.register(alice="tmux", bob="tmux")
         send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="bob", payload={"text": "hello"},
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "alice", "egress"))
+        raw = self.redis.lpop(prefix(POD, self.tenant, "alice", "egress"))
         self.assertNotIn("in_reply_to", parse(raw))
 
     def _send_from(self, source, text="hello from another office"):
         send(
-            self.redis, pod=POD, tenant=TENANT, source=source,
+            self.redis, pod=POD, tenant=self.tenant, source=source,
             destination="worker", payload={"text": text},
         )
-        return self.redis.hashes.get(prefix(POD, TENANT, "worker", "unreplied"), {})
+        tracked = self.redis.hgetall(prefix(POD, self.tenant, "worker", "unreplied"))
+        return {field.decode(): value for field, value in tracked.items()}
 
     def test_unreplied_coop_participant_never_opens_an_entry(self):
         self.register(**{"home-architect": "api"}, worker="tmux")
         self.redis.hset(
-            prefix(POD, TENANT, resource="interoffice-participants"), "home-architect", "coop",
+            prefix(POD, self.tenant, resource="interoffice-participants"), "home-architect", "coop",
         )
         self.assertEqual(self._send_from("home-architect"), {})
         # a courtesy ack from the remote office must not open one either
@@ -491,26 +533,26 @@ class ChannelTests(unittest.TestCase):
 
     def test_unreplied_relay_never_opens_an_entry(self):
         self.register(relay="api", worker="tmux")
-        self.redis.hset(prefix(POD, TENANT, resource="interoffice-participants"), "relay", "relay")
+        self.redis.hset(prefix(POD, self.tenant, resource="interoffice-participants"), "relay", "relay")
         self.assertEqual(self._send_from("relay", "[from labb/worker] hi"), {})
 
     def test_unreplied_count_opens_increments_and_reply_clears(self):
         self.register(client="api", worker="tmux")
         send(
-            self.redis, pod=POD, tenant=TENANT, source="client",
+            self.redis, pod=POD, tenant=self.tenant, source="client",
             destination="worker", payload={"text": "first"},
         )
-        key = prefix(POD, TENANT, "worker", "unreplied")
+        key = prefix(POD, self.tenant, "worker", "unreplied")
         first_since = json.loads(self.redis.hget(key, "client"))["since"]
         send(
-            self.redis, pod=POD, tenant=TENANT, source="client",
+            self.redis, pod=POD, tenant=self.tenant, source="client",
             destination="worker", payload={"text": "second"},
         )
         tracked = json.loads(self.redis.hget(key, "client"))
         self.assertEqual(tracked["count"], 2)
         self.assertEqual(tracked["since"], first_since)
         send(
-            self.redis, pod=POD, tenant=TENANT, source="worker",
+            self.redis, pod=POD, tenant=self.tenant, source="worker",
             destination="client", payload={"text": "reply"},
         )
         self.assertIsNone(self.redis.hget(key, "client"))
@@ -519,7 +561,7 @@ class ChannelTests(unittest.TestCase):
         # An office set up before the marker existed: only the coop-tokens record
         # names the participant. A revoked token keeps the participant enrolled.
         self.register(**{"home-architect": "api"}, worker="tmux")
-        tokens = prefix(POD, TENANT, resource="coop-tokens")
+        tokens = prefix(POD, self.tenant, resource="coop-tokens")
         self.redis.hset(tokens, "0123456789abcdef", "not json")
         self.redis.hset(tokens, "1123456789abcdef", json.dumps(
             {"participant": "home-architect", "revoked": True}))
@@ -528,15 +570,15 @@ class ChannelTests(unittest.TestCase):
     def test_unreplied_legacy_relay_needs_an_address_book_entry(self):
         self.register(relay="api", worker="tmux")
         self.assertIn("relay", self._send_from("relay"))     # no office added: an ordinary api client
-        self.redis.hashes[prefix(POD, TENANT, "worker", "unreplied")].clear()
-        self.redis.hset(prefix(POD, TENANT, resource="offices"), "labb", "{}")
+        self.redis.delete(prefix(POD, self.tenant, "worker", "unreplied"))
+        self.redis.hset(prefix(POD, self.tenant, resource="offices"), "labb", "{}")
         self.assertEqual(self._send_from("relay"), {})
 
     def test_unreplied_unmarked_api_client_still_opens_one(self):
         # Telegram-style client beside inter-office participants: unchanged.
         self.register(telegram="api", **{"home-architect": "api"}, worker="tmux")
         self.redis.hset(
-            prefix(POD, TENANT, resource="interoffice-participants"), "home-architect", "coop",
+            prefix(POD, self.tenant, resource="interoffice-participants"), "home-architect", "coop",
         )
         tokens = self._send_from("telegram")
         self.assertEqual(json.loads(tokens["telegram"])["count"], 1)
@@ -551,23 +593,23 @@ class ChannelTests(unittest.TestCase):
 
         self.register(telegram="api", research="headless", architect="tmux")
         inbound_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="telegram",
+            self.redis, pod=POD, tenant=self.tenant, source="telegram",
             destination="research", payload={"text": "look this up"},
         )
-        key = prefix(POD, TENANT, "research", "unreplied")
+        key = prefix(POD, self.tenant, "research", "unreplied")
         tracked = json.loads(self.redis.hget(key, "telegram"))
         self.assertEqual(tracked["count"], 1)
 
         # Peer colleague traffic never touches unreplied.
         send(
-            self.redis, pod=POD, tenant=TENANT, source="architect",
+            self.redis, pod=POD, tenant=self.tenant, source="architect",
             destination="research", payload={"text": "peer note"},
         )
-        self.assertEqual(list(self.redis.hashes.get(key, {})), ["telegram"])
+        self.assertEqual([field.decode() for field in self.redis.hkeys(key)], ["telegram"])
 
         # Reply from headless agent with in_reply_to clears unreplied cleanly.
         send(
-            self.redis, pod=POD, tenant=TENANT, source="research",
+            self.redis, pod=POD, tenant=self.tenant, source="research",
             destination="telegram", payload={"text": "answer"},
             in_reply_to=inbound_id,
         )
@@ -575,36 +617,36 @@ class ChannelTests(unittest.TestCase):
 
     def test_receive_dead_letters_opener_rejection(self):
         envelope_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="bob", payload={"text": "reject me"},
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "alice", "egress"))
-        self.redis.rpush(prefix(POD, TENANT, "bob", "ingress"), raw)
+        raw = self.redis.lpop(prefix(POD, self.tenant, "alice", "egress"))
+        self.redis.rpush(prefix(POD, self.tenant, "bob", "ingress"), raw)
 
         def reject(envelope):
             raise DeadLetter("recipient rejected payload")
 
         receive(
-            self.redis, pod=POD, tenant=TENANT, agent="bob",
+            self.redis, pod=POD, tenant=self.tenant, agent="bob",
             openers={"Message": reject}, timeout=0, blocking=False,
         )
-        dead = self.redis.lpop(prefix(POD, TENANT, "bob", "dead"))
+        dead = self.redis.lpop(prefix(POD, self.tenant, "bob", "dead"))
         self.assertEqual(parse(dead)["stream_id"], envelope_id)
-        self.assertIsNone(self.redis.lpop(prefix(POD, TENANT, "bob", "ingress")))
+        self.assertIsNone(self.redis.lpop(prefix(POD, self.tenant, "bob", "ingress")))
         self.assertEqual(self.emit_for_recipient.call_args.args[1], "dead_lettered")
         self.assertEqual(self.emit_for_recipient.call_args.args[3], "bob")
         self.assertEqual(self.emit_for_recipient.call_args.args[4], "recipient rejected payload")
 
     def test_receive_process_death_never_removes_identifiable_custody(self):
         stream_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="bob", payload={"text": "must survive process death"},
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "alice", "egress"))
-        ingress = prefix(POD, TENANT, "bob", "ingress")
-        processing = prefix(POD, TENANT, "bob", "processing")
-        opening = prefix(POD, TENANT, "bob", "opening")
-        dead = prefix(POD, TENANT, "bob", "dead")
+        raw = self.redis.lpop(prefix(POD, self.tenant, "alice", "egress"))
+        ingress = prefix(POD, self.tenant, "bob", "ingress")
+        processing = prefix(POD, self.tenant, "bob", "processing")
+        opening = prefix(POD, self.tenant, "bob", "opening")
+        dead = prefix(POD, self.tenant, "bob", "dead")
         self.redis.rpush(ingress, raw)
 
         def terminate_after_claim(_envelope):
@@ -612,14 +654,14 @@ class ChannelTests(unittest.TestCase):
 
         with self.assertRaises(SystemExit):
             receive(
-                self.redis, pod=POD, tenant=TENANT, agent="bob",
+                self.redis, pod=POD, tenant=self.tenant, agent="bob",
                 openers={"Message": terminate_after_claim}, timeout=0, blocking=False,
             )
 
         surviving_ids = [
             parse(candidate)["stream_id"]
             for key in (ingress, processing, opening, dead)
-            for candidate in self.redis.lists[key]
+            for candidate in self.redis.lrange(key, 0, -1)
         ]
         self.assertEqual(
             surviving_ids.count(stream_id), 1,
@@ -628,14 +670,14 @@ class ChannelTests(unittest.TestCase):
 
     def test_receive_dead_letter_failure_never_removes_identifiable_custody(self):
         stream_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="bob", payload={"text": "must survive dead write failure"},
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "alice", "egress"))
-        ingress = prefix(POD, TENANT, "bob", "ingress")
-        processing = prefix(POD, TENANT, "bob", "processing")
-        opening = prefix(POD, TENANT, "bob", "opening")
-        dead = prefix(POD, TENANT, "bob", "dead")
+        raw = self.redis.lpop(prefix(POD, self.tenant, "alice", "egress"))
+        ingress = prefix(POD, self.tenant, "bob", "ingress")
+        processing = prefix(POD, self.tenant, "bob", "processing")
+        opening = prefix(POD, self.tenant, "bob", "opening")
+        dead = prefix(POD, self.tenant, "bob", "dead")
         self.redis.rpush(ingress, raw)
         original_eval = self.redis.eval
 
@@ -647,7 +689,7 @@ class ChannelTests(unittest.TestCase):
         self.redis.eval = fail_dead_write
         with self.assertRaises(RuntimeError):
             receive(
-                self.redis, pod=POD, tenant=TENANT, agent="bob",
+                self.redis, pod=POD, tenant=self.tenant, agent="bob",
                 openers={"Message": lambda envelope: (_ for _ in ()).throw(DeadLetter("reject"))},
                 timeout=0, blocking=False,
             )
@@ -655,7 +697,7 @@ class ChannelTests(unittest.TestCase):
         surviving_ids = [
             parse(candidate)["stream_id"]
             for key in (ingress, processing, opening, dead)
-            for candidate in self.redis.lists[key]
+            for candidate in self.redis.lrange(key, 0, -1)
         ]
         self.assertEqual(
             surviving_ids.count(stream_id), 1,
@@ -664,16 +706,16 @@ class ChannelTests(unittest.TestCase):
 
     def test_receive_ack_failure_retains_opened_identity_for_recovery(self):
         stream_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="bob", payload={"text": "opened but not acknowledged"},
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "alice", "egress"))
-        ingress = prefix(POD, TENANT, "bob", "ingress")
-        processing = prefix(POD, TENANT, "bob", "processing")
+        raw = self.redis.lpop(prefix(POD, self.tenant, "alice", "egress"))
+        ingress = prefix(POD, self.tenant, "bob", "ingress")
+        processing = prefix(POD, self.tenant, "bob", "processing")
         self.redis.rpush(ingress, raw)
         opened = []
-        opening = prefix(POD, TENANT, "bob", "opening")
-        opened_key = prefix(POD, TENANT, "bob", "opened")
+        opening = prefix(POD, self.tenant, "bob", "opening")
+        opened_key = prefix(POD, self.tenant, "bob", "opened")
         original_eval = self.redis.eval
         def fail_ack(script, key_count, *args):
             if "core receive custody transfer" in script and args[0] == opening and args[1] == opened_key:
@@ -683,58 +725,58 @@ class ChannelTests(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             receive(
-                self.redis, pod=POD, tenant=TENANT, agent="bob",
+                self.redis, pod=POD, tenant=self.tenant, agent="bob",
                 openers={"Message": opened.append}, timeout=0, blocking=False,
             )
 
         self.assertEqual([item["stream_id"] for item in opened], [stream_id])
         self.redis.eval = original_eval
-        receive(self.redis, pod=POD, tenant=TENANT, agent="bob", openers={"Message": opened.append}, timeout=0, blocking=False)
-        unresolved = prefix(POD, TENANT, resource="unresolved")
-        records = [json.loads(value) for value in self.redis.lists[unresolved]]
+        receive(self.redis, pod=POD, tenant=self.tenant, agent="bob", openers={"Message": opened.append}, timeout=0, blocking=False)
+        unresolved = prefix(POD, self.tenant, resource="unresolved")
+        records = [json.loads(value) for value in self.redis.lrange(unresolved, 0, -1)]
         self.assertEqual([parse(record["envelope"])["stream_id"] for record in records], [stream_id])
         self.assertEqual([item["stream_id"] for item in opened], [stream_id], "unknown outcome must not be reopened")
 
     def test_receive_successor_recovers_claimed_identity_before_new_ingress(self):
         old_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="bob", payload={"text": "claimed by dead predecessor"},
         )
         new_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="bob", payload={"text": "new ingress"},
         )
-        egress = prefix(POD, TENANT, "alice", "egress")
-        processing = prefix(POD, TENANT, "bob", "processing")
-        ingress = prefix(POD, TENANT, "bob", "ingress")
+        egress = prefix(POD, self.tenant, "alice", "egress")
+        processing = prefix(POD, self.tenant, "bob", "processing")
+        ingress = prefix(POD, self.tenant, "bob", "ingress")
         self.redis.rpush(processing, self.redis.lpop(egress))
         self.redis.rpush(ingress, self.redis.lpop(egress))
         opened = []
 
         receive(
-            self.redis, pod=POD, tenant=TENANT, agent="bob",
+            self.redis, pod=POD, tenant=self.tenant, agent="bob",
             openers={"Message": opened.append}, timeout=0, blocking=False,
         )
 
         self.assertEqual([item["stream_id"] for item in opened], [old_id, new_id])
-        self.assertEqual(list(self.redis.lists[processing]), [])
-        self.assertEqual(list(self.redis.lists[ingress]), [])
+        self.assertEqual(self.redis.lrange(processing, 0, -1), [])
+        self.assertEqual(self.redis.lrange(ingress, 0, -1), [])
 
     def test_receive_notifies_tmux_sender_when_kind_is_rejected(self):
         self.register(alice="tmux", host="control")
         envelope_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="host", payload={"text": "not a lifecycle command"},
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "alice", "egress"))
-        self.redis.rpush(prefix(POD, TENANT, "host", "ingress"), raw)
+        raw = self.redis.lpop(prefix(POD, self.tenant, "alice", "egress"))
+        self.redis.rpush(prefix(POD, self.tenant, "host", "ingress"), raw)
 
         receive(
-            self.redis, pod=POD, tenant=TENANT, agent="host",
+            self.redis, pod=POD, tenant=self.tenant, agent="host",
             openers={"StartAgent": lambda envelope: None}, timeout=0, blocking=False,
         )
 
-        feedback = parse(self.redis.lpop(prefix(POD, TENANT, "host", "egress")))
+        feedback = parse(self.redis.lpop(prefix(POD, self.tenant, "host", "egress")))
         self.assertEqual(feedback["l2"], {"source": "host", "destination": "alice"})
         self.assertEqual(feedback["correlation_id"], envelope_id)
         self.assertEqual(
@@ -745,67 +787,67 @@ class ChannelTests(unittest.TestCase):
     def test_one_receive_drains_valid_request_behind_stale_rejected_entry(self):
         self.register(alice="tmux", host="office")
         stale_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="host", payload={"text": "stale broadcast"},
         )
         request_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="host", kind="StartAgent", payload={"agent": "worker"},
         )
-        ingress = prefix(POD, TENANT, "host", "ingress")
+        ingress = prefix(POD, self.tenant, "host", "ingress")
         for _ in range(2):
             self.redis.rpush(
                 ingress,
-                self.redis.lpop(prefix(POD, TENANT, "alice", "egress")),
+                self.redis.lpop(prefix(POD, self.tenant, "alice", "egress")),
             )
         opened = []
 
         receive(
-            self.redis, pod=POD, tenant=TENANT, agent="host",
+            self.redis, pod=POD, tenant=self.tenant, agent="host",
             openers={"StartAgent": opened.append}, timeout=0, blocking=False,
         )
 
         self.assertEqual([envelope["stream_id"] for envelope in opened], [request_id])
         self.assertIsNone(self.redis.lpop(ingress))
-        dead = parse(self.redis.lpop(prefix(POD, TENANT, "host", "dead")))
+        dead = parse(self.redis.lpop(prefix(POD, self.tenant, "host", "dead")))
         self.assertEqual(dead["stream_id"], stale_id)
 
     def test_receive_does_not_notify_non_tmux_sender(self):
         self.register(client="api", host="control")
         send(
-            self.redis, pod=POD, tenant=TENANT, source="client",
+            self.redis, pod=POD, tenant=self.tenant, source="client",
             destination="host", payload={"text": "wrong kind"},
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "client", "egress"))
-        self.redis.rpush(prefix(POD, TENANT, "host", "ingress"), raw)
+        raw = self.redis.lpop(prefix(POD, self.tenant, "client", "egress"))
+        self.redis.rpush(prefix(POD, self.tenant, "host", "ingress"), raw)
 
         receive(
-            self.redis, pod=POD, tenant=TENANT, agent="host",
+            self.redis, pod=POD, tenant=self.tenant, agent="host",
             openers={}, timeout=0, blocking=False,
         )
 
-        self.assertIsNone(self.redis.lpop(prefix(POD, TENANT, "host", "egress")))
+        self.assertIsNone(self.redis.lpop(prefix(POD, self.tenant, "host", "egress")))
 
     def test_send_switch_receive_integration(self):
         self.register(alice="tmux", bob="tmux")
         payload = {"text": "through the switch", "nested": {"ok": True}}
         stream_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="bob", payload=payload,
         )
         kicks = []
         switch = Switch(
-            self.redis, pod=POD, tenant=TENANT,
+            self.redis, pod=POD, tenant=self.tenant,
             kick=lambda agent, port_type, envelope: kicks.append(
                 (agent, port_type, envelope["stream_id"])
             ),
         )
         with patch("core.service._emit_observation"), patch("core.service._log_observation"):
-            self.assertTrue(switch.step(timeout=0))
+            self.assertTrue(switch.step(timeout=1))
 
         opened = []
         receive(
-            self.redis, pod=POD, tenant=TENANT, agent="bob",
+            self.redis, pod=POD, tenant=self.tenant, agent="bob",
             openers={"Message": opened.append}, timeout=0, blocking=False,
         )
         self.assertEqual(kicks, [("bob", "tmux", stream_id)])
@@ -819,18 +861,18 @@ class ChannelTests(unittest.TestCase):
     def test_broadcast_resolves_each_member_type_and_kicks_all(self):
         self.register(alice="tmux", bob="tmux", carol="api")
         stream_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="all", payload={"text": "broadcast"},
         )
         kicks = []
         switch = Switch(
-            self.redis, pod=POD, tenant=TENANT,
+            self.redis, pod=POD, tenant=self.tenant,
             kick=lambda agent, port_type, envelope: kicks.append(
                 (agent, port_type, envelope["stream_id"])
             ),
         )
         with patch("core.service._emit_observation"), patch("core.service._log_observation") as log:
-            self.assertTrue(switch.step(timeout=0))
+            self.assertTrue(switch.step(timeout=1))
         self.assertEqual(kicks, [
             ("bob", "tmux", stream_id),
             ("carol", "api", stream_id),
@@ -841,19 +883,19 @@ class ChannelTests(unittest.TestCase):
     def test_broadcast_kicks_resolved_members_and_records_unresolved_member(self):
         self.register(alice="tmux", bob="tmux", unresolved="")
         stream_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="all", payload={"text": "broadcast"},
         )
         kicks = []
         switch = Switch(
-            self.redis, pod=POD, tenant=TENANT,
+            self.redis, pod=POD, tenant=self.tenant,
             kick=lambda agent, port_type, envelope: kicks.append(
                 (agent, port_type, envelope["stream_id"])
             ),
         )
 
         with patch("core.service._emit_observation"), patch("core.service._log_observation") as log:
-            self.assertTrue(switch.step(timeout=0))
+            self.assertTrue(switch.step(timeout=1))
 
         self.assertEqual(kicks[0], ("bob", "tmux", stream_id))
         self.assertEqual(kicks[1][0:2], ("alice", "tmux"))
@@ -861,7 +903,7 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(len(skipped), 1)
         self.assertEqual(skipped[0].kwargs["destination"], "unresolved")
         self.assertIn("no delivery attempt started", skipped[0].kwargs["reason"])
-        notice = parse(self.redis.lists[prefix(POD, TENANT, "alice", "ingress")][0])
+        notice = parse(self.redis.lindex(prefix(POD, self.tenant, "alice", "ingress"), 0))
         self.assertEqual(notice["l2"], {"source": "switch", "destination": "alice"})
         self.assertEqual(
             notice["payload"]["text"],
@@ -872,33 +914,33 @@ class ChannelTests(unittest.TestCase):
     def test_unicast_missing_hget_value_dead_letters_without_kick(self):
         self.register(alice="tmux")
         stream_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="alice",
+            self.redis, pod=POD, tenant=self.tenant, source="alice",
             destination="ghost", payload={"text": "nowhere"},
         )
         kicks = []
         switch = Switch(
-            self.redis, pod=POD, tenant=TENANT,
+            self.redis, pod=POD, tenant=self.tenant,
             kick=lambda agent, port_type, envelope: kicks.append(
                 (agent, port_type, envelope["stream_id"])
             ),
         )
         with patch("core.service._emit_observation"), patch("core.service._log_observation"):
-            self.assertTrue(switch.step(timeout=0))
-        dead = self.redis.lpop(prefix(POD, TENANT, "alice", "dead"))
+            self.assertTrue(switch.step(timeout=1))
+        dead = self.redis.lpop(prefix(POD, self.tenant, "alice", "dead"))
         self.assertEqual(parse(dead)["stream_id"], stream_id)
         self.assertEqual(kicks, [])
 
     def test_backlog_reconciliation_rekicks_queue_after_delivery_lease_is_gone(self):
         self.register(host="office")
         stream_id = send(
-            self.redis, pod=POD, tenant=TENANT, source="host",
+            self.redis, pod=POD, tenant=self.tenant, source="host",
             destination="host", kind="StartAgent", payload={"agent": "worker"},
         )
-        raw = self.redis.lpop(prefix(POD, TENANT, "host", "egress"))
-        self.redis.rpush(prefix(POD, TENANT, "host", "ingress"), raw)
+        raw = self.redis.lpop(prefix(POD, self.tenant, "host", "egress"))
+        self.redis.rpush(prefix(POD, self.tenant, "host", "ingress"), raw)
         kicks = []
         switch = Switch(
-            self.redis, pod=POD, tenant=TENANT,
+            self.redis, pod=POD, tenant=self.tenant,
             kick=lambda agent, port_type, envelope: kicks.append(
                 (agent, port_type, envelope["stream_id"])
             ),
@@ -915,14 +957,14 @@ class ChannelTests(unittest.TestCase):
         self.register(host="office")
         raw = encode(build(
             "StartAgent", "host", "host", {"agent": "worker"},
-            pod=POD, tenant=TENANT,
+            pod=POD, tenant=self.tenant,
         ))
-        self.redis.rpush(prefix(POD, TENANT, "host", "ingress"), raw)
-        self.redis.values[delivery_lock_key(POD, TENANT, "host")] = "live-holder"
+        self.redis.rpush(prefix(POD, self.tenant, "host", "ingress"), raw)
+        self.redis.set(delivery_lock_key(POD, self.tenant, "host"), "live-holder")
         kicks = []
 
         Switch(
-            self.redis, pod=POD, tenant=TENANT,
+            self.redis, pod=POD, tenant=self.tenant,
             kick=lambda *args: kicks.append(args),
         )._reconcile_ingress()
 
@@ -930,12 +972,12 @@ class ChannelTests(unittest.TestCase):
 
     def test_backlog_reconciliation_leaves_paused_agent_queued(self):
         self.register(host="office")
-        self.redis.rpush(prefix(POD, TENANT, "host", "ingress"), "queued")
-        self.redis.values[prefix(POD, TENANT, "host", "paused")] = "1"
+        self.redis.rpush(prefix(POD, self.tenant, "host", "ingress"), "queued")
+        self.redis.set(prefix(POD, self.tenant, "host", "paused"), "1")
         kicks = []
 
         Switch(
-            self.redis, pod=POD, tenant=TENANT,
+            self.redis, pod=POD, tenant=self.tenant,
             kick=lambda *args: kicks.append(args),
         )._reconcile_ingress()
 
