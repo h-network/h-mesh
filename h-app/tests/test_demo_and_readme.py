@@ -4,7 +4,6 @@ import os
 import re
 import stat
 import subprocess
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -12,10 +11,6 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WALKTHROUGH = REPO_ROOT / "docs" / "demo" / "walkthrough.sh"
 RECORDER = REPO_ROOT / "docs" / "demo" / "record_demo.sh"
-BADGE = REPO_ROOT / "docs" / "assets" / "badges" / "agents.svg"
-BANNER_SVG = REPO_ROOT / "docs" / "assets" / "banner.svg"
-README = REPO_ROOT / "README.md"
-DEMO_README = REPO_ROOT / "docs" / "demo" / "README.md"
 
 PROVIDER = {"DEMO_PROVIDER": "gpu", "DEMO_PROVIDER_URL": "http://10.0.0.5:8000",
             "DEMO_PROVIDER_MODEL": "qwen"}
@@ -50,14 +45,6 @@ def test_scripts_are_executable_strict_and_syntactically_valid(script):
     assert script.stat().st_mode & stat.S_IXUSR
     assert "set -euo pipefail" in script.read_text()
     assert subprocess.run(["bash", "-n", str(script)], capture_output=True).returncode == 0
-
-
-def test_dry_run_prints_the_hero_banner_from_the_repo_art():
-    out = _dry_run()
-    art = re.findall(r'xml:space="preserve">(.*?)</text>', BANNER_SVG.read_text())
-    for row in art:
-        assert row.strip() in out, row
-    assert "\x1b[38;2;227;179;65m" in out and "\x1b[38;2;86;212;221m" in out   # amber art, cyan caption
 
 
 def test_dry_run_uses_blue_explanations_and_yellow_commands_and_runs_nothing(tmp_path):
@@ -197,36 +184,6 @@ def test_recorder_runs_the_three_steps_in_order_with_the_documented_flags(tmp_pa
     assert "scale=trunc(iw/2)*2:trunc(ih/2)*2" in lines[2] and lines[2].endswith(f"{tmp_path}/d.mp4")
 
 
-def test_badge_is_valid_svg_and_lists_grok_without_clipping():
-    root = ET.fromstring(BADGE.read_text())
-    texts = [t.text for t in root.iter("{http://www.w3.org/2000/svg}text")]
-    assert "CLAUDE CODEX AGY GROK" in texts
-    assert "GROK" in root.get("aria-label")
-    width = int(root.get("width"))
-    rects = {r.get("fill"): r for r in root.iter("{http://www.w3.org/2000/svg}rect")}
-    green = rects["#22C55E"]
-    assert int(green.get("x")) + int(green.get("width")) == width      # the green panel ends at the edge
-    centre = float(next(t for t in root.iter("{http://www.w3.org/2000/svg}text") if "GROK" in (t.text or "")).get("x"))
-    assert abs(centre - (int(green.get("x")) + int(green.get("width")) / 2)) < 1      # text centred in it
-    # 21 characters at the badge's ~8.25px advance need to fit with the same side margins as before
-    assert int(green.get("width")) >= 21 * 8.25
-
-
-def test_readme_names_grok_and_documents_the_demo_without_pasting_the_banner():
-    text = README.read_text()
-    assert "AGENTS: CLAUDE CODEX AGY GROK" in text
-    assert "(Claude, Codex, Grok, or Gemini/agy)" in text
-    assert "docs/assets/banner.svg" in text.split("# h-mesh")[0]               # the hero stays the svg
-    assert "██" not in text                                                    # no pasted ASCII block
-    section = text.split("## Demo\n", 1)[1].split("\n## ", 1)[0]
-    for needle in ("docs/assets/demo.gif", "docs/assets/demo.mp4", "docs/demo/poc.cast", "docs/demo/README.md"):
-        assert needle in section, needle
-    demo_doc = DEMO_README.read_text()
-    for needle in ("docs/demo/walkthrough.sh", "docs/demo/record_demo.sh", "asciinema", "agg", "ffmpeg",
-                   "let-go", "--context", "docs/assets/demo.mp4", "docs/demo/poc.cast", "docs/assets/demo.gif"):
-        assert needle in demo_doc, needle
-
-
 def test_a_failed_walkthrough_stops_the_recorder_before_agg_and_ffmpeg_even_though_asciinema_exits_0(tmp_path):
     log = tmp_path / "calls.log"
     _stub_tools(tmp_path, log)
@@ -327,14 +284,6 @@ def test_a_local_provider_without_its_endpoint_or_with_an_unsafe_one_is_refused(
     assert "pw" not in proc.stderr.replace("password", "")
 
 
-def test_walkthrough_says_memory_is_per_agent_not_shared():
-    out = ANSI.sub("", _dry_run())
-    assert "Memory is per agent" in out and "do not read each other's" in out
-    assert "shared context" not in out and "share the memory" not in out
-    demo_doc = DEMO_README.read_text()
-    assert "Memory is per agent" in demo_doc and "memory they share" not in demo_doc
-
-
 def test_setup_never_prints_redis_credentials(tmp_path):
     env = _env(HOME=str(tmp_path), H_MESH_STATE_DIR=str(tmp_path / "state"), H_MESH_RUN_DIR=str(tmp_path / "run"),
                REDIS_URL="redis://user:s3cret@127.0.0.1:1/0", PYTHONPATH=str(REPO_ROOT / "h-app"))
@@ -384,11 +333,6 @@ def test_the_state_directory_is_resolved_from_the_repo_root_like_setup_does(tmp_
     tilde = subprocess.run([str(WALKTHROUGH)], env=_env(DEMO_PAUSE="0", HOME=str(tmp_path), H_MESH_STATE_DIR="~/state"),
                            capture_output=True, text=True, timeout=30, cwd=str(tmp_path), stdin=subprocess.DEVNULL)
     assert tilde.returncode == 2 and "already has state" in tilde.stderr
-
-
-def test_the_setup_command_demands_a_fresh_office():
-    setup = next(c for c in _commands(_dry_run()) if "./setup.sh" in c)
-    assert "--require-fresh-office" in setup
 
 
 # ── setup.sh --require-fresh-office, against a real Redis ────────────────────

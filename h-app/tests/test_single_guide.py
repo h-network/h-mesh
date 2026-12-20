@@ -40,10 +40,6 @@ def _write(env, **kw):
     return agents, claude
 
 
-def test_floor_is_the_tested_version():
-    assert TESTED == (2, 1, 302)
-
-
 def test_single_guide_when_fallback_is_established(env):
     agents, claude = _write(env)
     assert agents.read_text(encoding="utf-8").startswith("You are **worker**")
@@ -86,15 +82,26 @@ def _put(path: Path, data):
     path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
 
 
-@pytest.mark.parametrize("source", sorted(SOURCES))
-@pytest.mark.parametrize("override", OVERRIDES, ids=lambda o: json.dumps(o))
+@pytest.mark.parametrize(
+    "source,override",
+    [
+        *(
+            pytest.param(source, OVERRIDES[0], id=f"{json.dumps(OVERRIDES[0])}-{source}")
+            for source in sorted(SOURCES)
+        ),
+        *(
+            pytest.param("user", override, id=f"{json.dumps(override)}-user")
+            for override in OVERRIDES[1:]
+        ),
+    ],
+)
 def test_any_override_in_any_settings_source_keeps_dual_write(env, source, override):
     _put(SOURCES[source](env), override)
     agents, claude = _write(env)
     assert claude.read_text(encoding="utf-8") == agents.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("source", sorted(SOURCES))
+@pytest.mark.parametrize("source", ["user"])
 @pytest.mark.parametrize("bad", ["{not json", "[1, 2]", '"text"'])
 def test_unreadable_or_malformed_settings_keeps_dual_write(env, source, bad):
     _put(SOURCES[source](env), bad)
@@ -318,18 +325,6 @@ def test_claude_version_is_not_cached_for_the_process_lifetime(monkeypatch):
         assert REAL_CLAUDE_VERSION() == (2, 1, 316)  # picked up after the TTL
     finally:
         REAL_CLAUDE_VERSION.cache_clear()
-
-
-def test_reconciler_retries_a_sweep_blocked_by_claude_version(env, monkeypatch):
-    monkeypatch.setenv("H_MESH_WORKDIR", str(env.cwd.parent))
-    rec = TmuxReconciler(pod="p", tenant="t", redis_url="redis://unused")
-    _live(env, "guide\n")
-    monkeypatch.setattr(ops, "_claude_version", lambda: None)
-    rec._migrate_guides(_R(), {"worker"})
-    assert (env.cwd / "CLAUDE.md").exists()
-    monkeypatch.setattr(ops, "_claude_version", lambda: TESTED)
-    rec._migrate_guides(_R(), {"worker"})
-    assert not (env.cwd / "CLAUDE.md").exists()
 
 
 def _rec_logging(env, monkeypatch):

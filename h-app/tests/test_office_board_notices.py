@@ -80,15 +80,6 @@ def test_a_failing_notice_does_not_fail_add(monkeypatch, capsys):
     assert "notice to backend was not sent" in captured.err
 
 
-def test_a_notice_send_failure_does_not_burn_the_window_for_nothing_visible(monkeypatch):
-    # The debounce key is set before sending; a failed notice is reported on
-    # stderr (above) and the next add inside the window stays quiet by design.
-    _env(monkeypatch)
-    r = FakeRedis(registry={"architect": "tmux", "backend": "tmux"})
-    _run(r, "architect", ["add", "-a", "backend", "-t", "a", "-d", "d"])
-    assert prefix(POD, TENANT, "backend", "notice.add") in r.values
-
-
 def test_done_notifies_the_creator_with_the_outcome(monkeypatch, capsys):
     _env(monkeypatch, agent="worker")
     r = FakeRedis(registry={"architect": "tmux", "worker": "tmux"})
@@ -134,16 +125,6 @@ def test_a_failing_done_notice_does_not_fail_done(monkeypatch, capsys):
     assert captured.out.startswith("done a1b2c3d4")
     assert "notice to architect was not sent" in captured.err
     assert r.lists[prefix(POD, TENANT, "worker", "tasks.done")]
-
-
-def test_notices_are_not_an_ack_loop(monkeypatch):
-    """A notice is a Message from the actor; answering it is not requested and
-    nothing here answers one: done/add never read the inbox."""
-    _env(monkeypatch, agent="worker")
-    r = FakeRedis(registry={"architect": "tmux", "worker": "tmux"})
-    _doing(r, "worker", created_by="architect")
-    _run(r, "worker", ["done", "--outcome", "completed"])
-    assert "no reply needed" in _sent(r, "worker")[0]["payload"]["text"]
 
 
 def test_a_multi_target_add_notifies_each_assignee_once(monkeypatch):

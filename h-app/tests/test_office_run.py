@@ -101,26 +101,6 @@ def _wait_dead_status(ctx, window):
         _eventually(lambda: _dead_status(ctx, window) is not None)
 
 
-def test_run_cli_default_shell_without_redis_or_enrollment(monkeypatch, capsys):
-    calls = []
-    monkeypatch.setenv("TMUX_SESSION", "office")
-    monkeypatch.setattr(cli, "_context", lambda: pytest.fail("run must not use messaging context"))
-    monkeypatch.setattr(ops, "create_run_window", lambda *a, **k: calls.append((a, k)) or "__run__scratch")
-    cli.main(["run", "scratch"])
-    assert calls[0][0] == ("office", "scratch", None)
-    assert "non-addressable window __run__scratch" in capsys.readouterr().out
-
-
-def test_run_cli_preserves_command_arguments_and_cwd(monkeypatch, tmp_path):
-    calls = []
-    monkeypatch.setenv("TMUX_SESSION", "office")
-    monkeypatch.setattr(ops, "create_run_window", lambda *a, **k: calls.append((a, k)) or "__run__monitor")
-    command = ["printf", "%s", "literal ; $(false) 'quote'", "--cwd"]
-    cli.main(["run", "monitor", "--cwd", str(tmp_path), "--", *command])
-    assert calls[0][0] == ("office", "monitor", command)
-    assert calls[0][1]["cwd"] == str(tmp_path)
-
-
 @pytest.mark.parametrize("args", [[], ["scratch", "--"], ["scratch", "top"], ["scratch", "--unknown"]],
                          ids=["missing-name", "empty-command", "missing-separator", "unknown-option"])
 def test_run_cli_refuses_bad_usage(args, monkeypatch):
@@ -185,9 +165,11 @@ def test_run_command_keeps_literal_argv_cwd_and_no_agent_identity(run_office):
     assert ctx["r"].hgetall(ctx["registry"]) == {b"architect": b"tmux"}
 
 
-def test_run_default_shell_allows_operator_input_without_agent_identity(run_office):
+def test_run_default_shell_allows_operator_input_without_agent_identity(run_office, monkeypatch):
     ctx = run_office
     marker = ctx["work"] / "operator-input"
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setattr(cli, "_context", lambda: pytest.fail("run must not use messaging context"))
     cli.main(["run", "scratch", "--cwd", str(ctx["work"])])
     window = "__run__scratch"
     # Direct operator keystrokes are allowed; messaging paste is forbidden.

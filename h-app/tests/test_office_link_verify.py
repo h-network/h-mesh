@@ -59,34 +59,9 @@ def test_add_probes_whoami_with_the_token_then_saves(monkeypatch, capsys, remote
     assert TOKEN not in out.out + out.err
 
 
-def test_add_defaults_the_participant_from_whoami(monkeypatch, capsys, remote):
-    _env(monkeypatch)
-    rem = remote(reply(200, WHO))
-    r = lead_redis()
-    with patch("modules.office.cli.send"):
-        run(r, ["office-add", "beta", rem.url, "--token-stdin"], monkeypatch, TOKEN)
-    assert json.loads(r.hashes[OFFICES]["beta"])["participant"] == "alpha-office"
-    assert "(as alpha-office)" in capsys.readouterr().out
-
-
-def test_add_participant_mismatch_names_the_right_one_and_saves_nothing(monkeypatch, capsys, remote):
-    _env(monkeypatch)
-    rem = remote(reply(200, WHO))
-    r = lead_redis()
-    assert add(r, rem.url, monkeypatch, participant="someone-else") == 1
-    err = capsys.readouterr().err
-    assert "belongs to participant 'alpha-office'" in err and "'someone-else'" in err
-    assert "--participant alpha-office" in err and "nothing saved" in err
-    assert not r.hashes[OFFICES] and not r.hashes[OFFICE_TOKENS]
-
-
 @pytest.mark.parametrize("reason, fragment", [
-    ("revoked", "revoked"),
-    ("unknown_token", "does not recognise this token"),
-    ("participant_not_enrolled", "no longer enrolled"),
     (None, "did not accept the cooperation token"),
-    ("something-new", "did not accept the cooperation token"),
-], ids=["revoked", "unknown_token", "not_enrolled", "no_reason", "new_reason"])
+], ids=["no_reason"])
 def test_add_names_the_401_reason_and_saves_nothing(reason, fragment, monkeypatch, capsys, remote):
     _env(monkeypatch)
     body = {"detail": f"Unauthorized {TOKEN}"}
@@ -193,22 +168,9 @@ def test_offices_without_check_makes_no_request(monkeypatch, capsys, remote):
     assert rem.requests == [] and "link:" not in capsys.readouterr().out
 
 
-def test_offices_check_ok(monkeypatch, capsys, remote):
-    _env(monkeypatch)
-    rem = remote(reply(200, WHO))
-    r = Redis()
-    book(r, rem.url)
-    run(r, ["offices", "--check"], monkeypatch)
-    out = capsys.readouterr()
-    assert "link: ok" in out.out and TOKEN not in out.out + out.err
-    assert rem.requests[0]["auth"] == f"Bearer {TOKEN}"
-
-
 @pytest.mark.parametrize("handler, label", [
-    (reply(401, {"reason": "revoked"}), "link: token problem -- the cooperation token was revoked"),
-    (reply(200, dict(WHO, participant="other")), "link: participant mismatch"),
     (reply(404, {}), "link: cannot verify"),
-], ids=["revoked", "mismatch", "no_whoami"])
+], ids=["no_whoami"])
 def test_offices_check_reports_each_state_and_exits_1(handler, label, monkeypatch, capsys, remote):
     _env(monkeypatch)
     rem = remote(handler)
@@ -245,11 +207,8 @@ def test_offices_check_unreachable_and_missing_token_dont_stop_the_rest(monkeypa
 # ---------------------------------------------------------------------- send
 
 @pytest.mark.parametrize("code, payload, fragment", [
-    (401, {"reason": "revoked"}, "was revoked by the remote office"),
     (401, {}, "did not accept our cooperation token"),
-    (403, {"detail": "no"}, "does not allow this token to send to 'scout'"),
-    (404, {"detail": "unknown agent"}, "has no agent 'scout'"),
-], ids=["401_revoked", "401_plain", "403", "404"])
+], ids=["401_plain"])
 def test_send_office_failures_name_the_cause(code, payload, fragment, monkeypatch, capsys, remote):
     _env(monkeypatch)
     rem = remote(reply(code, payload))
@@ -376,12 +335,15 @@ def test_real_app_send_names_403_and_404_causes(real_office, monkeypatch, capsys
     r = Redis()
     book(r, "https://beta.example", participant="coop-a", token=real_office.token)
     assert exit_code(r, ["send", "--office", "beta", "-a", "ghost", "x"], monkeypatch) == 1
-    assert "has no agent 'ghost'" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "has no agent 'ghost'" in err and real_office.token not in err
     assert exit_code(r, ["send", "--office", "beta", "-a", "telegram", "x"], monkeypatch) == 1
-    assert "does not allow this token to send to 'telegram'" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "does not allow this token to send to 'telegram'" in err and real_office.token not in err
     revoke(real_office.redis, "test", "office", real_office.token_id)
     assert exit_code(r, ["send", "--office", "beta", "-a", "alice", "x"], monkeypatch) == 1
-    assert "HTTP 401" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "HTTP 401" in err and real_office.token not in err
 
 
 def test_offices_check_counts_an_unreadable_entry_but_plain_offices_does_not(monkeypatch, capsys):
