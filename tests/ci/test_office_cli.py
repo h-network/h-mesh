@@ -1971,10 +1971,17 @@ def test_same_canonical_id_lands_on_every_board_and_show_all_finds_them(monkeypa
     with patch("modules.office.cli._context", return_value=(r, POD, TENANT, "architect")):
         office_main(["show", CANONICAL[:8], "-a", "all"])
         lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-        before = {key: list(value) for key, value in r.lists.items()}
+        def _snapshot_lists():
+            return {
+                k: r.lrange(k, 0, -1)
+                for k in r.scan_iter(match=f"{prefix(POD, TENANT)}:*")
+                if r.type(k) == b"list"
+            }
+
+        before = _snapshot_lists()
         office_main(["show", CANONICAL, "-a", "all"])
         capsys.readouterr()
-        assert {key: list(value) for key, value in r.lists.items()} == before
+        assert _snapshot_lists() == before
     assert [(line["agent"], line["state"], line["ticket"]["id"]) for line in lines] == [
         ("backend", "todo", CANONICAL),
         ("frontend", "todo", CANONICAL),

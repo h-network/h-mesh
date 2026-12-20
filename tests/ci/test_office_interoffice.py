@@ -183,9 +183,13 @@ def test_send_office_posts_the_contract_and_records_the_sender(office, monkeypat
     assert stored["ts"]
     assert stored["correlation_id"] == "c" * 32
     ttl = office.r.ttl(key)
-    assert 0 < ttl <= 86400
-    # Nothing went onto the local bus.
-    assert office.r.llen(office.key("architect", "egress")) == 0
+    assert 86_000 <= ttl <= 86_400
+    # Nothing went onto the local bus (no list-typed keys anywhere in this tenant).
+    list_keys = [
+        k for k in office.r.scan_iter(match=f"{prefix(office.pod, office.tenant)}:*")
+        if office.r.type(k) == b"list"
+    ]
+    assert list_keys == []
 
 
 def test_send_office_without_known_incarnation_records_null(office, monkeypatch, remote):
@@ -247,7 +251,7 @@ def test_send_refusals_exit_1_and_never_echo_the_token(office, code, payload, mo
     captured = capsys.readouterr()
     assert f"HTTP {code}" in captured.err
     assert TOKEN not in captured.err + captured.out and SECRET not in captured.err + captured.out
-    assert not list(office.r.scan_iter(match=office.key("xsent*")))
+    assert not list(office.r.scan_iter(match=office.key("xsent") + "*"))
 
 
 def test_send_connection_refused_is_a_provable_failure(office, monkeypatch, capsys):
