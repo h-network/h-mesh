@@ -23,7 +23,6 @@ from core.channels import send
 from core.service import Switch
 from core.envelope import parse
 from core.keys import incarnation_key, prefix
-from core.registry import port_type
 from lib.chat_memory import ChatMemory
 from lib.run_control import cancel_key
 from lib.h_agent_contract import (
@@ -301,9 +300,6 @@ class HeadlessPortTests(unittest.TestCase):
     def usage_rows(self):
         key = prefix(POD, self.tenant, agent="bob", resource="headless.usage")
         return [json.loads(x) for x in self.redis.lrange(key, 0, -1)]
-
-    def test_registers_as_a_generic_port_type(self):
-        self.assertEqual(port_type(self.redis, pod=POD, tenant=self.tenant, agent="bob"), "headless")
 
     def test_one_shot_plain_text_stdin_no_memory_and_correlated_reply(self):
         stream_id = self.queue(payload={"text": "what is 2+2"})

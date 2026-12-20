@@ -43,13 +43,10 @@ def test_relayed_message_gets_the_cross_office_reply_command():
     )
     assert "-a relay" not in pasted and "--reply-to" not in pasted
 
-
-def test_the_hint_still_matches_with_the_full_time_and_id_stamp_in_front():
-    # The stamp sits before "[message from relay]", outside the text the relay
-    # header is parsed from, so the "[from office/agent]" header must still be
-    # found and the hint is unchanged.
-    pasted = _paste("relay", "[from labb/worker] hello there", ts="2026-11-02T03:42:11.123Z")
-    assert pasted == (
+    # the stamp sits before "[message from relay]", outside the text the relay
+    # header is parsed from, so the full time + id stamp leaves the hint unchanged
+    stamped = _paste("relay", "[from labb/worker] hello there", ts="2026-11-02T03:42:11.123Z")
+    assert stamped == (
         "2026-11-02T03:42:11Z #bbbbbbbb [message from relay] [from labb/worker] hello there\n"
         '[reply to labb/worker: h-mesh-office send --office labb -a worker "..."]\n'
     )

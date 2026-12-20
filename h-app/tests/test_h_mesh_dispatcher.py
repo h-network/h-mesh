@@ -1,3 +1,6 @@
+import inspect
+import tomllib
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -25,47 +28,47 @@ def test_office_command_delegates_with_original_argv(monkeypatch):
     target.assert_called_once_with(["send", "-a", "worker", "hello"])
 
 
-@pytest.mark.parametrize(
-    ("command", "module"),
-    [
-        ("headless-port", "modules.headless.port"),
-        ("openshell-port", "modules.openshell.port"),
-        ("start", "services.daemons"),
-        ("tmux-port", "modules.tmux.port"),
-        ("upgrade", "services.upgrade"),
-    ],
-)
-def test_argv_service_delegates_remainder(monkeypatch, command, module):
-    target = Mock()
-    loader = Mock(return_value=target)
-    monkeypatch.setattr(dispatcher, "_load", loader)
-
-    dispatcher.main([command, "--verbose"])
-
-    assert loader.call_args.args[0].module == module
-    target.assert_called_once_with(["--verbose"])
+# Console scripts that are not dispatcher service routes (office commands and
+# the telegram client have their own entry points).
+_NOT_SERVICE_ROUTES = {"h-mesh", "h-mesh-office", "h-mesh-clone-to-all", "h-mesh-telegram-headless"}
+# Services whose main() takes the remaining argv; every other service takes none.
+_ARGV_SERVICES = {"headless-port", "openshell-port", "start", "tmux-port", "upgrade"}
 
 
-@pytest.mark.parametrize(
-    ("command", "module"),
-    [
-        ("api", "services.api"),
-        ("openshell-reconciler", "services.openshell_reconciler"),
-        ("session", "services.session"),
-        ("switch", "core.service"),
-        ("tmux-reconciler", "services.tmux_reconciler"),
-        ("watchdog", "services.watchdog"),
-    ],
-)
-def test_zero_argument_service_calls_existing_entrypoint(monkeypatch, command, module):
-    target = Mock()
-    loader = Mock(return_value=target)
-    monkeypatch.setattr(dispatcher, "_load", loader)
+def test_every_service_route_matches_the_published_scripts_and_argv_contract(monkeypatch):
+    pyproject = tomllib.loads((Path(dispatcher.__file__).resolve().parents[3] / "pyproject.toml").read_text())
+    scripts = pyproject["project"]["scripts"]
+    assert scripts["h-mesh"] == "modules.office.dispatcher:main"
+    expected = {
+        name.removeprefix("h-mesh-"): tuple(target.split(":"))
+        for name, target in scripts.items()
+        if name not in _NOT_SERVICE_ROUTES
+    }
+    routes = dispatcher._SERVICE_ROUTES
+    assert {name: (route.module, route.callable_name) for name, route in routes.items()} == expected
+    assert {name for name, route in routes.items() if route.accepts_argv} == _ARGV_SERVICES
 
-    dispatcher.main([command])
+    for name, route in routes.items():
+        main = dispatcher._load(route)  # imports cleanly and exposes the entry point
+        required = [
+            p for p in inspect.signature(main).parameters.values()
+            if p.default is inspect.Parameter.empty
+        ]
+        assert not required, name
+        assert bool(inspect.signature(main).parameters) == (name in _ARGV_SERVICES), name
 
-    assert loader.call_args.args[0].module == module
-    target.assert_called_once_with()
+    for name, route in routes.items():
+        target = Mock()
+        loader = Mock(return_value=target)
+        monkeypatch.setattr(dispatcher, "_load", loader)
+
+        dispatcher.main([name, "--verbose"] if name in _ARGV_SERVICES else [name])
+
+        assert loader.call_args.args[0] is route, name
+        if name in _ARGV_SERVICES:
+            target.assert_called_once_with(["--verbose"])
+        else:
+            target.assert_called_once_with()
 
 
 def test_zero_argument_service_rejects_extra_arguments(monkeypatch, capsys):

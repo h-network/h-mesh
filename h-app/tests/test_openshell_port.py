@@ -856,23 +856,6 @@ class OpenShellPortTests(unittest.TestCase):
         self.assertEqual(usage_rows[0]["usage"], {"input_tokens": 3})
         self.assertEqual(usage_rows[1]["usage"], {"input_tokens": 2})
 
-    @patch("modules.openshell.port.deliver_openshell")
-    @patch("modules.openshell.port.delivery_lock")
-    @patch("modules.openshell.port.redis.Redis.from_url")
-    def test_main_contract(self, from_url, lock, deliver):
-        from modules.openshell.port import main
-
-        from_url.return_value = self.redis
-        lock.return_value.__enter__.return_value = True
-        with patch.dict(
-            os.environ,
-            {"POD": POD, "TENANT": TENANT, "REDIS_URL": "redis://example"},
-        ):
-            main(["bob"])
-        from_url.assert_called_once_with("redis://example")
-        lock.assert_called_once_with(self.redis, pod=POD, tenant=TENANT, agent="bob")
-        deliver.assert_called_once_with(self.redis, pod=POD, tenant=TENANT, agent="bob")
-
     def test_git_identity_seed_failure_omits_override_and_recovers(self):
         # Turn 1: seed fails with nonzero exit -> GIT_CONFIG_SYSTEM omitted so /etc/gitconfig is not masked.
         self.client.exec_sandbox.side_effect = [

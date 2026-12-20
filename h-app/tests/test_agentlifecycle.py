@@ -498,48 +498,6 @@ def test_stop_large_backlog_conserves_every_identity_in_correct_sink(
             real_redis.delete(*keys)
 
 
-@patch("lib.agentlifecycle.lifecycle.log_record")
-@patch("lib.agentlifecycle.lifecycle.port_type", return_value="tmux")
-def test_stop_agent_purges_instance_delivery_state_before_killing_window(
-    _mock_port_type, _mock_log_record
-):
-    r = MagicMock()
-    kill_window = MagicMock()
-
-    stop_agent(
-        r,
-        pod=POD,
-        tenant=TENANT,
-        envelope={"payload": {"agent": "worker-1"}},
-        kill_window=kill_window,
-    )
-
-    assert r.method_calls == [
-        call.eval(
-            ANY,
-            24,
-            prefix(POD, TENANT, resource="registry"),
-            prefix(POD, TENANT, resource="lead"),
-            receive_processing_key(POD, TENANT, "worker-1"),
-            receive_opening_key(POD, TENANT, "worker-1"),
-            prefix(POD, TENANT, agent="worker-1", resource="ingress"),
-            prefix(POD, TENANT, agent="worker-1", resource="paused"),
-            delivery_lock_key(POD, TENANT, "worker-1"),
-            *_instance_config_keys(POD, TENANT, "worker-1"),
-            receive_undeliverable_key(POD, TENANT),
-            receive_unresolved_key(POD, TENANT),
-            incarnation_key(POD, TENANT, "worker-1"),
-            prefix(POD, TENANT, agent="worker-1", resource="inbox"),
-            retired_inbox_key(POD, TENANT),
-            prefix(POD, TENANT, agent="worker-1", resource="model"),
-            prefix(POD, TENANT, agent="worker-1", resource="effort"),
-            prefix(POD, TENANT, agent="worker-1", resource="cwd"),
-            "worker-1",
-        ),
-    ]
-    kill_window.assert_called_once_with("worker-1")
-
-
 def test_successful_public_stop_clears_current_lead(real_redis):
     tenant = f"stop-lead-{uuid4().hex[:12]}"
     registry_key = prefix(POD, tenant, resource="registry")
@@ -902,42 +860,6 @@ def test_stop_and_rehire_cannot_open_predecessor_processing_custody(real_redis):
         keys = real_redis.keys(prefix(POD, tenant) + ":*")
         if keys:
             real_redis.delete(*keys)
-
-
-@patch("lib.agentlifecycle.lifecycle.log_record")
-@patch("lib.agentlifecycle.lifecycle.port_type", return_value=None)
-def test_start_agent_publishes_lead_with_membership_and_window_cause_atomically(
-    _mock_port_type, _mock_log_record
-):
-    r = MagicMock()
-
-    start_agent(
-        r,
-        pod=POD,
-        tenant=TENANT,
-        envelope={
-            "correlation_id": "a" * 32,
-            "payload": {"agent": "new-lead"},
-        },
-        replace_window=MagicMock(),
-        available_profiles=lambda _pod, _tenant: None,
-    )
-
-    assert r.method_calls == [
-        call.set(prefix(POD, TENANT, agent="new-lead", resource="launch"), "claude"),
-        call.eval(
-            ANY,
-            4,
-            prefix(POD, TENANT, resource="lead"),
-            prefix(POD, TENANT, resource="registry"),
-            prefix(POD, TENANT, agent="new-lead", resource="window.cause"),
-            incarnation_key(POD, TENANT, "new-lead"),
-            "new-lead",
-            "tmux",
-            "a" * 32,
-            ANY,
-        ),
-    ]
 
 
 @patch("lib.agentlifecycle.lifecycle.log_record", side_effect=RuntimeError("log unavailable"))

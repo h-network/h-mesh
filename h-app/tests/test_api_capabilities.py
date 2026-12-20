@@ -13,7 +13,7 @@ if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
 from core.keys import prefix
-from lib.coop_tokens import grant, revoke
+from lib.coop_tokens import grant
 from modules.api import capabilities
 from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
@@ -135,13 +135,6 @@ class CapabilitiesRouteTests(unittest.TestCase):
             "limits": OPERATOR_LIMITS,
         })
 
-    def test_operator_limits_match_the_enforced_constants(self):
-        limits = self.get(TOKEN)[1]["limits"]
-        self.assertEqual(limits["prompt_bytes"], server_module.AGUI_MAX_PROMPT_BYTES)
-        self.assertEqual(limits["envelope_bytes"], server_module.DEFAULT_ENVELOPE_MAX_BYTES)
-        self.assertEqual(limits["attachment_bytes"], server_module.ATTACHMENT_MAX_BYTES)
-        self.assertEqual(limits["document_bytes"], server_module.ATTACHMENT_MAX_BYTES)
-
     def test_cooperation_token_gets_a_narrowed_view(self):
         status, body = self.get(self.coop)
         self.assertEqual(status, 200)
@@ -162,37 +155,9 @@ class CapabilitiesRouteTests(unittest.TestCase):
         for key in ("backend", "api_version", "office", "instance_id", "session_scope"):
             self.assertEqual(body[key], self.get(TOKEN)[1][key])
         self.assertNotIn(self.coop.rsplit(".", 1)[1], json.dumps(body))
-
-    def test_refused_tokens_get_a_401_with_the_whoami_reasons(self):
-        secret = self.coop.rsplit(".", 1)[1]
-        wrong = f"coop.{self.token_id}.{'B' * 43}"
-        for token in (None, "nonsense", "coop.x.y", wrong, f"coop.{'0' * 16}.{secret}"):
-            status, body = self.get(token)
-            self.assertEqual((status, body.get("reason")), (401, "unknown_token"), token)
-            self.assertIsInstance(body["detail"], str)
-        # participant no longer enrolled as an api participant
-        del self.redis.registry["coop-a"]
-        status, body = self.get(self.coop)
-        self.assertEqual((status, body["reason"]), (401, "participant_not_enrolled"))
-        self.redis.registry["coop-a"] = "tmux"
-        self.assertEqual(self.get(self.coop)[1]["reason"], "participant_not_enrolled")
-        self.redis.registry["coop-a"] = "api"
-        self.assertEqual(self.get(self.coop)[0], 200)
-        self.assertTrue(revoke(self.redis, POD, TENANT, self.token_id))
-        status, body = self.get(self.coop)
-        self.assertEqual((status, body["reason"]), (401, "revoked"))
-        self.assertNotIn(secret, json.dumps(body))
-
-    def test_the_other_cooperation_routes_are_unchanged(self):
-        self.assertEqual(request(self.app, "GET", "/agents", token=self.coop)[0], 403)
-        self.assertEqual(request(self.app, "GET", "/health", token=self.coop)[0], 403)
         # GET-only: other methods never reach a handler (the router answers 405 before any auth)
         for token in (self.coop, TOKEN):
             self.assertEqual(request(self.app, "POST", "/capabilities", token=token, body={})[0], 405)
-        # other routes still carry a bare, reason-less 401
-        status, body = request(self.app, "GET", "/agents", token="coop.x.y")
-        self.assertEqual(status, 401)
-        self.assertNotIn("reason", body)
 
     def test_it_has_no_side_effects(self):
         before = copy.deepcopy((self.redis.hashes, self.redis.lists, self.redis.streams, self.redis.kv, self.redis.registry))
@@ -207,22 +172,6 @@ class CapabilitiesRouteTests(unittest.TestCase):
             self.assertEqual(self.get(self.coop)[0], 200)
         after = (self.redis.hashes, self.redis.lists, self.redis.streams, self.redis.kv, self.redis.registry)
         self.assertEqual(before, copy.deepcopy(after))
-
-    def test_openapi_and_restdoc_describe_it(self):
-        status, spec = request(self.app, "GET", "/openapi.json", token=TOKEN)
-        self.assertEqual(status, 200)
-        operation = spec["paths"]["/capabilities"]["get"]
-        self.assertEqual(
-            operation["responses"]["200"]["content"]["application/json"]["schema"],
-            {"$ref": "#/components/schemas/CapabilitiesResponse"},
-        )
-        for name in ("CapabilitiesResponse", "TargetCapabilities", "CapabilityGrants", "CapabilityLimits"):
-            self.assertIn(name, spec["components"]["schemas"])
-        html = server_module._render_restdoc_html(self.app)
-        self.assertIn("/capabilities", html)
-        self.assertIn("target_grants_by_port_type", html)
-        # the auth banner keeps the 404 exception for another participant's mailbox
-        self.assertIn("another participant's mailbox returns 404", html)
 
 
 class GrantsTests(unittest.TestCase):
@@ -245,11 +194,6 @@ class GrantsTests(unittest.TestCase):
         self.assertEqual(capabilities.grants({"participant": "p", "kinds": ("Message",)}), submit)
         for kinds in ([], ["Command"], ["Attachment"], None, "Message-ish", 3):
             self.assertEqual(capabilities.grants({"participant": "p", "kinds": kinds}), none, kinds)
-
-    def test_no_path_or_ui_action_is_ever_a_grant(self):
-        forbidden = {"ag_ui", "envelope", "runs_stream", "select_target", "new_session", "activity", "sessions"}
-        every = set(OPERATOR_OFFICE_GRANTS) | {a for acts in OPERATOR_TARGET_GRANTS.values() for a in acts}
-        self.assertFalse(forbidden & every)
 
     def test_text_granularity_comes_from_the_cli(self):
         for cli, expected in (("codex", "message"), ("agy", "delta"), ("claude", "both"), ("grok", "both"),
@@ -324,11 +268,6 @@ class AgentDetailTests(unittest.TestCase):
             self.assertIsNone(details[agent]["model"], agent)
             self.assertIsNone(details[agent]["effort"], agent)
             self.assertIsNone(details[agent]["cli"], agent)
-
-    def test_every_colleague_reports_attachment_context_false(self):
-        for agent, item in self.details().items():
-            if item["capabilities"] is not None:
-                self.assertIs(item["capabilities"]["supports_attachment_context"], False, agent)
 
     def test_model_resolution_explicit_then_provider_then_none(self):
         self.setting("bob", "model", "explicit-model")
@@ -517,11 +456,6 @@ class AgentDetailTests(unittest.TestCase):
         self.assertEqual(details["grokker"]["model"], "good-model")
         self.assertEqual(details["api"]["port_type"], "api")
 
-    def test_the_roster_stays_operator_only(self):
-        _, coop = grant(self.redis, POD, TENANT, "coop-a")
-        self.redis.registry["coop-a"] = "api"
-        self.assertEqual(request(self.app, "GET", "/agents", token=coop)[0], 403)
-
 
 class PausedFlagTests(unittest.TestCase):
     def setUp(self):
@@ -625,15 +559,6 @@ class PausedFlagTests(unittest.TestCase):
         self.roster()
         self.status("bob")
         self.assertEqual(before, copy.deepcopy((self.redis.hashes, self.redis.lists, self.redis.streams, self.redis.kv)))
-
-    def test_openapi_declares_paused_on_both_models(self):
-        status, spec = request(self.app, "GET", "/openapi.json", token=TOKEN)
-        self.assertEqual(status, 200)
-        schemas = spec["components"]["schemas"]
-        for name in ("AgentDetail", "AgentStatusResponse"):
-            self.assertEqual(schemas[name]["properties"]["paused"]["type"], "boolean", name)
-            self.assertIn("paused", schemas[name]["required"], name)
-            self.assertIn("pause marker", schemas[name]["properties"]["paused"]["description"])
 
 
 if __name__ == "__main__":

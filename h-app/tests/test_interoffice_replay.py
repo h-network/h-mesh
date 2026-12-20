@@ -27,11 +27,10 @@ def sizes(store, office):
     return store.r.zcard(ranked), store.r.hlen(indexed)
 
 
-def test_seen_limit_covers_four_times_the_api_count_retention():
-    assert storage.SEEN_LEDGER_LIMIT >= 4 * MAILBOX_MAXLEN
-
-
 def test_cursor_loss_and_fresh_store_do_not_readmit_a_seen_stream_id(store):
+    # the ledger must outlive the api count retention (modules/interoffice/README.md);
+    # the small-ledger tests below patch SEEN_LEDGER_LIMIT, this one runs on the real value
+    assert storage.SEEN_LEDGER_LIMIT >= 4 * MAILBOX_MAXLEN
     office = add_office(store)
     receive(store, office)
     store.reset_cursor(office)

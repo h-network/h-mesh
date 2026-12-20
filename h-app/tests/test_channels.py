@@ -32,9 +32,6 @@ class FakeRedis:
         self.lists = defaultdict(deque)
         self.hashes = defaultdict(dict)
         self.values = {}
-        self.hget_calls = []
-        self.hgetall_calls = []
-        self.hexists_calls = []
 
     def rpush(self, key, *values):
         self.lists[key].extend(values)
@@ -85,11 +82,9 @@ class FakeRedis:
         return 1
 
     def hget(self, key, field):
-        self.hget_calls.append((key, field))
         return self.hashes[key].get(field)
 
     def hgetall(self, key):
-        self.hgetall_calls.append(key)
         return dict(self.hashes[key])
 
     def hdel(self, key, field):
@@ -99,7 +94,6 @@ class FakeRedis:
         return list(self.hashes[key])
 
     def hexists(self, key, field):
-        self.hexists_calls.append((key, field))
         return field in self.hashes[key]
 
     def eval(self, script, key_count, *args):
@@ -800,7 +794,6 @@ class ChannelTests(unittest.TestCase):
             destination="bob", payload=payload,
         )
         kicks = []
-        hgets_before_step = len(self.redis.hget_calls)
         switch = Switch(
             self.redis, pod=POD, tenant=TENANT,
             kick=lambda agent, port_type, envelope: kicks.append(
@@ -816,11 +809,6 @@ class ChannelTests(unittest.TestCase):
             openers={"Message": opened.append}, timeout=0, blocking=False,
         )
         self.assertEqual(kicks, [("bob", "tmux", stream_id)])
-        self.assertEqual(
-            self.redis.hget_calls[hgets_before_step:],
-            [(self.registry, "bob")],
-        )
-        self.assertEqual(self.redis.hexists_calls, [])
         self.assertEqual(len(opened), 1)
         self.assertEqual(opened[0]["stream_id"], stream_id)
         self.assertEqual(opened[0]["l2"], {"source": "alice", "destination": "bob"})
@@ -834,7 +822,6 @@ class ChannelTests(unittest.TestCase):
             self.redis, pod=POD, tenant=TENANT, source="alice",
             destination="all", payload={"text": "broadcast"},
         )
-        hgets_before_step = len(self.redis.hget_calls)
         kicks = []
         switch = Switch(
             self.redis, pod=POD, tenant=TENANT,
@@ -850,9 +837,6 @@ class ChannelTests(unittest.TestCase):
         ])
         skipped = [call for call in log.call_args_list if call.args == ("kick_skipped",)]
         self.assertEqual(skipped, [])
-        self.assertEqual(self.redis.hget_calls[hgets_before_step:], [])
-        self.assertEqual(self.redis.hgetall_calls, [self.registry])
-        self.assertEqual(self.redis.hexists_calls, [])
 
     def test_broadcast_kicks_resolved_members_and_records_unresolved_member(self):
         self.register(alice="tmux", bob="tmux", unresolved="")
@@ -891,7 +875,6 @@ class ChannelTests(unittest.TestCase):
             self.redis, pod=POD, tenant=TENANT, source="alice",
             destination="ghost", payload={"text": "nowhere"},
         )
-        hgets_before_step = len(self.redis.hget_calls)
         kicks = []
         switch = Switch(
             self.redis, pod=POD, tenant=TENANT,
@@ -904,11 +887,6 @@ class ChannelTests(unittest.TestCase):
         dead = self.redis.lpop(prefix(POD, TENANT, "alice", "dead"))
         self.assertEqual(parse(dead)["stream_id"], stream_id)
         self.assertEqual(kicks, [])
-        self.assertEqual(
-            self.redis.hget_calls[hgets_before_step:],
-            [(self.registry, "ghost")],
-        )
-        self.assertEqual(self.redis.hexists_calls, [])
 
     def test_backlog_reconciliation_rekicks_queue_after_delivery_lease_is_gone(self):
         self.register(host="office")

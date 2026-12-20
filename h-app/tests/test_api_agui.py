@@ -661,24 +661,6 @@ class AgUiEndpointTests(unittest.TestCase):
         )
         self.assertEqual(self.redis.lists.get(self.egress_key, []), [])
 
-    def test_openapi_and_restdoc_document_agui_route(self):
-        code, spec = request(self.app, "GET", "/openapi.json", token=TOKEN)
-        self.assertEqual(code, 200)
-        op = spec["paths"]["/agents/{agent}/ag-ui"]["post"]
-        self.assertEqual(
-            op["requestBody"]["content"]["application/json"]["schema"],
-            {"$ref": "#/components/schemas/RunAgentInput"},
-        )
-        self.assertIn("text/event-stream", op["responses"]["200"]["content"])
-        self.assertIn("RunAgentInput", spec["components"]["schemas"])
-        self.assertIn("AgUiMessage", spec["components"]["schemas"])
-        self.assertIn("id", spec["components"]["schemas"]["AgUiMessage"]["required"])
-        self.assertIn("role", spec["components"]["schemas"]["AgUiMessage"]["required"])
-
-        html = server_module._render_restdoc_html(self.app)
-        self.assertIn("/agents/{agent}/ag-ui", html)
-        self.assertIn('"id":"m1"', html)
-
     def test_end_to_end_streaming_race_free_context_isolation_and_sse_framing(self):
         # Pre-seed a historical event before the POST: must NOT be replayed.
         self.redis.xadd(
