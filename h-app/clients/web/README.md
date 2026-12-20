@@ -329,9 +329,11 @@ The browser assets are source files under `clients/web/`: ES modules under
 generated distribution. This keeps the console inspectable, offline-capable and
 deployable in an air-gapped tenant.
 
-Automated checks live under `tests/ci/test_web_*.py`. Product verification should
-also use a real tenant, exercise a terminal handshake, interrupt a live stream,
-and confirm that each affected panel reconnects without taking down the page.
+Legacy web-console unit tests have been retired as `h-ui` replaces this client;
+REST API contract coverage remains in `tests/ci/test_api_webui.py`. Product
+verification should also use a real tenant, exercise a terminal handshake,
+interrupt a live stream, and confirm that each affected panel reconnects without
+taking down the page.
 
 The Part II visual harness was run in Chromium in light and dark at 1600×900,
 1280×720 and 1024×768. All six renders had no horizontal overflow, console
@@ -366,10 +368,10 @@ requests. `flow-check` drives the console as an operator — hire an agent and
 watch the terminals view, close a tab and confirm it stays closed, retire an
 agent, send a message and reload the page.
 
-⚠ **Every flow in `flow-check` is a defect someone hit in use.** The tests in
-`tests/` are static: they assert files exist and that no token reaches browser
-assets, and they passed while the terminals view ignored a hire and the chat
-lost everything on refresh. **A reported bug becomes a failing flow first, and a
-fix second** — so a red result on the day of a report is correct.
+⚠ **Every flow in `flow-check` is a defect someone hit in use.** The retired
+static web-console tests only checked that files existed and that no token
+reached browser assets, and they passed while the terminals view ignored a hire
+and the chat lost everything on refresh. **A reported bug becomes a failing flow
+first, and a fix second** — so a red result on the day of a report is correct.
 
 ⚠ Neither proves it *looks* right. That still needs a person.
