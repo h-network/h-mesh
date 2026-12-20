@@ -97,9 +97,10 @@ class RealTmuxIntegrationTests(unittest.TestCase):
             pass
         shutil.rmtree(self.tmpdir, ignore_errors=True)
         # Clean Redis keys
-        keys = self.r.keys(f"{self.pod}.{self.tenant}.*")
+        keys = list(self.r.scan_iter(f"pod:{self.pod}:tenant:{self.tenant}:*"))
         if keys:
             self.r.delete(*keys)
+        self.r.close()
 
     def test_ambient_tmux_refusal(self):
         # With neither TMUX_SOCKET nor TMUX_TMPDIR nor explicit socket, require_isolated_tmux raises
@@ -928,22 +929,31 @@ class RealTmuxIntegrationTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn(marker, stdout, f"Marker {marker!r} missing from {agent} pane output: {stdout!r}")
 
-        # 20 trials of concurrent submissions with the same stream_id across different agents
-        for trial in range(20):
-            marker1 = f"MARKER_A1_{trial}_{os.urandom(4).hex()}"
-            marker2 = f"MARKER_A2_{trial}_{os.urandom(4).hex()}"
+        # 20 trials of synchronized concurrent submissions with the same stream_id
+        # across different agents (ENTER_DELAY=0 for fast concurrency stress; default-delay
+        # PTY coverage lives in test_submit_text_bracketed_paste_pty_receives_sanitized_single_shot_and_enter).
+        import threading
+        import modules.tmux.ops as tmux_ops
+        with unittest.mock.patch.object(tmux_ops, "ENTER_DELAY", 0.0):
+            for trial in range(20):
+                marker1 = f"MARKER_A1_{trial}_{os.urandom(4).hex()}"
+                marker2 = f"MARKER_A2_{trial}_{os.urandom(4).hex()}"
+                barrier = threading.Barrier(2)
 
-            def deliver(agent: str, text: str) -> None:
-                submit_text(self.session_name, agent, text, stream_id=stream_id, socket=self.socket)
+                def deliver(agent: str, text: str) -> None:
+                    barrier.wait(timeout=5.0)
+                    submit_text(
+                        self.session_name, agent, text, stream_id=stream_id, socket=self.socket
+                    )
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                f1 = executor.submit(deliver, "agent1", f"echo {marker1}")
-                f2 = executor.submit(deliver, "agent2", f"echo {marker2}")
-                f1.result()
-                f2.result()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                    f1 = executor.submit(deliver, "agent1", f"echo {marker1}")
+                    f2 = executor.submit(deliver, "agent2", f"echo {marker2}")
+                    f1.result()
+                    f2.result()
 
-            assert_pane_contains("agent1", marker1)
-            assert_pane_contains("agent2", marker2)
+                assert_pane_contains("agent1", marker1)
+                assert_pane_contains("agent2", marker2)
 
     def test_submit_text_bracketed_paste_pty_receives_sanitized_single_shot_and_enter(self):
         from modules.tmux.ops import run_tmux, submit_text
