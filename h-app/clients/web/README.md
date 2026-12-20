@@ -368,10 +368,10 @@ requests. `flow-check` drives the console as an operator — hire an agent and
 watch the terminals view, close a tab and confirm it stays closed, retire an
 agent, send a message and reload the page.
 
-⚠ **Every flow in `flow-check` is a defect someone hit in use.** The tests in
-`tests/` are static: they assert files exist and that no token reaches browser
-assets, and they passed while the terminals view ignored a hire and the chat
-lost everything on refresh. **A reported bug becomes a failing flow first, and a
-fix second** — so a red result on the day of a report is correct.
+⚠ **Every flow in `flow-check` is a defect someone hit in use.** The retired
+static web-console tests only checked that files existed and that no token
+reached browser assets, and they passed while the terminals view ignored a hire
+and the chat lost everything on refresh. **A reported bug becomes a failing flow
+first, and a fix second** — so a red result on the day of a report is correct.
 
 ⚠ Neither proves it *looks* right. That still needs a person.
