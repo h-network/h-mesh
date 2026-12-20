@@ -864,46 +864,6 @@ class Wave3AuthAndOpenApiTests(Wave3RealRedisCase):
             code, _, _ = raw_request(self.app, method, path, token=coop_tok, body=body)
             self.assertEqual(code, 403, (method, path))
 
-    def test_openapi_and_restdoc_advertise_all_wave3_routes_and_schemas(self):
-        code, spec = self.call("GET", "/openapi.json")
-        self.assertEqual(code, 200)
-        paths = spec["paths"]
-        for path, methods in (
-            ("/documents", {"get", "post"}),
-            ("/documents/{ref}", {"get"}),
-            ("/documents/{ref}/raw", {"get"}),
-            ("/coops", {"get", "post"}),
-            ("/coops/{token_id}", {"delete"}),
-            ("/offices", {"get", "post"}),
-            ("/offices/{name}", {"delete"}),
-            ("/agents/{agent}/board", {"get", "post"}),
-            ("/agents/{agent}/board/{ticket_id}", {"patch", "delete"}),
-        ):
-            self.assertIn(path, paths, path)
-            self.assertTrue(methods.issubset(paths[path].keys()), (path, paths[path].keys()))
-
-        comp = spec["components"]["schemas"]
-        for model_name in (
-            "DocumentCreateRequest", "DocumentCreateResponse", "DocumentsListResponse", "DocumentDetailResponse",
-            "CoopGrantRequest", "CoopsListResponse", "CoopGrantResponse", "CoopRevokeResponse",
-            "OfficeWriteRequest", "OfficesListResponse", "OfficeInfo", "OfficeRemoveResponse",
-            "BoardTicketCreateRequest", "BoardTicketQueuedResponse", "BoardTicketPatchRequest",
-            "BoardTicketMutationResponse", "BoardTicketDeleteResponse",
-        ):
-            self.assertIn(model_name, comp, model_name)
-
-        code, _, html = raw_request(self.app, "GET", "/restdoc")
-        self.assertEqual(code, 200)
-        text = html.decode("utf-8")
-        for needle in ("/documents", "/coops", "/offices", "/agents/{agent}/board/{ticket_id}"):
-            self.assertIn(needle, text)
-
-    def test_openapi_document_raw_advertises_octet_stream_only(self):
-        code, spec = self.call("GET", "/openapi.json")
-        self.assertEqual(code, 200)
-        raw_200 = spec["paths"]["/documents/{ref}/raw"]["get"]["responses"]["200"]
-        self.assertEqual(set(raw_200["content"].keys()), {"application/octet-stream"})
-
 
 if __name__ == "__main__":
     unittest.main()

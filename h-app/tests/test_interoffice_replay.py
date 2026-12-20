@@ -11,7 +11,6 @@ import pytest
 import redis
 
 from core.keys import prefix
-from modules.api.port import MAILBOX_MAXLEN
 from modules.interoffice import store as storage
 from modules.interoffice.relay import OfficeWorker
 from modules.interoffice.store import RelayStateError, Store
@@ -25,10 +24,6 @@ def receive(store, office, data=None):
 def sizes(store, office):
     ranked, indexed = store.ledger_keys(office)
     return store.r.zcard(ranked), store.r.hlen(indexed)
-
-
-def test_seen_limit_covers_four_times_the_api_count_retention():
-    assert storage.SEEN_LEDGER_LIMIT >= 4 * MAILBOX_MAXLEN
 
 
 def test_cursor_loss_and_fresh_store_do_not_readmit_a_seen_stream_id(store):

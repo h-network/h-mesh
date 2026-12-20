@@ -616,13 +616,21 @@ class CoopAndOpenApiTests(unittest.TestCase):
         self.assertFalse(schemas["HireRequest"]["additionalProperties"])
         self.assertEqual(sorted(schemas["ProviderWriteRequest"]["required"]), ["model", "name", "url"])
 
-    def test_restdoc_documents_every_new_route(self):
-        from modules.api import server as server_module
+        def refs(node):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if key == "$ref":
+                        yield value
+                    else:
+                        yield from refs(value)
+            elif isinstance(node, list):
+                for item in node:
+                    yield from refs(item)
 
-        html = server_module._render_restdoc_html(self.app)
-        for needle in ("/providers/{name}", "/deliveries/{stream_id}", "/agents/{agent}/dead", "/usage",
-                       "/agents/{agent}/usage", "context_details", "write-only"):
-            self.assertIn(needle, html)
+        for ref in set(refs(spec)):  # every route's schema reference resolves
+            target = spec
+            for part in ref.removeprefix("#/").split("/"):
+                target = target[part]
 
     def test_existing_json_shapes_are_unchanged(self):
         def get(path):

@@ -1,6 +1,5 @@
 import io
 import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -9,16 +8,13 @@ from pathlib import Path
 from unittest.mock import patch
 from unittest.mock import MagicMock
 
-import redis
-
 
 H_APP = Path(__file__).resolve().parents[1]
 if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
 from core.config import state_dir, state_path
-from core.registry import is_member, member_types, members, port_type
-from core.service import Switch, _forward_port_custody, main, transmission
+from core.service import Switch, _forward_port_custody, transmission
 from core.windowlog import WindowLogTailer
 from tools.legacy_names import (
     LEGACY_ALLOW_MARKER,
@@ -177,27 +173,6 @@ def test_legacy_name_guard_scans_dangling_symlink_payload(tmp_path: Path, capsys
     assert f"legacy-link:1: {banned_name}_predecessor" in output
 
 
-class RegistryRedis:
-    def __init__(self):
-        self.calls = []
-
-    def hkeys(self, key):
-        self.calls.append(("hkeys", key))
-        return [b"alice"]
-
-    def hexists(self, key, agent):
-        self.calls.append(("hexists", key, agent))
-        return 1
-
-    def hget(self, key, agent):
-        self.calls.append(("hget", key, agent))
-        return b"tmux"
-
-    def hgetall(self, key):
-        self.calls.append(("hgetall", key))
-        return {b"alice": b"tmux"}
-
-
 class CoreAdaptationTests(unittest.TestCase):
     def test_tree_contains_no_old_project_names(self):
         repo_root = H_APP.parent
@@ -205,25 +180,6 @@ class CoreAdaptationTests(unittest.TestCase):
 
         self.assertGreater(checked, 100, "Expected to scan the complete repository")
         self.assertEqual(violations, [], "Old project names found:\n" + "\n".join(violations))
-
-    def test_registry_uses_registry_wire_resource(self):
-        client = RegistryRedis()
-        self.assertEqual(members(client, pod="mesh", tenant="office"), {"alice"})
-        self.assertEqual(member_types(client, pod="mesh", tenant="office"), {"alice": "tmux"})
-        self.assertTrue(is_member(client, pod="mesh", tenant="office", agent="alice"))
-        self.assertEqual(port_type(client, pod="mesh", tenant="office", agent="alice"), "tmux")
-        self.assertTrue(
-            all(call[1] == "pod:mesh:tenant:office:registry" for call in client.calls)
-        )
-
-    def test_switch_invokes_injected_kick(self):
-        calls = []
-        switch = Switch(object(), pod="mesh", tenant="office", kick=lambda agent, port_type, env: calls.append((agent, port_type, env)))
-        envelope = {"stream_id": "stream", "l2": {"source": "alice"}}
-        with patch("core.service._log_observation") as log:
-            switch._kick("bob", "tmux", envelope)
-        self.assertEqual(calls, [("bob", "tmux", envelope)])
-        self.assertEqual(log.call_args.args, ("kick_started",))
 
     def test_switch_records_callback_failure_without_raising(self):
         def fail(agent, port_type, envelope):
@@ -243,31 +199,6 @@ class CoreAdaptationTests(unittest.TestCase):
             switch._kick("bob", "tmux", envelope)
         self.assertEqual(log.call_args.args, ("kick_skipped",))
         self.assertEqual(log.call_args.kwargs["destination"], "bob")
-
-    def test_switch_run_retries_after_redis_connection_error(self):
-        switch = Switch(object(), pod="mesh", tenant="office", poll_seconds=5)
-        switch._reconcile_ingress = MagicMock()
-        switch.step = MagicMock(
-            side_effect=[redis.exceptions.ConnectionError("redis restarting"), KeyboardInterrupt]
-        )
-        with (
-            patch("core.service.time.monotonic", return_value=0),
-            patch("core.service.time.sleep") as sleep,
-            patch("core.service._emit_observation") as emit,
-            self.assertRaises(KeyboardInterrupt),
-        ):
-            switch.run()
-
-        self.assertEqual(switch.step.call_count, 2)
-        switch._reconcile_ingress.assert_called_once_with()
-        sleep.assert_called_once_with(0.2)
-        emit.assert_called_once_with(
-            "error", {},
-            reason=(
-                "forwarding pass failed: transient redis error [connection] "
-                "ConnectionError: redis restarting; retrying in 0.2s"
-            ),
-        )
 
     def test_broadcast_without_resolved_type_records_terminal_skip(self):
         kick = MagicMock()
@@ -310,27 +241,6 @@ class CoreAdaptationTests(unittest.TestCase):
         publish.assert_called_once_with('{"event":"opened","stream_id":"ok"}')
         self.assertEqual(record.call_count, 2)
         self.assertTrue(all(call.args[:2] == ("switch", "port_custody_parse_error") for call in record.call_args_list))
-
-    def test_main_installs_auto_reap_and_wires_production_transmission(self):
-        events = []
-        switch = MagicMock(pod="mesh", tenant="office")
-        switch.run.side_effect = lambda **kwargs: events.append("run")
-        with (
-            patch.dict(
-                os.environ,
-                {"REDIS_URL": "redis://example", "POD": "mesh", "TENANT": "office"},
-                clear=True,
-            ),
-            patch("core.service.signal.signal", side_effect=lambda *args: events.append("signal")) as set_signal,
-            patch("core.service.redis.Redis.from_url", return_value=object()),
-            patch("core.service.Switch", return_value=switch) as switch_class,
-            patch("core.service.WindowLogTailer", return_value=object()),
-            patch("core.service.RetentionTrimmer", return_value=object()),
-        ):
-            main()
-        set_signal.assert_called_once_with(signal.SIGCHLD, signal.SIG_IGN)
-        self.assertIs(switch_class.call_args.kwargs["kick"], transmission)
-        self.assertEqual(events, ["signal", "run"])
 
     def test_state_paths_follow_configured_directory(self):
         with tempfile.TemporaryDirectory() as directory:

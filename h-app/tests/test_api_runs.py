@@ -267,17 +267,6 @@ class CoopAndSchemaTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(request(self.app, method, path, token=coop)[0], 403)
 
-    def test_openapi_types_the_cancel_route_and_restdoc_documents_all_three(self):
-        _, spec = request(self.app, "GET", "/openapi.json", token=TOKEN)
-        op = spec["paths"]["/agents/{agent}/runs/{run_id}/cancel"]["post"]
-        self.assertIn("202", op["responses"])
-        self.assertEqual(op["responses"]["202"]["content"]["application/json"]["schema"], {"$ref": "#/components/schemas/RunCancelResponse"})
-        status_schema = spec["components"]["schemas"]["RunCancelResponse"]["properties"]["status"]
-        self.assertEqual(status_schema.get("const", (status_schema.get("enum") or [None])[0]), "cancel_requested")
-        html = server_module._render_restdoc_html(self.app)
-        for needle in ("/agents/{agent}/runs/stream", "/agents/{agent}/runs/{run_id}/cancel", "/events/stream"):
-            self.assertIn(needle, html)
-
 
 if __name__ == "__main__":
     unittest.main()

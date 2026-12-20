@@ -25,47 +25,23 @@ def test_office_command_delegates_with_original_argv(monkeypatch):
     target.assert_called_once_with(["send", "-a", "worker", "hello"])
 
 
-@pytest.mark.parametrize(
-    ("command", "module"),
-    [
-        ("headless-port", "modules.headless.port"),
-        ("openshell-port", "modules.openshell.port"),
-        ("start", "services.daemons"),
-        ("tmux-port", "modules.tmux.port"),
-        ("upgrade", "services.upgrade"),
-    ],
-)
-def test_argv_service_delegates_remainder(monkeypatch, command, module):
-    target = Mock()
-    loader = Mock(return_value=target)
-    monkeypatch.setattr(dispatcher, "_load", loader)
+def test_every_service_route_imports_and_is_dispatched_with_its_argv_contract(monkeypatch):
+    routes = dispatcher._SERVICE_ROUTES
+    for name, route in routes.items():
+        assert callable(dispatcher._load(route)), name
 
-    dispatcher.main([command, "--verbose"])
+    for name, route in routes.items():
+        target = Mock()
+        loader = Mock(return_value=target)
+        monkeypatch.setattr(dispatcher, "_load", loader)
 
-    assert loader.call_args.args[0].module == module
-    target.assert_called_once_with(["--verbose"])
+        dispatcher.main([name, "--verbose"] if route.accepts_argv else [name])
 
-
-@pytest.mark.parametrize(
-    ("command", "module"),
-    [
-        ("api", "services.api"),
-        ("openshell-reconciler", "services.openshell_reconciler"),
-        ("session", "services.session"),
-        ("switch", "core.service"),
-        ("tmux-reconciler", "services.tmux_reconciler"),
-        ("watchdog", "services.watchdog"),
-    ],
-)
-def test_zero_argument_service_calls_existing_entrypoint(monkeypatch, command, module):
-    target = Mock()
-    loader = Mock(return_value=target)
-    monkeypatch.setattr(dispatcher, "_load", loader)
-
-    dispatcher.main([command])
-
-    assert loader.call_args.args[0].module == module
-    target.assert_called_once_with()
+        assert loader.call_args.args[0] is route, name
+        if route.accepts_argv:
+            target.assert_called_once_with(["--verbose"])
+        else:
+            target.assert_called_once_with()
 
 
 def test_zero_argument_service_rejects_extra_arguments(monkeypatch, capsys):

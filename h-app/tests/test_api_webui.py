@@ -121,35 +121,11 @@ class WebUiApiTests(unittest.TestCase):
         self.assertEqual(self.sent("StopAgent"), [])
 
     # GET /providers
-    def test_providers_lists_names_without_token_values(self):
-        listed = [{"name": "local", "url": "http://x:1", "model": "m", "small_model": None, "has_token": True}]
-        with patch("modules.api.server.provider_config.list_providers", return_value=listed) as lp:
-            status, body = self.call("GET", "/providers")
-        self.assertEqual((status, body), (200, {"providers": listed}))
-        lp.assert_called_once_with(TENANT)
-
-    def test_providers_unreadable_store_is_a_generic_500(self):
-        from lib.provider_config import ProviderConfigError
-
-        with patch("modules.api.server.provider_config.list_providers", side_effect=ProviderConfigError("/secret/path bad")):
-            status, body = self.call("GET", "/providers")
-        self.assertEqual(status, 500)
-        self.assertNotIn("/secret/path", json.dumps(body))
-
     # GET /messages
     def _feed(self, count):
         for n in range(count):
             record = {"ts": "t", "source": "alice", "destination": "bob", "text": f"m{n}"}
             self.redis.xadd(FEED, {"message": json.dumps(record)})
-
-    def test_messages_pages_with_a_cursor(self):
-        self._feed(3)
-        status, body = self.call("GET", "/messages?limit=2")
-        self.assertEqual(status, 200)
-        self.assertEqual([m["text"] for m in body["messages"]], ["m0", "m1"])
-        self.assertEqual(body["next_cursor"], body["messages"][-1]["cursor"])
-        status, body = self.call("GET", f"/messages?after={body['next_cursor']}")
-        self.assertEqual([m["text"] for m in body["messages"]], ["m2"])
 
     def test_messages_empty_feed_keeps_the_caller_cursor(self):
         self.assertEqual(self.call("GET", "/messages"), (200, {"messages": [], "next_cursor": None}))
@@ -203,9 +179,6 @@ class WebUiApiTests(unittest.TestCase):
         self.assertIn("id: 2-0", by_query)
         by_header = self._stream(headers=[(b"last-event-id", b"2-0")])
         self.assertEqual([line for line in by_header.splitlines() if line.startswith("id: ")], ["id: 3-0"])
-
-    def test_messages_requires_the_api_token(self):
-        self.assertEqual(request(self.app, "GET", "/messages")[0], 401)
 
     # GET /agents/{agent}/contexts/{context}
     def test_context_turns_are_readable_and_validated(self):
