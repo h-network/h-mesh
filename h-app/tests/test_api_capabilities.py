@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import redis as redis_module
+
 H_APP = Path(__file__).resolve().parents[1]
 if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
@@ -302,7 +304,7 @@ class AgentDetailTests(unittest.TestCase):
         bob = details["bob"]
         self.assertEqual((bob["agent"], bob["port_type"], bob["cli"], bob["provider"]), ("bob", "headless", "claude", "local"))
         self.assertEqual(sorted(bob), sorted([
-            "agent", "port_type", "cli", "provider", "presence", "delivery_unverified", "model", "effort", "capabilities",
+            "agent", "port_type", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities",
         ]))
         self.assertEqual(details["api"]["cli"], None)
         self.assertEqual(details["api"]["provider"], None)
@@ -519,6 +521,119 @@ class AgentDetailTests(unittest.TestCase):
         _, coop = grant(self.redis, POD, TENANT, "coop-a")
         self.redis.registry["coop-a"] = "api"
         self.assertEqual(request(self.app, "GET", "/agents", token=coop)[0], 403)
+
+
+class PausedFlagTests(unittest.TestCase):
+    def setUp(self):
+        self.redis = FakeRedis()
+        self.redis.registry.update({"bob": "headless", "shell": "openshell", "cody": "headless"})
+        self.app = create_app(
+            settings=ApiSettings(pod=POD, tenant=TENANT, api_token=TOKEN), redis_client=self.redis
+        )
+
+    def paused_key(self, agent):
+        return prefix(POD, TENANT, agent=agent, resource="paused")
+
+    def roster(self):
+        with patch.object(server_module.provider_config, "list_providers", return_value=[]):
+            status, body = request(self.app, "GET", "/agents", token=TOKEN)
+        self.assertEqual(status, 200)
+        return {item["agent"]: item for item in body["agent_details"]}
+
+    def status(self, agent):
+        status, body = request(self.app, "GET", f"/agents/{agent}", token=TOKEN)
+        self.assertEqual(status, 200)
+        return body
+
+    def test_paused_is_false_by_default_on_both_routes(self):
+        roster = self.roster()
+        for agent, item in roster.items():
+            self.assertIs(item["paused"], False, agent)
+        for agent in ("bob", "alice", "shell", "api"):
+            self.assertIs(self.status(agent)["paused"], False, agent)
+
+    def test_the_marker_sets_paused_for_headless_and_tmux_and_clearing_resets_it(self):
+        for agent in ("bob", "alice"):          # headless and tmux
+            self.redis.kv[self.paused_key(agent)] = b"1"
+        roster = self.roster()
+        self.assertIs(roster["bob"]["paused"], True)
+        self.assertIs(roster["alice"]["paused"], True)
+        self.assertIs(roster["cody"]["paused"], False)
+        self.assertIs(self.status("bob")["paused"], True)
+        self.assertIs(self.status("alice")["paused"], True)
+        self.assertIs(self.status("cody")["paused"], False)
+        del self.redis.kv[self.paused_key("bob")]
+        self.assertIs(self.roster()["bob"]["paused"], False)
+        self.assertIs(self.status("bob")["paused"], False)
+        self.assertIs(self.status("alice")["paused"], True)
+
+    def test_round_trip_with_the_lifecycle_pause_and_resume(self):
+        from lib.agentlifecycle.lifecycle import pause_agent, resume_agent
+
+        class Store(FakeRedis):
+            def delete(self, *keys):
+                return sum(1 for key in keys if self.kv.pop(key, None) is not None)
+
+        self.redis = Store()
+        self.redis.registry.update({"bob": "headless", "alice": "tmux"})
+        self.app = create_app(settings=ApiSettings(pod=POD, tenant=TENANT, api_token=TOKEN), redis_client=self.redis)
+        envelope = lambda agent: {"payload": {"agent": agent}, "correlation_id": "c" * 32}  # noqa: E731
+        windows = []
+        for agent in ("bob", "alice"):
+            pause_agent(self.redis, pod=POD, tenant=TENANT, envelope=envelope(agent),
+                        interrupt_window=windows.append)
+            self.assertIs(self.status(agent)["paused"], True, agent)
+            self.assertIs(self.roster()[agent]["paused"], True, agent)
+        self.assertEqual(windows, ["alice"])    # only the terminal agent has a window
+        for agent in ("bob", "alice"):
+            resume_agent(self.redis, pod=POD, tenant=TENANT, envelope=envelope(agent),
+                         resume_window=windows.append, kick_agent=windows.append)
+            self.assertIs(self.status(agent)["paused"], False, agent)
+            self.assertIs(self.roster()[agent]["paused"], False, agent)
+
+    def test_a_bad_paused_key_only_affects_that_agent(self):
+        class Flaky(FakeRedis):
+            def get(self, key):
+                if key.endswith("shell:paused") or ":shell:paused" in key:
+                    raise redis_module.exceptions.ResponseError(
+                        "WRONGTYPE Operation against a key holding the wrong kind of value")
+                return super().get(key)
+
+        flaky = Flaky()
+        flaky.registry.update(self.redis.registry)
+        flaky.kv[self.paused_key("bob")] = b"1"
+        self.redis, self.app = flaky, create_app(
+            settings=ApiSettings(pod=POD, tenant=TENANT, api_token=TOKEN), redis_client=flaky)
+        roster = self.roster()
+        self.assertIs(roster["shell"]["paused"], False)
+        self.assertIs(roster["bob"]["paused"], True)
+        self.assertIs(roster["cody"]["paused"], False)
+        self.assertIs(self.status("shell")["paused"], False)
+        self.assertIs(self.status("bob")["paused"], True)
+
+    def test_a_non_utf8_value_is_paused_not_a_500(self):
+        self.redis.kv[self.paused_key("bob")] = b"\xff"
+        self.redis.kv[self.paused_key("cody")] = "lone\ud800"
+        self.assertIs(self.roster()["bob"]["paused"], True)
+        self.assertIs(self.roster()["cody"]["paused"], True)
+        self.assertIs(self.status("bob")["paused"], True)
+        self.assertIs(self.status("cody")["paused"], True)
+        self.assertIs(self.roster()["shell"]["paused"], False)
+
+    def test_the_flag_has_no_side_effects(self):
+        before = copy.deepcopy((self.redis.hashes, self.redis.lists, self.redis.streams, self.redis.kv))
+        self.roster()
+        self.status("bob")
+        self.assertEqual(before, copy.deepcopy((self.redis.hashes, self.redis.lists, self.redis.streams, self.redis.kv)))
+
+    def test_openapi_declares_paused_on_both_models(self):
+        status, spec = request(self.app, "GET", "/openapi.json", token=TOKEN)
+        self.assertEqual(status, 200)
+        schemas = spec["components"]["schemas"]
+        for name in ("AgentDetail", "AgentStatusResponse"):
+            self.assertEqual(schemas[name]["properties"]["paused"]["type"], "boolean", name)
+            self.assertIn("paused", schemas[name]["required"], name)
+            self.assertIn("pause marker", schemas[name]["properties"]["paused"]["description"])
 
 
 if __name__ == "__main__":

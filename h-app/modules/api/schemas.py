@@ -147,6 +147,7 @@ class AgentDetail(BaseModel):
     cli: str | None = Field(description="launch CLI of a colleague agent, else null")
     provider: str | None = Field(description="the provider's name only, never its address or token")
     presence: AgentPresence = Field(description="same shape as `GET /agents/{agent}`; `state` is `working`, `idle` or `unknown`, never `offline`")
+    paused: bool = Field(description="true while the agent's pause marker is set (`PauseAgent` sets it, `ResumeAgent` clears it); false if absent or unreadable")
     delivery_unverified: bool = Field(description="true while the agent has an unverified earlier delivery; false if none or unreadable")
     model: str | None = Field(description="colleague agents: the agent's own `model` setting, else its bound provider's model name, else null; never an address or token")
     effort: str | None = Field(description="colleague agents: the agent's `effort` setting, else null")
@@ -193,6 +194,7 @@ class AgentStatusResponse(BaseModel):
     port_type: str | None
     depths: AgentQueueDepths
     presence: AgentPresence
+    paused: bool = Field(description="true while the agent's pause marker is set (`PauseAgent` sets it, `ResumeAgent` clears it); false if absent or unreadable")
     delivery_unverified: dict[str, Any] | None
     ingress_stalled: dict[str, Any] | None
 

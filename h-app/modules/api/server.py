@@ -423,7 +423,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/capabilities',
         },
         "/agents": {
-            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, delivery_unverified, model, effort and capabilities (the delivery paths and what a target supports; null for non-colleague participants) -- never a provider URL or token). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
+            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort and capabilities (the delivery paths and what a target supports; null for non-colleague participants) -- never a provider URL or token). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents',
         },
         "/providers": {
@@ -475,7 +475,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages/stream"',
         },
         "/agents/{agent}": {
-            "desc": "GET: queue depths, activity-derived presence, and any separate unverified-delivery marker for an agent. DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
+            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, and any separate unverified-delivery marker for an agent. DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
@@ -1362,6 +1362,18 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         except Exception:
             return False
 
+    def _paused(agent: str) -> bool:
+        """Whether the agent's pause marker is set (the `paused` key `PauseAgent` writes).
+
+        Read per agent, and never UTF-8 decoded: any stored value is truthy, and a
+        missing key, a read error or a WRONGTYPE key reads `False`, so one bad key
+        cannot fail a listing.
+        """
+        try:
+            return bool(client.get(prefix(settings.pod, settings.tenant, agent=agent, resource="paused")))
+        except Exception:
+            return False
+
     def _provider_models() -> dict[str, str]:
         """Provider NAME -> its non-secret model name. Addresses and tokens are never read out of here."""
         try:
@@ -1397,6 +1409,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                 "cli": cli,
                 "provider": provider,
                 "presence": _presence(name),
+                "paused": _paused(name),
                 "delivery_unverified": _delivery_unverified(name),
                 "model": model,
                 "effort": _agent_setting(name, "effort") if colleague else None,
@@ -2024,6 +2037,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                 "since": since,
                 "last_activity": last_activity,
             },
+            "paused": _paused(agent),
             "delivery_unverified": delivery_unverified,
             "ingress_stalled": ingress_stalled,
         }

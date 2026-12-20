@@ -2763,3 +2763,10 @@ h-app/tests/test_api_capabilities.py::AgentDetailTests::test_delivery_unverified
 h-app/tests/test_api_capabilities.py::AgentDetailTests::test_unreadable_agent_state_degrades_to_defaults
 h-app/tests/test_api_capabilities.py::AgentDetailTests::test_unreadable_stored_values_cost_only_their_own_field
 h-app/tests/test_api_capabilities.py::AgentDetailTests::test_the_roster_stays_operator_only
+h-app/tests/test_api_capabilities.py::PausedFlagTests::test_paused_is_false_by_default_on_both_routes
+h-app/tests/test_api_capabilities.py::PausedFlagTests::test_the_marker_sets_paused_for_headless_and_tmux_and_clearing_resets_it
+h-app/tests/test_api_capabilities.py::PausedFlagTests::test_round_trip_with_the_lifecycle_pause_and_resume
+h-app/tests/test_api_capabilities.py::PausedFlagTests::test_a_bad_paused_key_only_affects_that_agent
+h-app/tests/test_api_capabilities.py::PausedFlagTests::test_a_non_utf8_value_is_paused_not_a_500
+h-app/tests/test_api_capabilities.py::PausedFlagTests::test_the_flag_has_no_side_effects
+h-app/tests/test_api_capabilities.py::PausedFlagTests::test_openapi_declares_paused_on_both_models
