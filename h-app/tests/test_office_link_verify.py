@@ -207,8 +207,9 @@ def test_offices_check_unreachable_and_missing_token_dont_stop_the_rest(monkeypa
 # ---------------------------------------------------------------------- send
 
 @pytest.mark.parametrize("code, payload, fragment", [
+    (401, {"reason": "revoked"}, "was revoked by the remote office"),
     (401, {}, "did not accept our cooperation token"),
-], ids=["401_plain"])
+], ids=["401_revoked", "401_plain"])
 def test_send_office_failures_name_the_cause(code, payload, fragment, monkeypatch, capsys, remote):
     _env(monkeypatch)
     rem = remote(reply(code, payload))
@@ -294,7 +295,7 @@ def test_real_app_add_wrong_participant_names_the_right_one(real_office, monkeyp
     assert add_real(r, monkeypatch, real_office.token, participant="someone-else") == 1
     err = capsys.readouterr().err
     assert "belongs to participant 'coop-a'" in err and "--participant coop-a" in err
-    assert not r.hashes[OFFICES]
+    assert not r.hashes[OFFICES] and not r.hashes[OFFICE_TOKENS]
 
 
 def test_real_app_add_every_refusal_reason(real_office, monkeypatch, capsys):

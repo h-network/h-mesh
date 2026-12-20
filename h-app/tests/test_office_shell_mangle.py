@@ -66,7 +66,7 @@ def test_stdin_text_is_never_checked(argv, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("argv", [["send", "-a", "backend"], ["broadcast"]])
-@pytest.mark.parametrize("blank", [""])
+@pytest.mark.parametrize("blank", ["", "   "])
 def test_blank_argv_text_is_refused_not_sent(argv, blank, monkeypatch, capsys):
     with pytest.raises(SystemExit) as info:
         send = _run([*argv, blank], monkeypatch)

@@ -204,8 +204,8 @@ def test_send_unknown_office_and_missing_token(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("code, payload", [
-    (401, {"detail": "invalid token"}),
-    (422, {"detail": "bad"}),
+    (401, {"detail": "invalid token"}), (403, {"detail": "as must be alpha-office"}),
+    (404, {"detail": "unknown agent"}), (422, {"detail": "bad"}),
 ])
 def test_send_refusals_exit_1_and_never_echo_the_token(code, payload, monkeypatch, capsys, remote):
     _env(monkeypatch)
@@ -238,6 +238,7 @@ def test_send_connection_refused_is_a_provable_failure(monkeypatch, capsys):
     reply(200, {"stream_id": STREAM_ID}),            # not 202
     reply(202, raw=b"not json"),
     reply(202, {"stream_id": "short"}),
+    reply(302, {}, headers=[("Location", "http://127.0.0.1:9/elsewhere")]),
 ])
 def test_send_unknown_outcomes_exit_3(handler, monkeypatch, capsys, remote):
     _env(monkeypatch)
@@ -465,6 +466,15 @@ def test_coop_grant_refuses_non_lead_and_existing_non_api_agent(monkeypatch, cap
     r.values[LEAD] = "architect"
     assert exit_code(r, ["coop-grant", "scout"], monkeypatch) == 1
     assert coop.calls == []
+
+
+def test_coop_grant_without_the_module_fails_cleanly(monkeypatch, capsys):
+    _env(monkeypatch)
+    monkeypatch.setitem(sys.modules, "lib.coop_tokens", None)    # forces ImportError
+    r = Redis()
+    r.values[LEAD] = "architect"
+    assert exit_code(r, ["coop-grant", "alpha-office"], monkeypatch) == 1
+    assert "not available" in capsys.readouterr().err
 
 
 def test_coop_revoke_is_lead_only_and_takes_the_id_not_the_token(monkeypatch, capsys, coop):

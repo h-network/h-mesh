@@ -944,6 +944,7 @@ h-app/tests/test_office_interoffice.py::test_coop_grant_rejects_reserved_partici
 h-app/tests/test_office_interoffice.py::test_coop_grant_rejects_reserved_participants[all]
 h-app/tests/test_office_interoffice.py::test_coop_grant_rejects_reserved_participants[api]
 h-app/tests/test_office_interoffice.py::test_coop_grant_rejects_reserved_participants[host]
+h-app/tests/test_office_interoffice.py::test_coop_grant_without_the_module_fails_cleanly
 h-app/tests/test_office_interoffice.py::test_coop_revoke_is_lead_only_and_takes_the_id_not_the_token
 h-app/tests/test_office_interoffice.py::test_coops_lists_only_whitelisted_fields
 h-app/tests/test_office_interoffice.py::test_office_add_does_not_reenrol_an_existing_relay
@@ -972,13 +973,16 @@ h-app/tests/test_office_interoffice.py::test_send_office_rejects_bad_arguments_b
 h-app/tests/test_office_interoffice.py::test_send_office_rejects_bad_arguments_before_any_io[argv4-cannot be combined]
 h-app/tests/test_office_interoffice.py::test_send_office_without_known_incarnation_records_null
 h-app/tests/test_office_interoffice.py::test_send_refusals_exit_1_and_never_echo_the_token[401-payload0]
-h-app/tests/test_office_interoffice.py::test_send_refusals_exit_1_and_never_echo_the_token[422-payload1]
+h-app/tests/test_office_interoffice.py::test_send_refusals_exit_1_and_never_echo_the_token[403-payload1]
+h-app/tests/test_office_interoffice.py::test_send_refusals_exit_1_and_never_echo_the_token[404-payload2]
+h-app/tests/test_office_interoffice.py::test_send_refusals_exit_1_and_never_echo_the_token[422-payload3]
 h-app/tests/test_office_interoffice.py::test_send_timeout_is_unknown_exit_3
 h-app/tests/test_office_interoffice.py::test_send_unknown_office_and_missing_token
 h-app/tests/test_office_interoffice.py::test_send_unknown_outcomes_exit_3[handler0]
 h-app/tests/test_office_interoffice.py::test_send_unknown_outcomes_exit_3[handler1]
 h-app/tests/test_office_interoffice.py::test_send_unknown_outcomes_exit_3[handler2]
 h-app/tests/test_office_interoffice.py::test_send_unknown_outcomes_exit_3[handler3]
+h-app/tests/test_office_interoffice.py::test_send_unknown_outcomes_exit_3[handler4]
 h-app/tests/test_office_link_verify.py::test_add_names_the_401_reason_and_saves_nothing[no_reason]
 h-app/tests/test_office_link_verify.py::test_add_no_verify_makes_no_request_and_needs_a_participant
 h-app/tests/test_office_link_verify.py::test_add_odd_answers_are_refused[api_v2]
@@ -1002,9 +1006,12 @@ h-app/tests/test_office_link_verify.py::test_real_app_add_wrong_participant_name
 h-app/tests/test_office_link_verify.py::test_real_app_offices_check_tracks_the_token_lifecycle
 h-app/tests/test_office_link_verify.py::test_real_app_send_names_403_and_404_causes
 h-app/tests/test_office_link_verify.py::test_send_office_failures_name_the_cause[401_plain]
+h-app/tests/test_office_link_verify.py::test_send_office_failures_name_the_cause[401_revoked]
+h-app/tests/test_office_port.py::test_deliver_office_wires_lifecycle_openers
 h-app/tests/test_office_port.py::test_late_validation_rejection_writes_nothing_and_is_dead_letterable
 h-app/tests/test_office_port.py::test_lifecycle_unknown_failure_is_not_misclassified_as_rejection
 h-app/tests/test_office_port.py::test_lifecycle_validation_failure_is_explicit_rejection
+h-app/tests/test_office_port.py::test_main_owns_redis_and_delivery_lock
 h-app/tests/test_office_port.py::test_main_requires_agent
 h-app/tests/test_office_port.py::test_nested_kick_preserves_switch_custody_pipe
 h-app/tests/test_office_port.py::test_tmux_callback_failure_is_not_silenced
@@ -1053,6 +1060,8 @@ h-app/tests/test_office_shell_mangle.py::test_add_blank_inputs_are_refused
 h-app/tests/test_office_shell_mangle.py::test_add_description_from_stdin_and_file
 h-app/tests/test_office_shell_mangle.py::test_add_requires_exactly_one_description_source
 h-app/tests/test_office_shell_mangle.py::test_add_warns_for_title_and_description_but_still_adds
+h-app/tests/test_office_shell_mangle.py::test_blank_argv_text_is_refused_not_sent[   -argv0]
+h-app/tests/test_office_shell_mangle.py::test_blank_argv_text_is_refused_not_sent[   -argv1]
 h-app/tests/test_office_shell_mangle.py::test_blank_argv_text_is_refused_not_sent[-argv0]
 h-app/tests/test_office_shell_mangle.py::test_blank_argv_text_is_refused_not_sent[-argv1]
 h-app/tests/test_office_shell_mangle.py::test_double_space_from_argv_warns_but_still_sends[argv0]

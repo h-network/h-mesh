@@ -165,12 +165,13 @@ def test_run_command_keeps_literal_argv_cwd_and_no_agent_identity(run_office):
     assert ctx["r"].hgetall(ctx["registry"]) == {b"architect": b"tmux"}
 
 
-def test_run_default_shell_allows_operator_input_without_agent_identity(run_office, monkeypatch):
+def test_run_default_shell_allows_operator_input_without_agent_identity(run_office, monkeypatch, capsys):
     ctx = run_office
     marker = ctx["work"] / "operator-input"
     monkeypatch.delenv("REDIS_URL", raising=False)
     monkeypatch.setattr(cli, "_context", lambda: pytest.fail("run must not use messaging context"))
     cli.main(["run", "scratch", "--cwd", str(ctx["work"])])
+    assert "non-addressable window __run__scratch" in capsys.readouterr().out
     window = "__run__scratch"
     # Direct operator keystrokes are allowed; messaging paste is forbidden.
     command = f'test -z "${{AGENT_NAME-}}" && printf shell-ok > {marker}'

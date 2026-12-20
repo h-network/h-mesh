@@ -50,6 +50,44 @@ def test_late_validation_rejection_writes_nothing_and_is_dead_letterable():
 
 
 @patch("modules.office.port.receive")
+@patch("modules.office.port.start_agent")
+@patch("modules.office.port.run_tmux", return_value=(0, "", ""))
+@patch("modules.office.port.resume_agent")
+def test_deliver_office_wires_lifecycle_openers(mock_resume, mock_tmux, mock_start, mock_receive):
+    r = MagicMock()
+    r.hget.return_value = None
+    port.deliver_office(
+        r, pod=POD, tenant=TENANT, agent="host", session_name="session", socket="sock"
+    )
+
+    kwargs = mock_receive.call_args.kwargs
+    openers = kwargs["openers"]
+    assert set(openers) == {"StartAgent", "StopAgent", "PauseAgent", "ResumeAgent"}
+    assert kwargs["module"] == "office"
+    assert kwargs["timeout"] == 0
+    assert kwargs["blocking"] is False
+
+    start_env = {"kind": "StartAgent", "payload": {"agent": "new-agent"}}
+    openers["StartAgent"](start_env)
+    start_kw = mock_start.call_args.kwargs
+    assert start_kw["envelope"] is start_env
+    assert start_kw["available_profiles"](POD, TENANT) is None
+    with patch("modules.office.port.kill_window", return_value=(0, "", "")) as kill:
+        start_kw["replace_window"]("new-agent")
+    kill.assert_called_once_with("session", "new-agent", socket="sock")
+
+    openers["ResumeAgent"]({"kind": "ResumeAgent", "payload": {"agent": "bob"}})
+    resume_kw = mock_resume.call_args.kwargs
+    resume_kw["resume_window"]("bob")
+    mock_tmux.assert_called_once_with(
+        "send-keys", "-t", "session:bob", "startAgent --resume", "Enter", socket="sock"
+    )
+    with patch("modules.office.port.subprocess.Popen") as popen:
+        resume_kw["kick_agent"]("bob")
+    popen.assert_called_once_with([sys.executable, "-m", "modules.tmux.port", "bob"])
+
+
+@patch("modules.office.port.receive")
 @patch("modules.office.port.resume_agent")
 def test_resume_kick_targets_the_agents_own_port_module(mock_resume, mock_receive):
     for registered, module in (("headless", "modules.headless.port"), ("tmux", "modules.tmux.port"),
@@ -93,6 +131,25 @@ def test_tmux_callback_failure_is_not_silenced(mock_receive):
             callback = mock_stop.call_args.kwargs["kill_window"]
             with pytest.raises(RuntimeError, match="kill-window failed: missing"):
                 callback("bob")
+
+
+@patch("modules.office.port.deliver_office")
+@patch("modules.office.port.delivery_lock")
+@patch("modules.office.port.redis.Redis.from_url")
+def test_main_owns_redis_and_delivery_lock(mock_from_url, mock_lock, mock_deliver, monkeypatch):
+    r = MagicMock()
+    r.get.return_value = None
+    mock_from_url.return_value = r
+    mock_lock.return_value.__enter__.return_value = None
+    monkeypatch.setenv("POD", POD)
+    monkeypatch.setenv("TENANT", TENANT)
+    monkeypatch.setenv("REDIS_URL", "redis://example/4")
+
+    port.main(["host"])
+
+    mock_from_url.assert_called_once_with("redis://example/4")
+    mock_lock.assert_called_once_with(r, pod=POD, tenant=TENANT, agent="host")
+    mock_deliver.assert_called_once_with(r, pod=POD, tenant=TENANT, agent="host")
 
 
 def test_main_requires_agent(capsys):
