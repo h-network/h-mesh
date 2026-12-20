@@ -30,7 +30,7 @@ import redis
 from services.daemons import enabled_daemon_modules
 from services.tenant_config import read_tenant_env
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 SETUP_SH = REPO_ROOT / "setup.sh"
 
 

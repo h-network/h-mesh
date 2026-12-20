@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import redis
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 SETUP_SH = REPO_ROOT / "setup.sh"
 BOOTSTRAP = REPO_ROOT / "container" / "bootstrap.sh"
 COMPOSE = REPO_ROOT / "container" / "compose.yaml"

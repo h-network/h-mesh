@@ -18,7 +18,7 @@ import pytest
 
 from _tls_test_material import tls_host_uid
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 BOOTSTRAP = REPO_ROOT / "container" / "bootstrap.sh"
 ENTRYPOINT = REPO_ROOT / "container" / "entrypoint.sh"
 COMPOSE_YAML = REPO_ROOT / "container" / "compose.yaml"

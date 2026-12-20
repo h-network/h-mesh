@@ -32,7 +32,7 @@ from core.keys import prefix
 from core.registry import port_type
 from services.daemons import DAEMON_MODULES, start_daemons
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _skip_unless_redis() -> None:

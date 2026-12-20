@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from _tls_test_material import certificate_pair, tls_host_uid
-from test_container_bootstrap import BOOTSTRAP, _env_with_fake_docker, _fake_docker
+from _container_bootstrap_helpers import BOOTSTRAP, _env_with_fake_docker, _fake_docker
 
 
 @pytest.fixture

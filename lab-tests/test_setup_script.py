@@ -15,7 +15,7 @@ from modules.tmux.ops import list_windows, run_tmux
 from services.daemons import pid_alive, stop_daemons
 from _setup_test_env import ambient_setup_env
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 SETUP_SH = REPO_ROOT / "setup.sh"
 
 

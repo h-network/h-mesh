@@ -80,9 +80,16 @@ completing its check cannot produce the success pair, although the harness does
 not diagnose why the process ended.
 
 The runner removes external `PYTEST_ADDOPTS` and `PYTEST_PLUGINS`, disables
-ambient plugin autoloading, overrides repository `addopts`, and rejects parsed
+ambient plugin autoloading, overrides repository `addopts`, passes
+`--durations=50` so CI logs exact per-test timings, and rejects parsed
 zero-runtest modes. This prevents a collect-only or setup-only invocation from
 being reported as a successful suite.
+
+Only the lean CI tier under `h-app/` (`testpaths = ["h-app"]` in
+`pyproject.toml`) is collected by `python -m tools.run_tests` and tracked in
+`h-app/tools/test_nodeids.txt`. Slow setup, container-bootstrap, and hire-wait
+suites live in top-level `lab-tests/` and are run offline on dedicated lab VMs
+(`pytest lab-tests/`; see `lab-tests/README.md`).
 
 Any test addition, removal, or rename makes the harness fail with separately
 labeled `added` and `missing` node IDs. `missing` means a previously reviewed

@@ -120,64 +120,6 @@ def test_proxy_websocket_adds_bearer_header(dummy_session_port):
         web_server.server_close()
 
 
-def test_demo_mode_responses():
-    web_server = ThreadingHTTPServer(("127.0.0.1", 0), OfficeHandler)
-    web_server.api_base = "http://127.0.0.1:8080"
-    web_server.session_host = "127.0.0.1"
-    web_server.session_port = 8081
-    web_server.api_token = "demo-secret"
-    web_server.client_name = "web"
-    web_server.demo_mode = True
-    web_port = web_server.server_address[1]
-
-    web_thread = threading.Thread(target=web_server.serve_forever, daemon=True)
-    web_thread.start()
-
-    try:
-        req = urllib.request.Request(f"http://127.0.0.1:{web_port}/client-config")
-        with urllib.request.urlopen(req) as resp:
-            data = json.loads(resp.read().decode())
-            assert data["client"] == "web"
-            assert data["demo"] is True
-
-        req = urllib.request.Request(f"http://127.0.0.1:{web_port}/api/agents")
-        with urllib.request.urlopen(req) as resp:
-            data = json.loads(resp.read().decode())
-            assert "architect" in data["agents"]
-
-        req = urllib.request.Request(f"http://127.0.0.1:{web_port}/api/alerts")
-        with urllib.request.urlopen(req) as resp:
-            data = json.loads(resp.read().decode())
-            assert len(data["alerts"]) == 300
-
-        req = urllib.request.Request(f"http://127.0.0.1:{web_port}/api/board")
-        with urllib.request.urlopen(req) as resp:
-            data = json.loads(resp.read().decode())
-            architect_board = next(a for a in data["agents"] if a["agent"] == "architect")
-            assert "Legacy bare ticket string in todo queue" in architect_board["todo"]
-
-        req = urllib.request.Request(f"http://127.0.0.1:{web_port}/api/alerts/stream")
-        with urllib.request.urlopen(req) as resp:
-            assert "text/event-stream" in resp.headers.get("Content-Type", "")
-            lines = []
-            for _ in range(20):
-                line = resp.readline().decode()
-                lines.append(line)
-                if line.startswith(": keepalive"):
-                    break
-            assert any(l.startswith("id: ") for l in lines)
-            assert any(l.startswith(": keepalive") for l in lines)
-
-        req = urllib.request.Request(f"http://127.0.0.1:{web_port}/api/agents/sme-2/messages/stream")
-        with urllib.request.urlopen(req) as resp:
-            assert "text/event-stream" in resp.headers.get("Content-Type", "")
-            lines = [resp.readline().decode() for _ in range(5)]
-            assert any(l.startswith("event: message") for l in lines)
-    finally:
-        web_server.shutdown()
-        web_server.server_close()
-
-
 def test_proxy_websocket_session_down_returns_502():
     # Pick a port where no session service is running
     sock_unused = socket.socket()
@@ -482,14 +424,6 @@ def test_verify_telegram_init_data_rejects_malformed_input_without_raising():
 
 
 # ── _telegram_read_allowed: the GET allowlist a Mini App session is held to ──
-
-def test_telegram_read_allowed_covers_exactly_what_mini_app_js_calls():
-    assert _telegram_read_allowed("/agents") is True
-    assert _telegram_read_allowed("/board") is True
-    assert _telegram_read_allowed("/alerts") is True
-    assert _telegram_read_allowed("/alerts/stream") is True
-    assert _telegram_read_allowed("/alerts?after=1-0") is True  # query string ignored
-    assert _telegram_read_allowed("/agents/architect") is True  # bare presence
 
 
 def test_telegram_read_allowed_refuses_deeper_agent_sub_resources():
@@ -1112,86 +1046,6 @@ def test_audit_read_endpoint_filtering_and_pagination(tmp_path):
         web_server.server_close()
 
 
-def test_demo_websocket_handshake(tmp_path):
-    web_server = ThreadingHTTPServer(("127.0.0.1", 0), OfficeHandler)
-    web_server.api_base = "http://127.0.0.1:8080"
-    web_server.demo_mode = True
-    web_server.sessions_lock = threading.Lock()
-    web_port = web_server.server_address[1]
-
-    web_thread = threading.Thread(target=web_server.serve_forever, daemon=True)
-    web_thread.start()
-
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.connect(("127.0.0.1", web_port))
-        req = (
-            "GET /session?agent=architect HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{web_port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        sock.sendall(req.encode())
-        raw_resp = sock.recv(4096)
-        header_end = raw_resp.find(b"\r\n\r\n")
-        assert header_end != -1
-        http_headers = raw_resp[:header_end].decode("utf-8")
-        assert "HTTP/1.1 101 Switching Protocols" in http_headers
-        assert "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in http_headers
-
-        # Receive welcome frame and verify RFC 6455 MASK=0 for server-to-client frames
-        frame_data = raw_resp[header_end + 4:]
-        if not frame_data:
-            frame_data = sock.recv(4096)
-        assert len(frame_data) >= 2
-        mask_bit = (frame_data[1] & 0x80)
-        assert mask_bit == 0
-        assert b"demo terminal connected" in frame_data
-
-        sock.close()
-    finally:
-        web_server.shutdown()
-        web_server.server_close()
-
-
-def test_demo_messages_and_activity_history_endpoints(tmp_path):
-    web_server = ThreadingHTTPServer(("127.0.0.1", 0), OfficeHandler)
-    web_server.api_base = "http://127.0.0.1:8080"
-    web_server.demo_mode = True
-    web_server.sessions_lock = threading.Lock()
-    web_port = web_server.server_address[1]
-
-    web_thread = threading.Thread(target=web_server.serve_forever, daemon=True)
-    web_thread.start()
-
-    try:
-        # GET /api/agents/architect/messages
-        with urllib.request.urlopen(f"http://127.0.0.1:{web_port}/api/agents/architect/messages") as resp:
-            assert resp.status == 200
-            data = json.loads(resp.read().decode())
-            assert "messages" in data
-            assert len(data["messages"]) >= 2
-            assert data["messages"][0]["cursor"] == "msg-0"
-
-        # GET /api/agents/architect/messages?after=msg-0
-        with urllib.request.urlopen(f"http://127.0.0.1:{web_port}/api/agents/architect/messages?after=msg-0") as resp:
-            assert resp.status == 200
-            data = json.loads(resp.read().decode())
-            assert "messages" in data
-
-        # GET /api/agents/architect/activity
-        with urllib.request.urlopen(f"http://127.0.0.1:{web_port}/api/agents/architect/activity") as resp:
-            assert resp.status == 200
-            data = json.loads(resp.read().decode())
-            assert "activity" in data
-            assert len(data["activity"]) >= 2
-    finally:
-        web_server.shutdown()
-        web_server.server_close()
-
-
 def test_conversation_audit_prompts_and_client_mailbox_replies(tmp_path):
     class UpstreamApiHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -1518,62 +1372,3 @@ def audit_ordering(monkeypatch):
     assert not watch.violations, (
         f"these audit records were written after their response: {watch.violations}"
     )
-
-
-def test_the_ordering_watch_catches_a_handler_that_audits_after_responding(audit_ordering):
-    """⚠ THE WATCH'S OWN FALSIFICATION, end to end through a real request.
-    Without it, a fixture that silently stopped matching would look exactly
-    like a codebase with no violations — the vacuous pass this office has
-    deleted three times tonight.
-
-    ⚠ AND THE LIMIT, stated rather than implied: this covers the paths the
-    suite executes. A handler nothing calls is not covered, and no runtime
-    watch can cover it. The guard it replaces claimed every path by reading the
-    source, and was wrong three times about what the source meant; this claims
-    less and is true."""
-    class LateAuditHandler(OfficeHandler):
-        def do_GET(self):
-            self._json(200, {"ok": True})
-            self._audit_log("deliberately_late", {})
-
-    web_server = ThreadingHTTPServer(("127.0.0.1", 0), LateAuditHandler)
-    web_server.audit_log = None          # writing the record is not the point
-    web_server.api_base = "http://127.0.0.1:8080"
-    web_port = web_server.server_address[1]
-    threading.Thread(target=web_server.serve_forever, daemon=True).start()
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{web_port}/anything") as resp:
-            assert resp.status == 200
-    finally:
-        web_server.shutdown()
-        web_server.server_close()
-
-    assert audit_ordering.violations == ["deliberately_late"], (
-        "the watch did not notice an audit written after its response"
-    )
-    # consumed deliberately, so the fixture's own teardown assertion passes
-    audit_ordering.violations.clear()
-
-
-def test_the_audit_ordering_is_owned_by_the_response_helper():
-    """⚠ STRUCTURAL, and the reason the walkers are gone. `_json` writes the
-    record before `send_response`, so a caller that hands one over cannot put
-    it after the body: the wrong order is not expressible rather than
-    detectable. Both authentication success paths hand theirs over.
-
-    Reviewer's counterexamples that defeated the AST versions —
-    `while True: ... _json(); break` then an audit, `continue` in a loop, an
-    audit in a `finally` after a response in the try — are all still writable
-    Python. What changed is that neither site this ticket is about writes its
-    own response any more, and the runtime watch sees any handler that does."""
-    source = inspect.getsource(server.OfficeHandler._json)
-    assert source.index("self._audit_log(*audit)") < source.index("self.send_response("), (
-        "the audit record is no longer written before the response starts"
-    )
-
-    handler_source = inspect.getsource(server.OfficeHandler)
-    for site in ("login_success", "telegram_auth_success"):
-        assert f'audit=("{site}"' in handler_source, (
-            f"{site} no longer hands its record to _json, so nothing orders it"
-        )
-

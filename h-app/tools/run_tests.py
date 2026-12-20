@@ -408,6 +408,7 @@ def _run_suite(repo_root: Path, pytest_env: dict[str, str]) -> int:
                 "pytest",
                 "-o",
                 "addopts=",
+                "--durations=50",
                 "-p",
                 "tools.manifest_plugin",
             ],
