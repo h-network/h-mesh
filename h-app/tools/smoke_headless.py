@@ -19,7 +19,7 @@ import redis
 
 H_APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(H_APP))
-sys.path.insert(0, str(H_APP / "tests"))
+sys.path.insert(0, str(H_APP.parent / "tests"))
 
 import fake_h_agent  # noqa: E402
 from core.channels import send  # noqa: E402
