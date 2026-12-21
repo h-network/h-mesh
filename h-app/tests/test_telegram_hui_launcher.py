@@ -1,0 +1,771 @@
+"""Redis-free unit and loopback-server tests for TELEGRAM_MODE=hui launcher & one-link pairing."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+H_APP = Path(__file__).resolve().parents[1]
+REPO_ROOT = H_APP.parent
+if str(H_APP) not in sys.path:
+    sys.path.insert(0, str(H_APP))
+
+from services import telegram_hui, telegram_pairing
+from services.daemons import (
+    ALL_DAEMON_MODULES,
+    DAEMON_MODULES,
+    OPTIONAL_DAEMON_MODULES,
+    DaemonError,
+    _identity_path,
+    _process_start_time,
+    enabled_daemon_modules,
+    pid_alive,
+    stop_disabled_daemons,
+)
+from services.tenant_config import read_tenant_env, write_tenant_env
+
+
+def _make_fake_hui_root(base: Path, body: str = "pass\n") -> Path:
+    root = base / "h-ui-src"
+    pkg = root / "h_ui" / "surfaces" / "telegram_office"
+    pkg.mkdir(parents=True)
+    (root / "h_ui" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "h_ui" / "surfaces" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__main__.py").write_text(body, encoding="utf-8")
+    return root
+
+
+def _spawn_registered_dummy(run_dir: Path, name: str) -> subprocess.Popen:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    start_time = _process_start_time(proc.pid)
+    assert start_time is not None
+    pidfile = run_dir / f"{name}.pid"
+    pidfile.write_text(f"{proc.pid}\n", encoding="utf-8")
+    _identity_path(pidfile).write_text(
+        json.dumps(
+            {
+                "v": 1,
+                "pid": proc.pid,
+                "name": name,
+                "module": ALL_DAEMON_MODULES[name],
+                "start_time": start_time,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return proc
+
+
+class _FakeTelegramApi:
+    """In-process loopback fake Telegram Bot API for pairing tests."""
+
+    def __init__(self, *, token: str, username: str = "mesh_test_bot", mode: str = "one_link", fail_status: int = 0):
+        self.token = token
+        self.username = username
+        self.mode = mode
+        self.fail_status = fail_status
+        self.nonce: str | None = None
+        self.get_me_calls = 0
+        self.get_updates_calls: list[dict] = []
+        self.ack_offsets: list[int] = []
+        self._lock = threading.Lock()
+        self._poll_num = 0
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _respond(self, code: int, body: dict):
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _handle(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw_body = self.rfile.read(length) if length else b""
+                params = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                prefix_path = f"/bot{outer.token}/"
+                if not self.path.startswith(prefix_path):
+                    self._respond(401, {"ok": False, "error_code": 401})
+                    return
+                if outer.fail_status:
+                    self._respond(outer.fail_status, {"ok": False, "error_code": outer.fail_status})
+                    return
+                method = self.path[len(prefix_path):].split("?", 1)[0]
+                if method == "getMe":
+                    with outer._lock:
+                        outer.get_me_calls += 1
+                    self._respond(
+                        200,
+                        {"ok": True, "result": {"id": 123456, "is_bot": True, "username": outer.username}},
+                    )
+                    return
+                if method == "getUpdates":
+                    with outer._lock:
+                        outer.get_updates_calls.append(dict(params))
+                        outer._poll_num += 1
+                        poll_num = outer._poll_num
+                        nonce = outer.nonce
+                        if params.get("timeout") == 0 and "offset" in params:
+                            outer.ack_offsets.append(int(params["offset"]))
+                            self._respond(200, {"ok": True, "result": []})
+                            return
+                    if outer.mode == "one_link":
+                        if poll_num == 1:
+                            # Noise: group with right nonce, supergroup, private wrong nonce, non-positive id
+                            self._respond(
+                                200,
+                                {
+                                    "ok": True,
+                                    "result": [
+                                        {
+                                            "update_id": 100,
+                                            "message": {
+                                                "chat": {"id": -100999, "type": "group"},
+                                                "text": f"/start {nonce}",
+                                            },
+                                        },
+                                        {
+                                            "update_id": 101,
+                                            "message": {
+                                                "chat": {"id": -100888, "type": "supergroup"},
+                                                "text": f"/start {nonce}",
+                                            },
+                                        },
+                                        {
+                                            "update_id": 102,
+                                            "message": {
+                                                "chat": {"id": 111, "type": "private"},
+                                                "text": "/start wrong-nonce",
+                                            },
+                                        },
+                                        {
+                                            "update_id": 103,
+                                            "message": {
+                                                "chat": {"id": 0, "type": "private"},
+                                                "text": f"/start {nonce}",
+                                            },
+                                        },
+                                    ],
+                                },
+                            )
+                            return
+                        if poll_num == 2:
+                            self._respond(
+                                200,
+                                {
+                                    "ok": True,
+                                    "result": [
+                                        {
+                                            "update_id": 104,
+                                            "message": {
+                                                "chat": {"id": 777888, "type": "private"},
+                                                "text": f"/start {nonce}",
+                                            },
+                                        }
+                                    ],
+                                },
+                            )
+                            return
+                    self._respond(200, {"ok": True, "result": []})
+                    return
+                self._respond(404, {"ok": False, "error_code": 404})
+
+            def do_GET(self):
+                self._handle()
+
+            def do_POST(self):
+                self._handle()
+
+        self._server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+class TelegramHuiLauncherTests(unittest.TestCase):
+    def test_daemons_hui_mode_enablement_and_switching(self):
+        self.assertEqual(OPTIONAL_DAEMON_MODULES["telegram_hui"], "services.telegram_hui")
+        base = {"TELEGRAM_BOT_TOKEN": "123456:TEST_TOKEN_VAL", "TELEGRAM_CHAT_ID": "777888"}
+
+        for raw_mode in ("hui", "  HUI  "):
+            modules = enabled_daemon_modules({**base, "TELEGRAM_MODE": raw_mode})
+            self.assertEqual(set(modules), set(DAEMON_MODULES) | {"api", "telegram_hui"})
+            self.assertNotIn("telegram_bot", modules)
+            self.assertNotIn("telegram_headless", modules)
+            self.assertNotIn("session", modules)
+
+        # Classic, headless, off remain intact; unknown still fails closed
+        classic = enabled_daemon_modules({**base, "TELEGRAM_MODE": "classic"})
+        self.assertEqual(set(classic), set(DAEMON_MODULES) | {"api", "telegram_bot", "session"})
+        headless = enabled_daemon_modules({**base, "TELEGRAM_MODE": "headless"})
+        self.assertEqual(set(headless), set(DAEMON_MODULES) | {"api", "telegram_headless"})
+        off = enabled_daemon_modules({**base, "TELEGRAM_MODE": "off"})
+        self.assertEqual(set(off), set(DAEMON_MODULES))
+        with self.assertRaisesRegex(DaemonError, "invalid TELEGRAM_MODE"):
+            enabled_daemon_modules({**base, "TELEGRAM_MODE": "bogus"})
+
+        # Mode switch via stop_disabled_daemons cleanly stops opposing telegram_* daemons
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "run"
+            hui_proc = _spawn_registered_dummy(run_dir, "telegram_hui")
+            try:
+                stop_disabled_daemons(run_dir, classic, log=lambda _m: None)
+                hui_proc.wait(timeout=5)
+                self.assertFalse(pid_alive(hui_proc.pid))
+                self.assertFalse((run_dir / "telegram_hui.pid").exists())
+            finally:
+                if hui_proc.poll() is None:
+                    hui_proc.kill()
+                    hui_proc.wait(timeout=5)
+
+            bot_proc = _spawn_registered_dummy(run_dir, "telegram_bot")
+            hl_proc = _spawn_registered_dummy(run_dir, "telegram_headless")
+            try:
+                stop_disabled_daemons(run_dir, enabled_daemon_modules({**base, "TELEGRAM_MODE": "hui"}), log=lambda _m: None)
+                bot_proc.wait(timeout=5)
+                hl_proc.wait(timeout=5)
+                self.assertFalse(pid_alive(bot_proc.pid))
+                self.assertFalse(pid_alive(hl_proc.pid))
+                self.assertFalse((run_dir / "telegram_bot.pid").exists())
+                self.assertFalse((run_dir / "telegram_headless.pid").exists())
+            finally:
+                for proc in (bot_proc, hl_proc):
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+    def test_build_hui_env_allowlisting_tls_and_alert_push(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_root = Path(td) / "state"
+            source = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": td,
+                "LANG": "C.UTF-8",
+                "H_MESH_STATE_DIR": str(state_root),
+                "API_URL": "https://mesh.example.com:8443",
+                "API_CA_CERT": "/etc/ssl/mesh-ca.pem",
+                "API_TOKEN": "tok-api-secret-999",
+                "TELEGRAM_BOT_TOKEN": "123456:BOT_SECRET_XYZ",
+                "TELEGRAM_CHAT_ID": "1001, 2002",
+                "TELEGRAM_API_BASE": "http://127.0.0.1:9999/",
+                # Sensitive host vars that MUST NOT leak into child env
+                "REDIS_URL": "redis://:redispass@127.0.0.1:6379/0",
+                "CLAUDE_OAUTH_TOKEN_DEFAULT": "sk-ant-secret",
+                "PROVIDER_LOCAL_TOKEN": "prov-secret",
+                "OPENAI_API_KEY": "sk-openai-secret",
+                "PYTHONPATH": "/evil/path",
+                "POD": "acme",
+                "TENANT": "hq",
+                "UNRELATED_SECRET": "must-not-leak",
+            }
+            child = telegram_hui.build_hui_env(source, pod="acme", tenant="hq")
+            self.assertEqual(
+                child,
+                {
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": td,
+                    "LANG": "C.UTF-8",
+                    "XDG_STATE_HOME": str(state_root / "hq" / "h-ui-state"),
+                    "BACKEND_URL": "https://mesh.example.com:8443",
+                    "BACKEND_TOKEN": "tok-api-secret-999",
+                    "BACKEND_KIND": "mesh",
+                    "BACKEND_CA_FILE": "/etc/ssl/mesh-ca.pem",
+                    "TELEGRAM_BOT_TOKEN": "123456:BOT_SECRET_XYZ",
+                    "TELEGRAM_ALLOWED_CHAT_IDS": "1001,2002",
+                    "TELEGRAM_ALERT_CHAT_IDS": "1001,2002",
+                    "TELEGRAM_API_BASE": "http://127.0.0.1:9999",
+                    "H_UI_SCOPE": "acme/hq",
+                },
+            )
+            for forbidden in (
+                "REDIS_URL",
+                "CLAUDE_OAUTH_TOKEN_DEFAULT",
+                "PROVIDER_LOCAL_TOKEN",
+                "OPENAI_API_KEY",
+                "PYTHONPATH",
+                "POD",
+                "TENANT",
+                "UNRELATED_SECRET",
+            ):
+                self.assertNotIn(forbidden, child)
+
+            # NO_ALERT_PUSH=1 omits TELEGRAM_ALERT_CHAT_IDS
+            no_alerts = telegram_hui.build_hui_env({**source, "NO_ALERT_PUSH": "1"}, pod="acme", tenant="hq")
+            self.assertNotIn("TELEGRAM_ALERT_CHAT_IDS", no_alerts)
+
+            # Explicit TELEGRAM_ALERT_CHAT_IDS subset succeeds; non-member fails closed
+            subset = telegram_hui.build_hui_env({**source, "TELEGRAM_ALERT_CHAT_IDS": "2002"}, pod="acme", tenant="hq")
+            self.assertEqual(subset["TELEGRAM_ALERT_CHAT_IDS"], "2002")
+            with self.assertRaises(telegram_hui.HuiLaunchConfigError):
+                telegram_hui.build_hui_env({**source, "TELEGRAM_ALERT_CHAT_IDS": "9999"}, pod="acme", tenant="hq")
+
+            # Loopback http:// works WITHOUT BACKEND_CA_FILE; non-loopback http:// fails closed
+            for loopback_url in ("http://127.0.0.1:8080", "http://[::1]:8080", "http://localhost:8080"):
+                env_lb = telegram_hui.build_hui_env({**source, "API_URL": loopback_url}, pod="acme", tenant="hq")
+                self.assertEqual(env_lb["BACKEND_URL"], loopback_url)
+                self.assertNotIn("BACKEND_CA_FILE", env_lb)
+
+            with self.assertRaises(telegram_hui.HuiLaunchConfigError):
+                telegram_hui.build_hui_env({**source, "API_URL": "http://10.0.0.5:8080"}, pod="acme", tenant="hq")
+
+    def test_positive_chat_id_validation_and_secret_free_refusals(self):
+        base = {
+            "API_URL": "http://127.0.0.1:8080",
+            "API_TOKEN": "SUPER_SECRET_API_TOKEN",
+            "TELEGRAM_BOT_TOKEN": "123456:SUPER_SECRET_BOT_TOKEN",
+        }
+        for bad_chat in (
+            "",
+            "   ",
+            "0",
+            "-55",
+            "-1001234567890",
+            "0123",
+            "123,-456",
+            "123,,456",
+            "123\n456",
+            "9" * 21,
+            "notanumber",
+        ):
+            with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject {bad_chat!r}"):
+                telegram_hui.build_hui_env({**base, "TELEGRAM_CHAT_ID": bad_chat}, pod="acme", tenant="hq")
+
+        # Non-loopback TELEGRAM_API_BASE rejected; loopback variants accepted
+        for bad_base in (
+            "https://evil.example.com",
+            "http://10.0.0.1:8080",
+            "https://api.telegram.org.evil.com",
+            "http://user:pass@127.0.0.1:8080",
+            "file:///etc/passwd",
+        ):
+            with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject {bad_base!r}"):
+                telegram_hui.build_hui_env(
+                    {**base, "TELEGRAM_CHAT_ID": "123", "TELEGRAM_API_BASE": bad_base},
+                    pod="acme",
+                    tenant="hq",
+                )
+
+        for ok_base in ("http://127.0.0.1:9000", "http://[::1]:9000", "http://localhost:9000"):
+            child = telegram_hui.build_hui_env(
+                {**base, "TELEGRAM_CHAT_ID": "123", "TELEGRAM_API_BASE": ok_base},
+                pod="acme",
+                tenant="hq",
+            )
+            self.assertEqual(child["TELEGRAM_API_BASE"], ok_base)
+
+        # Subprocess exit code 2 and zero secrets leaked on stderr
+        res = subprocess.run(
+            [sys.executable, "-m", "services.telegram_hui"],
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PYTHONPATH": str(H_APP),
+                "POD": "acme",
+                "TENANT": "hq",
+                **base,
+                "TELEGRAM_CHAT_ID": "-100123456",
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertNotIn("SUPER_SECRET_BOT_TOKEN", res.stderr)
+        self.assertNotIn("SUPER_SECRET_API_TOKEN", res.stderr)
+
+    def test_h_ui_path_validation_and_symlink_refusal(self):
+        # Unset -> -I -u -m h_ui.surfaces.telegram_office
+        self.assertEqual(
+            telegram_hui.build_hui_argv({}, python_executable="/opt/py"),
+            ["/opt/py", "-I", "-u", "-m", "h_ui.surfaces.telegram_office"],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            valid = _make_fake_hui_root(base)
+            argv = telegram_hui.build_hui_argv({"H_UI_PATH": str(valid)}, python_executable="/opt/py")
+            self.assertEqual(argv[:4], ["/opt/py", "-I", "-u", "-c"])
+            self.assertEqual(argv[5:], [str(valid), "h_ui.surfaces.telegram_office"])
+
+            # Invalid: relative, .., missing, missing __main__.py, symlinks
+            for bad in ("relative/h-ui", str(valid / ".." / valid.name), str(base / "missing")):
+                with self.assertRaises(telegram_hui.HuiLaunchConfigError):
+                    telegram_hui.validate_h_ui_path(bad)
+
+            empty_dir = base / "empty"
+            empty_dir.mkdir()
+            with self.assertRaises(telegram_hui.HuiLaunchConfigError):
+                telegram_hui.validate_h_ui_path(str(empty_dir))
+
+            sym_root = base / "sym-root"
+            sym_root.symlink_to(valid)
+            with self.assertRaises(telegram_hui.HuiLaunchConfigError):
+                telegram_hui.validate_h_ui_path(str(sym_root))
+
+            sym_main_root = _make_fake_hui_root(base / "sym-main-case")
+            main_py = sym_main_root / "h_ui" / "surfaces" / "telegram_office" / "__main__.py"
+            real_target = base / "real_main.py"
+            real_target.write_text("pass\n", encoding="utf-8")
+            main_py.unlink()
+            main_py.symlink_to(real_target)
+            with self.assertRaises(telegram_hui.HuiLaunchConfigError):
+                telegram_hui.validate_h_ui_path(str(sym_main_root))
+
+    def test_execve_live_subprocess_preserves_pid_isolates_env_and_redirects_stdin(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            report_path = base / "exec-report.json"
+            state_dir = base / "state"
+            fake_hui = _make_fake_hui_root(
+                base,
+                body=(
+                    "import json, os, sys\n"
+                    "from pathlib import Path\n"
+                    "devnull_st = os.stat(os.devnull)\n"
+                    "stdin_st = os.fstat(0)\n"
+                    "report = {\n"
+                    "    'pid': os.getpid(),\n"
+                    "    'isolated': sys.flags.isolated,\n"
+                    "    'argv': list(sys.argv),\n"
+                    "    'stdin_is_devnull': (stdin_st.st_dev == devnull_st.st_dev and stdin_st.st_ino == devnull_st.st_ino),\n"
+                    "    'stdin_data': sys.stdin.read(),\n"
+                    "    'env': dict(os.environ),\n"
+                    "}\n"
+                    f"Path({str(report_path)!r}).write_text(json.dumps(report), encoding='utf-8')\n"
+                ),
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-u", "-m", "services.telegram_hui"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": str(base),
+                    "LANG": "C.UTF-8",
+                    "PYTHONPATH": str(H_APP),
+                    "H_MESH_STATE_DIR": str(state_dir),
+                    "H_UI_PATH": str(fake_hui),
+                    "POD": "acme",
+                    "TENANT": "office",
+                    "API_URL": "http://127.0.0.1:8080",
+                    "API_TOKEN": "tok-exec-123",
+                    "TELEGRAM_BOT_TOKEN": "123456:EXEC_BOT_TOKEN",
+                    "TELEGRAM_CHAT_ID": "424242",
+                    "REDIS_URL": "redis://:secret@127.0.0.1:6379/0",
+                    "CLAUDE_OAUTH_TOKEN_DEFAULT": "sk-secret-must-not-leak",
+                    "PROVIDER_LOCAL_TOKEN": "prov-secret-must-not-leak",
+                },
+            )
+            expected_pid = proc.pid
+            _out, err = proc.communicate("must-never-reach-child-stdin\n", timeout=10)
+            self.assertEqual(proc.returncode, 0, f"stderr: {err}")
+
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["pid"], expected_pid)
+            self.assertEqual(report["isolated"], 1)
+            self.assertEqual(
+                report["argv"],
+                [str(fake_hui / "h_ui" / "surfaces" / "telegram_office" / "__main__.py")],
+            )
+            self.assertTrue(report["stdin_is_devnull"])
+            self.assertEqual(report["stdin_data"], "")
+            child_env = report["env"]
+            self.assertEqual(child_env["BACKEND_KIND"], "mesh")
+            self.assertEqual(child_env["H_UI_SCOPE"], "acme/office")
+            self.assertEqual(child_env["TELEGRAM_ALLOWED_CHAT_IDS"], "424242")
+            self.assertEqual(child_env["TELEGRAM_ALERT_CHAT_IDS"], "424242")
+            self.assertNotIn("REDIS_URL", child_env)
+            self.assertNotIn("CLAUDE_OAUTH_TOKEN_DEFAULT", child_env)
+            self.assertNotIn("PROVIDER_LOCAL_TOKEN", child_env)
+            self.assertNotIn("PYTHONPATH", child_env)
+            xdg_state = state_dir / "office" / "h-ui-state"
+            self.assertTrue(xdg_state.is_dir())
+            self.assertEqual(stat.S_IMODE(xdg_state.stat().st_mode), 0o700)
+
+    def test_telegram_pairing_one_link_flow_ignores_groups_and_wrong_nonces_and_persists_0600(self):
+        token = "123456:PAIRING_SECRET_TOKEN"
+        with tempfile.TemporaryDirectory() as td, _FakeTelegramApi(token=token, mode="one_link") as fake_api:
+            base = Path(td)
+            state_root = base / "state"
+            run_dir = base / "run"
+
+            with patch.dict(
+                os.environ,
+                {
+                    "H_MESH_STATE_DIR": str(state_root),
+                    "TELEGRAM_API_BASE": fake_api.base_url,
+                },
+                clear=False,
+            ):
+                # Pre-populate unrelated settings + stale TELEGRAM_VOICE
+                write_tenant_env(
+                    "office",
+                    {
+                        "API_TOKEN": "keep-api-token",
+                        "AGENTS": "architect",
+                        "TELEGRAM_VOICE": "1",
+                    },
+                )
+                fixed_nonce = "TestNonce128BitValue99"
+                fake_api.nonce = fixed_nonce
+
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with (
+                    patch.object(telegram_pairing.secrets, "token_urlsafe", return_value=fixed_nonce),
+                    patch.object(sys, "stdin", io.StringIO(f"{token}\n")),
+                    redirect_stdout(stdout_buf),
+                    redirect_stderr(stderr_buf),
+                ):
+                    rc = telegram_pairing.main(
+                        [
+                            "--tenant",
+                            "office",
+                            "--run-dir",
+                            str(run_dir),
+                            "--token-stdin",
+                            "--timeout",
+                            "10",
+                            "--poll-step",
+                            "1",
+                        ]
+                    )
+
+                self.assertEqual(rc, 0, stderr_buf.getvalue())
+                out = stdout_buf.getvalue()
+                self.assertIn(f"https://t.me/mesh_test_bot?start={fixed_nonce}", out)
+                self.assertIn(f"/start {fixed_nonce}", out)
+                self.assertNotIn(token, out)
+                self.assertNotIn(token, stderr_buf.getvalue())
+
+                # Verify getUpdates progressed past ignored group/wrong-nonce updates and acknowledged update_id + 1
+                self.assertEqual(fake_api.get_me_calls, 1)
+                self.assertGreaterEqual(len(fake_api.get_updates_calls), 3)
+                self.assertEqual(fake_api.get_updates_calls[1].get("offset"), 104)
+                self.assertIn(105, fake_api.ack_offsets)
+
+                # Verify 0600 persistence & preserved unrelated keys
+                env_path = state_root / "office" / "env"
+                self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
+                persisted = read_tenant_env("office")
+                self.assertEqual(persisted["API_TOKEN"], "keep-api-token")
+                self.assertEqual(persisted["AGENTS"], "architect")
+                self.assertEqual(persisted["TELEGRAM_MODE"], "hui")
+                self.assertEqual(persisted["TELEGRAM_BOT_TOKEN"], token)
+                self.assertEqual(persisted["TELEGRAM_CHAT_ID"], "777888")
+                self.assertEqual(persisted["TELEGRAM_ALLOWED_CHAT_IDS"], "777888")
+                self.assertNotIn("TELEGRAM_VOICE", persisted)
+
+    def test_telegram_pairing_direct_chat_id_refuses_negative_and_live_poller(self):
+        token = "123456:DIRECT_SECRET_TOKEN"
+        with tempfile.TemporaryDirectory() as td, _FakeTelegramApi(token=token, mode="direct") as fake_api:
+            base = Path(td)
+            state_root = base / "state"
+            run_dir = base / "run"
+
+            with patch.dict(
+                os.environ,
+                {
+                    "H_MESH_STATE_DIR": str(state_root),
+                    "TELEGRAM_API_BASE": fake_api.base_url,
+                },
+                clear=False,
+            ):
+                # 1. Direct positive --chat-id succeeds without calling getUpdates
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with (
+                    patch.object(sys, "stdin", io.StringIO(f"{token}\n")),
+                    redirect_stdout(stdout_buf),
+                    redirect_stderr(stderr_buf),
+                ):
+                    rc = telegram_pairing.main(
+                        ["--tenant", "direct", "--run-dir", str(run_dir), "--token-stdin", "--chat-id", "987654"]
+                    )
+                self.assertEqual(rc, 0, stderr_buf.getvalue())
+                self.assertEqual(fake_api.get_me_calls, 1)
+                self.assertEqual(fake_api.get_updates_calls, [])
+                persisted = read_tenant_env("direct")
+                self.assertEqual(persisted["TELEGRAM_MODE"], "hui")
+                self.assertEqual(persisted["TELEGRAM_CHAT_ID"], "987654")
+                self.assertEqual(persisted["TELEGRAM_ALLOWED_CHAT_IDS"], "987654")
+
+                # 2. Negative / zero --chat-id rejected with exit 2
+                for bad_id in ("-100555", "0"):
+                    err_buf = io.StringIO()
+                    with (
+                        patch.object(sys, "stdin", io.StringIO(f"{token}\n")),
+                        redirect_stderr(err_buf),
+                    ):
+                        rc_bad = telegram_pairing.main(
+                            ["--tenant", "bad", "--run-dir", str(run_dir), "--token-stdin", "--chat-id", bad_id]
+                        )
+                    self.assertEqual(rc_bad, 2)
+                    self.assertFalse((state_root / "bad" / "env").exists())
+
+                # 3. Live telegram_* poller pidfile refuses BEFORE touching Bot API
+                calls_before = fake_api.get_me_calls
+                live_proc = _spawn_registered_dummy(run_dir, "telegram_hui")
+                try:
+                    err_buf = io.StringIO()
+                    with (
+                        patch.object(sys, "stdin", io.StringIO(f"{token}\n")),
+                        redirect_stderr(err_buf),
+                    ):
+                        rc_live = telegram_pairing.main(
+                            ["--tenant", "live", "--run-dir", str(run_dir), "--token-stdin", "--chat-id", "12345"]
+                        )
+                    self.assertEqual(rc_live, 2)
+                    self.assertIn("telegram_hui", err_buf.getvalue())
+                    self.assertEqual(fake_api.get_me_calls, calls_before)
+                finally:
+                    live_proc.kill()
+                    live_proc.wait(timeout=5)
+                    (run_dir / "telegram_hui.pid").unlink(missing_ok=True)
+                    _identity_path(run_dir / "telegram_hui.pid").unlink(missing_ok=True)
+
+            # 4. Non-loopback TELEGRAM_API_BASE refused with exit 2
+            with patch.dict(
+                os.environ,
+                {
+                    "H_MESH_STATE_DIR": str(state_root),
+                    "TELEGRAM_API_BASE": "https://evil.example.com",
+                },
+                clear=False,
+            ):
+                err_buf = io.StringIO()
+                with patch.object(sys, "stdin", io.StringIO(f"{token}\n")), redirect_stderr(err_buf):
+                    rc_ext = telegram_pairing.main(
+                        ["--tenant", "ext", "--run-dir", str(run_dir), "--token-stdin", "--chat-id", "12345"]
+                    )
+                self.assertEqual(rc_ext, 2)
+                self.assertNotIn(token, err_buf.getvalue())
+
+        # 5. Bot API HTTP 401 failure redacts bot token from stderr
+        with tempfile.TemporaryDirectory() as td, _FakeTelegramApi(token=token, fail_status=401) as failing_api:
+            with patch.dict(
+                os.environ,
+                {
+                    "H_MESH_STATE_DIR": str(Path(td) / "state"),
+                    "TELEGRAM_API_BASE": failing_api.base_url,
+                },
+                clear=False,
+            ):
+                err_buf = io.StringIO()
+                with patch.object(sys, "stdin", io.StringIO(f"{token}\n")), redirect_stderr(err_buf):
+                    rc_401 = telegram_pairing.main(
+                        ["--tenant", "authfail", "--run-dir", str(Path(td) / "run"), "--token-stdin", "--chat-id", "12345"]
+                    )
+                self.assertEqual(rc_401, 1)
+                self.assertIn("HTTP 401", err_buf.getvalue())
+                self.assertNotIn(token, err_buf.getvalue())
+
+    def test_setup_and_bootstrap_scripts_accept_hui_and_enforce_positive_chat_ids(self):
+        # Extract and run normalize_telegram_mode + finalize_telegram from setup.sh
+        setup_text = (REPO_ROOT / "setup.sh").read_text(encoding="utf-8")
+        m_setup = re.search(
+            r"(normalize_telegram_mode\(\).*?^finalize_telegram\(\).*?^\})",
+            setup_text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m_setup)
+        setup_funcs = m_setup.group(1)
+
+        r_ok = subprocess.run(
+            [
+                "bash",
+                "-c",
+                setup_funcs
+                + '\nTELEGRAM_MODE=" HUI "; TELEGRAM_BOT_TOKEN="123:abc"; TELEGRAM_CHAT_ID="111, 222"; TELEGRAM_VOICE="1"'
+                + '\nfinalize_telegram; printf "%s|%s\\n" "$TELEGRAM_MODE" "$TELEGRAM_VOICE"',
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("hui|", r_ok.stdout)
+
+        for bad_chat in ("-100123", "0", "111,-222", "0123"):
+            r_bad = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    setup_funcs
+                    + f'\nTELEGRAM_MODE="hui"; TELEGRAM_BOT_TOKEN="123:abc"; TELEGRAM_CHAT_ID="{bad_chat}"; finalize_telegram',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, f"setup.sh should reject {bad_chat!r} in hui mode")
+
+        # Extract and run normalize_telegram_mode + validate_telegram_chat_id from container/bootstrap.sh
+        boot_text = (REPO_ROOT / "container" / "bootstrap.sh").read_text(encoding="utf-8")
+        m_boot = re.search(
+            r"(normalize_telegram_mode\(\).*?^validate_telegram_chat_id\(\).*?^\})",
+            boot_text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m_boot)
+        boot_funcs = m_boot.group(1)
+
+        r_boot_ok = subprocess.run(
+            [
+                "bash",
+                "-c",
+                boot_funcs
+                + '\nm="$(normalize_telegram_mode " HUI ")" && [ "$m" = "hui" ] && validate_telegram_chat_id "111, 222" "$m"',
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_boot_ok.returncode, 0, r_boot_ok.stderr)
+
+        for bad_chat in ("-100123", "-55", "0", "111,-222", "0123"):
+            r_boot_bad = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    boot_funcs + f'\nvalidate_telegram_chat_id "{bad_chat}" "hui"',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_boot_bad.returncode, 0, f"bootstrap.sh should reject {bad_chat!r} in hui mode")
+
+
+if __name__ == "__main__":
+    unittest.main()

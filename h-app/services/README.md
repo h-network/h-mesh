@@ -22,10 +22,13 @@ Nothing per-request (e.g. `agentlifecycle`) and nothing CLI-invoked (e.g.
 without Telegram. A complete `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` pair also
 enables the API and selects which Telegram client runs via `TELEGRAM_MODE`:
 empty or `classic` (default) starts `telegram_bot` and `session`; `headless`
-starts `telegram_headless` only (no `telegram_bot` or `session`); `off`
-explicitly disables all Telegram daemons even if credentials remain in a
-lower-precedence config layer; any other non-empty value fails closed with
-`DaemonError`. Both `setup.sh` and `h-mesh start`
+starts `telegram_headless` only (no `telegram_bot` or `session`); `hui` starts
+`telegram_hui` only (an isolated `python -I -u` launcher for
+`h_ui.surfaces.telegram_office` enforcing positive private chat IDs and a narrow
+allowlisted environment, with no `telegram_bot`, `telegram_headless`, or
+`session`); `off` explicitly disables all Telegram daemons even if credentials
+remain in a lower-precedence config layer; any other non-empty value fails
+closed with `DaemonError`. Both `setup.sh` and `h-mesh start`
 call `stop_disabled_daemons()` before starting the enabled set so switching
 modes stops the previous Telegram daemon(s) cleanly without two bots polling
 `getUpdates` against the same token. An API-only opt-in does not start those
@@ -62,6 +65,8 @@ itself at import from the same variable.
 | `tmux_reconciler.py` | Loads tmux configuration and runs `TmuxReconciler.run_forever()`. |
 | `telegram_bot.py` | `clients.telegram.bot.TelegramBot` classic polling client (`TELEGRAM_MODE=classic`/unset) |
 | `telegram_headless.py` | `clients.telegram_headless` AG-UI streaming polling client (`TELEGRAM_MODE=headless`) |
+| `telegram_hui.py` | Isolated `os.execve` launcher for `h_ui.surfaces.telegram_office` (`TELEGRAM_MODE=hui`, positive private chats only, allowlisted env) |
+| `telegram_pairing.py` | One-link `/start <nonce>` (or direct positive `--chat-id`) pairing helper for `TELEGRAM_MODE=hui`; refuses to run while any `telegram_*` poller is active and persists `0600` tenant env |
 | `web_console.py` | `clients.web.server.WebConsoleServer` HTTP/WS proxy server |
 | `interoffice_relay.py` | Always-on idle supervisor for recorded offices' reply SSE streams; see `modules/interoffice/README.md`. |
 | `session.py` | `modules.session.app` WebSocket daemon (tmux control-mode session door) |
