@@ -37,13 +37,17 @@ def _valid_xdg_config_home(raw: str | None) -> Path | None:
 
 
 def has_symlink_component(path: Path) -> bool:
-    """Return True if ``path`` or any of its existing parent components is a symlink."""
+    """Return True if ``path`` or any of its existing parent components is a symlink
+    or cannot be safely inspected (e.g. EACCES or ENAMETOOLONG)."""
     cur = Path(path.anchor) if path.anchor else Path(".")
     for part in path.parts:
         if part == path.anchor:
             continue
         cur = cur / part
-        if cur.is_symlink():
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
             return True
     return False
 
@@ -110,6 +114,19 @@ def _is_real_private_dir(xdg_base: Path, cli: str) -> Path | None:
         if st.st_uid != euid or stat.S_IMODE(st.st_mode) != 0o700:
             return None
     return target
+
+
+def private_default_dir(
+    cli: str,
+    *,
+    home_dir: str | Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Return ``h-agent``'s validated private default dir for ``cli`` if active, else ``None``."""
+    if cli not in _SUPPORTED_CLIS:
+        raise ValueError(f"unsupported cli: {cli!r}")
+    _home, xdg_base = _resolve_home_and_xdg(home_dir=home_dir, environ=environ)
+    return _is_real_private_dir(xdg_base, cli)
 
 
 def cli_config_dir(

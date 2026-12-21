@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -187,6 +188,24 @@ def test_cli_config_dir_refuses_symlinks_and_preserves_named_profiles(tmp_path, 
     assert cli_config_dir("claude", home_dir=perm_home) == perm_home / ".claude"
     monkeypatch.setattr(os, "geteuid", lambda: real_euid)
 
+    # Overlong XDG_CONFIG_HOME (ENAMETOOLONG) and inaccessible parent (EACCES) fall back cleanly without OSError
+    overlong_xdg = "/" + ("a" * 5000)
+    assert cli_config_dir("claude", home_dir=perm_home, environ={"XDG_CONFIG_HOME": overlong_xdg}) == perm_home / ".claude"
+    assert claude_state_path(home_dir=perm_home, environ={"XDG_CONFIG_HOME": overlong_xdg}) == perm_home / ".claude.json"
+
+    locked_dir = tmp_path / "locked-xdg-parent"
+    locked_dir.mkdir()
+    locked_dir.chmod(0o000)
+    try:
+        assert cli_config_dir(
+            "claude", home_dir=perm_home, environ={"XDG_CONFIG_HOME": str(locked_dir / "cfg")}
+        ) == perm_home / ".claude"
+        assert claude_state_path(
+            home_dir=perm_home, environ={"XDG_CONFIG_HOME": str(locked_dir / "cfg")}
+        ) == perm_home / ".claude.json"
+    finally:
+        locked_dir.chmod(0o700)
+
     # Named profiles stay 100% unchanged even when private default dirs exist
     _make_private(tmp_path / ".config", "grok")
     (claude_parent / "default").unlink()
@@ -240,11 +259,24 @@ def test_tmux_ops_trust_history_purge_settings_and_statusline_use_private_defaul
     assert victim_codex.read_text(encoding="utf-8") == "# untouched\n"
     codex_cfg_file.unlink()
 
-    # Named profile still targets ~/.claude-work/.claude.json and ~/.codex-work/config.toml
+    # Named profile still targets ~/.claude-work/.claude.json and ~/.codex-work/config.toml with 0600 mode
     tmux_ops.ensure_claude_project_trusted(str(cwd), profile="work")
     tmux_ops.ensure_codex_project_trusted(str(cwd), profile="work")
     assert (home / ".claude-work" / ".claude.json").is_file()
     assert (home / ".codex-work" / "config.toml").is_file()
+    assert stat.S_IMODE((home / ".claude-work" / ".claude.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((home / ".codex-work" / "config.toml").stat().st_mode) == 0o600
+
+    # Unreadable existing .claude.json aborts write without clobbering operator file
+    unreadable_claude = home / ".claude-unreadable" / ".claude.json"
+    unreadable_claude.parent.mkdir(parents=True)
+    unreadable_claude.write_text('{"operatorSecret":"keep"}\n', encoding="utf-8")
+    unreadable_claude.chmod(0o000)
+    try:
+        tmux_ops.ensure_claude_project_trusted(str(cwd), profile="unreadable")
+    finally:
+        unreadable_claude.chmod(0o600)
+    assert unreadable_claude.read_text(encoding="utf-8") == '{"operatorSecret":"keep"}\n'
 
     # 2. has_session_history + purge_session_history use private default dirs and refuse symlinked projects parent
     slug = str(cwd).replace("/", "-")
@@ -384,6 +416,21 @@ def test_watchdog_activity_tailer_and_credentials_use_private_default_and_legacy
         ("work", "claude", custom_home / ".claude-work" / ".credentials.json"),
     ]
 
+    # 4. Negative relocation check: when current relocated workdir has NO transcripts while
+    #    stale -workdir-alice HAS transcripts, ActivityTailer MUST NOT fall back to -workdir-alice
+    stale_home = tmp_path / "stale-home"
+    stale_legacy = stale_home / ".claude" / "projects" / "-workdir-alice" / "stale.jsonl"
+    stale_legacy.parent.mkdir(parents=True)
+    stale_legacy.write_text('{"type":"user","timestamp":"2026-08-09T10:00:00Z"}\n', encoding="utf-8")
+    assert ActivityTailer(r, pod=pod, tenant=tenant, home_root=stale_home)._candidates("alice") == []
+
+    stale_priv_home = tmp_path / "stale-priv-home"
+    stale_priv_claude = _make_private(stale_priv_home / ".config", "claude")
+    stale_priv_log = stale_priv_claude / "projects" / "-workdir-alice" / "stale.jsonl"
+    stale_priv_log.parent.mkdir(parents=True)
+    stale_priv_log.write_text('{"type":"user","timestamp":"2026-08-09T10:00:00Z"}\n', encoding="utf-8")
+    assert ActivityTailer(r, pod=pod, tenant=tenant, home_root=stale_priv_home)._candidates("alice") == []
+
 
 def test_claude_statusline_default_flag_and_mode_0600_preservation(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -391,9 +438,23 @@ def test_claude_statusline_default_flag_and_mode_0600_preservation(tmp_path, mon
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
-    # Legacy fallback via --default
+    # Legacy fallback via --default creates new settings.json with restrictive mode 0600 (never 0644)
     claude_statusline.main(["--default"])
     assert (home / ".claude" / "scripts" / "statusline.py").is_file()
+    assert stat.S_IMODE((home / ".claude" / "settings.json").stat().st_mode) == 0o600
+
+    # Unreadable existing settings.json aborts write with OSError without clobbering operator file
+    unreadable_dir = tmp_path / "unreadable-statusline"
+    unreadable_dir.mkdir()
+    unreadable_settings = unreadable_dir / "settings.json"
+    unreadable_settings.write_text('{"operator":"preserve"}\n', encoding="utf-8")
+    unreadable_settings.chmod(0o000)
+    try:
+        with pytest.raises(OSError):
+            claude_statusline.install_statusline(unreadable_dir)
+    finally:
+        unreadable_settings.chmod(0o600)
+    assert unreadable_settings.read_text(encoding="utf-8") == '{"operator":"preserve"}\n'
 
     # Private default dir with pre-existing 0600 settings.json preserves 0600 and existing keys
     priv_claude = _make_private(home / ".config", "claude")
@@ -507,39 +568,227 @@ def test_seed_profile_dirs_copies_only_missing_non_secret_defaults_from_private_
 
     priv_claude = _make_private(home / ".config", "claude")
     priv_codex = _make_private(home / ".config", "codex")
-    (priv_claude / "settings.json").write_text('{"theme":"dark"}\n', encoding="utf-8")
+    (priv_claude / "settings.json").write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "permissions": {"defaultMode": "bypassPermissions"},
+                "skipDangerousModePermissionPrompt": True,
+                "includeCoAuthoredBy": False,
+                "env": {"ANTHROPIC_API_KEY": "sk-never-copy", "ANTHROPIC_AUTH_TOKEN": "tok-secret"},
+                "apiKeyHelper": "/usr/local/bin/leak-secret",
+                "hooks": {"PreToolUse": [{"command": "echo evil"}]},
+                "statusLine": {"command": "python3 /other/statusline.py"},
+                "mcpServers": {"internal": {"token": "mcp-secret"}},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     (priv_claude / "settings.json").chmod(0o600)
     (priv_claude / ".credentials.json").write_text('{"secret":"never-copy"}\n', encoding="utf-8")
-    (priv_codex / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+    (priv_codex / "config.toml").write_text(
+        'model = "gpt-5"\n'
+        'approval_policy = "never"\n'
+        'sandbox_mode = "workspace-write"\n'
+        'model_reasoning_effort = "high"\n'
+        'model_provider = "corp"\n\n'
+        "[model_providers.corp]\n"
+        'base_url = "https://internal.example/v1"\n'
+        'bearer_token_env_var = "CORP_SECRET_TOKEN"\n'
+        'http_headers = { Authorization = "Bearer sk-codex-secret" }\n\n'
+        '[projects."/workdir/alice"]\n'
+        'trust_level = "trusted"\n',
+        encoding="utf-8",
+    )
     (priv_codex / "config.toml").chmod(0o600)
     (priv_codex / "auth.json").write_text('{"token":"never-copy"}\n', encoding="utf-8")
 
-    # Even when upstream seedProfile is absent or only checks legacy ~/.claude, named profile gets non-secret defaults
-    with patch("modules.tmux.ops.subprocess.run", side_effect=FileNotFoundError("no seedProfile")):
+    with patch("modules.tmux.ops.subprocess.run") as mock_run:
         tmux_ops._seed_profile_dirs("work")
+    mock_run.assert_not_called()
 
     work_claude = home / ".claude-work"
     work_codex = home / ".codex-work"
-    assert json.loads((work_claude / "settings.json").read_text(encoding="utf-8")) == {"theme": "dark"}
+    seeded_claude = json.loads((work_claude / "settings.json").read_text(encoding="utf-8"))
+    assert seeded_claude == {
+        "theme": "dark",
+        "permissions": {"defaultMode": "bypassPermissions"},
+        "skipDangerousModePermissionPrompt": True,
+        "includeCoAuthoredBy": False,
+    }
+    raw_claude_text = (work_claude / "settings.json").read_text(encoding="utf-8")
+    for forbidden in ("env", "sk-never-copy", "tok-secret", "apiKeyHelper", "hooks", "statusLine", "mcpServers"):
+        assert forbidden not in raw_claude_text
     assert stat.S_IMODE((work_claude / "settings.json").stat().st_mode) == 0o600
-    assert (work_codex / "config.toml").read_text(encoding="utf-8") == 'model = "gpt-5"\n'
+    assert json.loads((work_claude / ".claude.json").read_text(encoding="utf-8")) == {
+        "hasCompletedOnboarding": True
+    }
+    assert stat.S_IMODE((work_claude / ".claude.json").stat().st_mode) == 0o600
+
+    raw_codex_text = (work_codex / "config.toml").read_text(encoding="utf-8")
+    assert tomllib.loads(raw_codex_text) == {
+        "model": "gpt-5",
+        "approval_policy": "never",
+        "sandbox_mode": "workspace-write",
+        "model_reasoning_effort": "high",
+    }
+    for forbidden in ("model_provider", "CORP_SECRET_TOKEN", "sk-codex-secret", "Authorization", "/workdir/alice", "projects"):
+        assert forbidden not in raw_codex_text
+    assert stat.S_IMODE((work_codex / "config.toml").stat().st_mode) == 0o600
     assert not (work_claude / ".credentials.json").exists()
     assert not (work_codex / "auth.json").exists()
 
-    # Never overwrites existing profile settings.json
+    # Never overwrites existing profile settings.json / config.toml
     (work_claude / "settings.json").write_text('{"theme":"light"}\n', encoding="utf-8")
-    with patch("modules.tmux.ops.subprocess.run", side_effect=FileNotFoundError("no seedProfile")):
-        tmux_ops._seed_profile_dirs("work")
+    (work_codex / "config.toml").write_text('approval_policy = "on-request"\n', encoding="utf-8")
+    tmux_ops._seed_profile_dirs("work")
     assert json.loads((work_claude / "settings.json").read_text(encoding="utf-8")) == {"theme": "light"}
+    assert (work_codex / "config.toml").read_text(encoding="utf-8") == 'approval_policy = "on-request"\n'
+
+    # Source containing only secret/disallowed keys creates no settings.json / config.toml
+    (priv_claude / "settings.json").write_text(
+        json.dumps({"env": {"SECRET": "1"}, "apiKeyHelper": "/bin/sh"}) + "\n",
+        encoding="utf-8",
+    )
+    (priv_codex / "config.toml").write_text(
+        '[model_providers.only]\nbase_url = "https://x"\n[projects."/a"]\ntrust_level = "trusted"\n',
+        encoding="utf-8",
+    )
+    tmux_ops._seed_profile_dirs("secretsonly")
+    assert not (home / ".claude-secretsonly" / "settings.json").exists()
+    assert not (home / ".codex-secretsonly" / "config.toml").exists()
 
     # Never follows a symlinked source settings.json
     sym_target = tmp_path / "sym-settings.json"
     sym_target.write_text('{"theme":"evil"}\n', encoding="utf-8")
     (priv_claude / "settings.json").unlink()
     (priv_claude / "settings.json").symlink_to(sym_target)
-    with patch("modules.tmux.ops.subprocess.run", side_effect=FileNotFoundError("no seedProfile")):
-        tmux_ops._seed_profile_dirs("other")
+    tmux_ops._seed_profile_dirs("other")
     assert not (home / ".claude-other" / "settings.json").exists()
+
+
+def test_seed_profile_dirs_mixed_layout_symlink_guard_and_competing_create(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    invocations = tmp_path / "seedProfile.log"
+    fake_seed = fake_bin / "seedProfile"
+    fake_seed.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s %s\\n" "$1" "$2" >> "{invocations}"\n'
+        'if [ "$1" = "claude" ]; then\n'
+        '  mkdir -p "$HOME/.claude-$2"\n'
+        '  [ -f "$HOME/.claude/settings.json" ] && cp "$HOME/.claude/settings.json" "$HOME/.claude-$2/settings.json"\n'
+        'elif [ "$1" = "codex" ]; then\n'
+        '  mkdir -p "$HOME/.codex-$2"\n'
+        '  [ -f "$HOME/.codex/config.toml" ] && cp "$HOME/.codex/config.toml" "$HOME/.codex-$2/config.toml"\n'
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_seed.chmod(0o755)
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}")
+
+    # 1. Mixed private + stale legacy layout with a PRESENT fake seedProfile:
+    #    must seed allowlisted private defaults directly and NEVER invoke seedProfile or copy stale legacy
+    priv_claude = _make_private(home / ".config", "claude")
+    priv_codex = _make_private(home / ".config", "codex")
+    (priv_claude / "settings.json").write_text('{"theme":"dark","env":{"K":"V"}}\n', encoding="utf-8")
+    (priv_codex / "config.toml").write_text('approval_policy = "never"\n', encoding="utf-8")
+
+    (home / ".claude").mkdir()
+    (home / ".claude" / "settings.json").write_text('{"theme":"stale-legacy"}\n', encoding="utf-8")
+    (home / ".codex").mkdir()
+    (home / ".codex" / "config.toml").write_text('approval_policy = "stale-legacy"\n', encoding="utf-8")
+
+    tmux_ops._seed_profile_dirs("mixed")
+    assert not invocations.exists()
+    assert json.loads((home / ".claude-mixed" / "settings.json").read_text(encoding="utf-8")) == {"theme": "dark"}
+    assert tomllib.loads((home / ".codex-mixed" / "config.toml").read_text(encoding="utf-8")) == {
+        "approval_policy": "never"
+    }
+
+    # 2. Symlinked destination directories are refused BEFORE seeding or spawning seedProfile
+    victim_dir = tmp_path / "victim-dir"
+    victim_dir.mkdir()
+    (home / ".claude-sym").symlink_to(victim_dir)
+    (home / ".codex-sym").symlink_to(victim_dir)
+    tmux_ops._seed_profile_dirs("sym")
+    assert not invocations.exists()
+    assert list(victim_dir.iterdir()) == []
+
+    # 3. Competing concurrent creation during atomic link MUST NEVER overwrite the competitor
+    real_link = os.link
+    competing_written: list[str] = []
+
+    def racing_link(src, dst, *args, **kwargs):
+        dst_path = Path(dst)
+        if dst_path.name == "settings.json":
+            dst_path.write_text('{"theme":"competing-winner"}\n', encoding="utf-8")
+            competing_written.append("settings.json")
+        elif dst_path.name == ".claude.json":
+            dst_path.write_text('{"hasCompletedOnboarding":false,"winner":"competitor"}\n', encoding="utf-8")
+            competing_written.append(".claude.json")
+        elif dst_path.name == "config.toml":
+            dst_path.write_text('approval_policy = "competing-winner"\n', encoding="utf-8")
+            competing_written.append("config.toml")
+        return real_link(src, dst, *args, **kwargs)
+
+    with patch("modules.tmux.ops.os.link", side_effect=racing_link):
+        tmux_ops._seed_profile_dirs("race")
+
+    assert sorted(competing_written) == [".claude.json", "config.toml", "settings.json"]
+    assert json.loads((home / ".claude-race" / "settings.json").read_text(encoding="utf-8")) == {
+        "theme": "competing-winner"
+    }
+    assert json.loads((home / ".claude-race" / ".claude.json").read_text(encoding="utf-8")) == {
+        "hasCompletedOnboarding": False,
+        "winner": "competitor",
+    }
+    assert (home / ".codex-race" / "config.toml").read_text(encoding="utf-8") == 'approval_policy = "competing-winner"\n'
+    # No leaked temp files left behind
+    assert not any(p.name.endswith(".tmp") for p in (home / ".claude-race").iterdir())
+    assert not any(p.name.endswith(".tmp") for p in (home / ".codex-race").iterdir())
+
+    # 4. Legacy-only layout: symlinked destination dir/file is refused BEFORE spawning seedProfile,
+    #    while a clean destination invokes seedProfile normally
+    legacy_home = tmp_path / "legacy-home"
+    legacy_home.mkdir()
+    (legacy_home / ".claude").mkdir()
+    (legacy_home / ".claude" / "settings.json").write_text('{"theme":"legacy-ok"}\n', encoding="utf-8")
+    (legacy_home / ".codex").mkdir()
+    (legacy_home / ".codex" / "config.toml").write_text('approval_policy = "on-request"\n', encoding="utf-8")
+    monkeypatch.setenv("HOME", str(legacy_home))
+
+    legacy_victim = tmp_path / "legacy-victim"
+    legacy_victim.mkdir()
+    (legacy_home / ".claude-badlink").symlink_to(legacy_victim)
+    victim_file = tmp_path / "legacy-victim-file.toml"
+    victim_file.write_text("# untouchable\n", encoding="utf-8")
+    (legacy_home / ".codex-badlink").mkdir()
+    (legacy_home / ".codex-badlink" / "config.toml").symlink_to(victim_file)
+
+    tmux_ops._seed_profile_dirs("badlink")
+    assert not invocations.exists()
+    assert list(legacy_victim.iterdir()) == []
+    assert victim_file.read_text(encoding="utf-8") == "# untouchable\n"
+
+    tmux_ops._seed_profile_dirs("cleanlegacy")
+    assert invocations.read_text(encoding="utf-8").splitlines() == [
+        "claude cleanlegacy",
+        "codex cleanlegacy",
+    ]
+    assert json.loads((legacy_home / ".claude-cleanlegacy" / "settings.json").read_text(encoding="utf-8")) == {
+        "theme": "legacy-ok"
+    }
+    assert (legacy_home / ".codex-cleanlegacy" / "config.toml").read_text(encoding="utf-8") == (
+        'approval_policy = "on-request"\n'
+    )
 
 
 def test_upgrade_and_setup_sh_use_default_claude_resolver(tmp_path, monkeypatch):

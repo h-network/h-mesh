@@ -69,17 +69,6 @@ def _reject_symlinks(config_dir: Path) -> None:
             raise ValueError(f"expected regular file, found non-file: {file_path}")
 
 
-def _is_private_config_dir(config_dir: Path) -> bool:
-    if config_dir.parts[-4:] == ("h-agent", "accounts", "claude", "default"):
-        return True
-    try:
-        if config_dir.exists() and (stat.S_IMODE(config_dir.stat().st_mode) & 0o077) == 0:
-            return True
-    except OSError:
-        pass
-    return False
-
-
 def _copy_if_different(src: Path, dst: Path) -> bool:
     desired = src.read_bytes()
     if dst.exists() and dst.read_bytes() == desired:
@@ -93,20 +82,21 @@ def _merge_statusline_setting(settings_path: Path, script_path: Path) -> bool:
     base image's own seeded defaults, or anything an operator added by
     hand) is preserved untouched, same as h-agent's own installer merges
     settings.json without clobbering it. Always writes atomically via a unique
-    temp file, preserving existing file permissions (or using mode 0600 for
-    private h-agent account settings on first creation)."""
+    temp file, preserving existing file permissions (or using mode 0600 on
+    first creation) and aborting on unreadable existing files."""
     data: dict = {}
     mode: int
     if settings_path.exists():
         mode = stat.S_IMODE(settings_path.stat().st_mode)
+        raw_text = settings_path.read_text(encoding="utf-8")
         try:
-            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+            loaded = json.loads(raw_text)
             if isinstance(loaded, dict):
                 data = loaded
-        except (json.JSONDecodeError, OSError):
+        except json.JSONDecodeError:
             pass
     else:
-        mode = 0o600 if _is_private_config_dir(settings_path.parent) else 0o644
+        mode = 0o600
 
     desired = {"type": "command", "command": f"python3 {shlex.quote(str(script_path))}"}
     if data.get("statusLine") == desired:

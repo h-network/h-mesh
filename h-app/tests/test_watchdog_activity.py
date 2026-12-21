@@ -76,6 +76,10 @@ def _wd(agent: str) -> str:
     return get_agent_workdir(agent)
 
 
+def _claude_slug(agent: str) -> str:
+    return _wd(agent).replace("/", "-")
+
+
 def _write_lines(path: Path, records: list) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(record) + "\n" for record in records))
@@ -96,7 +100,7 @@ class ActivityTailerTests(unittest.TestCase):
 
     def test_claude_tailer_reads_only_new_bytes_and_never_emits_content(self):
         r = FakeRedis()
-        session = self.tmp_path / ".claude" / "projects" / "-workdir-sme-2" / "one.jsonl"
+        session = self.tmp_path / ".claude" / "projects" / _claude_slug("sme-2") / "one.jsonl"
         _write_lines(
             session,
             [
@@ -154,7 +158,7 @@ class ActivityTailerTests(unittest.TestCase):
 
     def test_newest_session_starts_at_zero_instead_of_reusing_old_offset(self):
         r = FakeRedis()
-        directory = self.tmp_path / ".claude" / "projects" / "-workdir-sme-2"
+        directory = self.tmp_path / ".claude" / "projects" / _claude_slug("sme-2")
         old = directory / "old.jsonl"
         new = directory / "new.jsonl"
         _write_lines(old, [{"type": "user", "timestamp": "old"}])
@@ -177,7 +181,7 @@ class ActivityTailerTests(unittest.TestCase):
 
     def test_switching_back_to_prior_session_resumes_its_saved_offset(self):
         r = FakeRedis()
-        directory = self.tmp_path / ".claude" / "projects" / "-workdir-sme-2"
+        directory = self.tmp_path / ".claude" / "projects" / _claude_slug("sme-2")
         old = directory / "old.jsonl"
         new = directory / "new.jsonl"
         _write_lines(old, [{"type": "user", "timestamp": "old-first"}])
@@ -196,7 +200,7 @@ class ActivityTailerTests(unittest.TestCase):
 
     def test_activity_offset_migrates_original_single_path_shape(self):
         r = FakeRedis()
-        session = self.tmp_path / ".claude" / "projects" / "-workdir-sme-2" / "one.jsonl"
+        session = self.tmp_path / ".claude" / "projects" / _claude_slug("sme-2") / "one.jsonl"
         first = json.dumps({"type": "user", "timestamp": "already-read"}) + "\n"
         second = json.dumps({"type": "user", "timestamp": "new"}) + "\n"
         session.parent.mkdir(parents=True, exist_ok=True)
@@ -314,7 +318,7 @@ class ActivityTailerTests(unittest.TestCase):
     def test_agy_agent_has_empty_stream_even_when_an_old_claude_session_exists(self):
         r = FakeRedis()
         r.values[prefix(POD, TENANT, "sme-2", "launch")] = "agy"
-        stale = self.tmp_path / ".claude" / "projects" / "-workdir-sme-2" / "stale.jsonl"
+        stale = self.tmp_path / ".claude" / "projects" / _claude_slug("sme-2") / "stale.jsonl"
         _write_lines(stale, [{"type": "user", "message": "must not appear"}])
         ActivityTailer(r, pod=POD, tenant=TENANT, home_root=self.tmp_path).poll()
         self.assertEqual(_events(r), [])
@@ -366,7 +370,7 @@ class ActivityTailerTests(unittest.TestCase):
         usage tracking for an agent forever, with nothing to find it by.
         Must be observable."""
         r = FakeRedis(fail_eval=True)
-        session = self.tmp_path / ".claude" / "projects" / "-workdir-sme-2" / "one.jsonl"
+        session = self.tmp_path / ".claude" / "projects" / _claude_slug("sme-2") / "one.jsonl"
         _write_lines(session, [
             {
                 "type": "assistant",

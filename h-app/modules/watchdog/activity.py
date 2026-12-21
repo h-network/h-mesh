@@ -400,13 +400,11 @@ class ActivityTailer:
             return [(path, "agy")] if path.is_file() else []
         profile = self._profile(agent)
         home_arg = self.home_root if self._explicit_home_root else None
-        claude_base = cli_config_dir("claude", profile, home_dir=home_arg) / "projects"
-        slug = get_agent_workdir(agent).replace("/", "-")
-        claude = claude_base / slug
-        if not claude.is_dir():
-            fallback = claude_base / f"-workdir-{agent}"
-            if fallback.is_dir():
-                claude = fallback
+        claude = (
+            cli_config_dir("claude", profile, home_dir=home_arg)
+            / "projects"
+            / get_agent_workdir(agent).replace("/", "-")
+        )
         codex = cli_config_dir("codex", profile, home_dir=home_arg) / "sessions"
         candidates = []
         if cli in (None, "claude"):
