@@ -529,7 +529,7 @@ class _HookedRedis:
 
 
 class EventsCursorTests(TelegramOfficeCase):
-    SNAPSHOTS = (("/agents", "hkeys"), ("/agents/alice", "hgetall"), ("/alerts", "xrange"))
+    SNAPSHOTS = (("/agents", "hkeys"), ("/agents/alice", "hexists"), ("/alerts", "xrange"))
 
     def hooked_app(self, method, hook):
         return create_app(
@@ -576,6 +576,32 @@ class EventsCursorTests(TelegramOfficeCase):
         schemas = self.jcall("GET", "/openapi.json")[1]["components"]["schemas"]
         for name in ("AgentsResponse", "AgentStatusResponse", "AlertsResponse"):
             self.assertIn("events_cursor", schemas[name]["properties"], name)
+
+
+class EventsCursorHelperTests(unittest.TestCase):
+    class Stream:
+        def __init__(self, newest=None, fail=False):
+            self.newest, self.fail = newest, fail
+
+        def xrevrange(self, key, max="+", min="-", count=None):
+            if self.fail:
+                raise redis.exceptions.ConnectionError("down")
+            return [(self.newest, {})] if self.newest else []
+
+        xrange = xrevrange
+
+    def test_the_newest_id_is_returned_and_an_empty_stream_is_none(self):
+        self.assertEqual(server_module._events_cursor(self.Stream(b"1700000000000-3"), "k"), "1700000000000-3")
+        self.assertIsNone(server_module._events_cursor(self.Stream(), "k"))
+
+    def test_an_unreadable_stream_and_the_maximal_id_are_none_never_a_resume_point(self):
+        self.assertIsNone(server_module._events_cursor(self.Stream(fail=True), "k"))
+        maximal = b"18446744073709551615-18446744073709551615"
+        self.assertIsNone(server_module._events_cursor(self.Stream(maximal), "k"))
+        self.assertEqual(
+            server_module._events_cursor(self.Stream(b"18446744073709551615-18446744073709551614"), "k"),
+            "18446744073709551615-18446744073709551614",
+        )
 
 
 class DeliveryTraceTests(TelegramOfficeCase):

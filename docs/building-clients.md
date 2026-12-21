@@ -102,8 +102,8 @@ has no side effects. For the operator token:
   "caller": {"role": "operator", "participant": null, "kinds": ["*"]},
   "grants": {
     "office_grants": ["overview", "agents_read", "agents_admin", "providers", "board_read",
-      "board_write", "documents", "usage", "alerts", "messages_feed", "broadcast",
-      "offices", "coops", "terminal_watch"],
+      "board_write", "documents", "usage", "alerts", "messages_feed", "events_stream",
+      "deliveries", "broadcast", "offices", "coops", "terminal_watch"],
     "target_grants_by_port_type": {
       "headless": ["submit", "cancel", "contexts", "attachments"],
       "openshell": ["submit", "cancel", "contexts", "attachments"],
@@ -222,10 +222,14 @@ data: {"cursor":"1723150000000-0", ...record...}
   and the runs stream have no paged `GET`. For `/events/stream`, take a snapshot
   from `GET /agents`, `GET /agents/{agent}` or `GET /alerts`: each returns
   `events_cursor`, the newest `/events/stream` id read *before* the snapshot, so
-  `/events/stream?after=<events_cursor>` (no `after` when it is `null`) misses
-  nothing; de-duplicate the replay by `cursor`, `alert_id`, `(stream_id,
-  destination)` and `(agent, stream_id, sequence)`. The runs stream reconnects
-  without a cursor and de-duplicates against `GET /deliveries/{stream_id}`. `docs/telegram-office-api.md` section 4 has the
+  `/events/stream?after=<events_cursor>` misses nothing (omit `after` when it is
+  `null`, meaning empty or unreadable: never send it blank; keep the **first**
+  `events_cursor` if the recovery takes several reads; the replay covers only
+  entries after it, so an active run is recovered from its own runs stream); de-duplicate the replay by `cursor`, `alert_id`, `(stream_id,
+  destination)` and `(agent, stream_id, sequence)`; an alert stored before the
+  upgrade has no `alert_id`. The runs stream reconnects without a cursor and
+  de-duplicates by `(agent, stream_id, sequence)`; `GET /deliveries/{stream_id}`
+  says where a message you sent is, and carries no run sequences. `docs/telegram-office-api.md` section 4 has the
   stream-by-stream table. `0-0`, the oldest retained cursor and any cursor on an
   empty stream resume normally.
 - While idle the server sends the comment line `: keepalive` every 3 seconds.

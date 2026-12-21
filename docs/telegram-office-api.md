@@ -163,11 +163,19 @@ cursor is a normal HTTP error and never an error frame inside a `200` stream:
 `GET /agents/{agent}` and `GET /alerts` each return `events_cursor`: the newest
 `/events/stream` id, read **before** the snapshot itself. Open
 `/events/stream?after=<events_cursor>` right after the snapshot and nothing that
-happened during or after it is missed. When `events_cursor` is `null` the
-`events` stream was empty: open `/events/stream` **without** `?after=`. The
+happened during or after it is missed. `?after=` replays only entries strictly
+*after* that tail: it does not bring back run events retained before it, so a
+run that was active at the snapshot is recovered from its own
+`/agents/{agent}/runs/stream`. `events_cursor: null` means the `events` stream
+was empty **or** its newest id could not be read (or is the unusable maximal
+id): in both cases open `/events/stream` **without** `?after=`, never with a
+blank or stale one. If the recovery takes several `GET`s or pages, keep the
+**first** `events_cursor` you received (`null` stays `null`); a later one, say
+from `/alerts` after `/agents`, can skip a presence change between the two reads. The
 replay may repeat state the snapshot already shows, so dedup (section 3):
 `message` by `(stream_id, destination)`, `run` by `(agent, stream_id, sequence)`,
-`alert` by `alert_id`, anything on one stream by `cursor`. The cursor is only
+`alert` by `alert_id` (an alert stored before the upgrade has none: dedup it by
+`cursor`, or `(ts, kind, agent)`), anything on one stream by `cursor`. The cursor is only
 valid for `/events/stream`; ids are per stream. Answered `410` on that cursor,
 take a fresh snapshot and start again.
 
@@ -266,13 +274,14 @@ Two supported paths; both stay.
    `source` and `in_reply_to`.
 2. **A dedicated enrolled participant (recommended for what ships).** Enrol one
    participant for the front end, send with `"as": "<participant>"` and read
-   `GET /agents/<participant>/messages`. On a published door `as` requires
+   `GET /agents/<participant>/messages`. On a published door an operator's `as` requires
    `kid` and `sig` (the signed envelope), so the front end holds a key, not just
-   the token, and its mailbox is its own. Pair it with a cooperation token to
-   give it only `Message` sends and its own mailbox.
+   the token, and its mailbox is its own. A cooperation token is the separate,
+   narrower route: it is bound to its participant, needs no `kid` or `sig`, and
+   allows only `Message` sends and that participant's own mailbox.
 
-Office identity is `instance_id` (`<pod>/<tenant>`, in `GET /whoami` and
-`GET /capabilities`); a client should not invent its own.
+Office identity is `<pod>/<tenant>`: `office` in `GET /whoami`, and `office` and
+`instance_id` in `GET /capabilities`. A client should not invent its own.
 
 ## 9. Grants, and what `/events/stream` needs
 
@@ -299,7 +308,7 @@ only some grants until the server filters events per grant.
 | `DELETE /agents/{agent}` (retire) | `agents_admin` | no | `202 {agent, stream_id}` |
 | `POST /agents/host/envelopes` | `agents_admin` | **yes** | kind `PauseAgent` or `ResumeAgent`, `payload: {"agent": "<target>"}` |
 | `POST /agents/all/envelopes` | `broadcast` | **yes** | broadcast, below |
-| `POST /agents/{agent}/board` | `board_write` | no | body may carry a client-chosen 32-hex `id`; `409` if that ticket exists, so a retry with the same `id` is safe |
+| `POST /agents/{agent}/board` | `board_write` | no | body may carry a client-chosen 32-hex `id`; `409` only once a ticket with that `id` is already on the board (see below) |
 
 Hire, retire, pause and resume only **queue** a request for the host: confirm it
 took effect by reading `GET /agents` or `GET /agents/{agent}` (roster, `paused`,
@@ -307,9 +316,17 @@ took effect by reading `GET /agents` or `GET /agents/{agent}` (roster, `paused`,
 writes have no `Idempotency-Key` and no lookup by key; a retry of an envelope
 `POST` with the same key within 24 h returns the original `202`.
 
+**Board creation is not safe to retry automatically.** The `409` for a repeated
+`id` fires only for a ticket that is already materialized and visible on the
+board. The create is first queued as an `AddTicket`, and the board appends it
+unconditionally, so a retry sent while the first is still queued is accepted
+and can add the ticket twice. A client must **not** retry board creation by
+itself after an uncertain outcome (timeout, lost `202`): read
+`GET /agents/{agent}/board` and look for the `id` first.
+
 **Broadcast fan-out.** `all` reaches every enrolled registry member except the
-sender (`core/service.py`), the `host` port included, which ignores a plain
-`Message`. The server does not narrow it to a roster the client supplies. Copies
+sender (`core/service.py`), the `host` port included: `host` has no handler for a
+plain `Message`, so that copy is **dead-lettered** (`core/channels.py`). The server does not narrow it to a roster the client supplies. Copies
 can end differently: `GET /deliveries/{stream_id}` reports `partial`, and
 `GET /agents/{agent}/dead` shows the copies that dead-lettered.
 
@@ -318,18 +335,23 @@ can end differently: `GET /deliveries/{stream_id}` reports `partial`, and
 - **Hire** takes `cli` one of `claude`, `codex`, `agy`, `grok` and `port_type`
   one of `headless` (default), `tmux`, `openshell`; `model` and `effort`
   (`low`, `medium`, `high`) apply to headless and openshell only, `cwd` to
-  headless only. `GET /capabilities` is the live answer for a given target.
-- **Ticket `priority`** is free text (one non-empty line); it is stored as given
-  and defaults to `normal` when omitted. The server enforces no value list.
+  headless only. What one target supports comes from `GET /agents`,
+  `agent_details[].capabilities`; `GET /capabilities` describes the caller's
+  token and limits, not a target.
+- **Ticket `priority`** is free text (one non-empty line), trimmed; the server
+  enforces no value list. When omitted, the ticket created through
+  `POST /agents/{agent}/board` has `priority` `null`, not `normal`.
 - **`/new` is a context rotation**: send a `Message` whose `payload.context` is a
   fresh name. It is offered only when the target's capabilities say
   `supports_new_session` and `contexts` is granted, which is headless and
   openshell. A `tmux` agent has one terminal session and will not rotate.
 - **Runs** (headless and openshell): a run's identity is
-  `(agent, stream_id, sequence)`; the terminal event (`run.completed`,
-  `run.failed` or `run.cancelled`) carries status, duration and usage but **never
-  the final text**: read the reply from the mailbox. Cancel with
+  `(agent, stream_id, sequence)` (not `(run_id, sequence)`); the terminal event
+  (`run.completed`, `run.failed` or `run.cancelled`) carries a status and, when
+  the port has them, `duration_ms` and `usage` (both optional), but **never the
+  final text**: read the reply from the mailbox. Cancel with
   `POST /agents/{agent}/runs/{id}/cancel`, where `{id}` is the message's
   `stream_id` or the `run_id`.
-- **Alerts** carry one stable 32-hex `alert_id`, the same on `GET /alerts`,
-  `/alerts/stream` and `/events/stream`.
+- **Alerts** emitted from now on carry one stable 32-hex `alert_id`, the same on
+  `GET /alerts`, `/alerts/stream` and `/events/stream`. An alert stored before
+  the upgrade passes through unchanged, without one.
