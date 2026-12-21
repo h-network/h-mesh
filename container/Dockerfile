@@ -49,7 +49,8 @@ RUN apt-get update \
 # included) lands writable by the user that actually runs the container,
 # not root.
 RUN useradd --create-home --shell /bin/bash ubuntu \
-    && mkdir -p /app /opt/h-mesh /workdir /home/ubuntu/.h-mesh \
+    && mkdir -p /app /opt/h-mesh /workdir /home/ubuntu/.h-mesh /home/ubuntu/.config/h-agent \
+    && chmod 0700 /home/ubuntu/.config/h-agent \
     && chown -R ubuntu:ubuntu /app /opt/h-mesh /workdir /home/ubuntu
 
 COPY --chmod=0755 container/entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -109,10 +110,19 @@ RUN printf -- '--ipv4\n' > "$HOME/.curlrc"
 # 404ing downstream. Measured directly: renaming this one variable, with no
 # other change, is what fixed it -- distinguish that from a slow/flaky
 # network, which this was never actually about.
-ARG H_AGENT_INSTALLER_URL=https://raw.githubusercontent.com/h-network/h-agent/main/install.sh
-RUN curl -fsSL "$H_AGENT_INSTALLER_URL" -o /tmp/h-agent-install.sh \
-    || curl -fsSL "$H_AGENT_INSTALLER_URL" -o /tmp/h-agent-install.sh
-RUN bash /tmp/h-agent-install.sh && rm -f /tmp/h-agent-install.sh && command -v h-agent
+ARG H_AGENT_VERSION=main
+ARG H_AGENT_INSTALLER_URL=
+RUN url="${H_AGENT_INSTALLER_URL:-https://raw.githubusercontent.com/h-network/h-agent/${H_AGENT_VERSION}/install.sh}" \
+    && case "$url" in \
+        http://*|https://*) ;; \
+        *) echo "error: invalid h-agent installer URL: $url" >&2; exit 1 ;; \
+    esac \
+    && case "$url" in \
+        *[[:space:]]*) echo "error: installer URL must not contain whitespace" >&2; exit 1 ;; \
+    esac \
+    && (curl -fsSL --globoff --url "$url" -o /tmp/h-agent-install.sh \
+        || curl -fsSL --globoff --url "$url" -o /tmp/h-agent-install.sh)
+RUN H_AGENT_VERSION="$H_AGENT_VERSION" bash /tmp/h-agent-install.sh && rm -f /tmp/h-agent-install.sh && command -v h-agent
 
 # ⚠ modules/tmux/ops.py's _seed_profile_dirs says outright: "Unprofiled
 # agents need nothing -- they read ~/.claude directly, which the image
@@ -125,12 +135,52 @@ RUN bash /tmp/h-agent-install.sh && rm -f /tmp/h-agent-install.sh && command -v 
 # profiled accounts) copies settings.json from this same live dir at hire
 # time, so seeding it once here covers both the default and every profiled
 # account. `dark` matches the picker's own highlighted default.
-RUN python3 -c "\
-import json; \
-path = '$HOME/.claude/settings.json'; \
-data = json.load(open(path)); \
-data.setdefault('theme', 'dark'); \
-json.dump(data, open(path, 'w'), indent=2)"
+RUN python3 -c "$(printf '%s\n' \
+'import json, os, stat, tempfile' \
+'from pathlib import Path' \
+'home = Path(os.environ["HOME"])' \
+'priv = home / ".config" / "h-agent" / "accounts" / "claude" / "default" / "settings.json"' \
+'legacy = home / ".claude" / "settings.json"' \
+'def no_symlink(p):' \
+'    cur = Path(p.anchor) if p.anchor else Path(".")' \
+'    for part in p.parts:' \
+'        if part == p.anchor:' \
+'            continue' \
+'        cur = cur / part' \
+'        if cur.is_symlink():' \
+'            return False' \
+'    return True' \
+'if os.path.lexists(priv):' \
+'    if not no_symlink(priv) or not priv.is_file():' \
+'        raise SystemExit(f"refusing unsafe private settings path: {priv}")' \
+'    path = priv' \
+'elif os.path.lexists(legacy):' \
+'    if not no_symlink(legacy) or not legacy.is_file():' \
+'        raise SystemExit(f"refusing unsafe legacy settings path: {legacy}")' \
+'    path = legacy' \
+'elif priv.parent.is_dir() and no_symlink(priv.parent):' \
+'    path = priv' \
+'else:' \
+'    if not no_symlink(legacy):' \
+'        raise SystemExit(f"refusing unsafe legacy settings path: {legacy}")' \
+'    path = legacy' \
+'mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else (0o600 if path == priv else 0o644)' \
+'data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}' \
+'data.setdefault("theme", "dark")' \
+'path.parent.mkdir(parents=True, exist_ok=True)' \
+'fd, tmp = tempfile.mkstemp(prefix=".settings.json.", suffix=".tmp", dir=str(path.parent))' \
+'try:' \
+'    with os.fdopen(fd, "w", encoding="utf-8") as f:' \
+'        os.fchmod(f.fileno(), mode)' \
+'        json.dump(data, f, indent=2)' \
+'        f.write("\n")' \
+'    os.replace(tmp, path)' \
+'except BaseException:' \
+'    try:' \
+'        os.unlink(tmp)' \
+'    except OSError:' \
+'        pass' \
+'    raise')"
 
 # The doors bind every interface *inside* the container; a compose/`docker
 # run -p` mapping is the deliberate act that decides what actually leaves

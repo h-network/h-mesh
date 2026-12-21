@@ -14,6 +14,7 @@ from core.logging import log_record, mirror
 from core.policy import require_allowed
 from core.queues import admit_ingress
 from core.registry import COLLEAGUE_PORT_TYPES, TUI_PORT_TYPES, is_interoffice, is_member, members, port_type
+from lib.profile_env import cli_config_dir
 from modules.tmux import deliver_tmux, run_tmux
 from modules.watchdog.activity import ActivityTailer
 from modules.watchdog.presence import PresenceSampler
@@ -163,7 +164,7 @@ class Watchdog:
         ingress_max: int = 300,
         ack_loop_threshold: int = 3,
         ack_loop_window_seconds: float = 120,
-        home_root: str | Path = "/home/ubuntu",
+        home_root: str | Path | None = None,
     ):
         self.r = r
         self.pod = pod
@@ -181,7 +182,8 @@ class Watchdog:
         self.ingress_max = ingress_max
         self.ack_loop_threshold = ack_loop_threshold
         self.ack_loop_window_seconds = ack_loop_window_seconds
-        self.home_root = Path(home_root)
+        self._explicit_home_root = home_root is not None
+        self.home_root = Path(home_root) if home_root is not None else Path.home()
         self._reported_blocks: set[tuple[str, str, str]] = set()
 
     def _agents(self) -> list[str]:
@@ -1127,6 +1129,7 @@ class Watchdog:
                 continue
             profile = _text(self.r.get(prefix(self.pod, self.tenant, agent, "profile")))
             account = profile or "default"
+            home_arg = self.home_root if self._explicit_home_root else None
             if cli == "claude":
                 token_name = f"CLAUDE_OAUTH_TOKEN_{account.upper().replace('-', '_')}"
                 if os.environ.get(token_name):
@@ -1136,11 +1139,9 @@ class Watchdog:
                     # Known limit: presence cannot detect an expired or revoked
                     # token; that requires a remote authentication probe.
                     continue
-                directory = ".claude" if account == "default" else f".claude-{account}"
-                path = self.home_root / directory / ".credentials.json"
+                path = cli_config_dir("claude", account, home_dir=home_arg) / ".credentials.json"
             elif cli == "codex":
-                directory = ".codex" if account == "default" else f".codex-{account}"
-                path = self.home_root / directory / "auth.json"
+                path = cli_config_dir("codex", account, home_dir=home_arg) / "auth.json"
             else:
                 # agy has one non-relocatable account, regardless of profile.
                 account = "default"

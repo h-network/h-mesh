@@ -1359,7 +1359,7 @@ echo
 # Profiled accounts get it at hire time instead (their config dir doesn't
 # exist yet, until an agent using that profile is actually hired).
 echo "Installing claude statusline (context-usage progress bar)..."
-"$PYTHON" -m services.claude_statusline "$HOME/.claude"
+"$PYTHON" -m services.claude_statusline --default
 echo
 
 # 3. Verify Redis connection

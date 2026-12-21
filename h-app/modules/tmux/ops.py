@@ -8,6 +8,7 @@ import tempfile
 import shutil
 import subprocess
 import time
+import tomllib
 from pathlib import Path
 from typing import Set
 
@@ -18,7 +19,14 @@ from lib.git_identity import git_identity_env, restore_unmanaged_git_config_syst
 from lib.paths import (
     build_pane_path, ensure_workdir_ownership, get_agent_workdir, get_workdir_root, resolve_venv_bin,
 )
-from lib.profile_env import resolve_claude_profile_env
+from lib.profile_env import (
+    claude_state_path,
+    cli_config_dir,
+    has_symlink_component,
+    is_default_profile,
+    private_default_dir,
+    resolve_claude_profile_env,
+)
 from services.claude_statusline import install_statusline
 
 
@@ -321,6 +329,27 @@ Run `{cmd} --help` or `{cmd} <cmd> --help` for all commands and options.
 """
 
 
+def _atomic_write_file(target: Path, payload: bytes, *, mode: int) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(payload)
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
     """⚠ Trust is written where the CLI will read it, which the profile decides.
 
@@ -330,18 +359,30 @@ def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
     picker and sat on it, unreachable, while presence read `idle`.
     """
     try:
-        home_dir = os.environ.get("HOME", os.path.expanduser("~"))
-        if profile:
-            config_path = os.path.join(home_dir, f".claude-{profile}", ".claude.json")
-            os.makedirs(os.path.dirname(config_path), exist_ok=True)
-        else:
-            config_path = os.path.join(home_dir, ".claude.json")
+        config_path = claude_state_path(profile)
+        is_private = (
+            is_default_profile(profile)
+            and config_path.parent.parts[-4:] == ("h-agent", "accounts", "claude", "default")
+        )
+        if (
+            config_path.is_symlink()
+            or config_path.parent.is_symlink()
+            or (is_private and has_symlink_component(config_path))
+        ):
+            raise ValueError(f"refusing symlink path: {config_path}")
+        if config_path.exists() and not config_path.is_file():
+            raise ValueError(f"expected regular file: {config_path}")
+        os.makedirs(config_path.parent, exist_ok=True)
         data = {}
-        if os.path.exists(config_path):
+        mode = 0o600
+        if config_path.exists():
+            mode = stat.S_IMODE(config_path.stat().st_mode)
+            raw_text = config_path.read_text(encoding="utf-8")
             try:
-                with open(config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
+                loaded = json.loads(raw_text)
+                if isinstance(loaded, dict):
+                    data = loaded
+            except json.JSONDecodeError:
                 data = {}
 
         if "projects" not in data or not isinstance(data["projects"], dict):
@@ -353,8 +394,7 @@ def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
         data["projects"][cwd]["hasTrustDialogAccepted"] = True
         data["projects"][cwd]["hasCompletedProjectOnboarding"] = True
 
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        _atomic_write_file(config_path, (json.dumps(data, indent=2) + "\n").encode("utf-8"), mode=mode)
     except Exception as exc:
         # ⚠ Never raise into a delivery path — but never vanish either.
         # Silence here is how the profile-blind trust bug hid: seeding
@@ -367,29 +407,39 @@ def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
 def ensure_codex_project_trusted(cwd: str, profile: str | None = None) -> None:
     """Same as the Claude one: CODEX_HOME moves with the profile."""
     try:
-        home_dir = os.environ.get("HOME", os.path.expanduser("~"))
-        codex_dir = os.path.join(home_dir, f".codex-{profile}" if profile else ".codex")
+        codex_dir = cli_config_dir("codex", profile)
+        config_path = codex_dir / "config.toml"
+        is_private = (
+            is_default_profile(profile)
+            and codex_dir.parts[-4:] == ("h-agent", "accounts", "codex", "default")
+        )
+        if (
+            codex_dir.is_symlink()
+            or config_path.is_symlink()
+            or (is_private and has_symlink_component(config_path))
+        ):
+            raise ValueError(f"refusing symlink path: {config_path}")
+        if codex_dir.exists() and not codex_dir.is_dir():
+            raise ValueError(f"expected directory: {codex_dir}")
+        if config_path.exists() and not config_path.is_file():
+            raise ValueError(f"expected regular file: {config_path}")
         os.makedirs(codex_dir, exist_ok=True)
-        config_path = os.path.join(codex_dir, "config.toml")
 
         header = f'[projects."{cwd}"]'
         entry = f'{header}\ntrust_level = "trusted"\n'
 
-        if not os.path.exists(config_path):
-            with open(config_path, "w", encoding="utf-8") as f:
-                f.write(entry)
+        if not config_path.exists():
+            _atomic_write_file(config_path, entry.encode("utf-8"), mode=0o600)
             return
 
-        with open(config_path, "r", encoding="utf-8") as f:
-            content = f.read()
-
+        mode = stat.S_IMODE(config_path.stat().st_mode)
+        content = config_path.read_text(encoding="utf-8")
         if header in content:
             return
 
-        with open(config_path, "a", encoding="utf-8") as f:
-            if not content.endswith("\n"):
-                f.write("\n")
-            f.write(f"\n{entry}")
+        sep = "" if content.endswith("\n") else "\n"
+        updated = f"{content}{sep}\n{entry}"
+        _atomic_write_file(config_path, updated.encode("utf-8"), mode=mode)
     except Exception as exc:
         # ⚠ Never raise into a delivery path — but never vanish either.
         # Silence here is how the profile-blind trust bug hid: seeding
@@ -564,11 +614,10 @@ def has_session_history(
 ) -> bool:
     """Return True if prior session history exists for the given agent/CLI/profile."""
     home = Path(home_root) if home_root is not None else Path(os.environ.get("HOME", os.path.expanduser("~")))
-    suffix = f"-{profile}" if profile else ""
     cwd = get_agent_workdir(agent, cwd)
 
     if cli == "claude":
-        project_dir = home / f".claude{suffix}" / "projects" / cwd.replace("/", "-")
+        project_dir = cli_config_dir("claude", profile, home_dir=home_root) / "projects" / cwd.replace("/", "-")
         if not project_dir.is_dir():
             return False
         for p in project_dir.glob("*.jsonl"):
@@ -580,7 +629,7 @@ def has_session_history(
         return False
 
     elif cli == "codex":
-        sessions_dir = home / f".codex{suffix}" / "sessions"
+        sessions_dir = cli_config_dir("codex", profile, home_dir=home_root) / "sessions"
         if not sessions_dir.is_dir():
             return False
         for p in sessions_dir.glob("**/rollout-*.jsonl"):
@@ -713,7 +762,6 @@ def purge_session_history(
         except KeyError:
             raise PurgeError(f"invalid profile {profile!r}") from None
     home = Path(home_root) if home_root is not None else Path(os.environ.get("HOME", os.path.expanduser("~")))
-    suffix = f"-{profile}" if profile else ""
     cwd = get_agent_workdir(agent, cwd)
     if not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd or cwd == "/":
         raise PurgeError(f"refusing to purge for working directory {cwd!r}")
@@ -722,7 +770,10 @@ def purge_session_history(
         return 0
 
     if cli == "claude":
-        projects = home / f".claude{suffix}" / "projects"
+        claude_root = cli_config_dir("claude", profile, home_dir=home_root)
+        projects = claude_root / "projects"
+        if claude_root.is_symlink() or projects.is_symlink():
+            raise PurgeError(f"{projects} is a symlink; not following it")
         project_dir = projects / cwd.replace("/", "-")
         if project_dir.parent != projects or project_dir.name in ("", ".", ".."):
             raise PurgeError(f"refusing history path {project_dir}")
@@ -735,8 +786,9 @@ def purge_session_history(
         return sessions
 
     if cli == "codex":
-        sessions_dir = home / f".codex{suffix}" / "sessions"
-        if sessions_dir.is_symlink() or not sessions_dir.is_dir():
+        codex_root = cli_config_dir("codex", profile, home_dir=home_root)
+        sessions_dir = codex_root / "sessions"
+        if codex_root.is_symlink() or sessions_dir.is_symlink() or not sessions_dir.is_dir():
             return 0
         removed = 0
         for root, _dirs, files in os.walk(sessions_dir, followlinks=False):
@@ -797,23 +849,262 @@ def start_agent_command(
         return ["h-agent", cli, "--continue", *model_args]
 
 
-def _seed_profile_dirs(profile: str | None) -> None:
+_SAFE_PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_CLAUDE_SAFE_SCALAR_KEYS: dict[str, type] = {
+    "theme": str,
+    "skipDangerousModePermissionPrompt": bool,
+    "includeCoAuthoredBy": bool,
+    "cleanupPeriodDays": int,
+}
+_CODEX_SAFE_CONFIG_KEYS = frozenset({
+    "model",
+    "approval_policy",
+    "sandbox_mode",
+    "model_reasoning_effort",
+    "model_reasoning_summary",
+    "model_verbosity",
+    "hide_agent_reasoning",
+    "show_raw_agent_reasoning",
+    "disable_response_storage",
+    "file_opener",
+})
+_PROFILE_SEED_TARGETS: dict[str, tuple[str, ...]] = {
+    "claude": ("settings.json", ".claude.json", "skills", "agents", "CLAUDE.md"),
+    "codex": ("config.toml", "AGENTS.md"),
+}
+
+
+def _read_regular_file_nofollow(path: Path) -> bytes | None:
+    if has_symlink_component(path):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            return f.read()
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _atomic_create_file_exclusive(target: Path, payload: bytes, *, mode: int) -> bool:
+    """Atomically create ``target`` ONLY if absent (never replaces an existing file,
+    never follows symlinks at ``target``, and never publishes a partial file).
+    Returns True if created, False if ``target`` already existed."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(payload)
+        try:
+            os.link(tmp_path, target)
+            return True
+        except FileExistsError:
+            return False
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _extract_safe_claude_settings(raw: bytes) -> bytes | None:
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    filtered: dict[str, object] = {}
+    for key, expected_type in _CLAUDE_SAFE_SCALAR_KEYS.items():
+        if key not in parsed:
+            continue
+        val = parsed[key]
+        if expected_type is int and isinstance(val, bool):
+            continue
+        if isinstance(val, expected_type):
+            filtered[key] = val
+    perms = parsed.get("permissions")
+    if isinstance(perms, dict):
+        default_mode = perms.get("defaultMode")
+        if isinstance(default_mode, str):
+            filtered["permissions"] = {"defaultMode": default_mode}
+    if not filtered:
+        return None
+    return (json.dumps(filtered, indent=2) + "\n").encode("utf-8")
+
+
+def _format_toml_scalar(val: object) -> str | None:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val) if math.isfinite(val) else None
+    if isinstance(val, str):
+        # TOML 1.0 forbids unescaped U+007F in basic strings; json.dumps leaves it raw.
+        return json.dumps(val, ensure_ascii=False).replace("\x7f", "\\u007f")
+    return None
+
+
+def _extract_safe_codex_config(raw: bytes) -> bytes | None:
+    try:
+        parsed = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    lines: list[str] = []
+    for key, val in parsed.items():
+        if key not in _CODEX_SAFE_CONFIG_KEYS:
+            continue
+        rendered = _format_toml_scalar(val)
+        if rendered is not None:
+            lines.append(f"{key} = {rendered}")
+    if not lines:
+        return None
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _validate_profile_dst_dir(cli: str, dst_dir: Path) -> bool:
+    """Return True only when ``dst_dir`` and its seed targets have no symlinks
+    and ``dst_dir`` (if present) is a real directory."""
+    if has_symlink_component(dst_dir):
+        return False
+    if os.path.lexists(dst_dir):
+        try:
+            st = os.lstat(dst_dir)
+        except OSError:
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+        for item in _PROFILE_SEED_TARGETS.get(cli, ()):
+            if (dst_dir / item).is_symlink():
+                return False
+    return True
+
+
+def _ensure_safe_profile_dir(dst_dir: Path) -> None:
+    if has_symlink_component(dst_dir):
+        raise ValueError(f"refusing symlink path: {dst_dir}")
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(dst_dir, 0o700)
+    except FileExistsError:
+        st = os.lstat(dst_dir)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"refusing non-directory profile path: {dst_dir}")
+
+
+def _seed_profile_from_private_default(cli: str, priv_src: Path, dst_dir: Path) -> bool:
+    """Seed a named profile directly from an active ``h-agent`` private default dir
+    using a strict non-secret allowlist and atomic no-replace creation. Never
+    copies credentials, account secrets (``env``, ``apiKeyHelper``,
+    ``[model_providers.*]``), project trust sections, or legacy files.
+
+    Returns True on success, False if seeding failed (so callers skip
+    downstream trust/statusline writers that would otherwise publish partial
+    files and block clean retry).
+    """
+    if priv_src == dst_dir:
+        return True
+    try:
+        _ensure_safe_profile_dir(dst_dir)
+        if cli == "claude":
+            raw = _read_regular_file_nofollow(priv_src / "settings.json")
+            if raw is not None:
+                payload = _extract_safe_claude_settings(raw)
+                if payload is not None:
+                    _atomic_create_file_exclusive(dst_dir / "settings.json", payload, mode=0o600)
+            # Minimal first-run onboarding marker (matches upstream hap_seed_claude_onboarding;
+            # never overwrites an existing .claude.json and copies zero legacy state).
+            _atomic_create_file_exclusive(
+                dst_dir / ".claude.json",
+                b'{\n  "hasCompletedOnboarding": true\n}\n',
+                mode=0o600,
+            )
+        elif cli == "codex":
+            raw = _read_regular_file_nofollow(priv_src / "config.toml")
+            if raw is not None:
+                payload = _extract_safe_codex_config(raw)
+                if payload is not None:
+                    _atomic_create_file_exclusive(dst_dir / "config.toml", payload, mode=0o600)
+        return True
+    except Exception as exc:
+        try:
+            log_record(
+                "tmux", "error",
+                reason=f"profile default seed failed for {dst_dir}: {exc}",
+            )
+        except Exception:
+            pass
+        return False
+
+
+def _seed_profile_dirs(profile: str | None) -> set[str]:
     """Populate a profiled CLI's config dir from the image's defaults.
 
-    ⚠ **Unprofiled agents need nothing** — they read `~/.claude` directly, which
-    the image already ships populated.
+    ⚠ **Unprofiled agents need nothing** — they read `~/.claude` (or h-agent's
+    private default dir) directly, which the image already ships populated.
 
-    `seedProfile` comes from the base image, which owns first-run state and CLI
-    defaults; h-mesh only decides *which* profile an agent gets. It copies from
-    the live config dir at runtime, so there is one source of truth rather than a
-    copy here that drifts from the image.
+    Destination directories and symlinks are validated BEFORE any write or
+    ``seedProfile`` invocation. When ``h-agent``'s private default dir is active
+    for a CLI, seeding runs directly from that private dir using a strict
+    non-secret allowlist and atomic no-replace creation (never invoking legacy
+    ``seedProfile`` against stale ``~/.claude``/``~/.codex``). On legacy-only
+    layouts, seeding falls back to ``seedProfile`` after destination validation.
+
+    Returns the set of CLIs (``"claude"``, ``"codex"``) whose destination
+    validation or private-dir seeding failed so callers can skip downstream
+    trust/statusline writes for those CLIs.
 
     Never raises: a missing `seedProfile` means an older base, and an agent that
     starts against an unseeded dir is a visible failure, not a silent one.
     """
-    if not profile:
-        return
+    if is_default_profile(profile):
+        return set()
+    if not _SAFE_PROFILE_RE.fullmatch(profile) or ".." in profile:
+        try:
+            log_record("tmux", "error", reason=f"refusing unsafe profile name: {profile!r}")
+        except Exception:
+            pass
+        return {"claude", "codex"}
+    failed: set[str] = set()
+    seed_profile_missing = False
     for cli in ("claude", "codex"):
+        dst_dir = cli_config_dir(cli, profile)
+        if not _validate_profile_dst_dir(cli, dst_dir):
+            try:
+                log_record(
+                    "tmux", "error",
+                    reason=f"refusing unsafe profile destination for {cli} {profile}: {dst_dir}",
+                )
+            except Exception:
+                pass
+            failed.add(cli)
+            continue
+        priv_src = private_default_dir(cli)
+        if priv_src is not None:
+            if not _seed_profile_from_private_default(cli, priv_src, dst_dir):
+                failed.add(cli)
+            continue
+        if seed_profile_missing:
+            continue
         try:
             result = subprocess.run(
                 ["seedProfile", cli, profile],
@@ -829,6 +1120,7 @@ def _seed_profile_dirs(profile: str | None) -> None:
                 except Exception:
                     pass
         except FileNotFoundError:
+            seed_profile_missing = True
             try:
                 log_record("tmux", "error",
                            reason="seedProfile is not on PATH — the base image predates it, "
@@ -836,13 +1128,13 @@ def _seed_profile_dirs(profile: str | None) -> None:
                                   "stop on a first-run dialog")
             except Exception:
                 pass
-            return
         except Exception as exc:
             try:
                 log_record("tmux", "error",
                            reason=f"seedProfile {cli} {profile} failed: {exc}")
             except Exception:
                 pass
+    return failed
 
 
 # ---------------------------------------------------------------------------
@@ -907,8 +1199,7 @@ _claude_version.cache_clear = _clear_version_cache  # type: ignore[attr-defined]
 
 
 def _claude_config_dir(profile: str | None) -> Path:
-    home_dir = os.environ.get("HOME", os.path.expanduser("~"))
-    return Path(home_dir) / (f".claude-{profile}" if profile else ".claude")
+    return cli_config_dir("claude", profile)
 
 
 def _settings_files(cwd: str, profile: str | None) -> list[Path]:
@@ -1296,10 +1587,12 @@ def write_agent_guide(
             # below CREATE `<dir>/.claude.json`, so running them first leaves a file
             # carrying trust and no `hasCompletedOnboarding` — which seedProfile then
             # declines to touch, and the picker returns. Seed first, always.
-            _seed_profile_dirs(profile)
+            failed_seeds = _seed_profile_dirs(profile)
 
-            ensure_claude_project_trusted(cwd, profile=profile)
-            ensure_codex_project_trusted(cwd, profile=profile)
+            if "claude" not in failed_seeds:
+                ensure_claude_project_trusted(cwd, profile=profile)
+            if "codex" not in failed_seeds:
+                ensure_codex_project_trusted(cwd, profile=profile)
             ensure_agy_project_trusted(cwd)
 
             # ⚠ claude only. setup.sh/h-mesh upgrade cover the default account's
@@ -1307,10 +1600,8 @@ def write_agent_guide(
             # doesn't exist until an agent using that profile is hired -- this
             # is that profile's only chance to get it. Idempotent, so calling it
             # on every hire (not just the first) is cheap and correct.
-            if cli == "claude":
-                home_dir = os.environ.get("HOME", os.path.expanduser("~"))
-                config_dir = Path(home_dir) / (f".claude-{profile}" if profile else ".claude")
-                install_statusline(config_dir, log=lambda msg: None)
+            if cli == "claude" and "claude" not in failed_seeds:
+                install_statusline(cli_config_dir("claude", profile), log=lambda msg: None)
         ensure_workdir_ownership(cwd)
     except Exception as exc:
         # ⚠ Never raise into a delivery path — but never vanish either.

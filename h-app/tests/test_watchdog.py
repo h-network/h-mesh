@@ -2458,7 +2458,8 @@ class WatchdogMainLoopTests(unittest.TestCase):
             r.values[_key("grokbot", "launch")] = "grok"
 
             # Even if claude/codex files exist for the same agent name, grok must not tail them.
-            claude_dir = tmp_path / ".claude" / "projects" / "-workdir-grokbot"
+            from lib.paths import get_agent_workdir
+            claude_dir = tmp_path / ".claude" / "projects" / get_agent_workdir("grokbot").replace("/", "-")
             claude_dir.mkdir(parents=True)
             (claude_dir / "session.jsonl").write_text('{"type":"user","message":{"content":"hi"}}\n')
 

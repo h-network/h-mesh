@@ -31,6 +31,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 
+from lib.profile_env import cli_config_dir
 from services.claude_statusline import install_statusline
 from services.daemons import (
     REPO_ROOT,
@@ -148,7 +149,7 @@ def _post_update(config) -> None:
     print()
 
     print("Installing claude statusline (context-usage progress bar)...")
-    install_statusline(Path(os.environ.get("HOME", str(Path.home()))) / ".claude", log=print)
+    install_statusline(cli_config_dir("claude"), log=print)
     print()
 
     try:
