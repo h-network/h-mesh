@@ -18,7 +18,13 @@ from lib.git_identity import git_identity_env, restore_unmanaged_git_config_syst
 from lib.paths import (
     build_pane_path, ensure_workdir_ownership, get_agent_workdir, get_workdir_root, resolve_venv_bin,
 )
-from lib.profile_env import claude_state_path, cli_config_dir, resolve_claude_profile_env
+from lib.profile_env import (
+    claude_state_path,
+    cli_config_dir,
+    has_symlink_component,
+    is_default_profile,
+    resolve_claude_profile_env,
+)
 from services.claude_statusline import install_statusline
 
 
@@ -321,6 +327,27 @@ Run `{cmd} --help` or `{cmd} <cmd> --help` for all commands and options.
 """
 
 
+def _atomic_write_file(target: Path, payload: bytes, *, mode: int) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(payload)
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
     """⚠ Trust is written where the CLI will read it, which the profile decides.
 
@@ -330,10 +357,24 @@ def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
     picker and sat on it, unreachable, while presence read `idle`.
     """
     try:
-        config_path = str(claude_state_path(profile))
-        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+        config_path = claude_state_path(profile)
+        is_private = (
+            is_default_profile(profile)
+            and config_path.parent.parts[-4:] == ("h-agent", "accounts", "claude", "default")
+        )
+        if (
+            config_path.is_symlink()
+            or config_path.parent.is_symlink()
+            or (is_private and has_symlink_component(config_path))
+        ):
+            raise ValueError(f"refusing symlink path: {config_path}")
+        if config_path.exists() and not config_path.is_file():
+            raise ValueError(f"expected regular file: {config_path}")
+        os.makedirs(config_path.parent, exist_ok=True)
         data = {}
-        if os.path.exists(config_path):
+        mode = 0o600 if is_private else 0o644
+        if config_path.exists():
+            mode = stat.S_IMODE(config_path.stat().st_mode)
             try:
                 with open(config_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -349,8 +390,7 @@ def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
         data["projects"][cwd]["hasTrustDialogAccepted"] = True
         data["projects"][cwd]["hasCompletedProjectOnboarding"] = True
 
-        with open(config_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        _atomic_write_file(config_path, (json.dumps(data, indent=2) + "\n").encode("utf-8"), mode=mode)
     except Exception as exc:
         # ⚠ Never raise into a delivery path — but never vanish either.
         # Silence here is how the profile-blind trust bug hid: seeding
@@ -363,28 +403,40 @@ def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
 def ensure_codex_project_trusted(cwd: str, profile: str | None = None) -> None:
     """Same as the Claude one: CODEX_HOME moves with the profile."""
     try:
-        codex_dir = str(cli_config_dir("codex", profile))
+        codex_dir = cli_config_dir("codex", profile)
+        config_path = codex_dir / "config.toml"
+        is_private = (
+            is_default_profile(profile)
+            and codex_dir.parts[-4:] == ("h-agent", "accounts", "codex", "default")
+        )
+        if (
+            codex_dir.is_symlink()
+            or config_path.is_symlink()
+            or (is_private and has_symlink_component(config_path))
+        ):
+            raise ValueError(f"refusing symlink path: {config_path}")
+        if codex_dir.exists() and not codex_dir.is_dir():
+            raise ValueError(f"expected directory: {codex_dir}")
+        if config_path.exists() and not config_path.is_file():
+            raise ValueError(f"expected regular file: {config_path}")
         os.makedirs(codex_dir, exist_ok=True)
-        config_path = os.path.join(codex_dir, "config.toml")
 
         header = f'[projects."{cwd}"]'
         entry = f'{header}\ntrust_level = "trusted"\n'
 
-        if not os.path.exists(config_path):
-            with open(config_path, "w", encoding="utf-8") as f:
-                f.write(entry)
+        if not config_path.exists():
+            mode = 0o600 if is_private else 0o644
+            _atomic_write_file(config_path, entry.encode("utf-8"), mode=mode)
             return
 
-        with open(config_path, "r", encoding="utf-8") as f:
-            content = f.read()
-
+        mode = stat.S_IMODE(config_path.stat().st_mode)
+        content = config_path.read_text(encoding="utf-8")
         if header in content:
             return
 
-        with open(config_path, "a", encoding="utf-8") as f:
-            if not content.endswith("\n"):
-                f.write("\n")
-            f.write(f"\n{entry}")
+        sep = "" if content.endswith("\n") else "\n"
+        updated = f"{content}{sep}\n{entry}"
+        _atomic_write_file(config_path, updated.encode("utf-8"), mode=mode)
     except Exception as exc:
         # ⚠ Never raise into a delivery path — but never vanish either.
         # Silence here is how the profile-blind trust bug hid: seeding
@@ -715,7 +767,10 @@ def purge_session_history(
         return 0
 
     if cli == "claude":
-        projects = cli_config_dir("claude", profile, home_dir=home_root) / "projects"
+        claude_root = cli_config_dir("claude", profile, home_dir=home_root)
+        projects = claude_root / "projects"
+        if claude_root.is_symlink() or projects.is_symlink():
+            raise PurgeError(f"{projects} is a symlink; not following it")
         project_dir = projects / cwd.replace("/", "-")
         if project_dir.parent != projects or project_dir.name in ("", ".", ".."):
             raise PurgeError(f"refusing history path {project_dir}")
@@ -728,8 +783,9 @@ def purge_session_history(
         return sessions
 
     if cli == "codex":
-        sessions_dir = cli_config_dir("codex", profile, home_dir=home_root) / "sessions"
-        if sessions_dir.is_symlink() or not sessions_dir.is_dir():
+        codex_root = cli_config_dir("codex", profile, home_dir=home_root)
+        sessions_dir = codex_root / "sessions"
+        if codex_root.is_symlink() or sessions_dir.is_symlink() or not sessions_dir.is_dir():
             return 0
         removed = 0
         for root, _dirs, files in os.walk(sessions_dir, followlinks=False):
@@ -790,21 +846,57 @@ def start_agent_command(
         return ["h-agent", cli, "--continue", *model_args]
 
 
+def _seed_missing_non_secret_defaults(profile: str) -> None:
+    """Seed ONLY missing non-secret default files (`settings.json` for claude,
+    `config.toml` for codex) from the resolved default account dir into the
+    named profile dir. Never copies credentials (`.credentials.json`,
+    `auth.json`), never overwrites existing files, and never follows symlinks."""
+    for cli, filename in (("claude", "settings.json"), ("codex", "config.toml")):
+        src_dir = cli_config_dir(cli, None)
+        dst_dir = cli_config_dir(cli, profile)
+        src = src_dir / filename
+        dst = dst_dir / filename
+        if src == dst:
+            continue
+        if (
+            src_dir.is_symlink()
+            or src.is_symlink()
+            or not src.is_file()
+            or dst_dir.is_symlink()
+            or os.path.lexists(dst)
+        ):
+            continue
+        try:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            data = src.read_bytes()
+            mode = stat.S_IMODE(src.stat().st_mode)
+            _atomic_write_file(dst, data, mode=mode)
+        except Exception as exc:
+            try:
+                log_record(
+                    "tmux", "error",
+                    reason=f"profile default seed failed for {dst}: {exc}",
+                )
+            except Exception:
+                pass
+
+
 def _seed_profile_dirs(profile: str | None) -> None:
     """Populate a profiled CLI's config dir from the image's defaults.
 
-    ⚠ **Unprofiled agents need nothing** — they read `~/.claude` directly, which
-    the image already ships populated.
+    ⚠ **Unprofiled agents need nothing** — they read `~/.claude` (or h-agent's
+    private default dir) directly, which the image already ships populated.
 
     `seedProfile` comes from the base image, which owns first-run state and CLI
-    defaults; h-mesh only decides *which* profile an agent gets. It copies from
-    the live config dir at runtime, so there is one source of truth rather than a
-    copy here that drifts from the image.
+    defaults; h-mesh only decides *which* profile an agent gets. When upstream
+    `seedProfile` only reads legacy `~/.claude`/`~/.codex` while defaults live
+    in h-agent's private default dir, `_seed_missing_non_secret_defaults` fills
+    in only missing non-secret defaults (`settings.json`, `config.toml`).
 
     Never raises: a missing `seedProfile` means an older base, and an agent that
     starts against an unseeded dir is a visible failure, not a silent one.
     """
-    if not profile:
+    if is_default_profile(profile):
         return
     for cli in ("claude", "codex"):
         try:
@@ -829,13 +921,14 @@ def _seed_profile_dirs(profile: str | None) -> None:
                                   "stop on a first-run dialog")
             except Exception:
                 pass
-            return
+            break
         except Exception as exc:
             try:
                 log_record("tmux", "error",
                            reason=f"seedProfile {cli} {profile} failed: {exc}")
             except Exception:
                 pass
+    _seed_missing_non_secret_defaults(profile)
 
 
 # ---------------------------------------------------------------------------

@@ -100,7 +100,7 @@ The app-level refusal of plaintext on non-loopback binds remains in force. On ba
 
 Four named volumes per office carry state that must survive a container recreate:
 - Redis's AOF file, persisted tenant config, and daemon logs/pidfiles (`$HOME/.h-mesh`)
-- `h-agent` private default account configs, logins (`login.sh`), and session history (`$HOME/.config/h-agent`, volume `h-mesh-h-agent-config`)
+- `h-agent` private default account configs, logins (`login.sh`), and session history (`$HOME/.config/h-agent`, volume `h-mesh-h-agent-config`; note that an existing non-empty volume takes precedence over the image's mountpoint and can mask newer image seed files on upgrade)
 - Legacy Claude local state, including `--continue`/`--resume` session history (`$HOME/.claude`)
 - Legacy Codex local state and session history (`$HOME/.codex`)
 

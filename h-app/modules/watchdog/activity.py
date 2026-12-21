@@ -303,11 +303,12 @@ return 1
 class ActivityTailer:
     """Make one non-blocking pass over every participant's session files."""
 
-    def __init__(self, r, *, pod: str, tenant: str, home_root: str | Path = "/home/ubuntu"):
+    def __init__(self, r, *, pod: str, tenant: str, home_root: str | Path | None = None):
         self.r = r
         self.pod = pod
         self.tenant = tenant
-        self.home_root = Path(home_root)
+        self._explicit_home_root = home_root is not None
+        self.home_root = Path(home_root) if home_root is not None else Path.home()
         import collections
         self._seen_requests: dict[str, set[str]] = collections.defaultdict(set)
         self._attributed_markers: dict[str, set[str]] = collections.defaultdict(set)
@@ -398,8 +399,15 @@ class ActivityTailer:
             path = self.home_root / ".gemini" / "antigravity-cli" / "history.jsonl"
             return [(path, "agy")] if path.is_file() else []
         profile = self._profile(agent)
-        claude = cli_config_dir("claude", profile, home_dir=self.home_root) / "projects" / f"-workdir-{agent}"
-        codex = cli_config_dir("codex", profile, home_dir=self.home_root) / "sessions"
+        home_arg = self.home_root if self._explicit_home_root else None
+        claude_base = cli_config_dir("claude", profile, home_dir=home_arg) / "projects"
+        slug = get_agent_workdir(agent).replace("/", "-")
+        claude = claude_base / slug
+        if not claude.is_dir():
+            fallback = claude_base / f"-workdir-{agent}"
+            if fallback.is_dir():
+                claude = fallback
+        codex = cli_config_dir("codex", profile, home_dir=home_arg) / "sessions"
         candidates = []
         if cli in (None, "claude"):
             candidates.extend((path, "claude") for path in claude.glob("*.jsonl"))

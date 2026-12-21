@@ -113,8 +113,15 @@ RUN printf -- '--ipv4\n' > "$HOME/.curlrc"
 ARG H_AGENT_VERSION=main
 ARG H_AGENT_INSTALLER_URL=
 RUN url="${H_AGENT_INSTALLER_URL:-https://raw.githubusercontent.com/h-network/h-agent/${H_AGENT_VERSION}/install.sh}" \
-    && (curl -fsSL "$url" -o /tmp/h-agent-install.sh \
-        || curl -fsSL "$url" -o /tmp/h-agent-install.sh)
+    && case "$url" in \
+        http://*|https://*) ;; \
+        *) echo "error: invalid h-agent installer URL: $url" >&2; exit 1 ;; \
+    esac \
+    && case "$url" in \
+        *[[:space:]]*) echo "error: installer URL must not contain whitespace" >&2; exit 1 ;; \
+    esac \
+    && (curl -fsSL --globoff --url "$url" -o /tmp/h-agent-install.sh \
+        || curl -fsSL --globoff --url "$url" -o /tmp/h-agent-install.sh)
 RUN H_AGENT_VERSION="$H_AGENT_VERSION" bash /tmp/h-agent-install.sh && rm -f /tmp/h-agent-install.sh && command -v h-agent
 
 # ⚠ modules/tmux/ops.py's _seed_profile_dirs says outright: "Unprofiled
@@ -128,20 +135,52 @@ RUN H_AGENT_VERSION="$H_AGENT_VERSION" bash /tmp/h-agent-install.sh && rm -f /tm
 # profiled accounts) copies settings.json from this same live dir at hire
 # time, so seeding it once here covers both the default and every profiled
 # account. `dark` matches the picker's own highlighted default.
-RUN python3 -c "\
-import json, os, stat; \
-home = os.environ['HOME']; \
-priv = os.path.join(home, '.config', 'h-agent', 'accounts', 'claude', 'default'); \
-path = os.path.join(priv, 'settings.json') if (os.path.isdir(priv) and not os.path.islink(priv)) else os.path.join(home, '.claude', 'settings.json'); \
-mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else (0o600 if path.startswith(priv + os.sep) else 0o644); \
-data = json.load(open(path, encoding='utf-8')) if os.path.exists(path) else {}; \
-data.setdefault('theme', 'dark'); \
-tmp = path + '.tmp'; \
-fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode); \
-os.fchmod(fd, mode); \
-os.write(fd, (json.dumps(data, indent=2) + '\n').encode('utf-8')); \
-os.close(fd); \
-os.replace(tmp, path)"
+RUN python3 -c "$(printf '%s\n' \
+'import json, os, stat, tempfile' \
+'from pathlib import Path' \
+'home = Path(os.environ["HOME"])' \
+'priv = home / ".config" / "h-agent" / "accounts" / "claude" / "default" / "settings.json"' \
+'legacy = home / ".claude" / "settings.json"' \
+'def no_symlink(p):' \
+'    cur = Path(p.anchor) if p.anchor else Path(".")' \
+'    for part in p.parts:' \
+'        if part == p.anchor:' \
+'            continue' \
+'        cur = cur / part' \
+'        if cur.is_symlink():' \
+'            return False' \
+'    return True' \
+'if os.path.lexists(priv):' \
+'    if not no_symlink(priv) or not priv.is_file():' \
+'        raise SystemExit(f"refusing unsafe private settings path: {priv}")' \
+'    path = priv' \
+'elif os.path.lexists(legacy):' \
+'    if not no_symlink(legacy) or not legacy.is_file():' \
+'        raise SystemExit(f"refusing unsafe legacy settings path: {legacy}")' \
+'    path = legacy' \
+'elif priv.parent.is_dir() and no_symlink(priv.parent):' \
+'    path = priv' \
+'else:' \
+'    if not no_symlink(legacy):' \
+'        raise SystemExit(f"refusing unsafe legacy settings path: {legacy}")' \
+'    path = legacy' \
+'mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else (0o600 if path == priv else 0o644)' \
+'data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}' \
+'data.setdefault("theme", "dark")' \
+'path.parent.mkdir(parents=True, exist_ok=True)' \
+'fd, tmp = tempfile.mkstemp(prefix=".settings.json.", suffix=".tmp", dir=str(path.parent))' \
+'try:' \
+'    with os.fdopen(fd, "w", encoding="utf-8") as f:' \
+'        os.fchmod(f.fileno(), mode)' \
+'        json.dump(data, f, indent=2)' \
+'        f.write("\n")' \
+'    os.replace(tmp, path)' \
+'except BaseException:' \
+'    try:' \
+'        os.unlink(tmp)' \
+'    except OSError:' \
+'        pass' \
+'    raise')"
 
 # The doors bind every interface *inside* the container; a compose/`docker
 # run -p` mapping is the deliberate act that decides what actually leaves

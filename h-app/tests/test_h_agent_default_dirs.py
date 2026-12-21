@@ -20,7 +20,9 @@ if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
 from core.keys import prefix
-from lib.profile_env import claude_state_path, cli_config_dir
+from lib.paths import get_agent_workdir
+from lib.profile_env import claude_state_path, cli_config_dir, resolve_claude_profile_env
+from modules.headless import port as headless_port
 from modules.tmux import ops as tmux_ops
 from modules.watchdog.activity import ActivityTailer
 from modules.watchdog.service import Watchdog
@@ -48,8 +50,20 @@ class _MiniRedis:
 
 
 def _make_private(base: Path, cli: str) -> Path:
-    d = base / "h-agent" / "accounts" / cli / "default"
-    d.mkdir(parents=True, exist_ok=True)
+    base.mkdir(parents=True, exist_ok=True)
+    base.chmod(0o755)
+    h_agent_dir = base / "h-agent"
+    h_agent_dir.mkdir(exist_ok=True)
+    h_agent_dir.chmod(0o700)
+    accounts_dir = h_agent_dir / "accounts"
+    accounts_dir.mkdir(exist_ok=True)
+    accounts_dir.chmod(0o700)
+    cli_dir = accounts_dir / cli
+    cli_dir.mkdir(exist_ok=True)
+    cli_dir.chmod(0o700)
+    d = cli_dir / "default"
+    d.mkdir(exist_ok=True)
+    d.chmod(0o700)
     return d
 
 
@@ -87,8 +101,17 @@ def test_cli_config_dir_honors_valid_xdg_and_blocks_invalid_or_ambient_leak(tmp_
     assert cli_config_dir("claude", home_dir=home, environ={"XDG_CONFIG_HOME": str(xdg)}) == priv_xdg
     assert claude_state_path(home_dir=home, environ={"XDG_CONFIG_HOME": str(xdg)}) == priv_xdg / ".claude.json"
 
-    # Invalid XDG_CONFIG_HOME values fall back to <home>/.config
-    for bad in ("", "relative/cfg", str(tmp_path / "a" / ".." / "b"), f"{xdg}\nevil"):
+    # Invalid XDG_CONFIG_HOME values (including all ASCII control chars / DEL) fall back to <home>/.config
+    for bad in (
+        "",
+        "relative/cfg",
+        str(tmp_path / "a" / ".." / "b"),
+        f"{xdg}\nevil",
+        f"{xdg}\tevil",
+        f"{xdg}\x1bevil",
+        f"{xdg}\x7fevil",
+        f"{xdg}\x00evil",
+    ):
         assert cli_config_dir("claude", home_dir=home, environ={"XDG_CONFIG_HOME": bad}) == priv_home
 
     # Ambient XDG_CONFIG_HOME is honored when home_dir is None or matches HOME...
@@ -104,7 +127,7 @@ def test_cli_config_dir_honors_valid_xdg_and_blocks_invalid_or_ambient_leak(tmp_
     assert claude_state_path(home_dir=other_home) == other_home / ".claude.json"
 
 
-def test_cli_config_dir_refuses_symlinks_and_preserves_named_profiles(tmp_path):
+def test_cli_config_dir_refuses_symlinks_and_preserves_named_profiles(tmp_path, monkeypatch):
     outside = tmp_path / "outside"
     outside.mkdir()
 
@@ -120,6 +143,49 @@ def test_cli_config_dir_refuses_symlinks_and_preserves_named_profiles(tmp_path):
     (codex_target / "default").mkdir(parents=True)
     (tmp_path / ".config" / "h-agent" / "accounts" / "codex").symlink_to(codex_target)
     assert cli_config_dir("codex", home_dir=tmp_path) == tmp_path / ".codex"
+
+    # Symlink at ~/.config itself -> refused, falls back to legacy
+    sym_home = tmp_path / "sym-config-home"
+    sym_home.mkdir()
+    real_cfg = tmp_path / "real-cfg"
+    _make_private(real_cfg, "claude")
+    (sym_home / ".config").symlink_to(real_cfg)
+    assert cli_config_dir("claude", home_dir=sym_home) == sym_home / ".claude"
+    assert claude_state_path(home_dir=sym_home) == sym_home / ".claude.json"
+
+    # Symlink on a parent of XDG_CONFIG_HOME -> refused, falls back to legacy
+    parent_real = tmp_path / "xdg-parent-real"
+    _make_private(parent_real / "cfg", "claude")
+    parent_link = tmp_path / "xdg-parent-link"
+    parent_link.symlink_to(parent_real)
+    clean_home = tmp_path / "clean-home"
+    clean_home.mkdir()
+    assert cli_config_dir(
+        "claude", home_dir=clean_home, environ={"XDG_CONFIG_HOME": str(parent_link / "cfg")}
+    ) == clean_home / ".claude"
+
+    # Bad permissions on config/h-agent (group/other writable) or accounts/<cli>/default (!= 0700) -> fallback
+    perm_home = tmp_path / "perm-home"
+    perm_priv = _make_private(perm_home / ".config", "claude")
+    assert cli_config_dir("claude", home_dir=perm_home) == perm_priv
+    for target_dir, bad_mode, restore_mode in (
+        (perm_priv, 0o755, 0o700),
+        (perm_priv.parent, 0o755, 0o700),
+        (perm_priv.parent.parent, 0o755, 0o700),
+        (perm_home / ".config" / "h-agent", 0o775, 0o700),
+        (perm_home / ".config", 0o775, 0o755),
+    ):
+        target_dir.chmod(bad_mode)
+        assert cli_config_dir("claude", home_dir=perm_home) == perm_home / ".claude"
+        assert claude_state_path(home_dir=perm_home) == perm_home / ".claude.json"
+        target_dir.chmod(restore_mode)
+        assert cli_config_dir("claude", home_dir=perm_home) == perm_priv
+
+    # Mismatched owner UID -> fallback
+    real_euid = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: real_euid + 1)
+    assert cli_config_dir("claude", home_dir=perm_home) == perm_home / ".claude"
+    monkeypatch.setattr(os, "geteuid", lambda: real_euid)
 
     # Named profiles stay 100% unchanged even when private default dirs exist
     _make_private(tmp_path / ".config", "grok")
@@ -143,15 +209,36 @@ def test_tmux_ops_trust_history_purge_settings_and_statusline_use_private_defaul
     cwd = tmp_path / "work" / "bob"
     cwd.mkdir(parents=True)
 
-    # 1. Trust helpers write inside private default dirs (not legacy ~/.claude.json or ~/.codex)
+    # 1. Trust helpers write inside private default dirs with mode 0600 (not legacy ~/.claude.json or ~/.codex)
     tmux_ops.ensure_claude_project_trusted(str(cwd))
     assert not (home / ".claude.json").exists()
-    claude_state = json.loads((priv_claude / ".claude.json").read_text(encoding="utf-8"))
+    claude_state_file = priv_claude / ".claude.json"
+    claude_state = json.loads(claude_state_file.read_text(encoding="utf-8"))
     assert claude_state["projects"][str(cwd)]["hasTrustDialogAccepted"] is True
+    assert stat.S_IMODE(claude_state_file.stat().st_mode) == 0o600
 
     tmux_ops.ensure_codex_project_trusted(str(cwd))
     assert not (home / ".codex" / "config.toml").exists()
-    assert f'[projects."{cwd}"]' in (priv_codex / "config.toml").read_text(encoding="utf-8")
+    codex_cfg_file = priv_codex / "config.toml"
+    assert f'[projects."{cwd}"]' in codex_cfg_file.read_text(encoding="utf-8")
+    assert stat.S_IMODE(codex_cfg_file.stat().st_mode) == 0o600
+
+    # Trust helpers refuse file symlinks without modifying symlink targets
+    victim_claude = tmp_path / "victim-claude.json"
+    victim_claude.write_text('{"untouched":true}\n', encoding="utf-8")
+    claude_state_file.unlink()
+    claude_state_file.symlink_to(victim_claude)
+    tmux_ops.ensure_claude_project_trusted(str(cwd))
+    assert victim_claude.read_text(encoding="utf-8") == '{"untouched":true}\n'
+    claude_state_file.unlink()
+
+    victim_codex = tmp_path / "victim-codex.toml"
+    victim_codex.write_text("# untouched\n", encoding="utf-8")
+    codex_cfg_file.unlink()
+    codex_cfg_file.symlink_to(victim_codex)
+    tmux_ops.ensure_codex_project_trusted(str(cwd))
+    assert victim_codex.read_text(encoding="utf-8") == "# untouched\n"
+    codex_cfg_file.unlink()
 
     # Named profile still targets ~/.claude-work/.claude.json and ~/.codex-work/config.toml
     tmux_ops.ensure_claude_project_trusted(str(cwd), profile="work")
@@ -159,7 +246,7 @@ def test_tmux_ops_trust_history_purge_settings_and_statusline_use_private_defaul
     assert (home / ".claude-work" / ".claude.json").is_file()
     assert (home / ".codex-work" / "config.toml").is_file()
 
-    # 2. has_session_history + purge_session_history use private default dirs
+    # 2. has_session_history + purge_session_history use private default dirs and refuse symlinked projects parent
     slug = str(cwd).replace("/", "-")
     c_proj = priv_claude / "projects" / slug
     c_proj.mkdir(parents=True)
@@ -167,6 +254,16 @@ def test_tmux_ops_trust_history_purge_settings_and_statusline_use_private_defaul
     assert tmux_ops.has_session_history("bob", "claude", cwd=str(cwd)) is True
     assert tmux_ops.purge_session_history("bob", "claude", cwd=str(cwd)) == 1
     assert tmux_ops.has_session_history("bob", "claude", cwd=str(cwd)) is False
+
+    outside_proj = tmp_path / "outside-projects"
+    (outside_proj / slug).mkdir(parents=True)
+    (outside_proj / slug / "keep.jsonl").write_text('{"type":"user"}\n', encoding="utf-8")
+    (priv_claude / "projects").rmdir()
+    (priv_claude / "projects").symlink_to(outside_proj)
+    with pytest.raises(tmux_ops.PurgeError, match="symlink"):
+        tmux_ops.purge_session_history("bob", "claude", cwd=str(cwd))
+    assert (outside_proj / slug / "keep.jsonl").is_file()
+    (priv_claude / "projects").unlink()
 
     x_sess = priv_codex / "sessions" / "2026"
     x_sess.mkdir(parents=True)
@@ -198,6 +295,12 @@ def test_tmux_ops_trust_history_purge_settings_and_statusline_use_private_defaul
 def test_watchdog_activity_tailer_and_credentials_use_private_default_and_legacy(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_OAUTH_TOKEN_DEFAULT", raising=False)
     monkeypatch.delenv("CLAUDE_OAUTH_TOKEN_WORK", raising=False)
+    relocated_work = tmp_path / "relocated-work"
+    relocated_work.mkdir()
+    monkeypatch.setenv("H_MESH_WORKDIR", str(relocated_work))
+
+    alice_slug = get_agent_workdir("alice").replace("/", "-")
+    bob_cwd = get_agent_workdir("bob")
 
     pod, tenant = "p", "t"
     r = _MiniRedis(
@@ -210,15 +313,15 @@ def test_watchdog_activity_tailer_and_credentials_use_private_default_and_legacy
         },
     )
 
-    # 1. Legacy fallback when private default dirs do not exist
+    # 1. Legacy fallback with relocated H_MESH_WORKDIR
     legacy_home = tmp_path / "legacy-home"
-    (legacy_home / ".claude" / "projects" / "-workdir-alice").mkdir(parents=True)
-    legacy_c_log = legacy_home / ".claude" / "projects" / "-workdir-alice" / "s1.jsonl"
+    (legacy_home / ".claude" / "projects" / alice_slug).mkdir(parents=True)
+    legacy_c_log = legacy_home / ".claude" / "projects" / alice_slug / "s1.jsonl"
     legacy_c_log.write_text("{}\n", encoding="utf-8")
     (legacy_home / ".codex" / "sessions").mkdir(parents=True)
     legacy_x_log = legacy_home / ".codex" / "sessions" / "rollout-1.jsonl"
     legacy_x_log.write_text(
-        json.dumps({"type": "session_meta", "payload": {"cwd": "/workdir/bob"}}) + "\n",
+        json.dumps({"type": "session_meta", "payload": {"cwd": bob_cwd}}) + "\n",
         encoding="utf-8",
     )
 
@@ -233,17 +336,17 @@ def test_watchdog_activity_tailer_and_credentials_use_private_default_and_legacy
         ("work", "claude", legacy_home / ".claude-work" / ".credentials.json"),
     ]
 
-    # 2. Private default dirs when present
+    # 2. Private default dirs with relocated H_MESH_WORKDIR
     priv_home = tmp_path / "priv-home"
     priv_claude = _make_private(priv_home / ".config", "claude")
     priv_codex = _make_private(priv_home / ".config", "codex")
-    (priv_claude / "projects" / "-workdir-alice").mkdir(parents=True)
-    priv_c_log = priv_claude / "projects" / "-workdir-alice" / "s2.jsonl"
+    (priv_claude / "projects" / alice_slug).mkdir(parents=True)
+    priv_c_log = priv_claude / "projects" / alice_slug / "s2.jsonl"
     priv_c_log.write_text("{}\n", encoding="utf-8")
     (priv_codex / "sessions").mkdir(parents=True)
     priv_x_log = priv_codex / "sessions" / "rollout-2.jsonl"
     priv_x_log.write_text(
-        json.dumps({"type": "session_meta", "payload": {"cwd": "/workdir/bob"}}) + "\n",
+        json.dumps({"type": "session_meta", "payload": {"cwd": bob_cwd}}) + "\n",
         encoding="utf-8",
     )
 
@@ -256,6 +359,29 @@ def test_watchdog_activity_tailer_and_credentials_use_private_default_and_legacy
         ("default", "claude", priv_claude / ".credentials.json"),
         ("default", "codex", priv_codex / "auth.json"),
         ("work", "claude", priv_home / ".claude-work" / ".credentials.json"),
+    ]
+
+    # 3. Default (omitted home_root) resolves runtime HOME + XDG_CONFIG_HOME (non-ubuntu hosts!)
+    custom_home = tmp_path / "custom-user-home"
+    custom_home.mkdir()
+    custom_xdg = tmp_path / "custom-user-xdg"
+    xdg_claude = _make_private(custom_xdg, "claude")
+    xdg_codex = _make_private(custom_xdg, "codex")
+    (xdg_claude / "projects" / alice_slug).mkdir(parents=True)
+    xdg_c_log = xdg_claude / "projects" / alice_slug / "s3.jsonl"
+    xdg_c_log.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(custom_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(custom_xdg))
+
+    tailer_default = ActivityTailer(r, pod=pod, tenant=tenant)
+    assert tailer_default.home_root == custom_home
+    assert tailer_default._candidates("alice") == [(xdg_c_log, "claude")]
+    wd_default = Watchdog(r, pod=pod, tenant=tenant, session_name="s")
+    assert wd_default.home_root == custom_home
+    assert wd_default._credential_accounts() == [
+        ("default", "claude", xdg_claude / ".credentials.json"),
+        ("default", "codex", xdg_codex / "auth.json"),
+        ("work", "claude", custom_home / ".claude-work" / ".credentials.json"),
     ]
 
 
@@ -289,6 +415,131 @@ def test_claude_statusline_default_flag_and_mode_0600_preservation(tmp_path, mon
     with pytest.raises(SystemExit) as exc:
         claude_statusline.main(["--default", str(explicit)])
     assert exc.value.code == 2
+
+    # First creation inside a private default dir sets 0600 atomically AND quotes spaces in XDG path
+    spaced_xdg = tmp_path / "my xdg dir"
+    spaced_priv = _make_private(spaced_xdg, "claude")
+    spaced_priv.chmod(0o700)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(spaced_xdg))
+    claude_statusline.main(["--default"])
+    spaced_settings = spaced_priv / "settings.json"
+    assert stat.S_IMODE(spaced_settings.stat().st_mode) == 0o600
+    spaced_data = json.loads(spaced_settings.read_text(encoding="utf-8"))
+    expected_script = spaced_priv / "scripts" / "statusline.py"
+    assert spaced_data["statusLine"]["command"] == f"python3 '{expected_script}'"
+
+    # Symlinks on config_dir, scripts/, statusline.py, and settings.json are all refused before any write
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    outside_file = outside / "victim.json"
+    outside_file.write_text('{"untouched":true}\n', encoding="utf-8")
+
+    sym_cfg = tmp_path / "sym-cfg"
+    sym_cfg.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        claude_statusline.install_statusline(sym_cfg)
+    assert not (outside / "scripts").exists()
+
+    dir_sym_scripts = tmp_path / "dir-sym-scripts"
+    dir_sym_scripts.mkdir()
+    (dir_sym_scripts / "scripts").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        claude_statusline.install_statusline(dir_sym_scripts)
+    assert not (dir_sym_scripts / "settings.json").exists()
+
+    dir_sym_script_file = tmp_path / "dir-sym-script-file"
+    (dir_sym_script_file / "scripts").mkdir(parents=True)
+    (dir_sym_script_file / "scripts" / "statusline.py").symlink_to(outside_file)
+    with pytest.raises(ValueError, match="symlink"):
+        claude_statusline.install_statusline(dir_sym_script_file)
+    assert not (dir_sym_script_file / "settings.json").exists()
+
+    dir_sym_settings = tmp_path / "dir-sym-settings"
+    dir_sym_settings.mkdir()
+    (dir_sym_settings / "settings.json").symlink_to(outside_file)
+    with pytest.raises(ValueError, match="symlink"):
+        claude_statusline.install_statusline(dir_sym_settings)
+    assert not (dir_sym_settings / "scripts").exists()
+    assert outside_file.read_text(encoding="utf-8") == '{"untouched":true}\n'
+
+
+def test_explicit_default_profile_consistent_across_env_seeding_and_headless(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("H_MESH_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_DEFAULT", "tok-default-123")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+    # resolve_claude_profile_env("default") matches None (never exports .claude-default/.codex-default)
+    env_default = resolve_claude_profile_env("default", home_dir=str(home))
+    env_none = resolve_claude_profile_env(None, home_dir=str(home))
+    assert env_default == env_none == {"CLAUDE_CODE_OAUTH_TOKEN": "tok-default-123"}
+    assert "CLAUDE_CONFIG_DIR" not in env_default
+    assert "CODEX_HOME" not in env_default
+
+    # tmux window_env with profile="default" omits CLAUDE_CONFIG_DIR/CODEX_HOME
+    argv = tmux_ops.window_env("bob", profile="default", tenant="t", cwd=str(tmp_path / "w"))
+    assert not any(a.startswith("CLAUDE_CONFIG_DIR=") or a.startswith("CODEX_HOME=") for a in argv)
+    assert "CLAUDE_CODE_OAUTH_TOKEN=tok-default-123" in argv
+
+    # headless _build_env with profile="default" omits CLAUDE_CONFIG_DIR/CODEX_HOME
+    hl_env = headless_port._build_env(_MiniRedis(), "p", "t", "bob", "default", None)
+    assert "CLAUDE_CONFIG_DIR" not in hl_env
+    assert "CODEX_HOME" not in hl_env
+    assert hl_env["CLAUDE_CODE_OAUTH_TOKEN"] == "tok-default-123"
+
+    # _seed_profile_dirs("default") is a no-op (never invokes seedProfile)
+    with patch("modules.tmux.ops.subprocess.run") as mock_run:
+        tmux_ops._seed_profile_dirs("default")
+        tmux_ops._seed_profile_dirs(None)
+        tmux_ops._seed_profile_dirs("")
+    mock_run.assert_not_called()
+
+
+def test_seed_profile_dirs_copies_only_missing_non_secret_defaults_from_private_dir(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+    priv_claude = _make_private(home / ".config", "claude")
+    priv_codex = _make_private(home / ".config", "codex")
+    (priv_claude / "settings.json").write_text('{"theme":"dark"}\n', encoding="utf-8")
+    (priv_claude / "settings.json").chmod(0o600)
+    (priv_claude / ".credentials.json").write_text('{"secret":"never-copy"}\n', encoding="utf-8")
+    (priv_codex / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+    (priv_codex / "config.toml").chmod(0o600)
+    (priv_codex / "auth.json").write_text('{"token":"never-copy"}\n', encoding="utf-8")
+
+    # Even when upstream seedProfile is absent or only checks legacy ~/.claude, named profile gets non-secret defaults
+    with patch("modules.tmux.ops.subprocess.run", side_effect=FileNotFoundError("no seedProfile")):
+        tmux_ops._seed_profile_dirs("work")
+
+    work_claude = home / ".claude-work"
+    work_codex = home / ".codex-work"
+    assert json.loads((work_claude / "settings.json").read_text(encoding="utf-8")) == {"theme": "dark"}
+    assert stat.S_IMODE((work_claude / "settings.json").stat().st_mode) == 0o600
+    assert (work_codex / "config.toml").read_text(encoding="utf-8") == 'model = "gpt-5"\n'
+    assert not (work_claude / ".credentials.json").exists()
+    assert not (work_codex / "auth.json").exists()
+
+    # Never overwrites existing profile settings.json
+    (work_claude / "settings.json").write_text('{"theme":"light"}\n', encoding="utf-8")
+    with patch("modules.tmux.ops.subprocess.run", side_effect=FileNotFoundError("no seedProfile")):
+        tmux_ops._seed_profile_dirs("work")
+    assert json.loads((work_claude / "settings.json").read_text(encoding="utf-8")) == {"theme": "light"}
+
+    # Never follows a symlinked source settings.json
+    sym_target = tmp_path / "sym-settings.json"
+    sym_target.write_text('{"theme":"evil"}\n', encoding="utf-8")
+    (priv_claude / "settings.json").unlink()
+    (priv_claude / "settings.json").symlink_to(sym_target)
+    with patch("modules.tmux.ops.subprocess.run", side_effect=FileNotFoundError("no seedProfile")):
+        tmux_ops._seed_profile_dirs("other")
+    assert not (home / ".claude-other" / "settings.json").exists()
 
 
 def test_upgrade_and_setup_sh_use_default_claude_resolver(tmp_path, monkeypatch):
@@ -333,32 +584,76 @@ def test_container_dockerfile_and_compose_support_h_agent_private_default(tmp_pa
     dockerfile = (REPO_ROOT / "container" / "Dockerfile").read_text(encoding="utf-8")
     assert "ARG H_AGENT_VERSION=main" in dockerfile
     assert re.search(r"^ARG H_AGENT_INSTALLER_URL=$", dockerfile, re.M)
+    assert 'curl -fsSL --globoff --url "$url" -o /tmp/h-agent-install.sh' in dockerfile
     assert 'H_AGENT_VERSION="$H_AGENT_VERSION" bash /tmp/h-agent-install.sh' in dockerfile
     assert "/home/ubuntu/.config/h-agent" in dockerfile
     assert "chmod 0700 /home/ubuntu/.config/h-agent" in dockerfile
     # Must NOT pre-create accounts/<cli>/default (so old h-agent/main builds fall back to ~/.claude)
     assert "mkdir -p" in dockerfile and "accounts/claude/default" not in dockerfile.split("USER ubuntu")[0]
 
-    # Execute the Dockerfile's theme-seed Python snippet against both private (0600) and legacy layouts
-    match = re.search(r'RUN python3 -c "\\\n(.*?)"\n', dockerfile, re.S)
-    assert match is not None
-    snippet = match.group(1).replace("\\\n", "")
+    # Verify Dockerfile URL guard rejects non-http(s), leading '-', and whitespace
+    url_match = re.search(r'^RUN (url=.*?&& \(curl)', dockerfile, re.M | re.S)
+    assert url_match is not None
+    url_guard = url_match.group(1).rsplit("&& (curl", 1)[0].replace("\\\n", " ")
+    for bad_url in ("-o/tmp/pwn", "file:///etc/passwd", "https://example.com/a b", "https://example.com/\t"):
+        r_bad = subprocess.run(
+            ["/bin/sh", "-c", url_guard],
+            env={"H_AGENT_VERSION": "main", "H_AGENT_INSTALLER_URL": bad_url},
+            capture_output=True,
+            text=True,
+        )
+        assert r_bad.returncode != 0, f"expected refusal for {bad_url!r}"
+    r_ok = subprocess.run(
+        ["/bin/sh", "-c", url_guard],
+        env={"H_AGENT_VERSION": "main", "H_AGENT_INSTALLER_URL": ""},
+        capture_output=True,
+        text=True,
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
 
+    # Execute the Dockerfile's exact theme-seed RUN command via /bin/sh -c
+    match = re.search(r'^RUN (python3 -c "\$\(printf .*?\)"\n)', dockerfile, re.M | re.S)
+    assert match is not None
+    shell_cmd = match.group(1).replace("\\\n", " ")
+    py_path = f"{Path(sys.executable).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+
+    # (a) Private settings.json exists with 0600 -> updated in place preserving 0600
     priv_home = tmp_path / "docker-priv"
     priv_dir = _make_private(priv_home / ".config", "claude")
     priv_settings = priv_dir / "settings.json"
     priv_settings.write_text('{"env":{"A":"1"}}\n', encoding="utf-8")
     priv_settings.chmod(0o600)
-    subprocess.run([sys.executable, "-c", snippet], env={"HOME": str(priv_home)}, check=True)
+    subprocess.run(["/bin/sh", "-c", shell_cmd], env={"HOME": str(priv_home), "PATH": py_path}, check=True)
     assert json.loads(priv_settings.read_text(encoding="utf-8")) == {"env": {"A": "1"}, "theme": "dark"}
     assert stat.S_IMODE(priv_settings.stat().st_mode) == 0o600
 
+    # (b) Empty private dir exists alongside legacy ~/.claude/settings.json -> legacy file is seeded (not skipped)
+    mixed_home = tmp_path / "docker-mixed"
+    _make_private(mixed_home / ".config", "claude")
+    (mixed_home / ".claude").mkdir(parents=True)
+    mixed_legacy = mixed_home / ".claude" / "settings.json"
+    mixed_legacy.write_text('{"env":{"M":"1"}}\n', encoding="utf-8")
+    subprocess.run(["/bin/sh", "-c", shell_cmd], env={"HOME": str(mixed_home), "PATH": py_path}, check=True)
+    assert json.loads(mixed_legacy.read_text(encoding="utf-8")) == {"env": {"M": "1"}, "theme": "dark"}
+    assert not (mixed_home / ".config" / "h-agent" / "accounts" / "claude" / "default" / "settings.json").exists()
+
+    # (c) Legacy ~/.claude/settings.json only -> updated cleanly
     legacy_home = tmp_path / "docker-legacy"
     (legacy_home / ".claude").mkdir(parents=True)
     legacy_settings = legacy_home / ".claude" / "settings.json"
     legacy_settings.write_text('{"env":{"B":"2"}}\n', encoding="utf-8")
-    subprocess.run([sys.executable, "-c", snippet], env={"HOME": str(legacy_home)}, check=True)
+    subprocess.run(["/bin/sh", "-c", shell_cmd], env={"HOME": str(legacy_home), "PATH": py_path}, check=True)
     assert json.loads(legacy_settings.read_text(encoding="utf-8")) == {"env": {"B": "2"}, "theme": "dark"}
+
+    # (d) Symlinked settings.json -> fails closed without modifying target
+    sym_home = tmp_path / "docker-sym"
+    sym_priv = _make_private(sym_home / ".config", "claude")
+    victim = tmp_path / "docker-victim.json"
+    victim.write_text('{"keep":true}\n', encoding="utf-8")
+    (sym_priv / "settings.json").symlink_to(victim)
+    res = subprocess.run(["/bin/sh", "-c", shell_cmd], env={"HOME": str(sym_home), "PATH": py_path}, capture_output=True, text=True)
+    assert res.returncode != 0
+    assert victim.read_text(encoding="utf-8") == '{"keep":true}\n'
 
     compose = (REPO_ROOT / "container" / "compose.yaml").read_text(encoding="utf-8")
     assert "h-mesh-h-agent-config:/home/ubuntu/.config/h-agent" in compose

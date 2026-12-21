@@ -164,7 +164,7 @@ class Watchdog:
         ingress_max: int = 300,
         ack_loop_threshold: int = 3,
         ack_loop_window_seconds: float = 120,
-        home_root: str | Path = "/home/ubuntu",
+        home_root: str | Path | None = None,
     ):
         self.r = r
         self.pod = pod
@@ -182,7 +182,8 @@ class Watchdog:
         self.ingress_max = ingress_max
         self.ack_loop_threshold = ack_loop_threshold
         self.ack_loop_window_seconds = ack_loop_window_seconds
-        self.home_root = Path(home_root)
+        self._explicit_home_root = home_root is not None
+        self.home_root = Path(home_root) if home_root is not None else Path.home()
         self._reported_blocks: set[tuple[str, str, str]] = set()
 
     def _agents(self) -> list[str]:
@@ -1128,6 +1129,7 @@ class Watchdog:
                 continue
             profile = _text(self.r.get(prefix(self.pod, self.tenant, agent, "profile")))
             account = profile or "default"
+            home_arg = self.home_root if self._explicit_home_root else None
             if cli == "claude":
                 token_name = f"CLAUDE_OAUTH_TOKEN_{account.upper().replace('-', '_')}"
                 if os.environ.get(token_name):
@@ -1137,9 +1139,9 @@ class Watchdog:
                     # Known limit: presence cannot detect an expired or revoked
                     # token; that requires a remote authentication probe.
                     continue
-                path = cli_config_dir("claude", account, home_dir=self.home_root) / ".credentials.json"
+                path = cli_config_dir("claude", account, home_dir=home_arg) / ".credentials.json"
             elif cli == "codex":
-                path = cli_config_dir("codex", account, home_dir=self.home_root) / "auth.json"
+                path = cli_config_dir("codex", account, home_dir=home_arg) / "auth.json"
             else:
                 # agy has one non-relocatable account, regardless of profile.
                 account = "default"
