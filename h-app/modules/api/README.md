@@ -215,11 +215,14 @@ Operator token only (cooperation tokens receive `403`):
   (lowercase letters, digits and hyphens, at most 62; an all-digit 32-hex id is
   fine; else `400`).
 - `GET /events/stream?after=` multiplexes the office onto ONE SSE connection:
-  `event: message` (the same records as `/messages`), `event: run` and `event:
-  alert` (watchdog alerts), from the capped `events` stream the switch, the
-  headless port and the watchdog each write best effort. Unknown or unreadable
-  entries are skipped and the cursor still advances. `/messages/stream` and
-  `/alerts/stream` are unchanged.
+  `event: message` (the same records as `/messages`), `event: run`, `event:
+  alert` (watchdog alerts) and `event: presence` (written to the same stream by
+  the presence producers; only here, never on a per-agent stream), from the
+  capped `events` stream the switch, the headless port and the watchdog each
+  write best effort. Unknown or unreadable entries are skipped and the cursor
+  still advances. Like every SSE stream it checks its resume cursor before
+  opening (`400` malformed, `410` replay gap; see "Idempotency-Key and SSE
+  replay gaps" below).
 
 ### Typed OpenAPI
 
@@ -421,6 +424,42 @@ scope now; the record format (`v`, `call_id`) leaves room for `prev_hash`.
 
 Reading is not an access boundary either: `office audit` reads Redis directly
 and any agent can; the API route additionally needs `API_TOKEN`.
+
+## Idempotency-Key and SSE replay gaps
+
+`docs/telegram-office-api.md` is the client-facing contract; this is the
+implementation map.
+
+- `POST /agents/{agent}/envelopes` takes an optional `Idempotency-Key`
+  (`modules/api/idempotency.py`). Two separate steps: the header **syntax** is
+  checked first and alone (1-128 printable ASCII characters, no space, sent once,
+  else `400`), while the Redis **reservation** is made last, after every auth,
+  `as`, signature (a published door still demands `kid`/`sig` on a replay),
+  attachment and 1 MiB check, right before `send()`. A request those checks
+  refuse never reserves a key. One Redis key per tenant, caller principal
+  (`coop:<participant>` or `operator:<source>`, so a different `as` is a fresh
+  `202`, not `409`) and key digest, written with an atomic `SET NX EX 86400` that
+  stores a sha256 fingerprint of destination, kind and canonical payload (the
+  parsed JSON re-encoded by the server: key order and whitespace are ignored,
+  `1` and `1.0` differ). The same key and fingerprint after completion returns
+  the original `202` body without calling `send()`; a different fingerprint is
+  `409`; the same one still in progress waits up to 0.5s, then `409`. An
+  `EnvelopeError` deletes the reservation. Any other failure inside `send()` is
+  an unknown outcome and keeps the reservation (at most once): a retry gets `409`
+  until it expires, and a client must not answer that by resending under a fresh
+  key (a duplicate) but check state and ask the user. Replay protection is bounded
+  by the 24 h TTL.
+- All six SSE streams (`/events/stream`, `/messages/stream`, `/alerts/stream`,
+  `/agents/{agent}/messages/stream`, `/agents/{agent}/activity/stream`,
+  `/agents/{agent}/runs/stream`) go through `_stream_response`, which checks the
+  cursor (`?after=` wins over `Last-Event-ID`; an empty one is a value, so `400`)
+  before the response starts, with one `XRANGE` run off the event loop: `400`
+  unless it is `<ASCII digits>-<ASCII digits>` with both parts at most 2^64-1
+  (the largest pair is refused too: Redis cannot use it as an exclusive bound),
+  `410 Gone` when it is older than the oldest retained entry, otherwise `200`.
+  Every `data` object, a `presence` frame's included, also carries `cursor`. `0-0`, a cursor equal to the oldest
+  entry and any cursor on an empty stream resume normally. An empty stream
+  cannot be told apart from one that never had entries, so it never answers `410`.
 
 ## SSE idle keepalive
 

@@ -172,30 +172,54 @@ class EventsStreamTests(base.RealRedisCase):
     def add(self, *values):
         return [self.r.xadd(self.key(), {"data": v}) for v in values]
 
+    PRESENCE = {
+        "event": "presence", "agent": "bob", "state": "working", "previous_state": "idle",
+        "since": "2026-08-09T12:00:15.000Z", "last_activity": "2026-08-09T12:00:15.000Z",
+        "ts": "2026-08-09T12:00:20.000Z",
+    }
+
     def test_one_connection_carries_message_run_and_alert_frames_in_order(self):
         ids = self.add(
             json.dumps({"event": "message", "source": "alice", "destination": "bob", "text": "hi"}),
             json.dumps({"event": "run", "type": "run.started", "agent": "bob"}),
+            json.dumps(self.PRESENCE),
             json.dumps({"event": "alert", "kind": "blocked", "agent": "bob"}),
         )
         got = frames(sse(self.app, "/events/stream"))
-        self.assertEqual([e for _, e, _ in got], ["message", "run", "alert"])
+        self.assertEqual([e for _, e, _ in got], ["message", "run", "presence", "alert"])
         self.assertEqual([i for i, _, _ in got], [i.decode() for i in ids])
         self.assertEqual(got[0][2]["text"], "hi")
-        self.assertEqual(got[2][2]["kind"], "blocked")
+        self.assertEqual({k: v for k, v in got[2][2].items() if k != "cursor"}, self.PRESENCE)
+        self.assertEqual(got[3][2]["kind"], "blocked")
 
     def test_unknown_events_and_bad_entries_are_skipped_and_the_cursor_moves_on(self):
         self.add(*["[1]"] * 130)
         self.add(json.dumps({"event": "mystery"}), json.dumps({"no": "event"}), b"\xff", "null",
-                 json.dumps({"event": "run", "type": "run.completed"}))
+                 json.dumps({"event": "activity", "agent": "bob"}),
+                 json.dumps({"event": "run", "type": "run.completed"}),
+                 json.dumps(self.PRESENCE))
         text = sse(self.app, "/events/stream")
-        self.assertEqual([e for _, e, _ in frames(text)], ["run"])
+        self.assertEqual([e for _, e, _ in frames(text)], ["run", "presence"])
         self.assertNotIn("event: error", text)
 
     def test_resume_with_after_and_last_event_id(self):
         ids = self.add(*[json.dumps({"event": "run", "n": n}) for n in range(3)])
         self.assertEqual([d["n"] for _, _, d in frames(sse(self.app, "/events/stream", query=f"after={ids[0].decode()}"))], [1, 2])
         self.assertEqual([d["n"] for _, _, d in frames(sse(self.app, "/events/stream", headers=[(b"last-event-id", ids[1])]))], [2])
+
+    def test_resume_crosses_presence_frames_without_losing_or_repeating_one(self):
+        ids = self.add(
+            json.dumps({"event": "run", "n": 0}),
+            json.dumps({**self.PRESENCE, "state": "idle", "previous_state": None}),
+            json.dumps({"event": "run", "n": 1}),
+            json.dumps(self.PRESENCE),
+            json.dumps({"event": "alert", "kind": "blocked", "n": 2}),
+        )
+        shape = lambda text: [(e, d.get("state", d.get("n"))) for _, e, d in frames(text)]
+        self.assertEqual(shape(sse(self.app, "/events/stream", query=f"after={ids[1].decode()}")),
+                         [("run", 1), ("presence", "working"), ("alert", 2)])
+        self.assertEqual(shape(sse(self.app, "/events/stream", headers=[(b"last-event-id", ids[3])])), [("alert", 2)])
+        self.assertEqual(shape(sse(self.app, "/events/stream", query=f"after={ids[4].decode()}")), [])
 
     def test_it_needs_the_operator_token(self):
         self.assertEqual(request(self.app, "GET", "/events/stream")[0], 401)

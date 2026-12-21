@@ -145,7 +145,7 @@ apply, including `participant_not_enrolled`.
 CORS is enabled only when the operator published the door **and** set
 `API_CORS_ORIGINS` (comma-separated origins). Then the server allows those
 origins, the methods `GET, POST, PATCH, DELETE`, the request headers
-`Authorization` and `Content-Type`, and exposes the response header
+`Authorization`, `Content-Type`, `Idempotency-Key` and `Last-Event-ID`, and exposes the response header
 `X-H-Mesh-Stream-Id` to scripts. With no origins configured no browser origin
 is allowed. Native apps are not subject to CORS.
 
@@ -183,7 +183,7 @@ rejected by many write routes, so sanitise text before encoding.
 **Status codes you will see.** `202` queued (envelopes, hire, retire, board
 create, cancel), `201` created (documents, coops, offices, a *new* provider),
 `200` otherwise. `400` bad input, `401` auth, `403` not permitted for this
-token, `404` unknown agent / resource, `409` conflict, `413` too large (audit
+token, `404` unknown agent / resource, `409` conflict (including an `Idempotency-Key` reused for a different request), `410` an SSE cursor older than the stream's oldest retained entry, `413` too large (audit
 records), `422` envelope-level rejection (bad `as`, oversized payload,
 attachment schema) *and* framework parameter validation (above), `500`/`503`
 store trouble (`503` for the audit store).
@@ -211,7 +211,19 @@ data: {"cursor":"1723150000000-0", ...record...}
   (`after` wins if both are present). Resuming is exactly "read everything
   after this cursor", so a client that was suspended or offline catches up
   with no gaps — as long as the entry is still retained (feeds are capped,
-  the mailbox keeps roughly the newest 1000 messages).
+  the mailbox keeps roughly the newest 1000 messages). The check happens before
+  the stream opens: a malformed cursor is `400`, and a cursor older than the
+  oldest entry the stream still holds is `410 Gone`. A cursor is
+  `<digits>-<digits>` in ASCII, each part below 2^64; an empty `after` or
+  `Last-Event-ID` is `400`, never a silent fallback. A `410` means events were
+  lost: never resend automatically. For `/messages/stream`, the mailbox stream,
+  `/alerts/stream` and the activity stream, re-read the matching `GET` route
+  (its `next_cursor`) and reconnect on that same stream with it. `/events/stream`
+  and the runs stream have no paged `GET`: reconnect without a cursor and
+  de-duplicate against `GET /agents`, `GET /messages`, `GET /alerts` and
+  `GET /deliveries/{stream_id}`. `docs/telegram-office-api.md` section 4 has the
+  stream-by-stream table. `0-0`, the oldest retained cursor and any cursor on an
+  empty stream resume normally.
 - While idle the server sends the comment line `: keepalive` every 3 seconds.
   SSE parsers ignore comments; they exist so the connection is never silent.
 - A stream the server must end sends `event: error` with
@@ -226,8 +238,8 @@ data: {"cursor":"1723150000000-0", ...record...}
 Event names by route: `/agents/{agent}/messages/stream` → `message`;
 `/messages/stream` → `message`; `/agents/{agent}/runs/stream` → `run`;
 `/agents/{agent}/activity/stream` → `activity`; `/alerts/stream` → `alert`;
-`/events/stream` → `message`, `run` or `alert` per record (one connection for
-the whole office).
+`/events/stream` → `message`, `run`, `alert` or `presence` per record (one
+connection for the whole office; `presence` appears only here).
 
 ## 4. Chatting with an agent: AG-UI 1.0 streaming
 
@@ -443,7 +455,7 @@ call_id?, status?, duration_ms?, usage?, error?}` — with `?stream_id=<32 hex>`
 one message and the usual cursor resume. It never carries tool arguments, raw
 tool output or the final response. Use it to build dashboards or to follow
 runs you started through `POST …/envelopes`. `GET /events/stream` multiplexes
-these (`event: run`), messages and alerts onto one connection.
+these (`event: run`), messages, alerts and presence changes (`event: presence`) onto one connection.
 
 ## 5. Messages, attachments and correlated replies
 
@@ -469,6 +481,11 @@ is shorthand for a `Message`; the full form is
 envelope was written to the office's outbound queue — **not** delivered and
 not answered. `stream_id` is your handle for everything afterwards
 (`GET /deliveries/{stream_id}`, cancel, reply correlation).
+
+Send `Idempotency-Key: <1-128 printable ASCII>` to make a retry after a lost
+`202` safe: the same key with the same request returns the original `202` body
+without sending again, a different request under that key is `409`. Details in
+`docs/telegram-office-api.md`.
 
 - `Message` with a `headless` or `openshell` agent: `payload.context` (optional)
   names a server-side memory context (1–62 lowercase letters, digits or
@@ -691,7 +708,7 @@ newest run first.
 | `GET /messages?after=&limit=` | the office message feed, oldest first: `{"messages": [{"cursor", "ts", "stream_id", "correlation_id", "in_reply_to", "source", "destination", "context", "text"}], "next_cursor"}`; `text` cut at 16384 chars. It shows what the switch *forwarded* |
 | `GET /messages/stream` | the same as SSE, event `message` |
 | `GET /alerts?after=&limit=` / `GET /alerts/stream` | watchdog alerts (event `alert`) |
-| `GET /events/stream` | everything on one connection: `message`, `run`, `alert` |
+| `GET /events/stream` | everything on one connection: `message`, `run`, `alert`, `presence` (`{event, agent, state, previous_state, since, last_activity, ts}`, one frame per state change) |
 | `GET /agents/{agent}/runs/stream` | live run events of one `headless`/`openshell` agent (section 4) |
 | `POST /agents/{agent}/runs/{id}/cancel` | section 4 |
 
