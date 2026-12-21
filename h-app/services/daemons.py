@@ -17,7 +17,7 @@ exactly one of three buckets, and it's worth checking a new one against
 these before assuming it's covered:
   - a background daemon that belongs here (DAEMON_MODULES or
     OPTIONAL_DAEMON_MODULES) -- switch, tmux_reconciler, watchdog, api,
-    telegram_bot, telegram_headless, session, openshell_reconciler.
+    telegram_bot, telegram_headless, telegram_hui, session, openshell_reconciler.
   - a short-lived, per-message process the reconciler spawns on demand, not
     a persistent daemon at all -- modules.tmux.port and
     modules.openshell.port (see modules/office/port.py's own
@@ -92,6 +92,7 @@ OPTIONAL_DAEMON_MODULES = {
     "api": "services.api",
     "telegram_bot": "services.telegram_bot",
     "telegram_headless": "services.telegram_headless",
+    "telegram_hui": "services.telegram_hui",
     "session": "services.session",
     "openshell_reconciler": "services.openshell_reconciler",
 }
@@ -108,17 +109,17 @@ class DaemonError(RuntimeError):
 
 
 def _normalize_telegram_mode(raw: object) -> str:
-    """Normalize TELEGRAM_MODE: '' / 'classic' -> '', 'headless' -> 'headless', 'off' -> 'off'."""
+    """Normalize TELEGRAM_MODE: '' / 'classic' -> '', 'headless' -> 'headless', 'hui' -> 'hui', 'off' -> 'off'."""
     if raw is None:
         return ""
     if not isinstance(raw, str):
-        raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic', 'headless', or 'off'")
+        raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic', 'headless', 'hui', or 'off'")
     mode = raw.strip().lower()
     if mode in ("", "classic"):
         return ""
-    if mode in ("headless", "off"):
+    if mode in ("headless", "hui", "off"):
         return mode
-    raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic', 'headless', or 'off'")
+    raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic', 'headless', 'hui', or 'off'")
 
 
 def enabled_daemon_modules(env: dict) -> dict[str, str]:
@@ -130,6 +131,8 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
     - ``TELEGRAM_MODE`` unset/empty or ``classic`` -> ``telegram_bot`` + ``session``.
     - ``TELEGRAM_MODE=headless`` -> ``telegram_headless`` only (no ``telegram_bot``
       or ``session``).
+    - ``TELEGRAM_MODE=hui`` -> ``telegram_hui`` only (no ``telegram_bot``,
+      ``telegram_headless``, or ``session``).
     - ``TELEGRAM_MODE=off`` -> disables all Telegram daemons even if credentials
       remain in a lower-precedence config layer.
     - Any unknown non-empty ``TELEGRAM_MODE`` fails closed with ``DaemonError``.
@@ -146,11 +149,13 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
     if telegram_enabled:
         if mode == "headless":
             modules["telegram_headless"] = OPTIONAL_DAEMON_MODULES["telegram_headless"]
+        elif mode == "hui":
+            modules["telegram_hui"] = OPTIONAL_DAEMON_MODULES["telegram_hui"]
         else:
             modules["telegram_bot"] = OPTIONAL_DAEMON_MODULES["telegram_bot"]
             # session backs the classic bot's "watch" command -- needs API_TOKEN,
-            # which is generated when Telegram is configured. An API-only opt-in
-            # or headless Telegram mode does not enable the tmux session door.
+            # which is generated when Telegram is configured. An API-only opt-in,
+            # headless, or hui Telegram mode does not enable the tmux session door.
             modules["session"] = OPTIONAL_DAEMON_MODULES["session"]
     if (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip():
         modules["openshell_reconciler"] = OPTIONAL_DAEMON_MODULES["openshell_reconciler"]
