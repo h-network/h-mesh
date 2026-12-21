@@ -1011,13 +1011,18 @@ def _ensure_safe_profile_dir(dst_dir: Path) -> None:
             raise ValueError(f"refusing non-directory profile path: {dst_dir}")
 
 
-def _seed_profile_from_private_default(cli: str, priv_src: Path, dst_dir: Path) -> None:
+def _seed_profile_from_private_default(cli: str, priv_src: Path, dst_dir: Path) -> bool:
     """Seed a named profile directly from an active ``h-agent`` private default dir
     using a strict non-secret allowlist and atomic no-replace creation. Never
     copies credentials, account secrets (``env``, ``apiKeyHelper``,
-    ``[model_providers.*]``), project trust sections, or legacy files."""
+    ``[model_providers.*]``), project trust sections, or legacy files.
+
+    Returns True on success, False if seeding failed (so callers skip
+    downstream trust/statusline writers that would otherwise publish partial
+    files and block clean retry).
+    """
     if priv_src == dst_dir:
-        return
+        return True
     try:
         _ensure_safe_profile_dir(dst_dir)
         if cli == "claude":
@@ -1039,6 +1044,7 @@ def _seed_profile_from_private_default(cli: str, priv_src: Path, dst_dir: Path) 
                 payload = _extract_safe_codex_config(raw)
                 if payload is not None:
                     _atomic_create_file_exclusive(dst_dir / "config.toml", payload, mode=0o600)
+        return True
     except Exception as exc:
         try:
             log_record(
@@ -1047,9 +1053,10 @@ def _seed_profile_from_private_default(cli: str, priv_src: Path, dst_dir: Path) 
             )
         except Exception:
             pass
+        return False
 
 
-def _seed_profile_dirs(profile: str | None) -> None:
+def _seed_profile_dirs(profile: str | None) -> set[str]:
     """Populate a profiled CLI's config dir from the image's defaults.
 
     ⚠ **Unprofiled agents need nothing** — they read `~/.claude` (or h-agent's
@@ -1062,17 +1069,22 @@ def _seed_profile_dirs(profile: str | None) -> None:
     ``seedProfile`` against stale ``~/.claude``/``~/.codex``). On legacy-only
     layouts, seeding falls back to ``seedProfile`` after destination validation.
 
+    Returns the set of CLIs (``"claude"``, ``"codex"``) whose destination
+    validation or private-dir seeding failed so callers can skip downstream
+    trust/statusline writes for those CLIs.
+
     Never raises: a missing `seedProfile` means an older base, and an agent that
     starts against an unseeded dir is a visible failure, not a silent one.
     """
     if is_default_profile(profile):
-        return
+        return set()
     if not _SAFE_PROFILE_RE.fullmatch(profile) or ".." in profile:
         try:
             log_record("tmux", "error", reason=f"refusing unsafe profile name: {profile!r}")
         except Exception:
             pass
-        return
+        return {"claude", "codex"}
+    failed: set[str] = set()
     seed_profile_missing = False
     for cli in ("claude", "codex"):
         dst_dir = cli_config_dir(cli, profile)
@@ -1084,10 +1096,12 @@ def _seed_profile_dirs(profile: str | None) -> None:
                 )
             except Exception:
                 pass
+            failed.add(cli)
             continue
         priv_src = private_default_dir(cli)
         if priv_src is not None:
-            _seed_profile_from_private_default(cli, priv_src, dst_dir)
+            if not _seed_profile_from_private_default(cli, priv_src, dst_dir):
+                failed.add(cli)
             continue
         if seed_profile_missing:
             continue
@@ -1120,6 +1134,7 @@ def _seed_profile_dirs(profile: str | None) -> None:
                            reason=f"seedProfile {cli} {profile} failed: {exc}")
             except Exception:
                 pass
+    return failed
 
 
 # ---------------------------------------------------------------------------
@@ -1572,10 +1587,12 @@ def write_agent_guide(
             # below CREATE `<dir>/.claude.json`, so running them first leaves a file
             # carrying trust and no `hasCompletedOnboarding` — which seedProfile then
             # declines to touch, and the picker returns. Seed first, always.
-            _seed_profile_dirs(profile)
+            failed_seeds = _seed_profile_dirs(profile)
 
-            ensure_claude_project_trusted(cwd, profile=profile)
-            ensure_codex_project_trusted(cwd, profile=profile)
+            if "claude" not in failed_seeds:
+                ensure_claude_project_trusted(cwd, profile=profile)
+            if "codex" not in failed_seeds:
+                ensure_codex_project_trusted(cwd, profile=profile)
             ensure_agy_project_trusted(cwd)
 
             # ⚠ claude only. setup.sh/h-mesh upgrade cover the default account's
@@ -1583,7 +1600,7 @@ def write_agent_guide(
             # doesn't exist until an agent using that profile is hired -- this
             # is that profile's only chance to get it. Idempotent, so calling it
             # on every hire (not just the first) is cheap and correct.
-            if cli == "claude":
+            if cli == "claude" and "claude" not in failed_seeds:
                 install_statusline(cli_config_dir("claude", profile), log=lambda msg: None)
         ensure_workdir_ownership(cwd)
     except Exception as exc:

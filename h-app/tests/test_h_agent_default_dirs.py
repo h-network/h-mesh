@@ -835,25 +835,31 @@ def test_seed_profile_dirs_mixed_layout_symlink_guard_and_competing_create(tmp_p
     assert not any(p.name.endswith(".tmp") for p in (home / ".claude-race").iterdir())
     assert not any(p.name.endswith(".tmp") for p in (home / ".codex-race").iterdir())
 
-    # 3b. Hard-link failure (EPERM/ENOTSUP/EXDEV) fails closed with NO partial file and NO temp leak,
-    #     so a subsequent retry succeeds cleanly
+    # 3b. Hard-link failure (EPERM) during write_agent_guide skips downstream trust/statusline writes
+    #     so no partial .claude.json/settings.json/config.toml blocks clean recovery on retry
+    hire_cwd = tmp_path / "linkfail-cwd"
+    hire_cwd.mkdir()
     with patch("modules.tmux.ops.os.link", side_effect=OSError(errno.EPERM, "link unsupported")):
-        tmux_ops._seed_profile_dirs("linkfail")
+        tmux_ops.write_agent_guide(str(hire_cwd), "bob", cli="claude", profile="linkfail")
 
     assert not (home / ".claude-linkfail" / "settings.json").exists()
     assert not (home / ".claude-linkfail" / ".claude.json").exists()
+    assert not (home / ".claude-linkfail" / "scripts" / "statusline.py").exists()
     assert not (home / ".codex-linkfail" / "config.toml").exists()
     assert not any(p.name.endswith(".tmp") for p in (home / ".claude-linkfail").iterdir())
     assert not any(p.name.endswith(".tmp") for p in (home / ".codex-linkfail").iterdir())
 
-    tmux_ops._seed_profile_dirs("linkfail")
-    assert json.loads((home / ".claude-linkfail" / "settings.json").read_text(encoding="utf-8")) == {"theme": "dark"}
-    assert json.loads((home / ".claude-linkfail" / ".claude.json").read_text(encoding="utf-8")) == {
-        "hasCompletedOnboarding": True
-    }
-    assert tomllib.loads((home / ".codex-linkfail" / "config.toml").read_text(encoding="utf-8")) == {
-        "approval_policy": "never"
-    }
+    tmux_ops.write_agent_guide(str(hire_cwd), "bob", cli="claude", profile="linkfail")
+    recovered_settings = json.loads((home / ".claude-linkfail" / "settings.json").read_text(encoding="utf-8"))
+    assert recovered_settings["theme"] == "dark"
+    assert "statusLine" in recovered_settings
+    assert (home / ".claude-linkfail" / "scripts" / "statusline.py").is_file()
+    recovered_claude_state = json.loads((home / ".claude-linkfail" / ".claude.json").read_text(encoding="utf-8"))
+    assert recovered_claude_state["hasCompletedOnboarding"] is True
+    assert recovered_claude_state["projects"][str(hire_cwd)]["hasTrustDialogAccepted"] is True
+    recovered_codex = tomllib.loads((home / ".codex-linkfail" / "config.toml").read_text(encoding="utf-8"))
+    assert recovered_codex["approval_policy"] == "never"
+    assert recovered_codex["projects"][str(hire_cwd)]["trust_level"] == "trusted"
 
     # 4. Legacy-only layout: symlinked destination dir/file is refused BEFORE spawning seedProfile,
     #    while a clean destination invokes seedProfile normally
