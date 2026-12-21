@@ -39,13 +39,13 @@ Errors are `{"detail": "..."}` (a string, or a list for framework `422`).
 | `GET /health` | operator | `{"status": "ok"}` |
 | `GET /whoami` | operator, coop | office, bound participant, allowed kinds |
 | `GET /capabilities` | operator, coop | what this token can do; `limits` carry the real byte caps |
-| `GET /agents` | operator | `{agents, agent_details[]}`; `agent_details[].presence` is `{state, since, last_activity}` |
-| `GET /agents/{agent}` | operator | queue depths, `presence`, `paused`, `delivery_unverified`, `ingress_stalled`; `404` unknown |
+| `GET /agents` | operator | `{agents, agent_details[], events_cursor}`; `agent_details[].presence` is `{state, since, last_activity}` |
+| `GET /agents/{agent}` | operator | queue depths, `presence`, `paused`, `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
 | `POST /agents/{agent}/envelopes` | operator, coop (`Message` only) | `202 {stream_id, correlation_id}` |
 | `GET /agents/{agent}/messages?after=&limit=` | operator, coop (own mailbox) | `{agent, messages[], next_cursor}` |
 | `GET /messages?after=&limit=` | operator | the office feed `{messages[], next_cursor}` |
 | `GET /deliveries/{stream_id}` | operator | `{stream_id, state, locations[], confirmation}` (section 5) |
-| `GET /alerts?after=&limit=` | operator | watchdog alerts |
+| `GET /alerts?after=&limit=` | operator | `{alerts[], next_cursor, events_cursor}`; every alert carries `alert_id` |
 | `GET /agents/{agent}/activity?after=&limit=` | operator | stored activity events |
 | SSE: see section 3 | | |
 
@@ -121,12 +121,12 @@ skipped and the cursor still advances. A stream the server must end sends
 |---|---|---|
 | `/events/stream` | `message` | the `/messages` record: `{cursor, ts, stream_id, correlation_id, in_reply_to, source, destination, context, text}` |
 | | `run` | a live run event of a headless or openshell agent (`run.started`, `assistant.delta`, `tool.*`, one terminal `run.completed` / `run.failed` / `run.cancelled`) |
-| | `alert` | a watchdog alert |
+| | `alert` | a watchdog alert, with its stable 32-hex `alert_id` |
 | | `presence` | `{event, agent, state, previous_state, since, last_activity, ts}` (section 6) |
 | `/messages/stream` | `message` | as above |
-| `/alerts/stream` | `alert` | a watchdog alert |
+| `/alerts/stream` | `alert` | a watchdog alert, with its stable 32-hex `alert_id` |
 | `/agents/{agent}/messages/stream` | `message` | the api participant's mailbox envelope |
-| `/agents/{agent}/activity/stream` | `activity` | a privacy-reduced activity event. **Only here**, never on `/events/stream` |
+| `/agents/{agent}/activity/stream` | `activity` | `{v, agent, ts, kind, tool?, cursor}`: `kind` is `input`, `output` or `tool`, and `tool` (the tool name, no arguments) is present only for `kind: "tool"`. **Only here**, never on `/events/stream` |
 | `/agents/{agent}/runs/stream` | `run` | run events; `?stream_id=` narrows to one message |
 
 `presence` is carried only by `/events/stream`. `activity` is carried only by
@@ -159,6 +159,18 @@ cursor is a normal HTTP error and never an error frame inside a `200` stream:
 | equal to the oldest retained entry, or newer | `200`, entries after it |
 | any *valid* cursor, on an empty stream (an invalid one is still `400`) | `200` (an empty stream cannot be told from one that never had entries) |
 
+**Snapshot, then stream: the `events_cursor` watermark.** `GET /agents`,
+`GET /agents/{agent}` and `GET /alerts` each return `events_cursor`: the newest
+`/events/stream` id, read **before** the snapshot itself. Open
+`/events/stream?after=<events_cursor>` right after the snapshot and nothing that
+happened during or after it is missed. When `events_cursor` is `null` the
+`events` stream was empty: open `/events/stream` **without** `?after=`. The
+replay may repeat state the snapshot already shows, so dedup (section 3):
+`message` by `(stream_id, destination)`, `run` by `(agent, stream_id, sequence)`,
+`alert` by `alert_id`, anything on one stream by `cursor`. The cursor is only
+valid for `/events/stream`; ids are per stream. Answered `410` on that cursor,
+take a fresh snapshot and start again.
+
 **`410` recovery.** The client missed events that no longer exist. Do **not**
 replay or resubmit anything automatically, and do not feed a cursor from one
 stream to another (ids are per stream). Rebuild state from the snapshot that
@@ -170,7 +182,7 @@ matches the stream, then reconnect **on the same stream**:
 | `/agents/{agent}/messages/stream` | `GET /agents/{agent}/messages`, same | `…/messages/stream?after=<its next_cursor>` |
 | `/alerts/stream` | `GET /alerts`, same | `/alerts/stream?after=<its next_cursor>` |
 | `/agents/{agent}/activity/stream` | `GET /agents/{agent}/activity`, same | `…/activity/stream?after=<its next_cursor>` |
-| `/events/stream` | no paged `GET` covers it: re-read `GET /agents` (presence, `paused`) or `GET /agents/{agent}`, `GET /messages`, `GET /alerts` | connect **without** a cursor. It replays what the stream still retains (up to about 1000 events). Do not treat a replayed frame as covered just because it is older than your snapshot: `GET /agents` and `GET /messages` hold no run history, so keep every replayed `run` frame you do not already hold. Dedup `message` frames by `(stream_id, destination)` (a broadcast is one copy per recipient, so `stream_id` alone drops recipients), `run` frames by `(agent, stream_id, sequence)`, and anything replayed twice on the same connection by its `cursor`. Apply `presence` frames in order (the last per agent wins), then fetch `GET /agents` or `GET /agents/{agent}` **again after the replay** so a stale pre-snapshot transition cannot overwrite newer presence |
+| `/events/stream` | no paged `GET` covers it: re-read `GET /agents` (presence, `paused`) or `GET /agents/{agent}`, `GET /messages`, `GET /alerts`; each of `GET /agents`, `GET /agents/{agent}` and `GET /alerts` returns `events_cursor` | connect with `?after=<events_cursor>` (no `after` when it is `null`). It replays what the stream still retains (up to about 1000 events). Do not treat a replayed frame as covered just because it is older than your snapshot: `GET /agents` and `GET /messages` hold no run history, so keep every replayed `run` frame you do not already hold. Dedup `message` frames by `(stream_id, destination)` (a broadcast is one copy per recipient, so `stream_id` alone drops recipients), `run` frames by `(agent, stream_id, sequence)`, and anything replayed twice on the same connection by its `cursor`. Apply `presence` frames in order (the last per agent wins), then fetch `GET /agents` or `GET /agents/{agent}` **again after the replay** so a stale pre-snapshot transition cannot overwrite newer presence |
 | `/agents/{agent}/runs/stream` | `GET /agents/{agent}` for presence; `GET /deliveries/{stream_id}` for each message you sent | connect without a cursor (optionally `?stream_id=`). Do not dedup by `(run_id, sequence)`: distinct pre-start cancellations can each carry `("unknown", 1)` under different `stream_id`s. Dedup by `(agent, stream_id, sequence)`, or by the `cursor` when replaying the same stream. Then re-read `GET /agents/{agent}` for presence |
 
 For any message you sent, ask `GET /deliveries/{stream_id}` what became of it
@@ -222,3 +234,102 @@ frame's `id:`.
 emitted **only on a state change**: a steady `working` with a moving
 `last_activity` emits none, so clients keep the last `state` per agent and read
 `GET /agents` after a reconnect or a `410` for the current snapshot.
+
+## 7. Wake-up versus the authoritative mailbox
+
+Two things look alike and differ.
+
+| | `/events/stream` `event: message` (and `GET /messages`, `/messages/stream`) | `GET /agents/<participant>/messages` and `…/messages/stream` |
+|---|---|---|
+| source | the switch's office feed, written as a message is forwarded (`core/service.py::_record_feed`) | the api participant's own mailbox, written by `modules/api/port.py` on delivery |
+| `text` | **capped at 16,384 characters** | full text |
+| `in_reply_to` | the raw value the sender wrote, **unverified** | validated by `modules/api/port.py`: kept only if the claimed source was really sent that message, else stripped |
+| use it for | waking up and showing "something arrived" | reading the message and trusting its reply correlation |
+
+So treat an `event: message` as a wake-up and read the mailbox for the content.
+A broadcast appears in the feed as one record per recipient with the same
+`stream_id` (dedup by `(stream_id, destination)`).
+
+A tmux agent's message carries `in_reply_to` only when it replies with the
+correlation the delivered message offered. For an api-type sender the delivered
+text is followed by a `[reply to <source>: … send -a <source> --reply-to <stream_id> "..."]`
+hint line, and `--reply-to` is the only way the CLI sets `in_reply_to`. A message
+without it simply has none; never infer a reply from timing.
+
+## 8. Which participant a chat front end is
+
+Two supported paths; both stay.
+
+1. **Built-in `api` participant (default for a v1 proof of concept).** Send with
+   the operator `API_TOKEN` and omit `as`: the message comes from `api`, with no
+   `kid` or `sig`. Replies land in the shared `api` mailbox, so filter it by
+   `source` and `in_reply_to`.
+2. **A dedicated enrolled participant (recommended for what ships).** Enrol one
+   participant for the front end, send with `"as": "<participant>"` and read
+   `GET /agents/<participant>/messages`. On a published door `as` requires
+   `kid` and `sig` (the signed envelope), so the front end holds a key, not just
+   the token, and its mailbox is its own. Pair it with a cooperation token to
+   give it only `Message` sends and its own mailbox.
+
+Office identity is `instance_id` (`<pod>/<tenant>`, in `GET /whoami` and
+`GET /capabilities`); a client should not invent its own.
+
+## 9. Grants, and what `/events/stream` needs
+
+`GET /capabilities` lists what the token may do. For an operator token
+`office_grants` is `overview`, `agents_read`, `agents_admin`, `providers`,
+`board_read`, `board_write`, `documents`, `usage`, `alerts`, `messages_feed`,
+`events_stream`, `deliveries`, `broadcast`, `offices`, `coops`, `terminal_watch`,
+and `target_grants_by_port_type` adds per target: `headless` and `openshell`
+`submit`, `cancel`, `contexts`, `attachments`; `tmux` `submit`, `attachments`,
+`activity_stream`, `terminal_watch`. A coop token has no office grants and only
+`submit` (when it may send `Message`).
+
+`events_stream` names `GET /events/stream`; `deliveries` names
+`GET /deliveries/{stream_id}`. Both are **operator-only today**. `/events/stream`
+is one mixed feed of every agent's messages, runs, alerts and presence with no
+per-event filtering, so it is **not** safe to hand to a future token holding
+only some grants until the server filters events per grant.
+
+## 10. Writes, idempotency and fan-out
+
+| route | grant | `Idempotency-Key` | notes |
+|---|---|---|---|
+| `POST /agents` (hire) | `agents_admin` | no | `202 {agent, port_type, cli, stream_id}`; `409` if the name is already enrolled; `400` bad field |
+| `DELETE /agents/{agent}` (retire) | `agents_admin` | no | `202 {agent, stream_id}` |
+| `POST /agents/host/envelopes` | `agents_admin` | **yes** | kind `PauseAgent` or `ResumeAgent`, `payload: {"agent": "<target>"}` |
+| `POST /agents/all/envelopes` | `broadcast` | **yes** | broadcast, below |
+| `POST /agents/{agent}/board` | `board_write` | no | body may carry a client-chosen 32-hex `id`; `409` if that ticket exists, so a retry with the same `id` is safe |
+
+Hire, retire, pause and resume only **queue** a request for the host: confirm it
+took effect by reading `GET /agents` or `GET /agents/{agent}` (roster, `paused`,
+`presence`) and trace the request itself with `GET /deliveries/{stream_id}`. Board
+writes have no `Idempotency-Key` and no lookup by key; a retry of an envelope
+`POST` with the same key within 24 h returns the original `202`.
+
+**Broadcast fan-out.** `all` reaches every enrolled registry member except the
+sender (`core/service.py`), the `host` port included, which ignores a plain
+`Message`. The server does not narrow it to a roster the client supplies. Copies
+can end differently: `GET /deliveries/{stream_id}` reports `partial`, and
+`GET /agents/{agent}/dead` shows the copies that dead-lettered.
+
+## 11. Targets, tickets and conversations
+
+- **Hire** takes `cli` one of `claude`, `codex`, `agy`, `grok` and `port_type`
+  one of `headless` (default), `tmux`, `openshell`; `model` and `effort`
+  (`low`, `medium`, `high`) apply to headless and openshell only, `cwd` to
+  headless only. `GET /capabilities` is the live answer for a given target.
+- **Ticket `priority`** is free text (one non-empty line); it is stored as given
+  and defaults to `normal` when omitted. The server enforces no value list.
+- **`/new` is a context rotation**: send a `Message` whose `payload.context` is a
+  fresh name. It is offered only when the target's capabilities say
+  `supports_new_session` and `contexts` is granted, which is headless and
+  openshell. A `tmux` agent has one terminal session and will not rotate.
+- **Runs** (headless and openshell): a run's identity is
+  `(agent, stream_id, sequence)`; the terminal event (`run.completed`,
+  `run.failed` or `run.cancelled`) carries status, duration and usage but **never
+  the final text**: read the reply from the mailbox. Cancel with
+  `POST /agents/{agent}/runs/{id}/cancel`, where `{id}` is the message's
+  `stream_id` or the `run_id`.
+- **Alerts** carry one stable 32-hex `alert_id`, the same on `GET /alerts`,
+  `/alerts/stream` and `/events/stream`.

@@ -154,9 +154,22 @@ class AgentDetail(BaseModel):
     capabilities: TargetCapabilities | None = Field(description="null for `api`, `host`, `office`, `relay` and any unknown port type")
 
 
+EVENTS_CURSOR_DESC = (
+    "newest `/events/stream` cursor read BEFORE this snapshot; open `/events/stream?after=<it>` to see "
+    "everything after the snapshot (null: the stream was empty, open it without `after`)"
+)
+
+
 class AgentsResponse(BaseModel):
     agents: list[str]
     agent_details: list[AgentDetail]
+    events_cursor: str | None = Field(default=None, description=EVENTS_CURSOR_DESC)
+
+
+class AlertsResponse(BaseModel):
+    alerts: list[dict[str, Any]]
+    next_cursor: str | None
+    events_cursor: str | None = Field(default=None, description=EVENTS_CURSOR_DESC)
 
 
 class HireRequest(BaseModel):
@@ -197,6 +210,7 @@ class AgentStatusResponse(BaseModel):
     paused: bool = Field(description="true while the agent's pause marker is set (`PauseAgent` sets it, `ResumeAgent` clears it); false if absent or unreadable")
     delivery_unverified: dict[str, Any] | None
     ingress_stalled: dict[str, Any] | None
+    events_cursor: str | None = Field(default=None, description=EVENTS_CURSOR_DESC)
 
 
 # --- providers --------------------------------------------------------------

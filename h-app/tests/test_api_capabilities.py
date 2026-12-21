@@ -25,8 +25,8 @@ PROVIDER_TOKEN = "provider-token-value"
 
 OPERATOR_OFFICE_GRANTS = [
     "overview", "agents_read", "agents_admin", "providers", "board_read", "board_write",
-    "documents", "usage", "alerts", "messages_feed", "broadcast", "offices", "coops",
-    "terminal_watch",
+    "documents", "usage", "alerts", "messages_feed", "events_stream", "deliveries", "broadcast",
+    "offices", "coops", "terminal_watch",
 ]
 OPERATOR_TARGET_GRANTS = {
     "headless": ["submit", "cancel", "contexts", "attachments"],

@@ -219,9 +219,13 @@ data: {"cursor":"1723150000000-0", ...record...}
   lost: never resend automatically. For `/messages/stream`, the mailbox stream,
   `/alerts/stream` and the activity stream, re-read the matching `GET` route
   (its `next_cursor`) and reconnect on that same stream with it. `/events/stream`
-  and the runs stream have no paged `GET`: reconnect without a cursor and
-  de-duplicate against `GET /agents`, `GET /messages`, `GET /alerts` and
-  `GET /deliveries/{stream_id}`. `docs/telegram-office-api.md` section 4 has the
+  and the runs stream have no paged `GET`. For `/events/stream`, take a snapshot
+  from `GET /agents`, `GET /agents/{agent}` or `GET /alerts`: each returns
+  `events_cursor`, the newest `/events/stream` id read *before* the snapshot, so
+  `/events/stream?after=<events_cursor>` (no `after` when it is `null`) misses
+  nothing; de-duplicate the replay by `cursor`, `alert_id`, `(stream_id,
+  destination)` and `(agent, stream_id, sequence)`. The runs stream reconnects
+  without a cursor and de-duplicates against `GET /deliveries/{stream_id}`. `docs/telegram-office-api.md` section 4 has the
   stream-by-stream table. `0-0`, the oldest retained cursor and any cursor on an
   empty stream resume normally.
 - While idle the server sends the comment line `: keepalive` every 3 seconds.
@@ -707,7 +711,7 @@ newest run first.
 |---|---|
 | `GET /messages?after=&limit=` | the office message feed, oldest first: `{"messages": [{"cursor", "ts", "stream_id", "correlation_id", "in_reply_to", "source", "destination", "context", "text"}], "next_cursor"}`; `text` cut at 16384 chars. It shows what the switch *forwarded* |
 | `GET /messages/stream` | the same as SSE, event `message` |
-| `GET /alerts?after=&limit=` / `GET /alerts/stream` | watchdog alerts (event `alert`) |
+| `GET /alerts?after=&limit=` / `GET /alerts/stream` | watchdog alerts (event `alert`); each carries a stable 32-hex `alert_id`, the same on `/events/stream`. `GET /alerts` also returns `events_cursor` |
 | `GET /events/stream` | everything on one connection: `message`, `run`, `alert`, `presence` (`{event, agent, state, previous_state, since, last_activity, ts}`, one frame per state change) |
 | `GET /agents/{agent}/runs/stream` | live run events of one `headless`/`openshell` agent (section 4) |
 | `POST /agents/{agent}/runs/{id}/cancel` | section 4 |

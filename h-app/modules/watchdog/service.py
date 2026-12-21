@@ -3,6 +3,7 @@
 import json
 import os
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -221,7 +222,9 @@ class Watchdog:
         return result
 
     def _alert(self, record: dict) -> None:
-        record = {**record, "writer": "watchdog"}
+        # alert_id is minted here, once, so the alerts stream and the office event
+        # stream carry the same id for the same alert (a client dedups on it).
+        record = {**record, "writer": "watchdog", "alert_id": uuid.uuid4().hex}
         raw = json.dumps(record, separators=(",", ":"))
         self.r.xadd(
             prefix(self.pod, self.tenant, resource="alerts"),
