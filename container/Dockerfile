@@ -49,7 +49,8 @@ RUN apt-get update \
 # included) lands writable by the user that actually runs the container,
 # not root.
 RUN useradd --create-home --shell /bin/bash ubuntu \
-    && mkdir -p /app /opt/h-mesh /workdir /home/ubuntu/.h-mesh \
+    && mkdir -p /app /opt/h-mesh /workdir /home/ubuntu/.h-mesh /home/ubuntu/.config/h-agent \
+    && chmod 0700 /home/ubuntu/.config/h-agent \
     && chown -R ubuntu:ubuntu /app /opt/h-mesh /workdir /home/ubuntu
 
 COPY --chmod=0755 container/entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -109,10 +110,12 @@ RUN printf -- '--ipv4\n' > "$HOME/.curlrc"
 # 404ing downstream. Measured directly: renaming this one variable, with no
 # other change, is what fixed it -- distinguish that from a slow/flaky
 # network, which this was never actually about.
-ARG H_AGENT_INSTALLER_URL=https://raw.githubusercontent.com/h-network/h-agent/main/install.sh
-RUN curl -fsSL "$H_AGENT_INSTALLER_URL" -o /tmp/h-agent-install.sh \
-    || curl -fsSL "$H_AGENT_INSTALLER_URL" -o /tmp/h-agent-install.sh
-RUN bash /tmp/h-agent-install.sh && rm -f /tmp/h-agent-install.sh && command -v h-agent
+ARG H_AGENT_VERSION=main
+ARG H_AGENT_INSTALLER_URL=
+RUN url="${H_AGENT_INSTALLER_URL:-https://raw.githubusercontent.com/h-network/h-agent/${H_AGENT_VERSION}/install.sh}" \
+    && (curl -fsSL "$url" -o /tmp/h-agent-install.sh \
+        || curl -fsSL "$url" -o /tmp/h-agent-install.sh)
+RUN H_AGENT_VERSION="$H_AGENT_VERSION" bash /tmp/h-agent-install.sh && rm -f /tmp/h-agent-install.sh && command -v h-agent
 
 # ⚠ modules/tmux/ops.py's _seed_profile_dirs says outright: "Unprofiled
 # agents need nothing -- they read ~/.claude directly, which the image
@@ -126,11 +129,19 @@ RUN bash /tmp/h-agent-install.sh && rm -f /tmp/h-agent-install.sh && command -v 
 # time, so seeding it once here covers both the default and every profiled
 # account. `dark` matches the picker's own highlighted default.
 RUN python3 -c "\
-import json; \
-path = '$HOME/.claude/settings.json'; \
-data = json.load(open(path)); \
+import json, os, stat; \
+home = os.environ['HOME']; \
+priv = os.path.join(home, '.config', 'h-agent', 'accounts', 'claude', 'default'); \
+path = os.path.join(priv, 'settings.json') if (os.path.isdir(priv) and not os.path.islink(priv)) else os.path.join(home, '.claude', 'settings.json'); \
+mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else (0o600 if path.startswith(priv + os.sep) else 0o644); \
+data = json.load(open(path, encoding='utf-8')) if os.path.exists(path) else {}; \
 data.setdefault('theme', 'dark'); \
-json.dump(data, open(path, 'w'), indent=2)"
+tmp = path + '.tmp'; \
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode); \
+os.fchmod(fd, mode); \
+os.write(fd, (json.dumps(data, indent=2) + '\n').encode('utf-8')); \
+os.close(fd); \
+os.replace(tmp, path)"
 
 # The doors bind every interface *inside* the container; a compose/`docker
 # run -p` mapping is the deliberate act that decides what actually leaves

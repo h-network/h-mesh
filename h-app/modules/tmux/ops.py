@@ -18,7 +18,7 @@ from lib.git_identity import git_identity_env, restore_unmanaged_git_config_syst
 from lib.paths import (
     build_pane_path, ensure_workdir_ownership, get_agent_workdir, get_workdir_root, resolve_venv_bin,
 )
-from lib.profile_env import resolve_claude_profile_env
+from lib.profile_env import claude_state_path, cli_config_dir, resolve_claude_profile_env
 from services.claude_statusline import install_statusline
 
 
@@ -330,12 +330,8 @@ def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
     picker and sat on it, unreachable, while presence read `idle`.
     """
     try:
-        home_dir = os.environ.get("HOME", os.path.expanduser("~"))
-        if profile:
-            config_path = os.path.join(home_dir, f".claude-{profile}", ".claude.json")
-            os.makedirs(os.path.dirname(config_path), exist_ok=True)
-        else:
-            config_path = os.path.join(home_dir, ".claude.json")
+        config_path = str(claude_state_path(profile))
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
         data = {}
         if os.path.exists(config_path):
             try:
@@ -367,8 +363,7 @@ def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
 def ensure_codex_project_trusted(cwd: str, profile: str | None = None) -> None:
     """Same as the Claude one: CODEX_HOME moves with the profile."""
     try:
-        home_dir = os.environ.get("HOME", os.path.expanduser("~"))
-        codex_dir = os.path.join(home_dir, f".codex-{profile}" if profile else ".codex")
+        codex_dir = str(cli_config_dir("codex", profile))
         os.makedirs(codex_dir, exist_ok=True)
         config_path = os.path.join(codex_dir, "config.toml")
 
@@ -564,11 +559,10 @@ def has_session_history(
 ) -> bool:
     """Return True if prior session history exists for the given agent/CLI/profile."""
     home = Path(home_root) if home_root is not None else Path(os.environ.get("HOME", os.path.expanduser("~")))
-    suffix = f"-{profile}" if profile else ""
     cwd = get_agent_workdir(agent, cwd)
 
     if cli == "claude":
-        project_dir = home / f".claude{suffix}" / "projects" / cwd.replace("/", "-")
+        project_dir = cli_config_dir("claude", profile, home_dir=home_root) / "projects" / cwd.replace("/", "-")
         if not project_dir.is_dir():
             return False
         for p in project_dir.glob("*.jsonl"):
@@ -580,7 +574,7 @@ def has_session_history(
         return False
 
     elif cli == "codex":
-        sessions_dir = home / f".codex{suffix}" / "sessions"
+        sessions_dir = cli_config_dir("codex", profile, home_dir=home_root) / "sessions"
         if not sessions_dir.is_dir():
             return False
         for p in sessions_dir.glob("**/rollout-*.jsonl"):
@@ -713,7 +707,6 @@ def purge_session_history(
         except KeyError:
             raise PurgeError(f"invalid profile {profile!r}") from None
     home = Path(home_root) if home_root is not None else Path(os.environ.get("HOME", os.path.expanduser("~")))
-    suffix = f"-{profile}" if profile else ""
     cwd = get_agent_workdir(agent, cwd)
     if not os.path.isabs(cwd) or os.path.normpath(cwd) != cwd or cwd == "/":
         raise PurgeError(f"refusing to purge for working directory {cwd!r}")
@@ -722,7 +715,7 @@ def purge_session_history(
         return 0
 
     if cli == "claude":
-        projects = home / f".claude{suffix}" / "projects"
+        projects = cli_config_dir("claude", profile, home_dir=home_root) / "projects"
         project_dir = projects / cwd.replace("/", "-")
         if project_dir.parent != projects or project_dir.name in ("", ".", ".."):
             raise PurgeError(f"refusing history path {project_dir}")
@@ -735,7 +728,7 @@ def purge_session_history(
         return sessions
 
     if cli == "codex":
-        sessions_dir = home / f".codex{suffix}" / "sessions"
+        sessions_dir = cli_config_dir("codex", profile, home_dir=home_root) / "sessions"
         if sessions_dir.is_symlink() or not sessions_dir.is_dir():
             return 0
         removed = 0
@@ -907,8 +900,7 @@ _claude_version.cache_clear = _clear_version_cache  # type: ignore[attr-defined]
 
 
 def _claude_config_dir(profile: str | None) -> Path:
-    home_dir = os.environ.get("HOME", os.path.expanduser("~"))
-    return Path(home_dir) / (f".claude-{profile}" if profile else ".claude")
+    return cli_config_dir("claude", profile)
 
 
 def _settings_files(cwd: str, profile: str | None) -> list[Path]:
@@ -1308,9 +1300,7 @@ def write_agent_guide(
             # is that profile's only chance to get it. Idempotent, so calling it
             # on every hire (not just the first) is cheap and correct.
             if cli == "claude":
-                home_dir = os.environ.get("HOME", os.path.expanduser("~"))
-                config_dir = Path(home_dir) / (f".claude-{profile}" if profile else ".claude")
-                install_statusline(config_dir, log=lambda msg: None)
+                install_statusline(cli_config_dir("claude", profile), log=lambda msg: None)
         ensure_workdir_ownership(cwd)
     except Exception as exc:
         # ⚠ Never raise into a delivery path — but never vanish either.

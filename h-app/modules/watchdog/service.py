@@ -14,6 +14,7 @@ from core.logging import log_record, mirror
 from core.policy import require_allowed
 from core.queues import admit_ingress
 from core.registry import COLLEAGUE_PORT_TYPES, TUI_PORT_TYPES, is_interoffice, is_member, members, port_type
+from lib.profile_env import cli_config_dir
 from modules.tmux import deliver_tmux, run_tmux
 from modules.watchdog.activity import ActivityTailer
 from modules.watchdog.presence import PresenceSampler
@@ -1136,11 +1137,9 @@ class Watchdog:
                     # Known limit: presence cannot detect an expired or revoked
                     # token; that requires a remote authentication probe.
                     continue
-                directory = ".claude" if account == "default" else f".claude-{account}"
-                path = self.home_root / directory / ".credentials.json"
+                path = cli_config_dir("claude", account, home_dir=self.home_root) / ".credentials.json"
             elif cli == "codex":
-                directory = ".codex" if account == "default" else f".codex-{account}"
-                path = self.home_root / directory / "auth.json"
+                path = cli_config_dir("codex", account, home_dir=self.home_root) / "auth.json"
             else:
                 # agy has one non-relocatable account, regardless of profile.
                 account = "default"

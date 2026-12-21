@@ -65,6 +65,11 @@ services:
       # outside this directory) -- that's where onboarding/trust state
       # actually lives, and it comes from the image's own build-time seeding
       # (see Dockerfile) on every fresh container, not from this volume.
+      # h-agent's private default account configs and logins (~/.config/h-agent)
+      # live in their own named volume so `login.sh` credentials and session
+      # history persist across container recreates alongside legacy ~/.claude
+      # and ~/.codex volumes.
+      - h-mesh-h-agent-config:/home/ubuntu/.config/h-agent
       - h-mesh-claude:/home/ubuntu/.claude
       - h-mesh-codex:/home/ubuntu/.codex
     restart: unless-stopped
@@ -84,6 +89,8 @@ services:
 volumes:
   h-mesh-state:
     name: "${COMPOSE_PROJECT_NAME:-h-mesh}-state"
+  h-mesh-h-agent-config:
+    name: "${COMPOSE_PROJECT_NAME:-h-mesh}-h-agent-config"
   h-mesh-claude:
     name: "${COMPOSE_PROJECT_NAME:-h-mesh}-claude"
   h-mesh-codex:

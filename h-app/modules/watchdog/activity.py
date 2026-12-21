@@ -10,6 +10,7 @@ from core.keys import prefix
 from core.logging import log_record, mirror
 from core.registry import members
 from lib.paths import get_agent_workdir
+from lib.profile_env import cli_config_dir
 
 
 def _now() -> str:
@@ -397,9 +398,8 @@ class ActivityTailer:
             path = self.home_root / ".gemini" / "antigravity-cli" / "history.jsonl"
             return [(path, "agy")] if path.is_file() else []
         profile = self._profile(agent)
-        suffix = f"-{profile}" if profile else ""
-        claude = self.home_root / f".claude{suffix}" / "projects" / f"-workdir-{agent}"
-        codex = self.home_root / f".codex{suffix}" / "sessions"
+        claude = cli_config_dir("claude", profile, home_dir=self.home_root) / "projects" / f"-workdir-{agent}"
+        codex = cli_config_dir("codex", profile, home_dir=self.home_root) / "sessions"
         candidates = []
         if cli in (None, "claude"):
             candidates.extend((path, "claude") for path in claude.glob("*.jsonl"))
