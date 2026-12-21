@@ -333,10 +333,15 @@ def main() -> int:
         )
         return 1
 
-    if sys.argv[1:]:
+    args = sys.argv[1:]
+    offline = False
+    if args == ["--offline"]:
+        offline = True
+    elif args:
         print(
-            "error: the complete-suite runner accepts no pytest arguments; "
-            "forwarding selectors or configuration could narrow the executed suite",
+            "error: the complete-suite runner accepts no pytest arguments "
+            "(only --offline); forwarding selectors or configuration could "
+            "narrow the executed suite",
             file=sys.stderr,
         )
         return 1
@@ -351,6 +356,8 @@ def main() -> int:
                 return 1
             with _redis_environment(pytest_env):
                 _require_safe_test_environment(pytest_env)
+                if offline:
+                    return _run_offline_suite(repo_root, pytest_env)
                 return _run_suite(repo_root, pytest_env)
     except (RedisSetupError, UnsafeTestEnvironment) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -392,6 +399,29 @@ def _check_child_imports(repo_root: Path, pytest_env: dict[str, str]) -> bool:
     return True
 
 
+def _run_offline_suite(repo_root: Path, pytest_env: dict[str, str]) -> int:
+    offline_dir = repo_root / "tests" / "offline"
+    if not offline_dir.is_dir():
+        print(
+            f"error: offline test directory not found: {offline_dir}",
+            file=sys.stderr,
+        )
+        return 1
+    return subprocess.call(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-o",
+            "addopts=",
+            "--durations=50",
+            str(offline_dir),
+        ],
+        cwd=repo_root,
+        env=pytest_env,
+    )
+
+
 def _run_suite(repo_root: Path, pytest_env: dict[str, str]) -> int:
     manifest = repo_root / "h-app" / "tools" / "test_nodeids.txt"
     manifest_bytes = manifest.read_bytes()
@@ -408,6 +438,7 @@ def _run_suite(repo_root: Path, pytest_env: dict[str, str]) -> int:
                 "pytest",
                 "-o",
                 "addopts=",
+                "--durations=50",
                 "-p",
                 "tools.manifest_plugin",
             ],

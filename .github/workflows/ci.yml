@@ -94,7 +94,7 @@ jobs:
           fi
           grep -F "usage: python -m modules.tmux.port <agent>" tmux-port.stderr
       - name: Run complete test suite
-        run: python -m tools.run_tests
+        run: make test PYTHON=python
       - name: Switch smoke test (real Redis)
         env:
           REDIS_URL: redis://127.0.0.1:6379/0
