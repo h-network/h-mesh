@@ -156,7 +156,8 @@ class AgentDetail(BaseModel):
 
 EVENTS_CURSOR_DESC = (
     "newest `/events/stream` cursor read BEFORE this snapshot; open `/events/stream?after=<it>` to see "
-    "everything after the snapshot (null: the stream was empty, open it without `after`)"
+    "everything after the snapshot. null means the stream was empty OR the id was unavailable (it does not prove 'empty'): "
+    "open it without `after` and without `Last-Event-ID`"
 )
 
 

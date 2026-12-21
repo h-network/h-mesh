@@ -45,7 +45,7 @@ Errors are `{"detail": "..."}` (a string, or a list for framework `422`).
 | `GET /agents/{agent}/messages?after=&limit=` | operator, coop (own mailbox) | `{agent, messages[], next_cursor}` |
 | `GET /messages?after=&limit=` | operator | the office feed `{messages[], next_cursor}` |
 | `GET /deliveries/{stream_id}` | operator | `{stream_id, state, locations[], confirmation}` (section 5) |
-| `GET /alerts?after=&limit=` | operator | `{alerts[], next_cursor, events_cursor}`; every alert carries `alert_id` |
+| `GET /alerts?after=&limit=` | operator | `{alerts[], next_cursor, events_cursor}`; every newly emitted alert carries `alert_id` (an older stored one has none) |
 | `GET /agents/{agent}/activity?after=&limit=` | operator | stored activity events |
 | SSE: see section 3 | | |
 
@@ -121,10 +121,10 @@ skipped and the cursor still advances. A stream the server must end sends
 |---|---|---|
 | `/events/stream` | `message` | the `/messages` record: `{cursor, ts, stream_id, correlation_id, in_reply_to, source, destination, context, text}` |
 | | `run` | a live run event of a headless or openshell agent (`run.started`, `assistant.delta`, `tool.*`, one terminal `run.completed` / `run.failed` / `run.cancelled`) |
-| | `alert` | a watchdog alert, with its stable 32-hex `alert_id` |
+| | `alert` | a watchdog alert; a newly emitted one carries a stable 32-hex `alert_id` |
 | | `presence` | `{event, agent, state, previous_state, since, last_activity, ts}` (section 6) |
 | `/messages/stream` | `message` | as above |
-| `/alerts/stream` | `alert` | a watchdog alert, with its stable 32-hex `alert_id` |
+| `/alerts/stream` | `alert` | a watchdog alert; a newly emitted one carries a stable 32-hex `alert_id` |
 | `/agents/{agent}/messages/stream` | `message` | the api participant's mailbox envelope |
 | `/agents/{agent}/activity/stream` | `activity` | `{v, agent, ts, kind, tool?, cursor}`: `kind` is `input`, `output` or `tool`, and `tool` (the tool name, no arguments) is present only for `kind: "tool"`. **Only here**, never on `/events/stream` |
 | `/agents/{agent}/runs/stream` | `run` | run events; `?stream_id=` narrows to one message |
@@ -174,8 +174,10 @@ blank or stale one. If the recovery takes several `GET`s or pages, keep the
 from `/alerts` after `/agents`, can skip a presence change between the two reads. The
 replay may repeat state the snapshot already shows, so dedup (section 3):
 `message` by `(stream_id, destination)`, `run` by `(agent, stream_id, sequence)`,
-`alert` by `alert_id` (an alert stored before the upgrade has none: dedup it by
-`cursor`, or `(ts, kind, agent)`), anything on one stream by `cursor`. The cursor is only
+`alert` by `alert_id`, anything on one stream by `cursor`. An alert stored
+before the upgrade has no `alert_id`, and no field of it is a safe key (one
+watchdog scan stamps several alerts with the same `ts`): dedup it by
+`(stream, cursor)` within each stream, and tolerate a duplicate across streams. The cursor is only
 valid for `/events/stream`; ids are per stream. Answered `410` on that cursor,
 take a fresh snapshot and start again.
 
@@ -190,7 +192,7 @@ matches the stream, then reconnect **on the same stream**:
 | `/agents/{agent}/messages/stream` | `GET /agents/{agent}/messages`, same | `…/messages/stream?after=<its next_cursor>` |
 | `/alerts/stream` | `GET /alerts`, same | `/alerts/stream?after=<its next_cursor>` |
 | `/agents/{agent}/activity/stream` | `GET /agents/{agent}/activity`, same | `…/activity/stream?after=<its next_cursor>` |
-| `/events/stream` | no paged `GET` covers it: re-read `GET /agents` (presence, `paused`) or `GET /agents/{agent}`, `GET /messages`, `GET /alerts`; each of `GET /agents`, `GET /agents/{agent}` and `GET /alerts` returns `events_cursor` | connect with `?after=<events_cursor>` (no `after` when it is `null`). It replays what the stream still retains (up to about 1000 events). Do not treat a replayed frame as covered just because it is older than your snapshot: `GET /agents` and `GET /messages` hold no run history, so keep every replayed `run` frame you do not already hold. Dedup `message` frames by `(stream_id, destination)` (a broadcast is one copy per recipient, so `stream_id` alone drops recipients), `run` frames by `(agent, stream_id, sequence)`, and anything replayed twice on the same connection by its `cursor`. Apply `presence` frames in order (the last per agent wins), then fetch `GET /agents` or `GET /agents/{agent}` **again after the replay** so a stale pre-snapshot transition cannot overwrite newer presence |
+| `/events/stream` | no paged `GET` covers it: re-read `GET /agents` (presence, `paused`) or `GET /agents/{agent}`, `GET /messages`, `GET /alerts`; each of `GET /agents`, `GET /agents/{agent}` and `GET /alerts` returns `events_cursor` | connect with `?after=<the FIRST events_cursor you received>` (keep the first one across several `GET`s or pages; `null` stays `null`). `?after=` replays only entries strictly *after* that tail, so a run active at the snapshot is recovered from its own `/agents/{agent}/runs/stream`. When it is `null` omit **both** `after` **and** `Last-Event-ID` (the server falls back to `Last-Event-ID` when `after` is absent), and never send either blank. It replays what the stream still retains (up to about 1000 events). Do not treat a replayed frame as covered just because it is older than your snapshot: `GET /agents` and `GET /messages` hold no run history, so keep every replayed `run` frame you do not already hold. Dedup `message` frames by `(stream_id, destination)` (a broadcast is one copy per recipient, so `stream_id` alone drops recipients), `run` frames by `(agent, stream_id, sequence)`, and anything replayed twice on the same connection by its `cursor`. Apply `presence` frames in order (the last per agent wins), then fetch `GET /agents` or `GET /agents/{agent}` **again after the replay** so a stale pre-snapshot transition cannot overwrite newer presence |
 | `/agents/{agent}/runs/stream` | `GET /agents/{agent}` for presence; `GET /deliveries/{stream_id}` for each message you sent | connect without a cursor (optionally `?stream_id=`). Do not dedup by `(run_id, sequence)`: distinct pre-start cancellations can each carry `("unknown", 1)` under different `stream_id`s. Dedup by `(agent, stream_id, sequence)`, or by the `cursor` when replaying the same stream. Then re-read `GET /agents/{agent}` for presence |
 
 For any message you sent, ask `GET /deliveries/{stream_id}` what became of it
@@ -345,8 +347,9 @@ can end differently: `GET /deliveries/{stream_id}` reports `partial`, and
   fresh name. It is offered only when the target's capabilities say
   `supports_new_session` and `contexts` is granted, which is headless and
   openshell. A `tmux` agent has one terminal session and will not rotate.
-- **Runs** (headless and openshell): a run's identity is
-  `(agent, stream_id, sequence)` (not `(run_id, sequence)`); the terminal event
+- **Runs** (headless and openshell): a run **event** is
+  identified by `(agent, stream_id, sequence)` (not `(run_id, sequence)`); `sequence`
+  changes with every event of a run; the terminal event
   (`run.completed`, `run.failed` or `run.cancelled`) carries a status and, when
   the port has them, `duration_ms` and `usage` (both optional), but **never the
   final text**: read the reply from the mailbox. Cancel with
