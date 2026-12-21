@@ -79,8 +79,10 @@ its own process group.
   and closes the pipes; a run's reported `error` is reduced to typed, bounded
   fields before it reaches logs, the dead-letter notice or the streams.
 - **Presence**: the `presence` hash is `working` from just before the run until
-  `finally`, then `idle` (`since` and `last_activity` are set on each change).
-  A write failure is logged, never raised.
+  `finally`, then `idle` (`since` and `last_activity` are set on each change),
+  and state transitions publish one best-effort `event: presence` entry onto
+  the tenant `events` stream (`lib/presence_events.py`). A write failure is
+  logged, never raised.
 - **Pipes and descendants**: one `select` loop drives raw nonblocking
   stdin/stdout/stderr (no reader thread can be stuck on a pipe a descendant
   holds), so a leader that exits while a child keeps the pipes open cannot hang

@@ -55,6 +55,7 @@ from lib.h_agent_contract import (
     safe_error,
 )
 from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workdir
+from lib.presence_events import decode_presence_state, publish_presence_transition
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.profile_env import resolve_claude_profile_env
 from lib.reply_correlation import record_delivered
@@ -214,11 +215,24 @@ def _now_iso() -> str:
 def _set_presence(r, pod: str, tenant: str, agent: str, state: str) -> None:
     """Best-effort live presence: ``working`` while a run is in flight, else ``idle``."""
     now = _now_iso()
+    key = prefix(pod, tenant, agent=agent, resource="presence")
     try:
-        r.hset(prefix(pod, tenant, agent=agent, resource="presence"),
-               mapping={"state": state, "since": now, "last_activity": now})
+        previous_state = decode_presence_state(r.hget(key, "state"))
+        r.hset(key, mapping={"state": state, "since": now, "last_activity": now})
     except Exception as exc:  # presence is advisory; it must never fail a delivery
         log_record(MODULE, "warning", destination=agent, reason=f"presence write failed: {type(exc).__name__}")
+        return
+    publish_presence_transition(
+        r,
+        pod=pod,
+        tenant=tenant,
+        agent=agent,
+        state=state,
+        previous_state=previous_state,
+        since=now,
+        last_activity=now,
+        ts=now,
+    )
 
 
 class _RunEvents:

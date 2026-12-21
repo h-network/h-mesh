@@ -173,7 +173,9 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   until the final validation: `run.completed` is never emitted for a run that
   later fails validation or is cancelled.
 - **Presence:** the agent's `presence` hash is `working` from just before the
-  stream opens and `idle` afterwards, on every outcome.
+  stream opens and `idle` afterwards, on every outcome, and state transitions
+  publish one best-effort `event: presence` entry onto the tenant `events`
+  stream (`lib/presence_events.py`).
 - **Cancellation:** `POST /agents/{agent}/runs/{id}/cancel` sets the
   `lib.run_control.cancel_key` marker (by `stream_id` or h-agent `run_id`). It is
   checked before anything is written or executed (an `Attachment` is not even
