@@ -20,7 +20,7 @@ is `403` for it, and another participant's mailbox is `404`.
 |---|---|
 | `200` | read succeeded, or an SSE stream opened |
 | `202` | accepted into the outbound queue. **Not** delivered, not answered |
-| `400` | bad input: malformed `Idempotency-Key`, malformed SSE cursor, bad `stream_id`, a run route on a non-live agent |
+| `400` | bad input: malformed `Idempotency-Key`, malformed SSE cursor (1-20 ASCII digits per component, each <= 2^64-1; the maximal pair `18446744073709551615-18446744073709551615` is refused too), bad `stream_id`, a run route on a non-live agent |
 | `401` | missing or wrong token. Only `/whoami` and `/capabilities` add a `reason` |
 | `403` | authenticated but not permitted (coop token on an operator route, a forbidden destination or kind) |
 | `404` | unknown agent or resource (also a coop token asking for someone else's mailbox) |
@@ -52,7 +52,9 @@ Errors are `{"detail": "..."}` (a string, or a list for framework `422`).
 ### `POST /agents/{agent}/envelopes`
 
 Body: `{"text": "..."}` (a `Message`) or `{"kind": "...", "payload": {...}}`,
-optionally `"as": "<api participant>"`. Limit: 1 MiB of JSON (`422` above it);
+optionally `"as": "<api participant>"`. Limit: 1 MiB of JSON (`422` above it;
+the exact `json.dumps` size calculation is in `docs/building-clients.md` section 5,
+separate from the canonical encoding used for the idempotency fingerprint);
 an `Attachment` is validated against its schema instead (10 MiB decoded).
 
 **`Idempotency-Key`** (optional request header). Use it so a retry after a lost
@@ -61,7 +63,9 @@ an `Attachment` is validated against its schema instead (10 MiB decoded).
 - **Syntax is checked first.** The value must be 1-128 printable ASCII
   characters, no space or control character, sent once. Anything else is `400`
   at the very start of the request, before auth-dependent work, and nothing is
-  sent or reserved.
+  sent or reserved. The bearer-token check (FastAPI `authorize`) still runs
+  before the handler, so a missing or bad token together with a malformed
+  `Idempotency-Key` gets `401`, not `400`.
 - **The reservation happens last.** The key is reserved in Redis only after every
   auth, `as`, signature, attachment and size check passed, immediately before the
   send. A request those checks refuse never reserves the key, so fixing it and
@@ -153,7 +157,7 @@ cursor is a normal HTTP error and never an error frame inside a `200` stream:
 | not `<digits>-<digits>`: ASCII digits only, each part 0 to 2^64-1 (so `18446744073709551616-0` and non-ASCII digits are refused), nor the largest id `18446744073709551615-18446744073709551615` after which nothing can exist | `400` |
 | older than the oldest retained entry | `410 Gone` |
 | equal to the oldest retained entry, or newer | `200`, entries after it |
-| anything, on an empty stream | `200` (an empty stream cannot be told from one that never had entries) |
+| any *valid* cursor, on an empty stream (an invalid one is still `400`) | `200` (an empty stream cannot be told from one that never had entries) |
 
 **`410` recovery.** The client missed events that no longer exist. Do **not**
 replay or resubmit anything automatically, and do not feed a cursor from one
@@ -166,8 +170,8 @@ matches the stream, then reconnect **on the same stream**:
 | `/agents/{agent}/messages/stream` | `GET /agents/{agent}/messages`, same | `…/messages/stream?after=<its next_cursor>` |
 | `/alerts/stream` | `GET /alerts`, same | `/alerts/stream?after=<its next_cursor>` |
 | `/agents/{agent}/activity/stream` | `GET /agents/{agent}/activity`, same | `…/activity/stream?after=<its next_cursor>` |
-| `/events/stream` | no paged `GET` covers it: re-read `GET /agents` (presence, `paused`) or `GET /agents/{agent}`, `GET /messages`, `GET /alerts` | connect **without** a cursor. It replays what the stream still retains (up to about 1000 events), so skip a `message` whose `stream_id` the snapshot already showed, apply `presence` frames in order (the last per agent wins), and treat any frame older than your snapshot as already covered |
-| `/agents/{agent}/runs/stream` | `GET /agents/{agent}` for presence; `GET /deliveries/{stream_id}` for each message you sent | connect without a cursor (optionally `?stream_id=`); drop events you hold already by `run_id` and `sequence` |
+| `/events/stream` | no paged `GET` covers it: re-read `GET /agents` (presence, `paused`) or `GET /agents/{agent}`, `GET /messages`, `GET /alerts` | connect **without** a cursor. It replays what the stream still retains (up to about 1000 events). Do not treat a replayed frame as covered just because it is older than your snapshot: `GET /agents` and `GET /messages` hold no run history, so keep every replayed `run` frame you do not already hold. Dedup `message` frames by `(stream_id, destination)` (a broadcast is one copy per recipient, so `stream_id` alone drops recipients), `run` frames by `(agent, stream_id, sequence)`, and anything replayed twice on the same connection by its `cursor`. Apply `presence` frames in order (the last per agent wins), then fetch `GET /agents` or `GET /agents/{agent}` **again after the replay** so a stale pre-snapshot transition cannot overwrite newer presence |
+| `/agents/{agent}/runs/stream` | `GET /agents/{agent}` for presence; `GET /deliveries/{stream_id}` for each message you sent | connect without a cursor (optionally `?stream_id=`). Do not dedup by `(run_id, sequence)`: distinct pre-start cancellations can each carry `("unknown", 1)` under different `stream_id`s. Dedup by `(agent, stream_id, sequence)`, or by the `cursor` when replaying the same stream. Then re-read `GET /agents/{agent}` for presence |
 
 For any message you sent, ask `GET /deliveries/{stream_id}` what became of it
 before deciding to send again; a `202` you saw is not lost by a `410`.

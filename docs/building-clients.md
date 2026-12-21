@@ -145,7 +145,7 @@ apply, including `participant_not_enrolled`.
 CORS is enabled only when the operator published the door **and** set
 `API_CORS_ORIGINS` (comma-separated origins). Then the server allows those
 origins, the methods `GET, POST, PATCH, DELETE`, the request headers
-`Authorization` and `Content-Type`, and exposes the response header
+`Authorization`, `Content-Type`, `Idempotency-Key` and `Last-Event-ID`, and exposes the response header
 `X-H-Mesh-Stream-Id` to scripts. With no origins configured no browser origin
 is allowed. Native apps are not subject to CORS.
 
