@@ -219,7 +219,8 @@ Operator token only (cooperation tokens receive `403`):
   alert` (watchdog alerts), from the capped `events` stream the switch, the
   headless port and the watchdog each write best effort. Unknown or unreadable
   entries are skipped and the cursor still advances. `/messages/stream` and
-  `/alerts/stream` are unchanged.
+  `/alerts/stream` are unchanged. `event: presence` frames written to the same `events` stream pass through
+  here, and only here, never a per-agent stream.
 
 ### Typed OpenAPI
 
@@ -421,6 +422,33 @@ scope now; the record format (`v`, `call_id`) leaves room for `prev_hash`.
 
 Reading is not an access boundary either: `office audit` reads Redis directly
 and any agent can; the API route additionally needs `API_TOKEN`.
+
+## Idempotency-Key and SSE replay gaps
+
+`docs/telegram-office-api.md` is the client-facing contract; this is the
+implementation map.
+
+- `POST /agents/{agent}/envelopes` takes an optional `Idempotency-Key`
+  (`modules/api/idempotency.py`): 1-128 printable ASCII characters, no space,
+  sent once, else `400`. It is checked after every auth, `as`, signature,
+  attachment and size check, so a rejected request never reserves a key. One
+  Redis key per tenant, caller principal (`coop:<participant>` or
+  `operator:<source>`) and key digest, written with an atomic `SET NX EX 86400`
+  that stores a sha256 fingerprint of destination, source, kind and canonical
+  payload. The same key and fingerprint after completion returns the original
+  `202` body without calling `send()`; a different fingerprint is `409`; the
+  same one still in progress waits up to 0.5s, then `409`. An `EnvelopeError`
+  deletes the reservation. Any other failure inside `send()` is an unknown
+  outcome and keeps the reservation (at most once), so a retry gets `409` until
+  it expires: use a new key.
+- All six SSE streams (`/events/stream`, `/messages/stream`, `/alerts/stream`,
+  `/agents/{agent}/messages/stream`, `/agents/{agent}/activity/stream`,
+  `/agents/{agent}/runs/stream`) go through `_stream_response`, which checks the
+  cursor (`?after=` wins over `Last-Event-ID`) before the response starts: `400`
+  unless it is `<digits>-<digits>`, `410 Gone` when it is older than the
+  oldest retained entry, otherwise `200`. `0-0`, a cursor equal to the oldest
+  entry and any cursor on an empty stream resume normally. An empty stream
+  cannot be told apart from one that never had entries, so it never answers `410`.
 
 ## SSE idle keepalive
 
