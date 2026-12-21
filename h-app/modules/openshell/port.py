@@ -411,8 +411,17 @@ def _set_presence(r, pod: str, tenant: str, agent: str, state: str) -> None:
     """Best-effort live presence: ``working`` while a run is in flight, else ``idle``."""
     now = _now_iso()
     key = prefix(pod, tenant, agent=agent, resource="presence")
+    previous_state: str | None = None
+    previous_known = False
     try:
         previous_state = decode_presence_state(r.hget(key, "state"))
+        previous_known = True
+    except Exception as exc:  # read failure must not block updating presence hash
+        log_record(
+            MODULE, "warning", destination=agent,
+            reason=f"presence read failed: {type(exc).__name__}",
+        )
+    try:
         r.hset(
             key,
             mapping={"state": state, "since": now, "last_activity": now},
@@ -423,17 +432,18 @@ def _set_presence(r, pod: str, tenant: str, agent: str, state: str) -> None:
             reason=f"presence write failed: {type(exc).__name__}",
         )
         return
-    publish_presence_transition(
-        r,
-        pod=pod,
-        tenant=tenant,
-        agent=agent,
-        state=state,
-        previous_state=previous_state,
-        since=now,
-        last_activity=now,
-        ts=now,
-    )
+    if previous_known:
+        publish_presence_transition(
+            r,
+            pod=pod,
+            tenant=tenant,
+            agent=agent,
+            state=state,
+            previous_state=previous_state,
+            since=now,
+            last_activity=now,
+            ts=now,
+        )
 
 
 class _RunEvents:

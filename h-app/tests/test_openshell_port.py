@@ -1404,11 +1404,9 @@ class OpenShellStreamTests(unittest.TestCase):
         self.assertEqual(events[-1]["usage"], {"input_tokens": 3, "output_tokens": 2})
         self.assertNotIn("final", json.dumps(events))  # the response never rides the live stream
         office = self.office_events()
-        run_office = [e for e in office if e["event"] == "run"]
-        presence_office = [e for e in office if e["event"] == "presence"]
-        self.assertEqual(len(office), len(run_office) + len(presence_office))
-        self.assertEqual([e["type"] for e in run_office], [e["type"] for e in events])
-        self.assertEqual([e["state"] for e in presence_office], ["working", "idle"])
+        self.assertEqual([e["event"] for e in office], ["presence", *(["run"] * 4), "presence"])
+        self.assertEqual((office[0]["state"], office[-1]["state"]), ("working", "idle"))
+        self.assertEqual([e["type"] for e in office[1:-1]], [e["type"] for e in events])
         self.assertEqual([m["payload"] for m in self.egress()], [{"text": "final"}])
         self.assertEqual([t["content"] for t in self.memory().read_turns("ctx-a")], ["go", "final"])
 

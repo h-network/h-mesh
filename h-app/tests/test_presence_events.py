@@ -31,18 +31,21 @@ T0 = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
 class FakeRedis:
     """Minimal in-memory Redis double supporting presence hashes and streams."""
 
-    def __init__(self, *, fail_xadd: bool = False, fail_hset: bool = False):
+    def __init__(self, *, fail_xadd: bool = False, fail_hset: bool = False, fail_hget: bool = False):
         self.values: dict[str, object] = {}
         self.hashes: dict[str, dict[object, object]] = defaultdict(dict)
         self.streams: dict[str, list[tuple[str, dict[str, str]]]] = defaultdict(list)
         self.xadd_calls: list[tuple[str, dict[str, str], int | None, bool]] = []
         self.fail_xadd = fail_xadd
         self.fail_hset = fail_hset
+        self.fail_hget = fail_hget
 
     def get(self, key: str):
         return self.values.get(key)
 
     def hget(self, key: str, field: str):
+        if self.fail_hget:
+            raise RuntimeError("hget down")
         bucket = self.hashes.get(key, {})
         if field in bucket:
             return bucket[field]
@@ -322,6 +325,14 @@ class PresenceEventsTests(unittest.TestCase):
         headless_port._set_presence(r_hset_fail, POD, TENANT, "bob", "working")
         self.assertEqual(_office_events(r_hset_fail), [])
 
+        # Transient read-only HGET failure during working -> idle STILL persists "idle"
+        # in the presence hash and suppresses spurious events
+        r_hget_fail = FakeRedis(fail_hget=True)
+        r_hget_fail.hashes[presence_key] = {"state": "working"}
+        headless_port._set_presence(r_hget_fail, POD, TENANT, "bob", "idle")
+        self.assertEqual(r_hget_fail.hashes[presence_key]["state"], "idle")
+        self.assertEqual(_office_events(r_hget_fail), [])
+
     def test_openshell_set_presence_emits_transitions_only_and_is_advisory(self):
         r = FakeRedis()
         events_key = prefix(POD, TENANT, resource="events")
@@ -369,6 +380,14 @@ class PresenceEventsTests(unittest.TestCase):
         r_hset_fail = FakeRedis(fail_hset=True)
         openshell_port._set_presence(r_hset_fail, POD, TENANT, "carol", "working")
         self.assertEqual(_office_events(r_hset_fail), [])
+
+        # Transient read-only HGET failure during working -> idle STILL persists "idle"
+        # in the presence hash and suppresses spurious events
+        r_hget_fail = FakeRedis(fail_hget=True)
+        r_hget_fail.hashes[presence_key] = {"state": "working"}
+        openshell_port._set_presence(r_hget_fail, POD, TENANT, "carol", "idle")
+        self.assertEqual(r_hget_fail.hashes[presence_key]["state"], "idle")
+        self.assertEqual(_office_events(r_hget_fail), [])
 
 
 if __name__ == "__main__":
