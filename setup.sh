@@ -738,7 +738,8 @@ finalize_telegram() {
             exit 2
         fi
         if [ "$TELEGRAM_MODE" = "hui" ]; then
-            if ! [[ "$TELEGRAM_CHAT_ID" =~ ^[[:blank:]]*[1-9][0-9]{0,19}([[:blank:]]*,[[:blank:]]*[1-9][0-9]{0,19})*[[:blank:]]*$ ]]; then
+            local _hui_chat_re='^ *[1-9][0-9]{0,19}( *, *[1-9][0-9]{0,19})* *$'
+            if ! [[ "$TELEGRAM_CHAT_ID" =~ $_hui_chat_re ]]; then
                 echo "error: invalid TELEGRAM_CHAT_ID for hui mode (expected positive private base-10 integer or comma-separated positive integers)" >&2
                 exit 2
             fi
@@ -1302,6 +1303,8 @@ export DEFAULT_MODEL AGENT_MODELS
 # Export/unset Telegram settings before starting daemons so an ambient
 # TELEGRAM_* variable cannot silently override the wizard's choice.
 if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+    export TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID
+    unset TELEGRAM_ALLOWED_CHAT_IDS
     if [ "$TELEGRAM_MODE" = "headless" ] || [ "$TELEGRAM_MODE" = "hui" ]; then
         export TELEGRAM_MODE
     else

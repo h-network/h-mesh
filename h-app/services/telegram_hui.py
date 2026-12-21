@@ -56,14 +56,23 @@ def _is_loopback_host(host: str | None) -> bool:
 
 
 def parse_positive_chat_ids(raw: str | None, *, env_name: str) -> tuple[str, ...]:
-    """Parse comma-separated positive private Telegram chat IDs (``^[1-9][0-9]{0,19}$``)."""
-    if not isinstance(raw, str) or not raw.strip():
+    """Parse comma-separated positive private Telegram chat IDs (``^[1-9][0-9]{0,19}$``).
+
+    Rejects newlines, tabs, and any ASCII control characters on the raw input
+    before trimming ASCII spaces around commas, matching ``setup.sh`` and
+    ``container/bootstrap.sh`` exactly.
+    """
+    if not isinstance(raw, str):
         raise HuiLaunchConfigError(
             f"{env_name} is required and must list one or more positive private chat IDs"
         )
     if "\n" in raw or "\r" in raw or _has_control_or_newline(raw):
-        raise HuiLaunchConfigError(f"{env_name} must be a single line without control characters")
-    parts = [part.strip(" \t") for part in raw.split(",")]
+        raise HuiLaunchConfigError(f"{env_name} must be a single line without control characters or tabs")
+    if not raw.strip(" "):
+        raise HuiLaunchConfigError(
+            f"{env_name} is required and must list one or more positive private chat IDs"
+        )
+    parts = [part.strip(" ") for part in raw.split(",")]
     if not parts or any(not part for part in parts):
         raise HuiLaunchConfigError(f"{env_name} contains an empty chat ID entry")
     seen: set[str] = set()
@@ -79,12 +88,21 @@ def parse_positive_chat_ids(raw: str | None, *, env_name: str) -> tuple[str, ...
     return tuple(ordered)
 
 
+def validate_single_positive_chat_id(raw: str | None, *, env_name: str) -> str:
+    """Validate one raw positive private chat ID (``^[1-9][0-9]{0,19}$``, no commas/whitespace)."""
+    if not isinstance(raw, str) or not _POSITIVE_CHAT_ID_RE.fullmatch(raw):
+        raise HuiLaunchConfigError(
+            f"{env_name} must be a single positive private numeric chat ID (no commas, whitespace, 0, or negative IDs)"
+        )
+    return raw
+
+
 def validate_bot_token(raw: str | None) -> str:
     """Validate Telegram bot token shape without ever echoing the secret."""
-    if not isinstance(raw, str):
-        raise HuiLaunchConfigError("TELEGRAM_BOT_TOKEN is required")
-    token = raw.strip()
-    if not token or _has_control_or_newline(token) or not _BOT_TOKEN_RE.fullmatch(token):
+    if not isinstance(raw, str) or _has_control_or_newline(raw):
+        raise HuiLaunchConfigError("TELEGRAM_BOT_TOKEN must have valid single-line '<bot_id>:<secret>' shape")
+    token = raw.strip(" ")
+    if not token or not _BOT_TOKEN_RE.fullmatch(token):
         raise HuiLaunchConfigError("TELEGRAM_BOT_TOKEN must have valid '<bot_id>:<secret>' shape")
     return token
 
@@ -95,22 +113,24 @@ def validate_loopback_telegram_api_base(raw: str | None) -> str | None:
         return None
     if not isinstance(raw, str):
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must be a string URL")
-    trimmed = raw.strip()
+    if _has_control_or_newline(raw):
+        raise HuiLaunchConfigError("TELEGRAM_API_BASE must not contain whitespace or control characters")
+    trimmed = raw.strip(" ")
     if not trimmed:
         return None
-    if _has_control_or_newline(trimmed) or any(ch.isspace() for ch in trimmed):
+    if any(ch.isspace() for ch in trimmed):
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must not contain whitespace or control characters")
-    parsed = urlsplit(trimmed)
+    try:
+        parsed = urlsplit(trimmed)
+        _ = parsed.port
+    except ValueError:
+        raise HuiLaunchConfigError("TELEGRAM_API_BASE is not a valid URL") from None
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must be an http:// or https:// URL")
     if parsed.username is not None or parsed.password is not None:
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must not embed credentials")
     if parsed.query or parsed.fragment:
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must not include query or fragment")
-    try:
-        _ = parsed.port
-    except ValueError:
-        raise HuiLaunchConfigError("TELEGRAM_API_BASE has an invalid port") from None
     if not _is_loopback_host(parsed.hostname):
         raise HuiLaunchConfigError(
             "TELEGRAM_API_BASE must target a loopback host (127.0.0.1, ::1, or localhost)"
@@ -124,18 +144,20 @@ def validate_backend_url(url: str) -> tuple[str, bool]:
     Accepts ``https://`` (any host) or loopback ``http://`` (``127.0.0.1``,
     ``::1``, ``localhost``) only.
     """
-    trimmed = (url or "").strip()
-    if not trimmed or _has_control_or_newline(trimmed) or any(ch.isspace() for ch in trimmed):
+    if not isinstance(url, str) or _has_control_or_newline(url):
         raise HuiLaunchConfigError("BACKEND_URL must be a valid single-line URL")
-    parsed = urlsplit(trimmed)
+    trimmed = url.strip(" ")
+    if not trimmed or any(ch.isspace() for ch in trimmed):
+        raise HuiLaunchConfigError("BACKEND_URL must be a valid single-line URL")
+    try:
+        parsed = urlsplit(trimmed)
+        _ = parsed.port
+    except ValueError:
+        raise HuiLaunchConfigError("BACKEND_URL is not a valid URL") from None
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise HuiLaunchConfigError("BACKEND_URL must use http:// or https:// with a host")
     if parsed.username is not None or parsed.password is not None:
         raise HuiLaunchConfigError("BACKEND_URL must not embed credentials")
-    try:
-        _ = parsed.port
-    except ValueError:
-        raise HuiLaunchConfigError("BACKEND_URL has an invalid port") from None
     if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname):
         raise HuiLaunchConfigError(
             "plaintext http:// BACKEND_URL is only permitted on loopback (127.0.0.1, ::1, localhost)"
@@ -184,6 +206,44 @@ def validate_h_ui_path(raw: str | None) -> str | None:
     return str(root)
 
 
+def validate_ca_file(raw: str | None, *, env_name: str = "API_CA_CERT") -> str | None:
+    """Validate optional HTTPS CA bundle path: absolute, non-symlink, existing readable regular file."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise HuiLaunchConfigError(f"{env_name} must be a string path")
+    if _has_control_or_newline(raw):
+        raise HuiLaunchConfigError(f"{env_name} must be a single line without control characters")
+    trimmed = raw.strip(" ")
+    if not trimmed:
+        return None
+    if not os.path.isabs(trimmed):
+        raise HuiLaunchConfigError(f"{env_name} must be an absolute path")
+    path = Path(trimmed)
+    if ".." in path.parts:
+        raise HuiLaunchConfigError(f"{env_name} must not contain '..' segments")
+    if has_symlink_component(path):
+        raise HuiLaunchConfigError(f"{env_name} must not be or traverse a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+    except OSError as exc:
+        raise HuiLaunchConfigError(
+            f"{env_name} must be an existing readable regular file ({exc.strerror or type(exc).__name__})"
+        ) from None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if not stat.S_ISREG(st.st_mode):
+        raise HuiLaunchConfigError(f"{env_name} must be a regular file")
+    return str(path)
+
+
 def _resolve_state_dir(env: Mapping[str, str]) -> Path:
     configured = (env.get("H_MESH_STATE_DIR") or "").strip()
     if configured:
@@ -201,16 +261,20 @@ def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str,
     """
     bot_token = validate_bot_token(env.get("TELEGRAM_BOT_TOKEN"))
 
-    raw_allowed = (env.get("TELEGRAM_ALLOWED_CHAT_IDS") or "").strip() or (env.get("TELEGRAM_CHAT_ID") or "").strip()
-    allowed_ids = parse_positive_chat_ids(raw_allowed, env_name="TELEGRAM_ALLOWED_CHAT_IDS")
+    raw_allowed_env = env.get("TELEGRAM_ALLOWED_CHAT_IDS")
+    raw_chat_env = env.get("TELEGRAM_CHAT_ID")
+    if raw_allowed_env is not None and raw_allowed_env != "":
+        allowed_ids = parse_positive_chat_ids(raw_allowed_env, env_name="TELEGRAM_ALLOWED_CHAT_IDS")
+    else:
+        allowed_ids = parse_positive_chat_ids(raw_chat_env, env_name="TELEGRAM_CHAT_ID")
     allowed_set = set(allowed_ids)
     allowed_csv = ",".join(allowed_ids)
 
     no_alert_push = (env.get("NO_ALERT_PUSH") or "").strip() == "1"
     alert_csv: str | None = None
     if not no_alert_push:
-        raw_alerts = (env.get("TELEGRAM_ALERT_CHAT_IDS") or "").strip()
-        if raw_alerts:
+        raw_alerts = env.get("TELEGRAM_ALERT_CHAT_IDS")
+        if raw_alerts is not None and raw_alerts != "":
             alert_ids = parse_positive_chat_ids(raw_alerts, env_name="TELEGRAM_ALERT_CHAT_IDS")
             if not set(alert_ids).issubset(allowed_set):
                 raise HuiLaunchConfigError(
@@ -220,19 +284,32 @@ def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str,
         else:
             alert_csv = allowed_csv
 
+    raw_api_url = env.get("API_URL")
+    raw_legacy_api_url = env.get("H_MESH_API_URL")
+    if isinstance(raw_api_url, str) and _has_control_or_newline(raw_api_url):
+        raise HuiLaunchConfigError("API_URL must be a valid single-line URL")
+    if isinstance(raw_legacy_api_url, str) and _has_control_or_newline(raw_legacy_api_url):
+        raise HuiLaunchConfigError("H_MESH_API_URL must be a valid single-line URL")
     backend_url, is_https = validate_backend_url(derive_api_url(env))
 
-    backend_token = (env.get("API_TOKEN") or "").strip() or (env.get("H_MESH_API_TOKEN") or "").strip()
-    if not backend_token or _has_control_or_newline(backend_token):
+    raw_api_token = env.get("API_TOKEN")
+    raw_legacy_token = env.get("H_MESH_API_TOKEN")
+    if isinstance(raw_api_token, str) and _has_control_or_newline(raw_api_token):
+        raise HuiLaunchConfigError("API_TOKEN must be a single line without control characters")
+    if isinstance(raw_legacy_token, str) and _has_control_or_newline(raw_legacy_token):
+        raise HuiLaunchConfigError("H_MESH_API_TOKEN must be a single line without control characters")
+    backend_token = (raw_api_token or "").strip(" ") or (raw_legacy_token or "").strip(" ")
+    if not backend_token:
         raise HuiLaunchConfigError("API_TOKEN (or H_MESH_API_TOKEN) is required for telegram_hui")
 
     ca_file: str | None = None
     if is_https:
-        raw_ca = (env.get("API_CA_CERT") or "").strip() or (env.get("H_MESH_CA_CERT") or "").strip()
-        if raw_ca:
-            if _has_control_or_newline(raw_ca):
-                raise HuiLaunchConfigError("API_CA_CERT must be a single line without control characters")
-            ca_file = raw_ca
+        raw_ca = env.get("API_CA_CERT")
+        raw_legacy_ca = env.get("H_MESH_CA_CERT")
+        if raw_ca is not None and raw_ca != "":
+            ca_file = validate_ca_file(raw_ca, env_name="API_CA_CERT")
+        elif raw_legacy_ca is not None and raw_legacy_ca != "":
+            ca_file = validate_ca_file(raw_legacy_ca, env_name="H_MESH_CA_CERT")
 
     api_base = validate_loopback_telegram_api_base(env.get("TELEGRAM_API_BASE"))
 

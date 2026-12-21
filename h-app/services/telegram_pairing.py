@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import getpass
+import http.client
 import json
 import math
 import os
@@ -25,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -33,16 +35,14 @@ from lib.profile_env import has_symlink_component
 from services.daemon_identity import identity_arg
 from services.daemons import (
     ALL_DAEMON_MODULES,
-    _has_identity_file,
-    _owned_start_time,
+    _open_owned_pidfd,
     _read_pid,
-    pid_alive,
 )
 from services.telegram_hui import (
     HuiLaunchConfigError,
-    parse_positive_chat_ids,
     validate_bot_token,
     validate_loopback_telegram_api_base,
+    validate_single_positive_chat_id,
 )
 from services.tenant_config import read_tenant_env, tenant_env_path, write_tenant_env
 
@@ -67,12 +67,19 @@ def _resolve_run_dir(tenant: str, run_dir_arg: str | None = None, env: Mapping[s
     configured = (source.get("H_MESH_RUN_DIR") or "").strip()
     if configured:
         return Path(configured)
-    return state_dir() / "run" / tenant
+    # Match services.daemons.resolve_config exactly so H_MESH_STATE_DIR cannot miss a live poller.
+    return Path.home() / ".h-mesh" / "run" / tenant
 
 
 def ensure_no_live_telegram_poller(run_dir: Path, *, tenant: str, env: Mapping[str, str] | None = None) -> None:
-    """Refuse pairing if any ``telegram_*`` daemon appears live or unverified for this tenant."""
+    """Refuse pairing if any ``telegram_*`` daemon is live or unverified for this tenant.
+
+    Shares ``services.daemons._open_owned_pidfd`` classification and allows ONLY
+    proven ``"stale"`` or ``"mismatch"`` pidfiles, failing closed on ``"owned"``,
+    ``"unverified"``, corrupt, or unreadable pidfiles.
+    """
     telegram_daemons = sorted(name for name in ALL_DAEMON_MODULES if name.startswith("telegram_"))
+    env_dict = dict(env) if env is not None else None
     for name in telegram_daemons:
         pidfile = run_dir / f"{name}.pid"
         read = _read_pid(pidfile)
@@ -81,22 +88,27 @@ def ensure_no_live_telegram_poller(run_dir: Path, *, tenant: str, env: Mapping[s
                 f"cannot read {pidfile}; stop running Telegram daemons for tenant '{tenant}' before pairing",
                 exit_code=2,
             )
-        if read.corrupt and _has_identity_file(pidfile):
+        if read.corrupt:
             raise PairingError(
-                f"corrupt pidfile with existing identity at {pidfile}; stop running Telegram daemons before pairing",
+                f"corrupt pidfile at {pidfile}; stop running Telegram daemons for tenant '{tenant}' before pairing",
                 exit_code=2,
             )
         if read.pid is None:
             continue
-        if not pid_alive(read.pid):
-            continue
-        _start_time, status = _owned_start_time(read.pid, name, pidfile, dict(env) if env is not None else None)
-        if status == "reused":
-            continue
-        raise PairingError(
-            f"refusing to pair while '{name}' (pid {read.pid}) is running for tenant '{tenant}'; stop it first",
-            exit_code=2,
-        )
+        pidfd, status = _open_owned_pidfd(read.pid, name, pidfile, env_dict)
+        try:
+            if status in ("stale", "mismatch"):
+                continue
+            raise PairingError(
+                f"refusing to pair while '{name}' (pid {read.pid}, status={status}) is running or unverified for tenant '{tenant}'; stop it first",
+                exit_code=2,
+            )
+        finally:
+            if pidfd is not None:
+                try:
+                    os.close(pidfd)
+                except OSError:
+                    pass
 
 
 def _resolve_api_base(env: Mapping[str, str]) -> str:
@@ -144,20 +156,20 @@ def _bot_api_call(
     except urllib.error.URLError:
         raise PairingError(
             f"Telegram Bot API {method} request failed (network/transport error)",
-            exit_code=1,
+            exit_code=2,
         ) from None
-    except OSError:
+    except (http.client.HTTPException, OSError):
         raise PairingError(
-            f"Telegram Bot API {method} failed (connection error)",
-            exit_code=1,
+            f"Telegram Bot API {method} failed (HTTP/connection error)",
+            exit_code=2,
         ) from None
 
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         raise PairingError(
             f"Telegram Bot API {method} returned invalid JSON",
-            exit_code=1,
+            exit_code=2,
         ) from None
 
     if not isinstance(payload, dict) or payload.get("ok") is not True:
@@ -183,7 +195,7 @@ def _match_start_update(update: object, nonce: str) -> tuple[int, str] | None:
     if not isinstance(update, dict):
         return None
     update_id = update.get("update_id")
-    if not isinstance(update_id, int) or isinstance(update_id, bool):
+    if not isinstance(update_id, int) or isinstance(update_id, bool) or update_id < 0:
         return None
     msg = update.get("message")
     if not isinstance(msg, dict):
@@ -196,14 +208,18 @@ def _match_start_update(update: object, nonce: str) -> tuple[int, str] | None:
         return None
     chat_id_str = str(chat_id)
     try:
-        parse_positive_chat_ids(chat_id_str, env_name="TELEGRAM_CHAT_ID")
+        validate_single_positive_chat_id(chat_id_str, env_name="TELEGRAM_CHAT_ID")
     except HuiLaunchConfigError:
         return None
     text = msg.get("text")
     if not isinstance(text, str):
         return None
     parts = text.strip().split()
-    if len(parts) == 2 and parts[0] == "/start" and secrets.compare_digest(parts[1], nonce):
+    if (
+        len(parts) == 2
+        and parts[0] == "/start"
+        and secrets.compare_digest(parts[1].encode("utf-8"), nonce.encode("utf-8"))
+    ):
         return update_id, chat_id_str
     return None
 
@@ -237,31 +253,28 @@ def wait_for_pairing(
         t0 = time.monotonic()
         updates = _bot_api_call(api_base, token, "getUpdates", params=params, timeout_s=step + 5.0)
         if not isinstance(updates, list):
-            raise PairingError("Telegram Bot API getUpdates returned non-list result", exit_code=1)
+            raise PairingError("Telegram Bot API getUpdates returned non-list result", exit_code=2)
 
-        matched: tuple[int, str] | None = None
         for update in updates:
+            matched = _match_start_update(update, nonce)
+            if matched is not None:
+                matched_uid, chat_id_str = matched
+                try:
+                    _bot_api_call(
+                        api_base,
+                        token,
+                        "getUpdates",
+                        params={"offset": matched_uid + 1, "timeout": 0, "limit": 1},
+                        timeout_s=5.0,
+                    )
+                except PairingError:
+                    pass
+                return chat_id_str
             if isinstance(update, dict):
                 uid = update.get("update_id")
-                if isinstance(uid, int) and not isinstance(uid, bool):
+                if isinstance(uid, int) and not isinstance(uid, bool) and uid >= 0:
                     offset = uid + 1 if offset is None else max(offset, uid + 1)
-            if matched is None:
-                matched = _match_start_update(update, nonce)
 
-        if matched is not None:
-            matched_uid, chat_id_str = matched
-            ack_offset = max(matched_uid + 1, offset or (matched_uid + 1))
-            try:
-                _bot_api_call(
-                    api_base,
-                    token,
-                    "getUpdates",
-                    params={"offset": ack_offset, "timeout": 0, "limit": 1},
-                    timeout_s=5.0,
-                )
-            except PairingError:
-                pass
-            return chat_id_str
         if not updates and (time.monotonic() - t0) < 0.05:
             left = deadline - time.monotonic()
             if left > 0:
@@ -293,9 +306,20 @@ def persist_hui_telegram_config(tenant: str, *, token: str, chat_id: str) -> Pat
 
 def _read_token(*, from_stdin: bool) -> str:
     if from_stdin:
-        raw = sys.stdin.readline()
+        try:
+            raw = sys.stdin.readline().rstrip("\r\n")
+        except OSError:
+            raise PairingError("failed to read TELEGRAM_BOT_TOKEN from stdin", exit_code=2) from None
     else:
-        raw = getpass.getpass("Telegram Bot Token: ")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                raw = getpass.getpass("Telegram Bot Token: ")
+        except (getpass.GetPassWarning, EOFError, OSError):
+            raise PairingError(
+                "cannot securely prompt for TELEGRAM_BOT_TOKEN without a TTY; use --token-stdin",
+                exit_code=2,
+            ) from None
     try:
         return validate_bot_token(raw)
     except HuiLaunchConfigError as exc:
@@ -304,7 +328,7 @@ def _read_token(*, from_stdin: bool) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="h-mesh telegram-pair",
+        prog="python -m services.telegram_pairing",
         description="Pair a Telegram bot for TELEGRAM_MODE=hui via one-link /start or direct private chat ID.",
     )
     parser.add_argument(
@@ -316,7 +340,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--run-dir",
         default=None,
-        help="Daemon run directory to check for live telegram_* pollers (default: $H_MESH_RUN_DIR or <state_dir>/run/<tenant>)",
+        help="Daemon run directory to check for live telegram_* pollers (default: $H_MESH_RUN_DIR or ~/.h-mesh/run/<tenant>)",
     )
     parser.add_argument(
         "--token-stdin",
@@ -354,14 +378,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         direct_chat_id: str | None = None
         if args.chat_id is not None:
             try:
-                parsed = parse_positive_chat_ids(args.chat_id, env_name="--chat-id")
+                direct_chat_id = validate_single_positive_chat_id(args.chat_id, env_name="--chat-id")
             except HuiLaunchConfigError as exc:
                 raise PairingError(str(exc), exit_code=2) from None
-            if len(parsed) != 1:
-                raise PairingError("--chat-id expects a single positive private numeric chat ID", exit_code=2)
-            direct_chat_id = parsed[0]
 
         token = _read_token(from_stdin=args.token_stdin)
+        # Re-check live pollers after blocking token input, right before contacting Bot API.
+        ensure_no_live_telegram_poller(run_dir, tenant=args.tenant, env=os.environ)
         username = verify_bot_token(api_base, token)
 
         if direct_chat_id is not None:
