@@ -509,6 +509,101 @@ class PresenceFrameTests(TelegramOfficeCase):
         self.assertEqual([item["state"] for item in data], ["working"])
 
 
+class _HookedRedis:
+    """The real client, except that the first call to `method` first runs `hook` (a write that
+    lands while a snapshot is being read)."""
+
+    def __init__(self, client, method, hook):
+        self._client, self._method, self._hook = client, method, hook
+
+    def __getattr__(self, name):
+        attr = getattr(self._client, name)
+        if name != self._method or self._hook is None:
+            return attr
+
+        def hooked(*args, **kwargs):
+            hook, self._hook = self._hook, None
+            hook()
+            return attr(*args, **kwargs)
+        return hooked
+
+
+class EventsCursorTests(TelegramOfficeCase):
+    SNAPSHOTS = (("/agents", "hkeys"), ("/agents/alice", "hexists"), ("/alerts", "xrange"))
+
+    def hooked_app(self, method, hook):
+        return create_app(
+            settings=ApiSettings(pod=self.pod, tenant=self.tenant, api_token=TOKEN),
+            redis_client=_HookedRedis(self.r, method, hook),
+        )
+
+    def add_event(self, name):
+        return self.r.xadd(self.key(resource="events"), {"data": json.dumps({"event": "alert", "kind": name})}).decode()
+
+    def test_an_empty_events_stream_gives_null_on_all_three_snapshots(self):
+        for path, _ in self.SNAPSHOTS:
+            code, body = self.jcall("GET", path)
+            self.assertEqual(code, 200, path)
+            self.assertIn("events_cursor", body)
+            self.assertIsNone(body["events_cursor"], path)
+
+    def test_a_populated_stream_gives_the_newest_id_which_events_stream_accepts_as_after(self):
+        self.add_event("old")
+        newest = self.add_event("new")
+        for path, _ in self.SNAPSHOTS:
+            code, body = self.jcall("GET", path)
+            self.assertEqual(body["events_cursor"], newest, path)
+        code, raw = open_stream(self.app, f"/events/stream?after={newest}")
+        self.assertEqual(code, 200)
+        self.assertNotIn("data:", raw.decode())
+
+    def test_the_cursor_is_read_before_the_snapshot_so_a_write_during_it_is_not_missed(self):
+        newest = self.add_event("before")
+        for path, method in self.SNAPSHOTS:
+            landed = []
+            app = self.hooked_app(method, lambda: landed.append(self.add_event("during")))
+            code, _, raw = raw_request(app, "GET", path, token=TOKEN)
+            self.assertEqual(code, 200, path)
+            self.assertEqual(len(landed), 1, path)
+            self.assertEqual(json.loads(raw)["events_cursor"], newest, path)  # not the write made mid-read
+            code, stream = open_stream(self.app, f"/events/stream?after={newest}")
+            self.assertEqual(code, 200)
+            self.assertIn(f"id: {landed[0]}", stream.decode(), path)
+            newest = landed[0]
+
+    def test_an_unknown_agent_is_still_404_and_the_openapi_schema_lists_the_field(self):
+        self.assertEqual(self.jcall("GET", "/agents/nobody")[0], 404)
+        schemas = self.jcall("GET", "/openapi.json")[1]["components"]["schemas"]
+        for name in ("AgentsResponse", "AgentStatusResponse", "AlertsResponse"):
+            self.assertIn("events_cursor", schemas[name]["properties"], name)
+
+
+class EventsCursorHelperTests(unittest.TestCase):
+    class Stream:
+        def __init__(self, newest=None, fail=False):
+            self.newest, self.fail = newest, fail
+
+        def xrevrange(self, key, max="+", min="-", count=None):
+            if self.fail:
+                raise redis.exceptions.ConnectionError("down")
+            return [(self.newest, {})] if self.newest else []
+
+        xrange = xrevrange
+
+    def test_the_newest_id_is_returned_and_an_empty_stream_is_none(self):
+        self.assertEqual(server_module._events_cursor(self.Stream(b"1700000000000-3"), "k"), "1700000000000-3")
+        self.assertIsNone(server_module._events_cursor(self.Stream(), "k"))
+
+    def test_an_unreadable_stream_and_the_maximal_id_are_none_never_a_resume_point(self):
+        self.assertIsNone(server_module._events_cursor(self.Stream(fail=True), "k"))
+        maximal = b"18446744073709551615-18446744073709551615"
+        self.assertIsNone(server_module._events_cursor(self.Stream(maximal), "k"))
+        self.assertEqual(
+            server_module._events_cursor(self.Stream(b"18446744073709551615-18446744073709551614"), "k"),
+            "18446744073709551615-18446744073709551614",
+        )
+
+
 class DeliveryTraceTests(TelegramOfficeCase):
     def snapshot(self):
         return {

@@ -222,7 +222,13 @@ Operator token only (cooperation tokens receive `403`):
   write best effort. Unknown or unreadable entries are skipped and the cursor
   still advances. Like every SSE stream it checks its resume cursor before
   opening (`400` malformed, `410` replay gap; see "Idempotency-Key and SSE
-  replay gaps" below).
+  replay gaps" below). `GET /agents`, `GET /agents/{agent}` and `GET /alerts`
+  each return `events_cursor`, the newest id of this stream read BEFORE the
+  snapshot (`null` when it is empty or unreadable, or the id is the unusable
+  maximal pair: omit `after`): `?after=<events_cursor>` after a snapshot misses
+  nothing. Every newly emitted watchdog alert carries a stable 32-hex
+  `alert_id`, the same on `/alerts`, `/alerts/stream` and here; alerts stored
+  before the upgrade have none.
 
 ### Typed OpenAPI
 
@@ -308,7 +314,8 @@ more) as an `api` participant, or a revoked or unknown token, gets the same
   "grants": {
     "office_grants": ["overview", "agents_read", "agents_admin", "providers",
       "board_read", "board_write", "documents", "usage", "alerts",
-      "messages_feed", "broadcast", "offices", "coops", "terminal_watch"],
+      "messages_feed", "events_stream", "deliveries", "broadcast", "offices", "coops",
+      "terminal_watch"],
     "target_grants_by_port_type": {
       "headless": ["submit", "cancel", "contexts", "attachments"],
       "openshell": ["submit", "cancel", "contexts", "attachments"],

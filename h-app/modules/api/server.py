@@ -423,7 +423,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/capabilities',
         },
         "/agents": {
-            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort and capabilities (the delivery paths and what a target supports; null for non-colleague participants) -- never a provider URL or token). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
+            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort and capabilities (the delivery paths and what a target supports; null for non-colleague participants) -- never a provider URL or token), plus `events_cursor`, the newest `/events/stream` id read before the snapshot (null if that stream is empty or its newest id cannot be read: then omit `after`, never send a blank one; otherwise open `/events/stream?after=` it). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents',
         },
         "/providers": {
@@ -475,7 +475,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages/stream"',
         },
         "/agents/{agent}": {
-            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, and any separate unverified-delivery marker for an agent. DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
+            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, any separate unverified-delivery marker for an agent, and `events_cursor` (the newest `/events/stream` id read before the snapshot; null if empty or unreadable: omit `after`, never send it blank). DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
@@ -543,7 +543,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/offices/office-b',
         },
         "/alerts": {
-            "desc": "Get stored watchdog alert events across the tenant. Supports cursor catch-up (`?after=<cursor>`) and limit.",
+            "desc": "Get stored watchdog alert events across the tenant, each with a stable 32-hex `alert_id` (also on `/alerts/stream` and `/events/stream`). Supports cursor catch-up (`?after=<cursor>`) and limit. Also returns `events_cursor`, the newest `/events/stream` id read before the alerts were read (null if that stream is empty or unreadable: omit `after`, never send it blank). Alerts stored before the upgrade have no `alert_id`.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/alerts?after=1723150000000-0&limit=50"',
         },
         "/alerts/stream": {
@@ -1165,6 +1165,19 @@ def _dead_summary(position: int, raw: Any) -> dict[str, Any]:
     return entry
 
 
+def _events_cursor(client: Any, key: str) -> str | None:
+    """The `events_cursor` of a snapshot: the newest id of the events stream, or None.
+
+    None means "open /events/stream without `after`": the stream is empty, or the
+    id could not be read (`_latest_stream_id` answers None on a Redis failure), or
+    the newest id is the maximal pair, which no exclusive resume bound can follow.
+    """
+    cursor = _latest_stream_id(client, key)
+    if cursor == f"{_UINT64_MAX}-{_UINT64_MAX}":
+        return None
+    return cursor
+
+
 def _latest_stream_id(client: Any, key: str) -> str | None:
     """Return the newest Redis stream entry id for ``key`` (or None when empty)."""
     if hasattr(client, "xrevrange"):
@@ -1448,6 +1461,9 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
 
     @app.get("/agents", response_model=schemas.AgentsResponse)
     def agents() -> dict[str, Any]:
+        # Sampled before any snapshot read: an event landing during the read is then
+        # after this cursor and is replayed, never missed.
+        events_cursor = _events_cursor(client, prefix(settings.pod, settings.tenant, resource="events"))
         registry_key = prefix(settings.pod, settings.tenant, resource="registry")
         # One unreadable registry entry is left out; it never fails the roster.
         names = sorted({name for name in map(_clean_text, client.hkeys(registry_key)) if name})
@@ -1474,7 +1490,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                 "effort": _agent_setting(name, "effort") if colleague else None,
                 "capabilities": capabilities.target_capabilities(kind, cli, model) if colleague else None,
             })
-        return {"agents": names, "agent_details": details}
+        return {"agents": names, "agent_details": details, "events_cursor": events_cursor}
 
     def _hire_error(detail: str) -> HTTPException:
         return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
@@ -2050,6 +2066,8 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             blocked_key = prefix(settings.pod, settings.tenant, agent, "blocked")
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="invalid agent") from exc
+        # Before the first Redis read of the snapshot, the membership check included.
+        events_cursor = _events_cursor(client, prefix(settings.pod, settings.tenant, resource="events"))
         if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
             raise HTTPException(status_code=404, detail="unknown agent")
         raw_presence = client.hgetall(presence_key) or {}
@@ -2099,6 +2117,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             "paused": _paused(agent),
             "delivery_unverified": delivery_unverified,
             "ingress_stalled": ingress_stalled,
+            "events_cursor": events_cursor,
         }
 
     @app.post("/agents/{agent}/envelopes", status_code=status.HTTP_202_ACCEPTED)
@@ -2565,17 +2584,19 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             ]
         }
 
-    @app.get("/alerts")
+    @app.get("/alerts", response_model=schemas.AlertsResponse)
     def get_alerts(
         after: str | None = None,
         limit: int = Query(default=100, ge=1, le=1000),
     ) -> dict[str, Any]:
+        events_cursor = _events_cursor(client, prefix(settings.pod, settings.tenant, resource="events"))
         alerts_key = prefix(settings.pod, settings.tenant, resource="alerts")
         alerts = _read_stream_entries(client, alerts_key, after=after, limit=limit, preferred_field="alert")
         next_cursor = alerts[-1]["cursor"] if alerts else after
         return {
             "alerts": alerts,
             "next_cursor": next_cursor,
+            "events_cursor": events_cursor,
         }
 
     @app.get("/alerts/stream", include_in_schema=False)
