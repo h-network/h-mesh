@@ -139,13 +139,13 @@ def _bot_api_call(
     if params:
         data = json.dumps(params, separators=(",", ":")).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
-    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-    if api_base != DEFAULT_TELEGRAM_API_BASE:
-        # Loopback override must never route through ambient HTTP_PROXY/HTTPS_PROXY.
-        handlers.append(urllib.request.ProxyHandler({}))
-    opener = urllib.request.build_opener(*handlers)
     try:
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        if api_base != DEFAULT_TELEGRAM_API_BASE:
+            # Loopback override must never route through ambient HTTP_PROXY/HTTPS_PROXY.
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(req, timeout=max(1.0, timeout_s)) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
@@ -158,7 +158,7 @@ def _bot_api_call(
             f"Telegram Bot API {method} request failed (network/transport error)",
             exit_code=2,
         ) from None
-    except (http.client.HTTPException, OSError):
+    except (http.client.HTTPException, OSError, UnicodeError, ValueError):
         raise PairingError(
             f"Telegram Bot API {method} failed (HTTP/connection error)",
             exit_code=2,
@@ -212,14 +212,10 @@ def _match_start_update(update: object, nonce: str) -> tuple[int, str] | None:
     except HuiLaunchConfigError:
         return None
     text = msg.get("text")
-    if not isinstance(text, str):
+    if not isinstance(text, str) or not text.isascii() or not nonce.isascii():
         return None
     parts = text.strip().split()
-    if (
-        len(parts) == 2
-        and parts[0] == "/start"
-        and secrets.compare_digest(parts[1].encode("utf-8"), nonce.encode("utf-8"))
-    ):
+    if len(parts) == 2 and parts[0] == "/start" and secrets.compare_digest(parts[1], nonce):
         return update_id, chat_id_str
     return None
 

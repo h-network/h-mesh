@@ -83,22 +83,24 @@ itself at import from the same variable.
 - **Stop-before-pair / start-after-pair sequence:** run
   `python -m services.telegram_pairing` **while no `telegram_*` poller is
   running** so two pollers never conflict on one bot token:
-  1. `h-mesh stop` (or stop the active `telegram_*` daemon for the tenant)
+  1. `TELEGRAM_MODE=off h-mesh start --pod <pod> --tenant <tenant>` (stops any
+     running `telegram_*` daemon for the tenant via `stop_disabled_daemons`)
   2. `python -m services.telegram_pairing --tenant <tenant>` (interactive hidden
      token prompt + one-link `https://t.me/<bot>?start=<nonce>`, or pass
      `--token-stdin` / `--chat-id <positive-private-id>`)
-  3. `h-mesh start` (starts `api` + `telegram_hui` and stops any disabled
-     Telegram daemon)
+  3. `h-mesh start --pod <pod> --tenant <tenant>` (with clean Telegram env,
+     starting `api` + `telegram_hui` and stopping any disabled Telegram daemon)
   The pairing helper checks `~/.h-mesh/run/<tenant>` (or `$H_MESH_RUN_DIR` /
   `--run-dir`) via `services.daemons._open_owned_pidfd` both before token input
   and immediately before contacting the Bot API, failing closed on any live or
   unverified `telegram_*` poller.
 - **HTTPS / CA rules:** `BACKEND_URL` allows loopback `http://` (`127.0.0.1`,
   `[::1]`, `localhost`) without a CA file, or `https://`. Over `https://`,
-  omitting `API_CA_CERT` uses the system CA trust store (matching `h-ui`'s
-  `docs/TELEGRAM-OFFICE.md`), while self-signed or container TLS requires
-  `API_CA_CERT` (validated as an absolute, non-symlink, existing readable
-  regular file and passed as `BACKEND_CA_FILE`).
+  omitting `API_CA_CERT` (and `H_MESH_CA_CERT`) uses the system CA trust store
+  (matching `h-ui`'s `docs/TELEGRAM-OFFICE.md`), while self-signed or container
+  TLS requires `API_CA_CERT` (falling back to `H_MESH_CA_CERT`; validated as an
+  absolute, non-symlink, existing readable regular file and passed as
+  `BACKEND_CA_FILE`).
 - **Alert push controls:** `NO_ALERT_PUSH=1` omits `TELEGRAM_ALERT_CHAT_IDS`
   from the launched environment. Otherwise `TELEGRAM_ALERT_CHAT_IDS` defaults to
   `TELEGRAM_ALLOWED_CHAT_IDS` (or validates an explicit subset of positive

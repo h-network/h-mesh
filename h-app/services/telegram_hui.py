@@ -113,8 +113,8 @@ def validate_loopback_telegram_api_base(raw: str | None) -> str | None:
         return None
     if not isinstance(raw, str):
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must be a string URL")
-    if _has_control_or_newline(raw):
-        raise HuiLaunchConfigError("TELEGRAM_API_BASE must not contain whitespace or control characters")
+    if _has_control_or_newline(raw) or not raw.isascii():
+        raise HuiLaunchConfigError("TELEGRAM_API_BASE must be an ASCII URL without whitespace or control characters")
     trimmed = raw.strip(" ")
     if not trimmed:
         return None
@@ -144,8 +144,8 @@ def validate_backend_url(url: str) -> tuple[str, bool]:
     Accepts ``https://`` (any host) or loopback ``http://`` (``127.0.0.1``,
     ``::1``, ``localhost``) only.
     """
-    if not isinstance(url, str) or _has_control_or_newline(url):
-        raise HuiLaunchConfigError("BACKEND_URL must be a valid single-line URL")
+    if not isinstance(url, str) or _has_control_or_newline(url) or not url.isascii():
+        raise HuiLaunchConfigError("BACKEND_URL must be a valid single-line ASCII URL")
     trimmed = url.strip(" ")
     if not trimmed or any(ch.isspace() for ch in trimmed):
         raise HuiLaunchConfigError("BACKEND_URL must be a valid single-line URL")

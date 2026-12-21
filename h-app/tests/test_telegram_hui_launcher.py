@@ -174,6 +174,13 @@ class _FakeTelegramApi:
                                             },
                                         },
                                         {
+                                            "update_id": 104,
+                                            "message": {
+                                                "chat": {"id": 223, "type": "private"},
+                                                "text": "/start \ud800",
+                                            },
+                                        },
+                                        {
                                             "update_id": -5,
                                             "message": {
                                                 "chat": {"id": 333, "type": "private"},
@@ -181,7 +188,7 @@ class _FakeTelegramApi:
                                             },
                                         },
                                         {
-                                            "update_id": 104,
+                                            "update_id": 105,
                                             "message": {
                                                 "chat": {"id": 0, "type": "private"},
                                                 "text": f"/start {nonce}",
@@ -192,21 +199,21 @@ class _FakeTelegramApi:
                             )
                             return
                         if poll_num == 2:
-                            # Match at 105 followed by normal user message at 106 (must ack 106, NOT 107!)
+                            # Match at 106 followed by normal user message at 107 (must ack 107, NOT 108!)
                             self._respond(
                                 200,
                                 {
                                     "ok": True,
                                     "result": [
                                         {
-                                            "update_id": 105,
+                                            "update_id": 106,
                                             "message": {
                                                 "chat": {"id": 777888, "type": "private"},
                                                 "text": f"/start {nonce}",
                                             },
                                         },
                                         {
-                                            "update_id": 106,
+                                            "update_id": 107,
                                             "message": {
                                                 "chat": {"id": 777888, "type": "private"},
                                                 "text": "hello after pairing",
@@ -429,6 +436,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             "file:///etc/passwd",
             "http://[bad/",
             "http://[::1]extra:8080",
+            "http://localhost/café",
         ):
             with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject {bad_base!r}"):
                 telegram_hui.build_hui_env(
@@ -639,12 +647,12 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 self.assertNotIn(token, out)
                 self.assertNotIn(token, stderr_buf.getvalue())
 
-                # Verify getUpdates progressed past ignored group/non-ASCII/negative-uid updates
-                # and acknowledged EXACTLY matched_uid + 1 (106), NOT 107 (preserving update 106!)
+                # Verify getUpdates progressed past ignored group/non-ASCII/surrogate/negative-uid updates
+                # and acknowledged EXACTLY matched_uid + 1 (107), NOT 108 (preserving update 107!)
                 self.assertEqual(fake_api.get_me_calls, 1)
                 self.assertGreaterEqual(len(fake_api.get_updates_calls), 3)
-                self.assertEqual(fake_api.get_updates_calls[1].get("offset"), 105)
-                self.assertEqual(fake_api.ack_offsets, [106])
+                self.assertEqual(fake_api.get_updates_calls[1].get("offset"), 106)
+                self.assertEqual(fake_api.ack_offsets, [107])
 
                 # Verify 0600 persistence & preserved unrelated keys
                 env_path = state_root / "office" / "env"
@@ -824,8 +832,8 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 self.assertIn("python -m services.telegram_pairing", help_buf.getvalue())
                 self.assertNotIn("h-mesh telegram-pair", help_buf.getvalue())
 
-            # 4. Non-loopback & malformed bracketed TELEGRAM_API_BASE refused with exit 2
-            for bad_api_base in ("https://evil.example.com", "http://[bad/"):
+            # 4. Non-loopback, malformed bracketed, & non-ASCII TELEGRAM_API_BASE refused with exit 2
+            for bad_api_base in ("https://evil.example.com", "http://[bad/", "http://localhost/café"):
                 with patch.dict(
                     os.environ,
                     {
@@ -864,6 +872,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
 
             for fake_resp in (
                 _FakeResp(exc=http.client.IncompleteRead(b"partial")),
+                _FakeResp(exc=UnicodeEncodeError("ascii", "café", 3, 4, "ordinal not in range")),
                 _FakeResp(body=(b'{"ok":true,"result":' + (b"9" * 4500) + b"}")),
                 _FakeResp(body=(b"[" * 10000 + b"]" * 10000)),
             ):
@@ -996,6 +1005,57 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(r_amb.stdout.strip(), "ALLOWED=|CHAT=777888|MODE=hui")
+
+        # Actual setup.sh input paths:
+        # (a) Ambient TELEGRAM_CHAT_ID with trailing LF is preserved (not stripped by command substitution)
+        #     and rejected by finalize_telegram
+        m_load_chat = re.search(
+            r'(if \[ -z "\$\{TELEGRAM_CHAT_ID:-\}" \]; then.*?^fi)',
+            setup_text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m_load_chat)
+        r_lf = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'TENANT_ENV_GET() { printf "%s" "${2:-}"; }\n'
+                + m_load_chat.group(1)
+                + "\n"
+                + setup_funcs
+                + '\nTELEGRAM_MODE="hui"; TELEGRAM_BOT_TOKEN="123:abc"; finalize_telegram',
+            ],
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "TELEGRAM_CHAT_ID": "123\n",
+            },
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_lf.returncode, 2, "setup.sh must preserve trailing LF on ambient TELEGRAM_CHAT_ID and reject it")
+
+        # (b) Interactive IFS= read line in setup.sh preserves tab padding so finalize_telegram rejects it
+        m_read_chat = re.search(
+            r'^[ ]*(IFS= read -rp "  Telegram Chat ID[^\n]*IN_TG_CHAT\n[ ]*TELEGRAM_CHAT_ID="\$\{IN_TG_CHAT:-\$TELEGRAM_CHAT_ID\}")',
+            setup_text,
+            re.M,
+        )
+        self.assertIsNotNone(m_read_chat)
+        r_tab_read = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'TELEGRAM_CHAT_ID=""; TELEGRAM_MODE="hui"; TELEGRAM_BOT_TOKEN="123:abc"\n'
+                + m_read_chat.group(1)
+                + "\n"
+                + setup_funcs
+                + "\nfinalize_telegram",
+            ],
+            input="\t123\n",
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_tab_read.returncode, 2, "setup.sh interactive IFS= read must preserve tab padding and reject it")
 
 
 if __name__ == "__main__":

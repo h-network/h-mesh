@@ -696,7 +696,11 @@ LOCAL_TOKEN="$(ENV_TENANT_GET "${PROVIDER_KEY_PREFIX}_TOKEN" "local")"
 LOCAL_KIND="$(ENV_TENANT_GET "${PROVIDER_KEY_PREFIX}_KIND" vllm)"
 
 TELEGRAM_BOT_TOKEN="$(ENV_TENANT_GET TELEGRAM_BOT_TOKEN "")"
-TELEGRAM_CHAT_ID="$(ENV_TENANT_GET TELEGRAM_CHAT_ID "")"
+# Preserve raw ambient TELEGRAM_CHAT_ID without command substitution so trailing
+# newlines are not stripped before finalize_telegram validates single-line input.
+if [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+    TELEGRAM_CHAT_ID="$(TENANT_ENV_GET TELEGRAM_CHAT_ID "")"
+fi
 TELEGRAM_VOICE="$(ENV_TENANT_GET TELEGRAM_VOICE "")"
 TELEGRAM_MODE="$(ENV_TENANT_GET TELEGRAM_MODE "")"
 RESOLVED_API_TOKEN="$(ENV_TENANT_GET API_TOKEN "")"
@@ -982,7 +986,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         fi
         TELEGRAM_BOT_TOKEN="${IN_TG_TOKEN:-$TELEGRAM_BOT_TOKEN}"
 
-        read -rp "  Telegram Chat ID (required)${TELEGRAM_CHAT_ID:+ [$TELEGRAM_CHAT_ID]}: " IN_TG_CHAT
+        IFS= read -rp "  Telegram Chat ID (required)${TELEGRAM_CHAT_ID:+ [$TELEGRAM_CHAT_ID]}: " IN_TG_CHAT
         TELEGRAM_CHAT_ID="${IN_TG_CHAT:-$TELEGRAM_CHAT_ID}"
 
         if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
