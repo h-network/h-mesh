@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 from uuid import uuid4
 
 import redis
@@ -24,6 +25,7 @@ from lib.coop_tokens import grant
 from modules.api import idempotency
 from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
+from tests.test_api import FakeRedis
 from tests.test_api_v2_wave3 import raw_request
 
 TOKEN = "secret"
@@ -82,6 +84,38 @@ def open_stream(app, path, *, headers=(), seconds=0.25):
     with patch.object(server_module, "SSE_POLL_INTERVAL_S", 0.01):
         asyncio.run(run())
     return status, b"".join(chunks)
+
+
+def post_with_header_pairs(app, path, body, pairs):
+    """POST with raw (name, value) header pairs, so a header can be sent twice."""
+    status = 0
+    chunks = []
+    payload = json.dumps(body).encode()
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = message["status"]
+        elif message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+        "path": path, "raw_path": path.encode(), "query_string": b"",
+        "headers": [(b"authorization", f"Bearer {TOKEN}".encode()), (b"content-type", b"application/json"),
+                    *[(k.lower().encode(), v.encode()) for k, v in pairs]],
+        "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8080), "root_path": "",
+    }
+    asyncio.run(app(scope, receive, send))
+    return status, json.loads(b"".join(chunks))
 
 
 class TelegramOfficeCase(unittest.TestCase):
@@ -184,6 +218,53 @@ class IdempotencyKeyTests(TelegramOfficeCase):
         self.assertEqual(self.egress_depth(), 0)
         self.assertEqual(self.idem_keys(), [])
 
+    def test_a_key_sent_twice_is_400_even_when_both_values_agree(self):
+        for pairs in ((("Idempotency-Key", "dup"), ("Idempotency-Key", "dup")),
+                      (("Idempotency-Key", "one"), ("Idempotency-Key", "two"))):
+            with self.subTest(values=[v for _, v in pairs]):
+                code, body = post_with_header_pairs(self.app, "/agents/alice/envelopes", {"text": "x"}, pairs)
+                self.assertEqual(code, 400)
+                self.assertIn("once", body["detail"])
+        self.assertEqual(self.egress_depth(), 0)
+        self.assertEqual(self.idem_keys(), [])
+
+    def test_a_failure_after_the_message_was_queued_keeps_the_key_so_a_retry_cannot_duplicate(self):
+        from modules.api.server import send as real_send
+
+        def queue_then_lose_the_reply(*args, **kwargs):
+            real_send(*args, **kwargs)
+            raise redis.exceptions.ConnectionError("connection reset by peer")
+
+        with patch.object(server_module, "send", queue_then_lose_the_reply):
+            with self.assertRaises(redis.exceptions.ConnectionError):
+                self.post("alice", {"text": "hello"}, "unknown-outcome")
+        self.assertEqual(self.egress_depth(), 1)
+        self.assertEqual(len(self.idem_keys()), 1)
+        code, body = self.post("alice", {"text": "hello"}, "unknown-outcome")
+        self.assertEqual(code, 409)
+        self.assertIn("still in progress", body["detail"])
+        self.assertEqual(self.egress_depth(), 1)  # the retry queued nothing
+
+    def test_a_refused_signature_attachment_or_oversize_leaves_no_reservation(self):
+        published = create_app(
+            settings=ApiSettings(pod=self.pod, tenant=self.tenant, api_token=TOKEN, api_published=True),
+            redis_client=self.r,
+        )
+        code, _, _ = raw_request(
+            published, "POST", "/agents/alice/envelopes", token=TOKEN,
+            body={"text": "hi", "as": "telegram"}, headers={"Idempotency-Key": "unsigned"},
+        )
+        self.assertEqual(code, 401)  # `as` on a published door needs kid/sig
+        for label, body in (
+            ("attachment", {"kind": "Attachment", "payload": {"filename": "x"}}),
+            ("oversize", {"text": "x" * 1_100_000}),
+        ):
+            with self.subTest(case=label):
+                code, _ = self.post("alice", body, f"refused-{label}")
+                self.assertEqual(code, 422)
+        self.assertEqual(self.idem_keys(), [])
+        self.assertEqual(self.egress_depth(), 0)
+
     def test_the_longest_key_and_every_printable_character_are_accepted(self):
         for key in ("k" * 128, "!~#$%&'()*+,-./:;<=>?@[\\]^_`{|}"):
             with self.subTest(length=len(key)):
@@ -281,7 +362,7 @@ class ReplayGapTests(TelegramOfficeCase):
             self.r.xadd(key, {field: json.dumps({"event": event, "n": ms})}, id=f"{ms}-0")
 
     def stream(self, path, cursor=None, *, header=None):
-        query = "" if cursor is None else f"?after={cursor}"
+        query = "" if cursor is None else f"?after={quote(cursor, safe='')}"
         headers = () if header is None else [(b"last-event-id", header.encode())]
         code, raw = open_stream(self.app, path + query, headers=headers)
         text = raw.decode() if raw else ""
@@ -317,17 +398,30 @@ class ReplayGapTests(TelegramOfficeCase):
     def test_a_malformed_cursor_is_400_not_a_redis_error_inside_the_stream(self):
         for path, agent, resource, field, event in self.STREAMS:
             self.seed(agent, resource, field, event)
-            for bad in ("abc", "1500", "1-", "-1", "1-2-3", "1.5-0", "$", "(2000-0", "9" * 21 + "-0", "1-" + "9" * 21):
+            for bad in (
+                "", "abc", "1500", "1-", "-1", "1-2-3", "1.5-0", "$", "(2000-0", " 2000-0", "2000-0 ",
+                "9" * 21 + "-0", "1-" + "9" * 21,
+                "\u0660-\u0660", "\uff12\uff10\uff10\uff10-0",  # non-ASCII digits, which \d would accept
+                "18446744073709551616-0", "0-18446744073709551616",  # one past uint64
+                "18446744073709551615-18446744073709551615",  # the last id: nothing can follow it
+            ):
                 with self.subTest(stream=path, cursor=bad):
-                    code, body = self.stream(path, bad.replace("$", "%24").replace("(", "%28"))
+                    code, body = self.stream(path, bad)
                     self.assertEqual(code, 400)
                     self.assertIn("cursor", body["detail"])
+            with self.subTest(stream=path, cursor="largest usable"):
+                self.assertEqual(self.stream(path, "18446744073709551615-0"), (200, []))
+                self.assertEqual(self.stream(path, "0-18446744073709551615")[0], 410)
 
     def test_last_event_id_gets_the_same_checks_and_after_wins_over_it(self):
         path, agent, resource, field, event = self.STREAMS[0]
         self.seed(agent, resource, field, event)
         self.assertEqual(self.stream(path, header="1500-0")[0], 410)
         self.assertEqual(self.stream(path, header="junk")[0], 400)
+        # given but empty is a value, never a reason to fall back or to open from the start
+        self.assertEqual(self.stream(path, header="")[0], 400)
+        self.assertEqual(self.stream(path, "", header="2000-0")[0], 400)
+        self.assertEqual(self.stream(path, "2000-0", header="")[0], 200)
         self.assertEqual(self.stream(path, header="2000-0"), (200, ["3000-0"]))
         self.assertEqual(self.stream(path, "2000-0", header="1-0"), (200, ["3000-0"]))
         self.assertEqual(self.stream(path, "1500-0", header="2000-0")[0], 410)
@@ -344,6 +438,43 @@ class ReplayGapTests(TelegramOfficeCase):
         self.r.xtrim(self.key(agent, resource), minid="3000-0", approximate=False)
         self.assertEqual(self.stream(path, "2000-0")[0], 410)
         self.assertEqual(self.stream(path, "3000-0"), (200, []))
+
+
+class CorsPreflightTests(unittest.TestCase):
+    """A browser client of a published door must be allowed to send the new request headers."""
+
+    def setUp(self):
+        self.app = create_app(
+            settings=ApiSettings(
+                pod=POD, tenant="office", api_token=TOKEN, api_published=True,
+                api_cors_origins=("https://ui.example",),
+            ),
+            redis_client=FakeRedis(),
+        )
+
+    def preflight(self, path, method, headers, origin="https://ui.example"):
+        code, response, _ = raw_request(
+            self.app, "OPTIONS", path, token=None,
+            headers={"Origin": origin, "Access-Control-Request-Method": method,
+                     "Access-Control-Request-Headers": headers},
+        )
+        return code, response
+
+    def test_idempotency_key_and_last_event_id_pass_the_preflight(self):
+        for path, method in (("/agents/bob/envelopes", "POST"), ("/events/stream", "GET")):
+            with self.subTest(path=path):
+                code, response = self.preflight(
+                    path, method, "authorization, content-type, idempotency-key, last-event-id"
+                )
+                self.assertEqual(code, 200)
+                allowed = response["access-control-allow-headers"].lower()
+                for name in ("authorization", "content-type", "idempotency-key", "last-event-id"):
+                    self.assertIn(name, allowed)
+                self.assertEqual(response["access-control-allow-origin"], "https://ui.example")
+
+    def test_other_headers_and_other_origins_are_still_refused(self):
+        self.assertEqual(self.preflight("/agents/bob/envelopes", "POST", "x-evil")[0], 400)
+        self.assertEqual(self.preflight("/agents/bob/envelopes", "POST", "idempotency-key", origin="https://evil.example")[0], 400)
 
 
 class PresenceFrameTests(TelegramOfficeCase):

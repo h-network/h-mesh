@@ -467,7 +467,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -N -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"threadId":"t-1","runId":"r-1","messages":[{"id":"m1","role":"user","content":"hello"}]}\' http://localhost:8080/agents/sme-2/ag-ui',
         },
         "/events/stream": {
-            "desc": "One SSE connection for the whole office: `event: message` (every forwarded Message, as in `/messages`), `event: run` (live headless run events), `event: alert` (watchdog alerts) and `event: presence` (agent presence changes, this stream only). `after=<cursor>` or `Last-Event-ID` resumes; `400` for a malformed cursor and `410 Gone` when it is older than the oldest retained entry (resync with the GET endpoints). Best effort and capped at about 1000 entries; `/messages/stream`, `/alerts/stream` and the per-agent run stream are unchanged. Operator token only.",
+            "desc": "One SSE connection for the whole office: `event: message` (every forwarded Message, as in `/messages`), `event: run` (live headless run events), `event: alert` (watchdog alerts) and `event: presence` (agent presence changes, this stream only). `after=<cursor>` or `Last-Event-ID` resumes; `400` for a malformed cursor and `410 Gone` when it is older than the oldest retained entry (resync from the snapshot endpoints, see docs/telegram-office-api.md). Every SSE stream checks its cursor the same way. Best effort and capped at about 1000 entries. Operator token only.",
             "curl": 'curl -N -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/events/stream',
         },
         "/messages/stream": {
@@ -926,21 +926,26 @@ def _read_stream_entries(
     return _read_stream_page(client, key, after, limit, preferred_field)[0]
 
 
-# A Redis stream id is "<ms>-<seq>". Bounded so a hostile cursor never reaches Redis.
-_STREAM_CURSOR_RE = re.compile(r"\d{1,20}-\d{1,20}")
+# A Redis stream id is "<ms>-<seq>", two unsigned 64-bit integers. ASCII digits only
+# (\d would also match other scripts' digits), bounded so a hostile cursor never
+# reaches Redis.
+_STREAM_CURSOR_RE = re.compile(r"[0-9]{1,20}-[0-9]{1,20}")
+_UINT64_MAX = (1 << 64) - 1
 
 
 def _check_replay_cursor(client: Any, key: str, cursor: str | None) -> None:
     """Refuse a resume point that cannot be honoured, before any SSE byte is sent.
 
-    400 for a cursor that is not a stream id. 410 Gone when the stream no longer
-    holds the entries after the cursor: its oldest surviving entry is newer than
-    the cursor, so the client missed events it can never get back. The client
-    must resync with the GET endpoints, never replay blindly. The cursor "0-0"
-    (from the start), a cursor equal to or newer than the oldest entry, and any
-    cursor on an empty stream resume normally.
+    400 for a cursor that is not a stream id (an empty one included, and the
+    largest possible id, after which nothing can exist and which Redis cannot
+    use as an exclusive bound). 410 Gone when the stream no longer holds the
+    entries after the cursor: its oldest surviving entry is newer than the
+    cursor, so the client missed events it can never get back. The client must
+    resync from the matching snapshot endpoints, never replay blindly. The
+    cursor "0-0" (from the start), a cursor equal to or newer than the oldest
+    entry, and any cursor on an empty stream resume normally.
     """
-    if not cursor:
+    if cursor is None:
         return
     if not _STREAM_CURSOR_RE.fullmatch(cursor):
         raise HTTPException(
@@ -949,6 +954,11 @@ def _check_replay_cursor(client: Any, key: str, cursor: str | None) -> None:
         )
     ms, _, seq = cursor.partition("-")
     wanted = (int(ms), int(seq))
+    if max(wanted) > _UINT64_MAX or wanted == (_UINT64_MAX, _UINT64_MAX):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="cursor is outside the range of stream ids",
+        )
     if wanted == (0, 0):
         return
     try:
@@ -965,12 +975,13 @@ def _check_replay_cursor(client: Any, key: str, cursor: str | None) -> None:
             status_code=status.HTTP_410_GONE,
             detail=(
                 f"replay gap: cursor {cursor} is older than the oldest retained entry {oldest_id}; "
-                "resync with the GET endpoints and resume from their next_cursor"
+                "events were lost: resync from the snapshot endpoints and reconnect "
+                "(docs/telegram-office-api.md, section 4)"
             ),
         )
 
 
-def _stream_response(
+async def _stream_response(
     request: Request,
     client: Any,
     key: str,
@@ -981,8 +992,11 @@ def _stream_response(
     normalize: Any = None,
 ) -> StreamingResponse:
     header_last_id = request.headers.get("last-event-id")
-    cursor = after or header_last_id  # ?after= wins over Last-Event-ID
-    _check_replay_cursor(client, key, cursor)
+    # ?after= wins over Last-Event-ID. "Given but empty" is a value (and a 400),
+    # never a reason to fall back to the other one or to open from the start.
+    cursor = after if after is not None else header_last_id
+    # One XRANGE: keep it off the event loop, like every other Redis read of a stream.
+    await asyncio.to_thread(_check_replay_cursor, client, key, cursor)
 
     async def event_generator():
         nonlocal cursor
@@ -1310,7 +1324,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             CORSMiddleware,
             allow_origins=list(settings.api_cors_origins),
             allow_methods=["GET", "POST", "PATCH", "DELETE"],
-            allow_headers=["Authorization", "Content-Type"],
+            allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "Last-Event-ID"],
             expose_headers=["X-H-Mesh-Stream-Id"],
         )
 
@@ -1725,7 +1739,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     @app.get("/messages/stream", include_in_schema=False)
     async def office_messages_stream(request: Request, after: str | None = None) -> StreamingResponse:
         feed_key = prefix(settings.pod, settings.tenant, resource="feed")
-        return _stream_response(request, client, feed_key, "message", after, "message", normalize=_clean_feed_message)
+        return await _stream_response(request, client, feed_key, "message", after, "message", normalize=_clean_feed_message)
 
     def _live_run_agent(agent: str) -> None:
         # Only the headless and openshell ports publish run events and poll for cancellation.
@@ -1748,7 +1762,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             return entry if stream_id is None or entry.get("stream_id") == stream_id else None
 
         key = prefix(settings.pod, settings.tenant, agent=agent, resource="runs.stream")
-        return _stream_response(request, client, key, "run", after, "event", normalize=only)
+        return await _stream_response(request, client, key, "run", after, "event", normalize=only)
 
     @app.post(
         "/agents/{agent}/runs/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED,
@@ -2024,7 +2038,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     async def office_events_stream(request: Request, after: str | None = None) -> StreamingResponse:
         """One SSE connection for the office: `event: message`, `event: run`, `event: alert` and `event: presence` frames."""
         key = prefix(settings.pod, settings.tenant, resource="events")
-        return _stream_response(request, client, key, _event_name, after, "data", normalize=_office_event)
+        return await _stream_response(request, client, key, _event_name, after, "data", normalize=_office_event)
 
     @app.get("/agents/{agent}", response_model=schemas.AgentStatusResponse)
     def agent_queues(agent: str) -> dict[str, Any]:
@@ -2243,7 +2257,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         if getattr(request.state, "coop", None) is not None:
             token = bearer_token(request)
             recheck = lambda: verify_coop_token(client, settings.pod, settings.tenant, token) is not None  # noqa: E731
-        return _stream_response(request, client, inbox_key, "message", after, "envelope", recheck)
+        return await _stream_response(request, client, inbox_key, "message", after, "envelope", recheck)
 
     @app.get("/agents/{agent}/activity")
     def get_activity(
@@ -2327,7 +2341,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
             raise HTTPException(status_code=404, detail="unknown agent")
         activity_key = prefix(settings.pod, settings.tenant, agent, "activity")
-        return _stream_response(request, client, activity_key, "activity", after, "event")
+        return await _stream_response(request, client, activity_key, "activity", after, "event")
 
     def board_keys(agent: str) -> tuple[str, str, str, str]:
         try:
@@ -2570,6 +2584,6 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         after: str | None = None,
     ) -> StreamingResponse:
         alerts_key = prefix(settings.pod, settings.tenant, resource="alerts")
-        return _stream_response(request, client, alerts_key, "alert", after, "alert")
+        return await _stream_response(request, client, alerts_key, "alert", after, "alert")
 
     return app

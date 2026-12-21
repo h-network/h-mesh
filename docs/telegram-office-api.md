@@ -58,29 +58,41 @@ an `Attachment` is validated against its schema instead (10 MiB decoded).
 **`Idempotency-Key`** (optional request header). Use it so a retry after a lost
 `202` cannot send twice.
 
-- Value: 1-128 printable ASCII characters, no space or control character, sent
-  once. Anything else is `400` and nothing is sent.
-- The key is checked **after** every validation, auth, `as`, signature, attachment
-  and size check. A request that fails those never reserves the key, so fixing
-  the request and retrying with the same key works.
-- Scope: this office, this caller (a coop participant, or the operator acting as
-  its `as` identity) and the key. Two callers never see each other's keys. The
-  reservation lives 24 hours.
-- Same key, same request (same destination, sender, kind and payload; JSON key
-  order and `text` shorthand do not matter), already completed: the **original**
-  `202` body again, and nothing is sent.
-- Same key, different destination, sender, kind or payload: `409`.
+- **Syntax is checked first.** The value must be 1-128 printable ASCII
+  characters, no space or control character, sent once. Anything else is `400`
+  at the very start of the request, before auth-dependent work, and nothing is
+  sent or reserved.
+- **The reservation happens last.** The key is reserved in Redis only after every
+  auth, `as`, signature, attachment and size check passed, immediately before the
+  send. A request those checks refuse never reserves the key, so fixing it and
+  retrying with the same key works. On a published door an operator request that
+  names `as` still needs a valid `kid`/`sig`; that check runs on every request, a
+  replay included, so a replay without a valid signature is `401`, not a replay.
+- Scope: this office, this caller and the key. The caller is a coop participant,
+  or the operator acting as its source identity (`as`, else `api`). Changing `as`
+  selects a different caller, so the same key then yields a fresh `202`, not
+  `409`. Two callers never see each other's keys. The reservation lives 24
+  hours; after that the same key is a new request.
+- Same key, same request (same destination, kind and payload), already
+  completed: the **original** `202` body again, and nothing is sent. The request
+  is compared as parsed JSON, re-encoded canonically by the server, so key order,
+  whitespace and the `text` shorthand do not matter, but values do (`1` and `1.0`
+  differ).
+- Same key, different destination, kind or payload: `409`.
 - Same key, same request, original still running: it waits up to 0.5 s for the
   original to finish, then returns that `202`, or `409` if it has not.
 - If the send is refused before anything is queued (`422`), the key is released.
 - If the send fails in a way that leaves the outcome unknown (for example Redis
   dropped mid-write), the key stays reserved and a retry gets `409` until it
-  expires: that keeps the guarantee at most once. If you retry under a new key
-  you accept that the message may then be sent twice.
+  expires: that keeps the guarantee at most once. Do not answer that `409` by
+  resending under a fresh key: that is the duplicate the key exists to prevent.
+  Check what the office shows (`GET /messages`, the destination's state) and let
+  the user decide.
 
 **Retry-after-lost-202 rule:** generate the key once per user action, store it
 with the pending action, resend with the same key until you get any `202` or a
-`4xx`. Never generate a new key for a retry of the same action.
+`4xx`. Never generate a new key for a retry of the same action. Replay protection
+lasts 24 hours from the first accepted request; stop retrying well before that.
 
 ## 3. SSE streams
 
@@ -137,16 +149,28 @@ cursor is a normal HTTP error and never an error frame inside a `200` stream:
 | cursor | answer |
 |---|---|
 | absent, or `0-0` | `200`, from the start of what is retained |
-| not `<digits>-<digits>` (each 1-20 digits) | `400` |
+| empty (`?after=` or `Last-Event-ID:` given but blank; it never falls back to the other one) | `400` |
+| not `<digits>-<digits>`: ASCII digits only, each part 0 to 2^64-1 (so `18446744073709551616-0` and non-ASCII digits are refused), nor the largest id `18446744073709551615-18446744073709551615` after which nothing can exist | `400` |
 | older than the oldest retained entry | `410 Gone` |
 | equal to the oldest retained entry, or newer | `200`, entries after it |
 | anything, on an empty stream | `200` (an empty stream cannot be told from one that never had entries) |
 
-**`410` recovery:** the client missed events that no longer exist. Do **not**
-replay or resubmit anything automatically. Resync from the `GET` routes
-(`GET /agents`, `GET /agents/{agent}`, `GET /messages`, `GET /agents/{agent}/messages`)
-and take their `next_cursor` as the new resume point. For a message you sent, ask
-`GET /deliveries/{stream_id}` what became of it before deciding to send again.
+**`410` recovery.** The client missed events that no longer exist. Do **not**
+replay or resubmit anything automatically, and do not feed a cursor from one
+stream to another (ids are per stream). Rebuild state from the snapshot that
+matches the stream, then reconnect **on the same stream**:
+
+| stream | snapshot | reconnect |
+|---|---|---|
+| `/messages/stream` | `GET /messages` (page until empty; what is left is all that exists) | `/messages/stream?after=<its next_cursor>` |
+| `/agents/{agent}/messages/stream` | `GET /agents/{agent}/messages`, same | `…/messages/stream?after=<its next_cursor>` |
+| `/alerts/stream` | `GET /alerts`, same | `/alerts/stream?after=<its next_cursor>` |
+| `/agents/{agent}/activity/stream` | `GET /agents/{agent}/activity`, same | `…/activity/stream?after=<its next_cursor>` |
+| `/events/stream` | no paged `GET` covers it: re-read `GET /agents` (presence, `paused`) or `GET /agents/{agent}`, `GET /messages`, `GET /alerts` | connect **without** a cursor. It replays what the stream still retains (up to about 1000 events), so skip a `message` whose `stream_id` the snapshot already showed, apply `presence` frames in order (the last per agent wins), and treat any frame older than your snapshot as already covered |
+| `/agents/{agent}/runs/stream` | `GET /agents/{agent}` for presence; `GET /deliveries/{stream_id}` for each message you sent | connect without a cursor (optionally `?stream_id=`); drop events you hold already by `run_id` and `sequence` |
+
+For any message you sent, ask `GET /deliveries/{stream_id}` what became of it
+before deciding to send again; a `202` you saw is not lost by a `410`.
 
 ## 5. `GET /deliveries/{stream_id}`
 
@@ -182,12 +206,14 @@ means delivered, **not read or answered**; `confirmation` is `null`, `pending` o
 
 The sampler runs about every 2 s (`ACTIVITY_POLL_SECONDS`), so a tmux transition
 can lag by that much plus the 30 s window going idle; headless and openshell
-transitions are immediate. `"stuck"` and `"blocked"` are **alert kinds**
+transitions are immediate. `"stalled"` and `"blocked"` are **alert kinds**
 (`event: alert`), never presence states, and `delivery_unverified` is a separate
 field. `paused` is a separate boolean, not a state.
 
 A presence frame is `{"event": "presence", "agent": "alice", "state": "working",
-"previous_state": "idle", "since": "...Z", "last_activity": "...Z" or "", "ts": "...Z"}`.
+"previous_state": "idle", "since": "...Z", "last_activity": "...Z" or "", "ts": "...Z"}`;
+like every SSE `data` object it also carries `"cursor"`, the same value as the
+frame's `id:`.
 `previous_state` is `null` for the first observation of an agent. Frames are
 emitted **only on a state change**: a steady `working` with a moving
 `last_activity` emits none, so clients keep the last `state` per agent and read

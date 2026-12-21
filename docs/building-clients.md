@@ -213,11 +213,17 @@ data: {"cursor":"1723150000000-0", ...record...}
   with no gaps — as long as the entry is still retained (feeds are capped,
   the mailbox keeps roughly the newest 1000 messages). The check happens before
   the stream opens: a malformed cursor is `400`, and a cursor older than the
-  oldest entry the stream still holds is `410 Gone`. A `410` means events were
-  lost; resync with the matching `GET` route (its `next_cursor`) and
-  `GET /deliveries/{stream_id}` for anything you sent, and never resend
-  automatically. `0-0`, the oldest retained cursor and any cursor on an empty
-  stream resume normally.
+  oldest entry the stream still holds is `410 Gone`. A cursor is
+  `<digits>-<digits>` in ASCII, each part below 2^64; an empty `after` or
+  `Last-Event-ID` is `400`, never a silent fallback. A `410` means events were
+  lost: never resend automatically. For `/messages/stream`, the mailbox stream,
+  `/alerts/stream` and the activity stream, re-read the matching `GET` route
+  (its `next_cursor`) and reconnect on that same stream with it. `/events/stream`
+  and the runs stream have no paged `GET`: reconnect without a cursor and
+  de-duplicate against `GET /agents`, `GET /messages`, `GET /alerts` and
+  `GET /deliveries/{stream_id}`. `docs/telegram-office-api.md` section 4 has the
+  stream-by-stream table. `0-0`, the oldest retained cursor and any cursor on an
+  empty stream resume normally.
 - While idle the server sends the comment line `: keepalive` every 3 seconds.
   SSE parsers ignore comments; they exist so the connection is never silent.
 - A stream the server must end sends `event: error` with

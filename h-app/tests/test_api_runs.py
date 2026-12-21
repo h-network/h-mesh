@@ -178,7 +178,7 @@ class EventsStreamTests(base.RealRedisCase):
         "ts": "2026-08-09T12:00:20.000Z",
     }
 
-    def test_one_connection_carries_message_run_alert_and_presence_frames_in_order(self):
+    def test_one_connection_carries_message_run_and_alert_frames_in_order(self):
         ids = self.add(
             json.dumps({"event": "message", "source": "alice", "destination": "bob", "text": "hi"}),
             json.dumps({"event": "run", "type": "run.started", "agent": "bob"}),
