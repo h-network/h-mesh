@@ -37,6 +37,14 @@ The external route contract intentionally preserves the predecessor's API so
 Telegram and web clients remain ordinary API consumers. Internally it uses h-mesh names:
 `core.channels`, `core.envelope`, `core.keys`, and `core.registry`.
 
+`GET /agents/{agent}` also returns `paused` (boolean), and each `agent_details[]`
+entry of `GET /agents` the same field: `true` while the agent's pause marker is
+set. `PauseAgent` sets that marker and `ResumeAgent` clears it, both on the host,
+so `202` from the envelope only means "queued" -- read `paused` to see that it
+took effect. The flag is a plain Redis read: any stored value counts as paused,
+and a missing, unreadable or wrong-typed key reads `false` for that one agent
+without failing the response. It says nothing about presence.
+
 `GET /agents/{agent}` keeps two independently owned facts separate. The
 `presence.state` value is activity-derived (`working`, `idle`, or `unknown`).
 `delivery_unverified` is either `null` or the retained `since` and `stream_id`
@@ -74,12 +82,40 @@ receive `404`, and malformed or over-length (>62 chars) context names receive
 
 ## Web UI and operator endpoints
 
-All require the office-wide `API_TOKEN`; cooperation tokens receive `403`.
+All require the office-wide `API_TOKEN`; cooperation tokens receive `403`,
+except `GET /capabilities`, which a cooperation token may also call (see
+"Authentication" below).
 
 - `GET /agents` keeps `{"agents": [...]}` and adds `"agent_details"`: one
-  `{agent, port_type, cli, provider}` per agent. `cli` and `provider` are set
-  only for colleague agents (`tmux`, `headless`, `openshell`) that have them;
-  `provider` is the provider's name, never its URL or token.
+  object per agent with `agent`, `port_type`, `cli`, `provider` and, additively
+  (so an existing roster consumer keeps working):
+  - `presence`: `{state, since, last_activity}`, the same object
+    `GET /agents/{agent}` returns, so a roster refresh needs no per-agent
+    request. `state` is only `working`, `idle` or `unknown`: a missing or
+    unexpected stored value reads `unknown`, and `offline` is never emitted.
+  - `paused`: a boolean, `true` while the agent's pause marker is set (the same
+    value `GET /agents/{agent}` returns); `false` if it is absent or unreadable.
+  - `delivery_unverified`: a boolean, `true` while the agent has a `blocked`
+    record (an earlier delivery whose result could not be verified), `false`
+    otherwise or if it cannot be read. (`GET /agents/{agent}` returns the
+    record itself, or `null`.)
+  - `model`: colleague agents only. The agent's own `model` setting if it has
+    one, else the model name of its bound provider, else `null`. Only the
+    model *name*: a provider's URL and token are never read into this response.
+  - `effort`: colleague agents only; the agent's `effort` setting or `null`.
+  - `capabilities`: what the target supports, or `null` for `api`, `host`,
+    `office`, `relay` and any participant with an unknown `port_type`. For
+    `headless` and `openshell` it lists the `ag_ui` and `envelope` paths
+    (streaming, cancel, activity, `text_granularity`, ...); for `tmux` only the
+    `envelope` path with no streaming or cancel. `text_granularity` comes from
+    the agent's CLI: `codex` is `message`, `agy` is `delta`, `claude`, `grok`,
+    an unknown or missing CLI is `both` (`none` for `tmux`).
+    `tuning.model` is `{"mode": "fixed", "fixed": "<model>", "choices": []}`
+    only when a model name is known, else `{"mode": "none", "fixed": null,
+    "choices": []}`; it is never `fixed` with a `null`.
+    `supports_attachment_context` is `false`. Everything is computed from
+    stored configuration: no CLI is started and no login file is read.
+- `GET /capabilities`: see below (also open to a cooperation token).
 - `POST /agents` hires an agent: it queues the same `StartAgent` for the host
   that `h-mesh-office hire` does and returns `202 {agent, port_type, cli,
   stream_id}`. Body: `name` (required), `cli` (`claude`|`codex`|`agy`|`grok`,
@@ -189,7 +225,7 @@ Operator token only (cooperation tokens receive `403`):
 
 `/openapi.json` is OpenAPI 3.1 with named Pydantic v2 models
 (`modules/api/schemas.py`) for the routes above and for `/health`, `/whoami`,
-`/agents`, `/agents/{agent}`, `/providers`, `/messages`, `/deliveries/{stream_id}`
+`/capabilities`, `/agents`, `/agents/{agent}`, `/providers`, `/messages`, `/deliveries/{stream_id}`
 and `/usage`. The JSON on the wire is unchanged (additive fields only). The two
 request bodies that are validated by hand to give `400`s without echoing secrets
 (`HireRequest`, `ProviderWriteRequest`) are advertised as components rather than
@@ -218,6 +254,7 @@ A cooperation token may do exactly this, everything else is `403`:
 | `POST /agents/{agent}/envelopes` | `kind` must be `Message` (the `{"text": ...}` shorthand included); `as` is forced to the bound participant -- omitted is filled in, a different value is `403`; destination must be a concrete agent: not `all`, `host`, `api`, nor any `api`-type participant's mailbox or the lifecycle `host` port |
 | `GET /agents/{participant}/messages`, `.../messages/stream` | only the bound participant's own mailbox (`after=` and `Last-Event-ID` resume as usual); any other mailbox is `404` |
 | `GET /whoami` | what the presented token is bound to (see below) |
+| `GET /capabilities` | the office's limits and what this token may do (see below) |
 
 Not reachable with a cooperation token: `/agents`, `/agents/{agent}`, board,
 activity, contexts, `/alerts`, `/restdoc`, `/docs`, `/redoc`, `/openapi.json`,
@@ -245,8 +282,58 @@ human `detail` and a top-level machine-readable `reason`:
 | `revoked` | the secret is right but the token was revoked; only the holder of the real secret is told this |
 | `participant_not_enrolled` | the token is valid but its participant is not enrolled (any more) as an `api` participant |
 
-`reason` appears only on `/whoami`; every other route keeps a bare, reason-less
-`401`. The token is never echoed in any response.
+`reason` appears only on `/whoami` and `/capabilities`; every other route keeps
+a bare, reason-less `401`. The token is never echoed in any response.
+
+### `GET /capabilities`
+
+What this office and this token can do, with no side effects (static
+configuration plus the same enrolment check `/whoami` makes; it launches nothing
+and reads no provider address). Accepted for the office-wide `API_TOKEN` and for
+a cooperation token; a cooperation token whose participant is not enrolled (any
+more) as an `api` participant, or a revoked or unknown token, gets the same
+`401` with a `reason` as `/whoami`. Operator `200`:
+
+```json
+{
+  "backend": "mesh",
+  "api_version": "2.0",
+  "office": "<pod>/<tenant>",
+  "instance_id": "<pod>/<tenant>",
+  "session_scope": "target",
+  "caller": {"role": "operator", "participant": null, "kinds": ["*"]},
+  "grants": {
+    "office_grants": ["overview", "agents_read", "agents_admin", "providers",
+      "board_read", "board_write", "documents", "usage", "alerts",
+      "messages_feed", "broadcast", "offices", "coops", "terminal_watch"],
+    "target_grants_by_port_type": {
+      "headless": ["submit", "cancel", "contexts", "attachments"],
+      "openshell": ["submit", "cancel", "contexts", "attachments"],
+      "tmux": ["submit", "attachments", "activity_stream", "terminal_watch"]
+    }
+  },
+  "limits": {
+    "prompt_bytes": 1048576,
+    "envelope_bytes": 1048576,
+    "attachment_bytes": 10485760,
+    "document_bytes": 10485760,
+    "history_turns": {"default": 10, "max": 10},
+    "history_age_seconds": {"default": 86400, "max": 86400},
+    "history_budget_bytes": null
+  }
+}
+```
+
+`office` and `instance_id` are both `<pod>/<tenant>`. `grants` is the frozen
+`h-ui` CONTRACT v1 vocabulary: flat action names only, never delivery paths
+(`ag_ui`, `envelope`, `runs_stream`) or UI-derived actions. For a cooperation
+token (`caller` is `{"role": "coop", "participant": "<name>", "kinds": [...]}`)
+`office_grants` is `[]` and each `target_grants_by_port_type` entry is
+`["submit"]` when its kinds include `Message`, else `[]`; its `limits` are
+`envelope_bytes` (the 1 MiB envelope cap) with every other field `null`, since
+it cannot use the routes the other limits describe. `history_turns` is the
+number of exchanges ChatMemory keeps per context and `history_age_seconds` how
+long it keeps them (both from `lib/chat_memory.py`).
 
 Cooperation tokens replace the HMAC `kid`/`sig` check for their principal: a
 published API does not demand a signature from them, because the token already

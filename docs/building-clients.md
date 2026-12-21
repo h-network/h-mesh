@@ -69,11 +69,11 @@ exist:
   streams, boards, documents, usage and the rest of section 6 need this
   token.** The server refuses to start without one.
 - **Cooperation token** `coop.<16 hex>.<43 url-safe chars>`. Minted by an
-  operator (`POST /coops`) for *another office*. It can do exactly three
+  operator (`POST /coops`) for *another office*. It can do exactly four
   things: `POST /agents/{agent}/envelopes` with `kind: "Message"` (or the
   `{"text": ...}` shorthand), read its own participant's mailbox
-  (`GET /agents/{participant}/messages` and `/messages/stream`), and
-  `GET /whoami`. Asking for *another* participant's mailbox is `404`
+  (`GET /agents/{participant}/messages` and `/messages/stream`),
+  `GET /whoami` and `GET /capabilities`. Asking for *another* participant's mailbox is `404`
 (`invalid client agent`); everything else is `403`. It cannot use AG-UI or send
   attachments. It is not a mobile-app credential.
 
@@ -90,7 +90,42 @@ users must not hold it.
 `participant` is `null` for the operator token. For a cooperation token it is
 the bound participant, and a `401` there carries an extra top-level
 `"reason"` (`unknown_token`, `revoked`, `participant_not_enrolled`) next to
-`"detail"`. No other route says why a `401` happened.
+`"detail"`. Only `/whoami` and `/capabilities` say why a `401` happened.
+
+`GET /capabilities` tells a client what to offer before it builds any UI. It
+has no side effects. For the operator token:
+
+```json
+{
+  "backend": "mesh", "api_version": "2.0",
+  "office": "<pod>/<tenant>", "instance_id": "<pod>/<tenant>", "session_scope": "target",
+  "caller": {"role": "operator", "participant": null, "kinds": ["*"]},
+  "grants": {
+    "office_grants": ["overview", "agents_read", "agents_admin", "providers", "board_read",
+      "board_write", "documents", "usage", "alerts", "messages_feed", "broadcast",
+      "offices", "coops", "terminal_watch"],
+    "target_grants_by_port_type": {
+      "headless": ["submit", "cancel", "contexts", "attachments"],
+      "openshell": ["submit", "cancel", "contexts", "attachments"],
+      "tmux": ["submit", "attachments", "activity_stream", "terminal_watch"]
+    }
+  },
+  "limits": {
+    "prompt_bytes": 1048576, "envelope_bytes": 1048576,
+    "attachment_bytes": 10485760, "document_bytes": 10485760,
+    "history_turns": {"default": 10, "max": 10},
+    "history_age_seconds": {"default": 86400, "max": 86400},
+    "history_budget_bytes": null
+  }
+}
+```
+
+`grants` are flat action names — never delivery paths or UI actions. For a
+cooperation token `caller` is `{"role": "coop", "participant": "<name>", "kinds":
+[…]}`, `office_grants` is `[]`, each target entry is `["submit"]` when `kinds`
+includes `Message` (else `[]`), and `limits` has only `envelope_bytes` (the same
+1 MiB) with every other field `null`. The same `401 reason` values as `/whoami`
+apply, including `participant_not_enrolled`.
 
 ### TLS
 
@@ -120,6 +155,7 @@ is allowed. Native apps are not subject to CORS.
 |---|---|
 | `GET /health` | `{"status": "ok"}` (still needs the token) |
 | `GET /whoami` | see above |
+| `GET /capabilities` | see above: `backend`, `api_version`, `office`, `instance_id`, `session_scope`, `caller`, `grants`, `limits`; also open to a cooperation token |
 | `GET /openapi.json` | OpenAPI 3.1 with named request/response models; title `h-mesh api` |
 | `GET /docs`, `GET /redoc` | Swagger UI / ReDoc over that schema |
 | `GET /restdoc` | one self-contained HTML page: every route with a curl example, envelope kinds, the WebSocket protocol |
@@ -578,11 +614,11 @@ know).
 
 | route | what it does |
 |---|---|
-| `GET /agents` | `{"agents": ["bob", …], "agent_details": [{"agent", "port_type", "cli", "provider"}]}`. `cli`/`provider` are set only for `tmux`/`headless`/`openshell` agents (provider *name* only, never its address or token). Includes the fixed `api` and `host` participants |
-| `GET /agents/{agent}` | `{"agent", "port_type", "depths": {"ingress", "egress", "dead"}, "presence": {"state", "since", "last_activity"}, "delivery_unverified", "ingress_stalled"}`. `presence.state` is `working`, `idle` or `unknown` and is activity-derived. `delivery_unverified` (`null` or `{since, stream_id}`) is a warning about an earlier delivery whose result could not be verified — **do not gate sending on it**. `ingress_stalled` is `null`, or evidence that nothing is consuming the agent's queue. `404` for unknown agents |
+| `GET /agents` | `{"agents": ["bob", …], "agent_details": [{"agent", "port_type", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities"}]}`. `cli`/`provider`/`model`/`effort` are set only for `tmux`/`headless`/`openshell` agents (provider *name* only, never its address or token; `model` is the agent's own setting or else its provider's model name). `presence` is `{state, since, last_activity}` with `state` strictly `working`, `idle` or `unknown` (never `offline`); `paused` is a boolean, `true` while the agent is paused (see pause / resume below); `delivery_unverified` is a boolean here (the object form is on `GET /agents/{agent}`); `capabilities` describes the delivery paths and supported actions (`paths`, `selected_path`, `supports_*`, `tuning`), is `null` for `api`/`host`/`relay` and unknown port types, and has `tuning.model.mode` `none` (with `fixed: null`) unless a model name is known. Includes the fixed `api` and `host` participants |
+| `GET /agents/{agent}` | `{"agent", "port_type", "depths": {"ingress", "egress", "dead"}, "presence": {"state", "since", "last_activity"}, "paused", "delivery_unverified", "ingress_stalled"}`. `presence.state` is `working`, `idle` or `unknown` and is activity-derived; `paused` (boolean) is separate from it. `delivery_unverified` (`null` or `{since, stream_id}`) is a warning about an earlier delivery whose result could not be verified — **do not gate sending on it**. `ingress_stalled` is `null`, or evidence that nothing is consuming the agent's queue. `404` for unknown agents |
 | `POST /agents` | hire. Body `{"name", "cli"?, "port_type"?, "provider"?, "profile"?, "model"?, "effort"?, "cwd"?}`: `cli` ∈ `claude, codex, agy, grok` (default `claude`), `port_type` ∈ `headless, tmux, openshell` (default `headless`), `effort` ∈ `low, medium, high`; `model`/`effort` need `headless` or `openshell`; `cwd` needs `headless`; unknown fields, reserved names (`host, api, relay, all, switch, watchdog, office`) and bad values are `400`, an already enrolled name `409`. `202 {"agent", "port_type", "cli", "stream_id"}` — queued for the host, not yet running; poll `GET /agents/{name}` |
 | `DELETE /agents/{agent}` | retire. `202 {"agent", "stream_id"}`; `403` for `host`/`api`/`relay`, `404` unknown, `400` if not a colleague agent |
-| pause / resume | no dedicated route: `POST /agents/host/envelopes` with `{"kind": "PauseAgent", "payload": {"agent": "<name>"}}` (or `"ResumeAgent"`) → `202`. This is what the bundled web UI and Telegram client send. A paused agent's messages queue until resume |
+| pause / resume | no dedicated route: `POST /agents/host/envelopes` with `{"kind": "PauseAgent", "payload": {"agent": "<name>"}}` (or `"ResumeAgent"`) → `202`. This is what the bundled web UI and Telegram client send. A paused agent's messages queue until resume. The `202` only means the envelope was queued for the host: poll `paused` on `GET /agents/{agent}` (or `agent_details[].paused` on `GET /agents`) to see the change take effect |
 | `GET /agents/{agent}/dead?limit=` | newest dead-lettered envelopes first: `{"agent", "depth", "dead": [{"position", "valid", "size_bytes", "stream_id", "kind", "source", "destination", "correlation_id", "in_reply_to", "text"}]}` (`text` cut at 500 chars; unparseable entries have `valid: false`, `error`, `preview`) |
 | `GET /deliveries/{stream_id}` | where a message is: `{"stream_id", "state", "locations": [{"agent", "stage"}], "confirmation"?}`; `400` unless 32 lowercase hex |
 | `GET /agents/{agent}/activity?after=&limit=` | stored activity events `{"agent", "activity": […], "next_cursor"}`; SSE twin `GET /agents/{agent}/activity/stream` (event `activity`) |
@@ -864,6 +900,7 @@ curl -sS -X DELETE -H "$AUTH" "$H_MESH_URL/agents/scout/board/$TICKET_ID"
 # Pause / resume (host envelopes); a paused agent's messages queue until resume.
 curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"kind":"PauseAgent","payload":{"agent":"scout"}}' "$H_MESH_URL/agents/host/envelopes"
+curl -sS -H "$AUTH" "$H_MESH_URL/agents/scout" | jq .paused   # true once the host has applied it
 curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"kind":"ResumeAgent","payload":{"agent":"scout"}}' "$H_MESH_URL/agents/host/envelopes"
 
