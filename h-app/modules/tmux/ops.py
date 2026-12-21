@@ -1,4 +1,3 @@
-import errno
 import hashlib
 import json
 import math
@@ -851,15 +850,12 @@ def start_agent_command(
 
 
 _SAFE_PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_CLAUDE_SAFE_SETTINGS_KEYS = frozenset({
-    "theme",
-    "permissions",
-    "skipDangerousModePermissionPrompt",
-    "includeCoAuthoredBy",
-    "cleanupPeriodDays",
-    "instructionFiles",
-    "projectInstructions",
-})
+_CLAUDE_SAFE_SCALAR_KEYS: dict[str, type] = {
+    "theme": str,
+    "skipDangerousModePermissionPrompt": bool,
+    "includeCoAuthoredBy": bool,
+    "cleanupPeriodDays": int,
+}
 _CODEX_SAFE_CONFIG_KEYS = frozenset({
     "model",
     "approval_policy",
@@ -881,7 +877,7 @@ _PROFILE_SEED_TARGETS: dict[str, tuple[str, ...]] = {
 def _read_regular_file_nofollow(path: Path) -> bytes | None:
     if has_symlink_component(path):
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -902,9 +898,9 @@ def _read_regular_file_nofollow(path: Path) -> bytes | None:
 
 
 def _atomic_create_file_exclusive(target: Path, payload: bytes, *, mode: int) -> bool:
-    """Atomically create ``target`` ONLY if absent (never replaces an existing file
-    and never follows symlinks at ``target``). Returns True if created, False if
-    ``target`` already existed."""
+    """Atomically create ``target`` ONLY if absent (never replaces an existing file,
+    never follows symlinks at ``target``, and never publishes a partial file).
+    Returns True if created, False if ``target`` already existed."""
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
         suffix=".tmp",
@@ -920,33 +916,11 @@ def _atomic_create_file_exclusive(target: Path, payload: bytes, *, mode: int) ->
             return True
         except FileExistsError:
             return False
-        except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
-                raise
     finally:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
-
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        direct_fd = os.open(target, flags, mode)
-    except FileExistsError:
-        return False
-    try:
-        with os.fdopen(direct_fd, "wb") as f:
-            direct_fd = -1
-            os.fchmod(f.fileno(), mode)
-            f.write(payload)
-        return True
-    except BaseException:
-        if direct_fd >= 0:
-            try:
-                os.close(direct_fd)
-            except OSError:
-                pass
-        raise
 
 
 def _extract_safe_claude_settings(raw: bytes) -> bytes | None:
@@ -956,7 +930,20 @@ def _extract_safe_claude_settings(raw: bytes) -> bytes | None:
         return None
     if not isinstance(parsed, dict):
         return None
-    filtered = {k: parsed[k] for k in parsed if k in _CLAUDE_SAFE_SETTINGS_KEYS}
+    filtered: dict[str, object] = {}
+    for key, expected_type in _CLAUDE_SAFE_SCALAR_KEYS.items():
+        if key not in parsed:
+            continue
+        val = parsed[key]
+        if expected_type is int and isinstance(val, bool):
+            continue
+        if isinstance(val, expected_type):
+            filtered[key] = val
+    perms = parsed.get("permissions")
+    if isinstance(perms, dict):
+        default_mode = perms.get("defaultMode")
+        if isinstance(default_mode, str):
+            filtered["permissions"] = {"defaultMode": default_mode}
     if not filtered:
         return None
     return (json.dumps(filtered, indent=2) + "\n").encode("utf-8")

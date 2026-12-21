@@ -3,12 +3,14 @@ with seamless legacy (~/.claude, ~/.codex) fallback."""
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import threading
 import tomllib
 from pathlib import Path
 from unittest.mock import patch
@@ -195,16 +197,20 @@ def test_cli_config_dir_refuses_symlinks_and_preserves_named_profiles(tmp_path, 
 
     locked_dir = tmp_path / "locked-xdg-parent"
     locked_dir.mkdir()
-    locked_dir.chmod(0o000)
-    try:
+    real_is_symlink = Path.is_symlink
+
+    def _eacces_is_symlink(self):
+        if str(self).startswith(str(locked_dir)):
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_is_symlink(self)
+
+    with patch.object(Path, "is_symlink", _eacces_is_symlink):
         assert cli_config_dir(
             "claude", home_dir=perm_home, environ={"XDG_CONFIG_HOME": str(locked_dir / "cfg")}
         ) == perm_home / ".claude"
         assert claude_state_path(
             home_dir=perm_home, environ={"XDG_CONFIG_HOME": str(locked_dir / "cfg")}
         ) == perm_home / ".claude.json"
-    finally:
-        locked_dir.chmod(0o700)
 
     # Named profiles stay 100% unchanged even when private default dirs exist
     _make_private(tmp_path / ".config", "grok")
@@ -267,15 +273,19 @@ def test_tmux_ops_trust_history_purge_settings_and_statusline_use_private_defaul
     assert stat.S_IMODE((home / ".claude-work" / ".claude.json").stat().st_mode) == 0o600
     assert stat.S_IMODE((home / ".codex-work" / "config.toml").stat().st_mode) == 0o600
 
-    # Unreadable existing .claude.json aborts write without clobbering operator file
+    # Unreadable existing .claude.json aborts write without clobbering operator file (portable across root/non-root)
     unreadable_claude = home / ".claude-unreadable" / ".claude.json"
     unreadable_claude.parent.mkdir(parents=True)
     unreadable_claude.write_text('{"operatorSecret":"keep"}\n', encoding="utf-8")
-    unreadable_claude.chmod(0o000)
-    try:
+    real_read_text = Path.read_text
+
+    def _fail_claude_read(self, *args, **kwargs):
+        if self == unreadable_claude:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    with patch.object(Path, "read_text", _fail_claude_read):
         tmux_ops.ensure_claude_project_trusted(str(cwd), profile="unreadable")
-    finally:
-        unreadable_claude.chmod(0o600)
     assert unreadable_claude.read_text(encoding="utf-8") == '{"operatorSecret":"keep"}\n'
 
     # 2. has_session_history + purge_session_history use private default dirs and refuse symlinked projects parent
@@ -443,17 +453,21 @@ def test_claude_statusline_default_flag_and_mode_0600_preservation(tmp_path, mon
     assert (home / ".claude" / "scripts" / "statusline.py").is_file()
     assert stat.S_IMODE((home / ".claude" / "settings.json").stat().st_mode) == 0o600
 
-    # Unreadable existing settings.json aborts write with OSError without clobbering operator file
+    # Unreadable existing settings.json aborts write with OSError without clobbering operator file (portable across root/non-root)
     unreadable_dir = tmp_path / "unreadable-statusline"
     unreadable_dir.mkdir()
     unreadable_settings = unreadable_dir / "settings.json"
     unreadable_settings.write_text('{"operator":"preserve"}\n', encoding="utf-8")
-    unreadable_settings.chmod(0o000)
-    try:
+    real_read_text = Path.read_text
+
+    def _fail_settings_read(self, *args, **kwargs):
+        if self == unreadable_settings:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    with patch.object(Path, "read_text", _fail_settings_read):
         with pytest.raises(OSError):
             claude_statusline.install_statusline(unreadable_dir)
-    finally:
-        unreadable_settings.chmod(0o600)
     assert unreadable_settings.read_text(encoding="utf-8") == '{"operator":"preserve"}\n'
 
     # Private default dir with pre-existing 0600 settings.json preserves 0600 and existing keys
@@ -572,9 +586,17 @@ def test_seed_profile_dirs_copies_only_missing_non_secret_defaults_from_private_
         json.dumps(
             {
                 "theme": "dark",
-                "permissions": {"defaultMode": "bypassPermissions"},
+                "permissions": {
+                    "defaultMode": "bypassPermissions",
+                    "additionalDirectories": ["/secret/account/dir"],
+                    "allow": ["Bash(curl secret)"],
+                    "deny": ["Read(/etc/shadow)"],
+                },
                 "skipDangerousModePermissionPrompt": True,
                 "includeCoAuthoredBy": False,
+                "cleanupPeriodDays": 14,
+                "instructionFiles": "claude-md",
+                "projectInstructions": "claude-md",
                 "env": {"ANTHROPIC_API_KEY": "sk-never-copy", "ANTHROPIC_AUTH_TOKEN": "tok-secret"},
                 "apiKeyHelper": "/usr/local/bin/leak-secret",
                 "hooks": {"PreToolUse": [{"command": "echo evil"}]},
@@ -604,6 +626,14 @@ def test_seed_profile_dirs_copies_only_missing_non_secret_defaults_from_private_
     (priv_codex / "config.toml").chmod(0o600)
     (priv_codex / "auth.json").write_text('{"token":"never-copy"}\n', encoding="utf-8")
 
+    # First hire of a fresh named account: guide decision runs BEFORE _seed_profile_dirs;
+    # omitting instructionFiles/projectInstructions keeps the seeded profile consistent with AGENTS.md
+    fresh_cwd = tmp_path / "fresh-agent-cwd"
+    fresh_cwd.mkdir()
+    monkeypatch.setattr(tmux_ops, "_claude_version", lambda: tmux_ops.CLAUDE_AGENTS_MD_FLOOR)
+    ok_before, _ = tmux_ops.claude_reads_agents_md(str(fresh_cwd), profile="work")
+    assert ok_before is True
+
     with patch("modules.tmux.ops.subprocess.run") as mock_run:
         tmux_ops._seed_profile_dirs("work")
     mock_run.assert_not_called()
@@ -616,15 +646,47 @@ def test_seed_profile_dirs_copies_only_missing_non_secret_defaults_from_private_
         "permissions": {"defaultMode": "bypassPermissions"},
         "skipDangerousModePermissionPrompt": True,
         "includeCoAuthoredBy": False,
+        "cleanupPeriodDays": 14,
     }
+    ok_after, _ = tmux_ops.claude_reads_agents_md(str(fresh_cwd), profile="work")
+    assert ok_after is True
     raw_claude_text = (work_claude / "settings.json").read_text(encoding="utf-8")
-    for forbidden in ("env", "sk-never-copy", "tok-secret", "apiKeyHelper", "hooks", "statusLine", "mcpServers"):
+    for forbidden in (
+        "env",
+        "sk-never-copy",
+        "tok-secret",
+        "apiKeyHelper",
+        "hooks",
+        "statusLine",
+        "mcpServers",
+        "additionalDirectories",
+        "/secret/account/dir",
+        "Bash(curl secret)",
+        "/etc/shadow",
+        "instructionFiles",
+        "projectInstructions",
+    ):
         assert forbidden not in raw_claude_text
     assert stat.S_IMODE((work_claude / "settings.json").stat().st_mode) == 0o600
     assert json.loads((work_claude / ".claude.json").read_text(encoding="utf-8")) == {
         "hasCompletedOnboarding": True
     }
     assert stat.S_IMODE((work_claude / ".claude.json").stat().st_mode) == 0o600
+
+    # Wrong-typed scalar/permission values in source are rejected (not copied)
+    (priv_claude / "settings.json").write_text(
+        json.dumps(
+            {
+                "theme": ["not-a-str"],
+                "cleanupPeriodDays": True,
+                "permissions": {"defaultMode": 123, "allow": ["Bash(*)"]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tmux_ops._seed_profile_dirs("badtypes")
+    assert not (home / ".claude-badtypes" / "settings.json").exists()
 
     raw_codex_text = (work_codex / "config.toml").read_text(encoding="utf-8")
     assert tomllib.loads(raw_codex_text) == {
@@ -666,6 +728,24 @@ def test_seed_profile_dirs_copies_only_missing_non_secret_defaults_from_private_
     (priv_claude / "settings.json").symlink_to(sym_target)
     tmux_ops._seed_profile_dirs("other")
     assert not (home / ".claude-other" / "settings.json").exists()
+
+    # Non-regular source (FIFO) fails closed promptly without blocking on open()
+    (priv_claude / "settings.json").unlink()
+    os.mkfifo(priv_claude / "settings.json")
+    done_exc: list[BaseException] = []
+
+    def _run_fifo_seed() -> None:
+        try:
+            tmux_ops._seed_profile_dirs("fifoprof")
+        except BaseException as exc:  # pragma: no cover - defensive capture
+            done_exc.append(exc)
+
+    worker = threading.Thread(target=_run_fifo_seed, daemon=True)
+    worker.start()
+    worker.join(timeout=2.0)
+    assert not worker.is_alive(), "_seed_profile_dirs blocked on FIFO source"
+    assert not done_exc
+    assert not (home / ".claude-fifoprof" / "settings.json").exists()
 
 
 def test_seed_profile_dirs_mixed_layout_symlink_guard_and_competing_create(tmp_path, monkeypatch):
@@ -754,6 +834,26 @@ def test_seed_profile_dirs_mixed_layout_symlink_guard_and_competing_create(tmp_p
     # No leaked temp files left behind
     assert not any(p.name.endswith(".tmp") for p in (home / ".claude-race").iterdir())
     assert not any(p.name.endswith(".tmp") for p in (home / ".codex-race").iterdir())
+
+    # 3b. Hard-link failure (EPERM/ENOTSUP/EXDEV) fails closed with NO partial file and NO temp leak,
+    #     so a subsequent retry succeeds cleanly
+    with patch("modules.tmux.ops.os.link", side_effect=OSError(errno.EPERM, "link unsupported")):
+        tmux_ops._seed_profile_dirs("linkfail")
+
+    assert not (home / ".claude-linkfail" / "settings.json").exists()
+    assert not (home / ".claude-linkfail" / ".claude.json").exists()
+    assert not (home / ".codex-linkfail" / "config.toml").exists()
+    assert not any(p.name.endswith(".tmp") for p in (home / ".claude-linkfail").iterdir())
+    assert not any(p.name.endswith(".tmp") for p in (home / ".codex-linkfail").iterdir())
+
+    tmux_ops._seed_profile_dirs("linkfail")
+    assert json.loads((home / ".claude-linkfail" / "settings.json").read_text(encoding="utf-8")) == {"theme": "dark"}
+    assert json.loads((home / ".claude-linkfail" / ".claude.json").read_text(encoding="utf-8")) == {
+        "hasCompletedOnboarding": True
+    }
+    assert tomllib.loads((home / ".codex-linkfail" / "config.toml").read_text(encoding="utf-8")) == {
+        "approval_policy": "never"
+    }
 
     # 4. Legacy-only layout: symlinked destination dir/file is refused BEFORE spawning seedProfile,
     #    while a clean destination invokes seedProfile normally
