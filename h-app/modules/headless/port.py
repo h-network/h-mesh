@@ -55,6 +55,12 @@ from lib.h_agent_contract import (
     safe_error,
 )
 from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workdir
+from lib.port_memory import (
+    enqueue_exchange_memory,
+    maybe_rollover_hot_memory,
+    recall_for_turn,
+    with_recalled_context,
+)
 from lib.presence_events import decode_presence_state, publish_presence_transition
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.profile_env import (
@@ -712,7 +718,13 @@ def _run_headless_turn(
     memory = None
     if context is not None:
         memory = ChatMemory(r, pod, tenant, agent, ttl_seconds_max=CHAT_MEMORY_TTL_SECONDS)
-        stdin = build_json_stdin(prompt, memory.read_turns(context))
+        hot_turns = memory.read_turns(context)
+        # Older exchanges of this (agent, context) that the hot buffer no longer holds, as ONE quoted
+        # untrusted block in front of the prompt (never as history, never stored: `raw_text` is committed).
+        _, recalled = recall_for_turn(
+            raw_text if raw_text is not None else prompt, agent=agent, context=context, hot_turns=hot_turns, tenant=tenant,
+        )
+        stdin = build_json_stdin(with_recalled_context(prompt, recalled), hot_turns)
     else:
         stdin = prompt
 
@@ -758,6 +770,13 @@ def _run_headless_turn(
             ttl_seconds=CHAT_MEMORY_TTL_SECONDS,
             hot_keep_count=CHAT_MEMORY_HOT_KEEP_COUNT,
         )
+        # Best effort and idempotent (the index dedups by stream_id): index the exchange, and only once it
+        # is queued may the opt-in rollover trim the hot buffer.
+        if enqueue_exchange_memory(
+            r, pod, tenant, agent, context=context, stream_id=stream_id, user_text=raw_text,
+            assistant_text=result.response, cli=cli, source=MODULE,
+        ):
+            maybe_rollover_hot_memory(memory, context, result)
 
     # Only after a completed run: an in_reply_to claim must not validate for
     # a delivery whose model call never finished.

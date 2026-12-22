@@ -281,6 +281,23 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   `completed` success (`HeadlessResult.ok`). Failed, cancelled, malformed, or
   contradictory runs preserve raw `usage` and dead-letter cleanly without
   committing, recording delivery provenance, or sending a reply.
+- **Long-term memory (vector memory)**: for a `context` turn the port, on the
+  office host (nothing is added to the sandbox, its image or `network_allow`),
+  (1) asks the shared memory indexer (`lib/port_memory.py`) for the agent's older
+  exchanges of THIS `context` that the hot buffer no longer holds and prepends
+  them to the prompt as one quoted, untrusted `[Recalled memory ...]` block
+  (top 3, at most 4 KiB, scoped strictly to this agent and context, 0.15 s
+  connect / 1 s read, skipped silently when the daemon is down; never part of
+  `history`, and the raw `text` is what `ChatMemory` commits);
+  (2) after the commit, queues the exchange on `mem.queue` for indexing
+  (`source_id` = the `stream_id`); (3) opt-in rollover: with
+  `HEADLESS_ROLLOVER_TOKENS=N` (`context_tokens >= N`) or
+  `HEADLESS_ROLLOVER_BYTES=N` (`history_bytes_included`, else
+  `rendered_prompt_bytes`, both optional h-agent `658f5537` metrics) the hot
+  buffer is trimmed to the newest 2 exchanges, only after the exchange was
+  committed and queued. A stateless turn does none of this.
+  `H_MESH_MEMORY_ENABLED=0` disables all three; `H_MESH_PORT_MEMORY_RECALL=0`
+  disables recall only.
 - **`ListContexts`**: replies with `{"contexts": [...]}` from
   `ChatMemory.list_chat_ids()`.
 - **`Command`**, **`Attachment`**, and **`AddTicket`**: `Command` sends raw

@@ -56,6 +56,31 @@ and a string `response` commits the raw `(text, response)` with
 dead-letters the envelope. `--session` is never used. `ListContexts` replies
 with the agent's live contexts.
 
+### Long-term memory (vector memory)
+
+For a `context` turn the port also uses the office's shared memory indexer
+(`services/memory_indexer.py`, see `lib/port_memory.py`), best effort and
+silent when it is not running (`H_MESH_MEMORY_ENABLED=0`, no Vector Sets, or
+no daemon):
+
+- **Recall, before the run**: the agent's older exchanges of THIS `context`
+  that the hot buffer no longer holds (top 3, scoped strictly to this agent and
+  context, never the office scope or another context) are put in front of the
+  prompt as one quoted, untrusted `[Recalled memory ...]` block (at most 4 KiB;
+  0.15 s connect / 1 s read, then the turn simply runs without it). They are
+  not added to `history`, and the raw `text` is what `ChatMemory` stores, so the
+  block never snowballs. `H_MESH_PORT_MEMORY_RECALL=0` turns recall off alone.
+- **Index, after the commit**: the committed `(text, response)` is queued on
+  `mem.queue` (`source_id` = the `stream_id`, so a redelivery is a no-op).
+  A stateless turn queues nothing.
+- **Opt-in rollover**: with `HEADLESS_ROLLOVER_TOKENS=N` the hot buffer is
+  trimmed to the newest 2 exchanges once a run reports `context_tokens >= N`;
+  `HEADLESS_ROLLOVER_BYTES=N` does the same for `history_bytes_included`
+  (else `rendered_prompt_bytes`). These metrics are the optional fields of
+  h-agent `658f5537`; an h-agent that omits them never triggers a rollover.
+  It runs only after the exchange is committed and queued, so the trimmed turns
+  stay recallable. Unset (the default) = the hot buffer behaves as before.
+
 ## Live run events, presence and cancellation
 
 The port reads `h-agent run --stream` (JSON Lines, `docs/run.md`) line by line
