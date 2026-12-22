@@ -1,5 +1,6 @@
 import hashlib
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -124,17 +125,22 @@ class GuideSafeWriteTests(unittest.TestCase):
     def test_exclusive_create_does_not_follow_a_link_planted_in_the_race(self):
         outside = self.root / "outside.md"
         outside.write_text("precious\n")
-        real = ops._inspect
+        real = ops._snapshot
+        planted = []
 
         def racing(path):
-            result = real(path)
-            if path.endswith("AGENTS.md") and result[0] == "absent":
-                os.symlink(outside, path)
-            return result
+            snap = real(path)  # the file is absent when this decision is taken ...
+            if path.endswith("AGENTS.md") and snap[0] == "absent":
+                os.symlink(outside, path)  # ... and a link appears before the exclusive create
+                planted.append(path)
+            return snap
 
-        with patch.object(ops, "_inspect", racing):
+        with patch.object(ops, "_snapshot", racing):
             self.write()
-        self.assertEqual(outside.read_text(), "precious\n")
+        self.assertEqual(len(planted), 1)  # the race really happened
+        self.assertTrue((self.cwd / "AGENTS.md").is_symlink())  # the link was not replaced ...
+        self.assertEqual(os.readlink(self.cwd / "AGENTS.md"), str(outside))
+        self.assertEqual(outside.read_text(), "precious\n")  # ... and its target was not written through
 
     def test_unrecorded_copy_of_the_guide_as_claude_md_survives_a_single_mode_refresh(self):
         self.write()  # single mode: AGENTS.md only, no CLAUDE.md is ever recorded
@@ -385,6 +391,87 @@ class GuideSnapshotIdentityTests(unittest.TestCase):
                 pass  # whether the caller absorbs it or not, nothing may stay open
         self.assertEqual(len(opened), 1)
         self.assertIsNone(opened[0].fd)  # released although the second snapshot never came
+
+    def test_dropping_a_snapshot_without_closing_it_releases_its_fd(self):
+        Path(self.path).write_text("guide\n")
+        before = open_fds()
+        state, data, ident = ops._snapshot(self.path)  # unpacked and discarded: nobody can close it
+        self.assertEqual((state, data), ("ok", b"guide\n"))
+        if before is not None:
+            self.assertEqual(open_fds(), before)
+        kept = ops._snapshot(self.path)
+        fd = kept.fd
+        self.assertIsNotNone(fd)
+        os.fstat(fd)  # open while a reference exists
+        del kept
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_the_reader_has_one_fd_owner_so_a_failed_wrap_leaks_nothing(self):
+        Path(self.path).write_text("guide\n")
+        before = open_fds()
+        closed = []
+        real_close = os.close
+
+        def spy(fd):
+            closed.append(fd)
+            real_close(fd)
+
+        for reader in (ops._snapshot, ops._inspect):
+            with self.subTest(reader=reader.__name__), \
+                    patch.object(ops.os, "fdopen", side_effect=OSError("cannot wrap")), \
+                    patch.object(ops.os, "close", side_effect=spy):
+                closed.clear()
+                result = reader(self.path)
+                self.assertEqual(result[0], "unsafe")
+                self.assertEqual(len(closed), 1)  # closed exactly once, never twice
+        if before is not None:
+            self.assertEqual(open_fds(), before)
+
+    def test_a_file_that_stops_being_regular_after_the_lstat_is_closed_once_and_unsafe(self):
+        Path(self.path).write_text("guide\n")
+        closed = []
+        real_close, real_fstat = os.close, os.fstat
+
+        def spy(fd):
+            closed.append(fd)
+            real_close(fd)
+
+        def directory(fd):
+            info = real_fstat(fd)
+            return os.stat_result((stat.S_IFDIR | 0o755,) + tuple(info)[1:])
+
+        for reader in (ops._snapshot, ops._inspect):
+            with self.subTest(reader=reader.__name__), \
+                    patch.object(ops.os, "fstat", side_effect=directory), \
+                    patch.object(ops.os, "close", side_effect=spy):
+                closed.clear()
+                result = reader(self.path)
+                self.assertEqual((result[0], result[1]), ("unsafe", None))
+                self.assertEqual(len(closed), 1)
+
+    def test_a_same_bytes_replacement_made_during_the_probe_is_not_removed_as_a_generated_duplicate(self):
+        cwd = self.root / "managed"
+        cwd.mkdir()
+
+        def run(probe):
+            with patch.object(ops, "claude_reads_agents_md", side_effect=probe):
+                ops.write_agent_guide(str(cwd), "bob", "office", port_type="headless", managed=True)
+
+        run(lambda *a: (False, "test"))  # dual write: AGENTS.md and a generated CLAUDE.md
+        claude = cwd / "CLAUDE.md"
+        same = claude.read_text()
+        self.assertTrue(claude.exists())
+
+        def swap_then_single(*_):
+            claude.unlink()
+            claude.write_text(same)  # same bytes, a different file
+            return True, "test"
+
+        run(swap_then_single)
+        self.assertEqual(claude.read_text(), same)  # not the file that was approved: kept
+        run(lambda *a: (True, "test"))  # untouched during the probe: removed as before
+        self.assertFalse(claude.exists())
 
 
 if __name__ == "__main__":

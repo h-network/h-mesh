@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import weakref
 from pathlib import Path
 from typing import Set
 
@@ -1323,8 +1324,13 @@ def _read_bytes(path: str) -> bytes | None:
         return None
 
 
-def _remove_generated_claude_md(cwd: str, proofs: list[bytes | None]) -> None:
+def _remove_generated_claude_md(
+    cwd: str, proofs: list[bytes | None], snap: tuple[str, bytes | None, tuple | None] | None = None,
+) -> None:
     """Remove `<cwd>/CLAUDE.md` only if it is byte-identical to one of `proofs`.
+
+    With `snap`, only if it also still is that exact file: a same-bytes replacement made
+    since (during the claude probe, say) is not what was approved and is left alone.
 
     ⚠ NEVER delete a CLAUDE.md we cannot prove we generated: a human's file
     would be data loss. A different one is left in place and logged -- note
@@ -1338,6 +1344,12 @@ def _remove_generated_claude_md(cwd: str, proofs: list[bytes | None]) -> None:
     else:
         existing = _read_bytes(path)
     if existing is not None and any(existing == p for p in proofs if p is not None):
+        if snap is not None and _drifted(path, snap):
+            _log("guide_kept", f"{path} changed while the guide was being prepared; left untouched")
+            return
+        # ⚠ Residual window, as for every check-then-act on a path here: the file can still be
+        # swapped between this check and the unlink below; only a descriptor-relative unlink
+        # would close it, and none exists for a plain file.
         try:
             os.remove(path)
             _log("guide_claude_md_removed", f"removed generated duplicate {path}")
@@ -1372,26 +1384,51 @@ def migrate_agent_guide(cwd: str, profile: str | None = None) -> str:
     return "removed" if not os.path.lexists(claude_md) else "kept: differs from AGENTS.md"
 
 
+def _read_guide(path: str, *, keep: bool = False) -> tuple[str, bytes | None, os.stat_result | None, int | None]:
+    """`(state, bytes, stat, fd)` of a guide file, never following a link.
+
+    The one safe reader behind `_inspect` and `_snapshot`. State is `absent`, `ok`
+    (a regular file, bytes read from the very descriptor that was `fstat`-ed) or
+    `unsafe` (a symlink, dangling or not, anything but a regular file, or a file that
+    cannot be read). `stat` is the descriptor's for `ok`, else the `lstat` (or None).
+    The descriptor is opened `O_NOFOLLOW | O_NONBLOCK`, has a single owner and is
+    closed on every path, except that `keep` hands an `ok` one to the caller.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "absent", None, None, None
+    except OSError:
+        return "unsafe", None, None, None
+    if not stat.S_ISREG(info.st_mode):
+        return "unsafe", None, info, None
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            return "unsafe", None, info, None
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read()
+        if keep:
+            kept, fd = fd, None  # the caller owns it now
+            return "ok", data, opened, kept
+        return "ok", data, opened, None
+    except OSError:
+        return "unsafe", None, info, None
+    finally:
+        if fd is not None:
+            _close_fd(fd)
+
+
 def _inspect(path: str) -> tuple[str, bytes | None]:
     """('absent' | 'ok' | 'unsafe', bytes) for a guide file, never following a link.
 
     ⚠ 'unsafe' is a symlink (dangling or not), anything but a regular file, or a
     file that cannot be read: it is neither ours to overwrite nor missing.
     """
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return "absent", None
-    except OSError:
-        return "unsafe", None
-    if not stat.S_ISREG(info.st_mode):
-        return "unsafe", None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as handle:
-            return "ok", handle.read()
-    except OSError:
-        return "unsafe", None
+    state, data, _info, _fd = _read_guide(path)
+    return state, data
 
 
 def _ident(path: str) -> tuple | None:
@@ -1406,6 +1443,18 @@ def _ident_of(info: os.stat_result) -> tuple:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
+def _close_fd(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+class _FdOwner:
+    """What actually owns a held descriptor: a plain object, so a `weakref.finalize` can watch it
+    (a tuple subclass cannot be weakly referenced)."""
+
+
 class _Snapshot(tuple):
     """`(state, bytes, identity)` of a guide file, holding the approved file open.
 
@@ -1413,7 +1462,9 @@ class _Snapshot(tuple):
     unlinked and recreated with the same bytes inside one coarse timer tick gets
     the freed inode number back, and `(dev, ino, size, mtime_ns)` is then equal.
     While `fd` stays open the inode cannot be freed, so a replacement is always a
-    different inode. Unpacks as the 3-tuple; `close()` (or `with`) releases `fd`.
+    different inode. Unpacks as the 3-tuple. The snapshot owns `fd`: `close()` (or
+    `with`) releases it, and so does dropping the snapshot unclosed (an unpack and
+    discard included), so the descriptor never outlives the last reference to it.
     """
 
     fd: int | None
@@ -1421,15 +1472,14 @@ class _Snapshot(tuple):
     def __new__(cls, state: str, data: bytes | None, ident: tuple | None, fd: int | None = None):
         self = super().__new__(cls, (state, data, ident))
         self.fd = fd
+        self._owner = _FdOwner() if fd is not None else None
+        self._release = weakref.finalize(self._owner, _close_fd, fd) if fd is not None else None
         return self
 
     def close(self) -> None:
-        fd, self.fd = self.fd, None
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        self.fd = None
+        if self._release is not None:
+            self._release()  # runs once; a second call, or the finalizer later, finds it spent
 
     def __enter__(self) -> "_Snapshot":
         return self
@@ -1441,38 +1491,13 @@ class _Snapshot(tuple):
 def _snapshot(path: str) -> _Snapshot:
     """What a replace/removal decision is based on: state, bytes and file identity.
 
-    A regular file is opened (`O_NOFOLLOW`) once and that descriptor is kept: the
-    bytes and the identity both come from it, so they describe the same file. The
-    caller owns the result and must `close()` it. A missing, linked, non-regular
-    or unreadable path opens nothing.
+    A regular file is opened once and that descriptor is kept: the bytes and the
+    identity both come from it, so they describe the same file. The snapshot owns
+    the descriptor (see `_Snapshot`). A missing, linked, non-regular or unreadable
+    path keeps nothing open.
     """
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return _Snapshot("absent", None, None)
-    except OSError:
-        return _Snapshot("unsafe", None, None)
-    if not stat.S_ISREG(info.st_mode):
-        return _Snapshot("unsafe", None, _ident_of(info))
-    fd = None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode):
-            os.close(fd)
-            return _Snapshot("unsafe", None, _ident_of(info))
-        with os.fdopen(os.dup(fd), "rb") as handle:
-            data = handle.read()
-        return _Snapshot("ok", data, _ident_of(opened), fd)
-    except BaseException as exc:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if isinstance(exc, OSError):
-            return _Snapshot("unsafe", None, _ident_of(info))
-        raise
+    state, data, info, fd = _read_guide(path, keep=True)
+    return _Snapshot(state, data, _ident_of(info) if info is not None else None, fd)
 
 
 def _drifted(path: str, snap: tuple[str, bytes | None, tuple | None]) -> bool:
@@ -1680,7 +1705,7 @@ def write_agent_guide(
                     if claude_snap[0] != "ok":
                         pass
                     elif managed:
-                        _remove_generated_claude_md(cwd, [previous_agents, content_bytes])
+                        _remove_generated_claude_md(cwd, [previous_agents, content_bytes], claude_snap)
                     elif ours("CLAUDE.md", claude_snap):
                         _remove_recorded(claude_md, claude_snap)
                     else:
