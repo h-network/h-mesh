@@ -133,6 +133,21 @@ oldest-entry replay does not paste old replies again. Reconnect uses jittered
 exponential backoff from one to thirty seconds. Finite reads and SIGTERM
 cancellation let stop/upgrade shut down idle workers.
 
+**Replay gap (`410 Gone`).** A peer that has trimmed its mailbox past the committed
+cursor answers `?after=<cursor>` with `410 Gone` (before any SSE byte). Retrying
+the same cursor can never succeed, so the worker drops that cursor (only if it is
+still the committed one and the cooperation is unchanged), logs one
+`event=replay-gap action=cursor-reset stale_cursor=<cursor>` warning (a stream
+position, never a token or URL) and reconnects **without** `?after=`, after the
+normal backoff. The peer then streams what it still retains from the oldest entry;
+the seen-ledger, which a reset never touches, drops every entry already admitted,
+so nothing is delivered twice and the cursor is re-committed from the first
+newer entry. Replies the peer trimmed before the relay read them are gone: the
+warning is the only trace. A `410` that is answered to a request that carried no
+cursor resets nothing and is an ordinary backed-off `http-error`. A cursor is only
+sent when the ledger is complete, so the reset can never lose the evidence a
+legacy backfill needs.
+
 Container restart and recreation **with the state volume retained** preserve
 the cursor, ledger and cooperation credentials. Dropping the receiving office's
 state volume destroys all three; after cooperation is configured again, retained

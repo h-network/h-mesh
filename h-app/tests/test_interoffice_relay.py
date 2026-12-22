@@ -108,6 +108,7 @@ def sse_server():
         requests = []
         responses = []
         status = 200
+        statuses = []
         location = None
         posts = []
         post_reply = {"stream_id": REPLY_ID, "correlation_id": OUTBOUND_CORRELATION}
@@ -130,12 +131,13 @@ def sse_server():
         def do_GET(self):
             number = len(state.requests)
             state.requests.append((self.path, self.headers.get("Authorization")))
-            self.send_response(state.status)
+            status = state.statuses[min(number, len(state.statuses) - 1)] if state.statuses else state.status
+            self.send_response(status)
             self.send_header("Content-Type", "text/event-stream")
             if state.location:
                 self.send_header("Location", state.location)
             self.end_headers()
-            if state.status == 200 and state.responses:
+            if status == 200 and state.responses:
                 try:
                     self.wfile.write(state.responses[min(number, len(state.responses) - 1)])
                     self.wfile.flush()

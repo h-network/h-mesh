@@ -2,6 +2,7 @@
 
 import io
 import json
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,7 @@ from modules.api.port import MAILBOX_MAXLEN
 from modules.interoffice import store as storage
 from modules.interoffice.relay import OfficeWorker
 from modules.interoffice.store import RelayStateError, Store
-from test_interoffice_relay import add_office, egress, frame, message, sse_server, store
+from test_interoffice_relay import TOKEN, add_office, egress, frame, message, sse_server, store, wait_until
 
 
 def receive(store, office, data=None):
@@ -369,3 +370,83 @@ def test_legacy_backfill_refuses_history_larger_than_its_count_bound(store, monk
     assert sizes(store, office) == (2, 2)
     assert not store.r.exists(store.ready_key(office))
     assert not egress(store)
+
+
+def settled_office(store, sse_server, *cursors):
+    """A cooperation that already admitted `cursors`, its ledger complete, ready to resume after the last."""
+    office = add_office(store, sse_server.url)
+    for cursor in cursors:
+        receive(store, office, message(cursor))
+    assert store.finish_backfill(office, cursors[-1])
+    assert store.backfill_cursor(office) is None
+    return office
+
+
+def run_worker(store, office, until):
+    worker = OfficeWorker(store, office, mapping_wait=0)
+    worker.thread.start()
+    try:
+        wait_until(until)
+    finally:
+        worker.stop.set()
+        worker.thread.join(timeout=6)
+    assert not worker.thread.is_alive()
+
+
+def test_410_on_a_stale_cursor_resets_it_and_reconnects_without_after(store, sse_server, caplog):
+    office = settled_office(store, sse_server, '10-0')
+    sse_server.statuses = [410, 200]
+    sse_server.responses = [b'', frame(message('900-0'))]
+    with caplog.at_level(logging.INFO):
+        run_worker(store, office, lambda: store.cursor(office) == '900-0')
+    assert [path for path, _ in sse_server.requests[:2]] == [
+        '/agents/visitor/messages/stream?after=10-0',
+        '/agents/visitor/messages/stream',
+    ]
+    assert len(egress(store)) == 2
+    assert store.cursor(office) == '900-0'
+    assert "event=replay-gap action=cursor-reset stale_cursor=10-0" in caplog.text
+    assert "status=410" not in caplog.text
+    assert TOKEN not in caplog.text
+
+
+def test_entries_replayed_after_a_410_reset_are_not_delivered_twice(store, sse_server):
+    office = settled_office(store, sse_server, '10-0', '20-0')
+    assert len(egress(store)) == 2
+    sse_server.statuses = [410, 200]
+    sse_server.responses = [b'', frame(message('10-0')) + frame(message('20-0')) + frame(message('30-0'))]
+    run_worker(store, office, lambda: store.cursor(office) == '30-0')
+    assert len(egress(store)) == 3
+    assert sizes(store, office) == (3, 3)
+
+
+def test_a_410_that_repeats_without_a_cursor_is_an_ordinary_backed_off_http_error(store, sse_server, caplog):
+    office = settled_office(store, sse_server, '10-0')
+    sse_server.statuses = [410]
+    sse_server.responses = [b'']
+    with caplog.at_level(logging.INFO):
+        run_worker(store, office, lambda: len(sse_server.requests) >= 2)
+    assert sse_server.requests[0][0].endswith('?after=10-0')
+    assert all('after=' not in path for path, _ in sse_server.requests[1:])
+    assert store.cursor(office) is None
+    assert caplog.text.count('cursor-reset') == 1
+    assert 'event=http-error status=410' in caplog.text
+    assert len(sse_server.requests) <= 3  # backoff, not a tight loop
+
+
+def test_reset_stale_cursor_only_drops_the_cursor_it_was_given(store):
+    office = add_office(store)
+    store.checkpoint(office, '20-0')
+    assert store.reset_stale_cursor(office, '10-0') is False
+    assert store.cursor(office) == '20-0'
+    assert store.reset_stale_cursor(office, '20-0') is True
+    assert store.cursor(office) is None
+    assert store.reset_stale_cursor(office, '20-0') is False
+
+
+def test_reset_stale_cursor_leaves_a_changed_cooperation_alone(store):
+    office = add_office(store)
+    store.checkpoint(office, '20-0')
+    add_office(store, token=office.token[:-1] + 'c')
+    assert store.reset_stale_cursor(office, '20-0') is False
+    assert store.cursor(office) == '20-0'
