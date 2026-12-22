@@ -954,9 +954,16 @@ def queue_key(pod: str, tenant: str) -> str:
 class MemoryClient:
     """Newline-delimited JSON over the indexer's Unix socket; a missing daemon is a normal answer."""
 
-    def __init__(self, socket_path: str | Path, *, connect_timeout: float = 0.25, read_timeout: float = 5.0):
+    def __init__(
+        self, socket_path: str | Path, *, connect_timeout: float = 0.25, read_timeout: float = 5.0,
+        total_timeout: float | None = None,
+    ):
+        """`read_timeout` bounds each ``recv`` only; `total_timeout`, when set, bounds the WHOLE call
+        (connect, send and every read, on one monotonic clock), so a peer that trickles bytes just inside
+        the per-read timeout cannot stall the caller. Past it the call fails as any other timeout."""
         self.socket_path = str(socket_path)
         self.connect_timeout, self.read_timeout = connect_timeout, read_timeout
+        self.total_timeout = total_timeout
 
     @classmethod
     def from_run_dir(cls, run_dir: str | Path, **kwargs: Any) -> "MemoryClient":
@@ -969,21 +976,33 @@ class MemoryClient:
         nothing was sent, so no request can be in flight. Any other failure (a timeout, a reset, a bad or
         oversized reply, a permission error) is ambiguous: the daemon may have received, even done, the request.
         """
+        deadline = None if self.total_timeout is None else time.monotonic() + self.total_timeout
+
+        def within(limit: float) -> float:
+            """`limit`, shrunk to what is left of the aggregate deadline; a spent deadline is a timeout."""
+            if deadline is None:
+                return limit
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("memory call deadline exceeded")
+            return min(limit, remaining)
+
         try:
             payload = json.dumps({"method": method, "params": params}, separators=(",", ":")).encode("utf-8") + b"\n"
             if len(payload) > MAX_REQUEST_BYTES:
                 return {"ok": False, "error": "request_too_large"}
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                conn.settimeout(self.connect_timeout)
+                conn.settimeout(within(self.connect_timeout))
                 try:
                     conn.connect(self.socket_path)
                 except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError) as exc:
                     # Nothing listens: the request was never sent, so nothing can be in flight.
                     return {"ok": False, "unavailable": True, "absent": True, "error": type(exc).__name__}
-                conn.settimeout(self.read_timeout)
+                conn.settimeout(within(self.read_timeout))
                 conn.sendall(payload)
                 buffer = b""
                 while not buffer.endswith(b"\n"):
+                    conn.settimeout(within(self.read_timeout))
                     chunk = conn.recv(65536)
                     if not chunk:
                         break

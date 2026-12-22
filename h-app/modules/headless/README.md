@@ -56,6 +56,34 @@ and a string `response` commits the raw `(text, response)` with
 dead-letters the envelope. `--session` is never used. `ListContexts` replies
 with the agent's live contexts.
 
+### Long-term memory (vector memory)
+
+For a `context` turn the port also uses the office's shared memory indexer
+(`services/memory_indexer.py`, see `lib/port_memory.py`), best effort and
+silent when it is not running (`H_MESH_MEMORY_ENABLED=0`, no Vector Sets, or
+no daemon):
+
+- **Recall, before the run**: the agent's older exchanges of THIS `context`
+  that the hot buffer no longer holds (top 3, scoped strictly to this agent and
+  context, never the office scope or another context) are put in front of the
+  prompt as one quoted, untrusted `[Recalled memory ...]` block (at most 4 KiB;
+  0.15 s connect / 1 s read / 1.2 s for the whole call, then the turn simply runs without it). They are
+  not added to `history`, and the raw `text` is what `ChatMemory` stores, so the
+  block never snowballs. `H_MESH_PORT_MEMORY_RECALL=0` turns recall off alone.
+- **Index, after the commit**: the committed `(text, response)` is queued on
+  `mem.queue` (`source_id` = `s<stream_id>`, so a redelivery is a no-op) only when
+  the commit was new and the job is one the indexer can index. A stateless turn
+  queues nothing.
+- **Opt-in rollover**: with `HEADLESS_ROLLOVER_TOKENS=N` the hot buffer is
+  trimmed to the newest 2 exchanges once a run reports `context_tokens >= N`;
+  `HEADLESS_ROLLOVER_BYTES=N` does the same for `history_bytes_included`
+  (else `rendered_prompt_bytes`). These metrics are the optional fields of
+  h-agent `658f5537`; an h-agent that omits them never triggers a rollover.
+  It runs only after the exchange was newly committed (a replayed `stream_id`
+  is not) and queued. Unset (the default) = the hot buffer behaves as before.
+
+  Rollover is not an instant-recovery guarantee: the exchange is queued with `XADD`, which succeeds on Redis 8 even when `memory_indexer` is not running (jobs wait in `mem.queue`, capped at 10,000 entries, and are indexed once the daemon runs), so a turn trimmed from the hot buffer is recallable only after the indexer has drained its job. Retention and deletion: hot `ChatMemory` turns expire on their TTL (at most 24 h) and `DELETE /agents/{agent}/contexts/{context}` clears hot turns ONLY; the long-term vector memory of a context is removed with `DELETE /agents/{agent}/memory?context=...`, and a job still pending in `mem.queue` is indexed after such a delete, so let the queue drain first (or repeat the delete).
+
 ## Live run events, presence and cancellation
 
 The port reads `h-agent run --stream` (JSON Lines, `docs/run.md`) line by line

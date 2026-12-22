@@ -336,6 +336,13 @@ Consequences for a client:
   `{"agent", "context", "removed": <keys removed>}`. List what exists with
   `GET /agents/{agent}/contexts` (names plus `turn_count`, `updated_at`,
   `ttl_seconds`); read the turns with `GET /agents/{agent}/contexts/{context}`.
+- **Retention and deletion.** `ChatMemory` expiry and `DELETE /agents/{agent}/contexts/{context}` clear the
+  *hot turns only*, never the long-term vector memory. When long-term vector memory is on, each committed
+  exchange is also queued for indexing and, once the indexer has indexed it, can be recalled after it has left the
+  hot tier; remove that with
+  `DELETE /agents/{agent}/memory?context=...` (see *Long-term memory* below). Queuing succeeds on Redis 8 even while the memory
+  indexer is not running, so an exchange is recallable only once the indexer has drained its job, and a job still
+  pending in `mem.queue` is indexed after a delete: delete after the queue has drained, or repeat the delete.
 
 ### Response
 
@@ -668,7 +675,7 @@ know).
 |---|---|
 | `GET /agents/{agent}/contexts` | `{"agent", "contexts": [names], "context_details": [{"context", "turn_count", "updated_at", "ttl_seconds"}]}` |
 | `GET /agents/{agent}/contexts/{context}` | `{"agent", "context", "turns": […]}` |
-| `DELETE /agents/{agent}/contexts/{context}` | forget it: `{"agent", "context", "removed"}` (`removed: 0` is fine). `404` for an agent with no memory (`tmux`), `400` for a context name that contains `.` or is not 1–62 lowercase letters/digits/hyphens. An *empty* name (`…/contexts/` with a trailing slash) never reaches the handler: the framework answers `307` redirecting to `…/contexts`, which most HTTP clients will re-issue as a different request |
+| `DELETE /agents/{agent}/contexts/{context}` | forget its hot turns only (not the long-term vector memory: that is `DELETE /agents/{agent}/memory?context=`): `{"agent", "context", "removed"}` (`removed: 0` is fine). `404` for an agent with no memory (`tmux`), `400` for a context name that contains `.` or is not 1–62 lowercase letters/digits/hyphens. An *empty* name (`…/contexts/` with a trailing slash) never reaches the handler: the framework answers `307` redirecting to `…/contexts`, which most HTTP clients will re-issue as a different request |
 
 ### Long-term memory (operator token only)
 
