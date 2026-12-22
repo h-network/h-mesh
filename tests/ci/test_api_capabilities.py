@@ -1,7 +1,9 @@
 """GET /capabilities and the capability fields on GET /agents agent_details[]."""
 import copy
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -22,6 +24,16 @@ from test_api import FakeRedis, request
 POD, TENANT, TOKEN = "test", "office", "secret"
 PROVIDER_URL = "http://10.9.8.7:8000"
 PROVIDER_TOKEN = "provider-token-value"
+
+# What the stubbed host directory listing answers; real directories are exercised separately below.
+HOST_ACCOUNTS = {
+    "claude": ["default", "work"], "codex": ["default"], "grok": ["default", "alt"], "agy": ["default"],
+}
+
+
+def host_accounts():
+    return patch.object(server_module, "list_cli_accounts", side_effect=lambda cli: list(HOST_ACCOUNTS[cli]))
+
 
 OPERATOR_OFFICE_GRANTS = [
     "overview", "agents_read", "agents_admin", "providers", "board_read", "board_write",
@@ -57,7 +69,7 @@ def stream_path(path_id, granularity, *, resume):
     }
 
 
-def headless_capabilities(granularity, model):
+def headless_capabilities(granularity, model, accounts=()):
     return {
         "paths": [stream_path("ag_ui", granularity, resume=False), stream_path("envelope", granularity, resume=True)],
         "selected_path": "ag_ui",
@@ -72,11 +84,15 @@ def headless_capabilities(granularity, model):
                 else {"mode": "none", "fixed": None, "choices": []}
             ),
             "efforts": [],
-            "accounts": [],
+            "accounts": list(accounts),
             "profile_fixed": True,
             "profiles": [],
         },
     }
+
+
+def tmux_capabilities(accounts=()):
+    return {**TMUX_CAPABILITIES, "tuning": {**TMUX_CAPABILITIES["tuning"], "accounts": list(accounts)}}
 
 
 TMUX_CAPABILITIES = {
@@ -114,6 +130,9 @@ class CapabilitiesRouteTests(unittest.TestCase):
         )
         self.token_id, self.coop = grant(self.redis, POD, TENANT, "coop-a")
         self.redis.registry["coop-a"] = "api"
+        self.listing = host_accounts()
+        self.listed = self.listing.start()
+        self.addCleanup(self.listing.stop)
 
     def get(self, token):
         return request(self.app, "GET", "/capabilities", token=token)
@@ -133,10 +152,12 @@ class CapabilitiesRouteTests(unittest.TestCase):
                 "target_grants_by_port_type": OPERATOR_TARGET_GRANTS,
             },
             "limits": OPERATOR_LIMITS,
+            "accounts": HOST_ACCOUNTS,
         })
 
     def test_cooperation_token_gets_a_narrowed_view(self):
         status, body = self.get(self.coop)
+        self.listed.assert_not_called()  # the host is not even listed for it
         self.assertEqual(status, 200)
         self.assertEqual(body["caller"], {"role": "coop", "participant": "coop-a", "kinds": ["Message"]})
         self.assertEqual(body["grants"], {
@@ -155,6 +176,8 @@ class CapabilitiesRouteTests(unittest.TestCase):
         for key in ("backend", "api_version", "office", "instance_id", "session_scope"):
             self.assertEqual(body[key], self.get(TOKEN)[1][key])
         self.assertNotIn(self.coop.rsplit(".", 1)[1], json.dumps(body))
+        self.assertNotIn("accounts", body)  # the host's account inventory is the operator's alone
+        self.assertNotIn("work", json.dumps(body))
         # GET-only: other methods never reach a handler (the router answers 405 before any auth)
         for token in (self.coop, TOKEN):
             self.assertEqual(request(self.app, "POST", "/capabilities", token=token, body={})[0], 405)
@@ -227,6 +250,9 @@ class AgentDetailTests(unittest.TestCase):
         for agent, cli in (("bob", "claude"), ("cody", "codex"), ("agent-agy", "agy"), ("grokker", "grok"),
                            ("shell", "claude"), ("alice", "claude")):
             self.setting(agent, "launch", cli)
+        self.listing = host_accounts()
+        self.listed = self.listing.start()
+        self.addCleanup(self.listing.stop)
 
     def setting(self, agent, resource, value):
         self.redis.kv[prefix(POD, TENANT, agent, resource)] = value.encode()
@@ -255,10 +281,13 @@ class AgentDetailTests(unittest.TestCase):
 
     def test_capabilities_per_port_type_and_cli(self):
         details = self.details()
-        for agent, granularity in (("bob", "both"), ("cody", "message"), ("agent-agy", "delta"), ("grokker", "both"),
-                                   ("shell", "both"), ("bare", "both")):
-            self.assertEqual(details[agent]["capabilities"], headless_capabilities(granularity, None), agent)
-        self.assertEqual(details["alice"]["capabilities"], TMUX_CAPABILITIES)
+        for agent, granularity, accounts in (
+            ("bob", "both", HOST_ACCOUNTS["claude"]), ("cody", "message", HOST_ACCOUNTS["codex"]),
+            ("agent-agy", "delta", HOST_ACCOUNTS["agy"]), ("grokker", "both", HOST_ACCOUNTS["grok"]),
+            ("shell", "both", HOST_ACCOUNTS["claude"]), ("bare", "both", ()),  # no launch CLI: nothing to list
+        ):
+            self.assertEqual(details[agent]["capabilities"], headless_capabilities(granularity, None, accounts), agent)
+        self.assertEqual(details["alice"]["capabilities"], tmux_capabilities(HOST_ACCOUNTS["claude"]))
         self.assertEqual(details["shell"]["port_type"], "openshell")
 
     def test_infrastructure_and_unknown_participants_have_no_capabilities(self):
@@ -452,7 +481,7 @@ class AgentDetailTests(unittest.TestCase):
         cody = details["cody"]
         self.assertEqual((cody["cli"], cody["model"], cody["effort"]), ("codex", "cody-model", "low"))
         self.assertEqual(cody["presence"], {"state": "idle", "since": "s", "last_activity": "l"})
-        self.assertEqual(cody["capabilities"], headless_capabilities("message", "cody-model"))
+        self.assertEqual(cody["capabilities"], headless_capabilities("message", "cody-model", HOST_ACCOUNTS["codex"]))
         self.assertEqual(details["grokker"]["model"], "good-model")
         self.assertEqual(details["api"]["port_type"], "api")
 
@@ -563,3 +592,147 @@ class PausedFlagTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AccountDiscoveryTests(unittest.TestCase):
+    """GET /capabilities and GET /agents list h-agent account NAMES found on the host, for the operator."""
+
+    def setUp(self):
+        self.redis = FakeRedis()
+        self.redis.registry.update({"bob": "headless", "cody": "headless", "dev": "headless", "tm": "tmux"})
+        self.app = create_app(
+            settings=ApiSettings(pod=POD, tenant=TENANT, api_token=TOKEN), redis_client=self.redis
+        )
+        self.token_id, self.coop = grant(self.redis, POD, TENANT, "coop-a")
+        self.redis.registry["coop-a"] = "api"
+        for agent, cli in (("bob", "claude"), ("cody", "codex"), ("dev", "claude"), ("tm", "grok")):
+            self.redis.kv[prefix(POD, TENANT, agent, "launch")] = cli.encode()
+
+    def home(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = os.path.join(tmp.name, "home")
+        os.makedirs(home)
+        env = patch.dict(os.environ, {"HOME": home}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("XDG_CONFIG_HOME", None)
+        return home
+
+    def private_account(self, home, cli, name, mode=0o700):
+        root = os.path.join(home, ".config", "h-agent", "accounts", cli)
+        os.makedirs(root, exist_ok=True)
+        for directory in (os.path.join(home, ".config", "h-agent", "accounts"), root):
+            os.chmod(directory, 0o700)  # h-agent's own layout; anything looser is not trusted
+        path = os.path.join(root, name)
+        os.makedirs(path)
+        os.chmod(path, mode)
+        with open(os.path.join(path, "credentials.json"), "w") as handle:
+            handle.write("TOP-SECRET-LOGIN")
+        return path
+
+    def real_host(self):
+        home = self.home()
+        self.private_account(home, "claude", "work")
+        self.private_account(home, "claude", "loose", mode=0o755)  # not private: not an account
+        self.private_account(home, "grok", "alt")
+        os.makedirs(os.path.join(home, ".codex-lab"))  # the legacy layout
+        return home
+
+    def test_operator_sees_private_and_legacy_account_names_and_nothing_else(self):
+        home = self.real_host()
+        status, body = request(self.app, "GET", "/capabilities", token=TOKEN)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["accounts"], {
+            "claude": ["default", "work"], "codex": ["default", "lab"],
+            "grok": ["default", "alt"], "agy": ["default"],
+        })
+        text = json.dumps(body)
+        for leaked in ("TOP-SECRET-LOGIN", "credentials.json", home, ".config", "loose"):
+            self.assertNotIn(leaked, text)
+
+    def test_a_cooperation_token_never_sees_host_accounts(self):
+        self.real_host()
+        status, body = request(self.app, "GET", "/capabilities", token=self.coop)
+        self.assertEqual(status, 200)
+        self.assertNotIn("accounts", body)
+        for name in ("work", "lab", "alt"):
+            self.assertNotIn(name, json.dumps(body))
+        with patch.object(server_module, "list_cli_accounts", side_effect=AssertionError("coop must not list")):
+            self.assertEqual(request(self.app, "GET", "/capabilities", token=self.coop)[0], 200)
+
+    def test_agents_lists_the_accounts_of_each_agents_own_cli(self):
+        self.real_host()
+        status, body = request(self.app, "GET", "/agents", token=TOKEN)
+        self.assertEqual(status, 200)
+        details = {item["agent"]: item for item in body["agent_details"]}
+        accounts = {name: item["capabilities"]["tuning"]["accounts"] for name, item in details.items() if item["capabilities"]}
+        self.assertEqual(accounts, {
+            "bob": ["default", "work"], "dev": ["default", "work"], "cody": ["default", "lab"], "tm": ["default", "alt"],
+            "alice": [],  # the fixture's tmux agent has no launch CLI: nothing to list for it
+        })
+        for name in ("api", "host"):
+            if name in details:
+                self.assertIsNone(details[name]["capabilities"])
+        self.assertNotIn("TOP-SECRET-LOGIN", json.dumps(body))
+
+    def test_each_cli_is_listed_once_per_roster_read(self):
+        with host_accounts() as listed:
+            request(self.app, "GET", "/agents", token=TOKEN)
+        self.assertEqual(sorted(call.args[0] for call in listed.call_args_list), ["claude", "codex", "grok"])
+
+    def test_an_unreadable_host_falls_back_to_default_without_failing_a_route(self):
+        broken = patch.object(server_module, "list_cli_accounts", side_effect=OSError("/secret/path unreadable"))
+        with broken:
+            status, caps = request(self.app, "GET", "/capabilities", token=TOKEN)
+            agents_status, agents = request(self.app, "GET", "/agents", token=TOKEN)
+        self.assertEqual(status, 200)
+        self.assertEqual(caps["accounts"], {cli: ["default"] for cli in ("claude", "codex", "grok", "agy")})
+        self.assertEqual(agents_status, 200)
+        bob = next(item for item in agents["agent_details"] if item["agent"] == "bob")
+        self.assertEqual(bob["capabilities"]["tuning"]["accounts"], ["default"])
+        self.assertNotIn("/secret/path", json.dumps([caps, agents]))
+
+    def test_one_failing_cli_costs_only_its_own_listing(self):
+        def listing(cli):
+            if cli == "codex":
+                raise RuntimeError("boom")
+            return ["default", "x"]
+
+        with patch.object(server_module, "list_cli_accounts", side_effect=listing):
+            body = request(self.app, "GET", "/capabilities", token=TOKEN)[1]
+        self.assertEqual(body["accounts"]["codex"], ["default"])
+        self.assertEqual(body["accounts"]["claude"], ["default", "x"])
+
+
+class PureAccountBuilderTests(unittest.TestCase):
+    OFFICE = dict(
+        pod=POD, tenant=TENANT, participant=None, kinds=["*"], prompt_bytes=1, envelope_bytes=1,
+        attachment_bytes=1, document_bytes=1,
+    )
+
+    def test_without_accounts_the_builders_behave_as_before(self):
+        self.assertEqual(capabilities.target_capabilities("headless", "claude", None)["tuning"]["accounts"], [])
+        self.assertEqual(capabilities.target_capabilities("tmux", "claude", None)["tuning"]["accounts"], [])
+        self.assertIsNone(capabilities.target_capabilities("api", "claude", None, accounts=["default", "x"]))
+        body = capabilities.capabilities_response(coop=None, **self.OFFICE)
+        self.assertEqual(body["accounts"], {cli: ["default"] for cli in ("claude", "codex", "grok", "agy")})
+        coop = capabilities.capabilities_response(
+            coop={"kinds": ["Message"]}, accounts={"claude": ["default", "work"]}, **self.OFFICE,
+        )
+        self.assertNotIn("accounts", coop)
+
+    def test_names_are_sorted_deduplicated_and_default_first(self):
+        body = capabilities.capabilities_response(
+            coop=None, accounts={"claude": ["zed", "work", "default", "work", "", "alpha"], "extra": ["x"]}, **self.OFFICE,
+        )
+        self.assertEqual(body["accounts"]["claude"], ["default", "alpha", "work", "zed"])
+        self.assertEqual(body["accounts"]["codex"], ["default"])
+        self.assertNotIn("extra", body["accounts"])  # only the supported CLIs are ever listed
+
+    def test_given_accounts_are_copied_into_tuning(self):
+        given = ["default", "work"]
+        tuning = capabilities.target_capabilities("headless", "claude", None, accounts=given)["tuning"]
+        self.assertEqual(tuning["accounts"], ["default", "work"])
+        tuning["accounts"].append("mutated")
+        self.assertEqual(given, ["default", "work"])
