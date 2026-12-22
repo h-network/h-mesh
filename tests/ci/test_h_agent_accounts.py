@@ -250,38 +250,115 @@ def test_resolve_claude_profile_env_conflict_free_matrix(tmp_path):
 
 
 def test_window_env_headless_and_openshell_wire_agent_account_and_scrub_ambient(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from modules.openshell.client import ExecChunk, ExecResult
+
     home = tmp_path / "home"
     home.mkdir()
     priv_claude = _make_private(home / ".config", "claude", "work")
     priv_codex = _make_private(home / ".config", "codex", "work")
+    _make_private(home / ".config", "grok", "work")
 
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("H_MESH_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("CLAUDE_OAUTH_TOKEN_WORK", raising=False)
     monkeypatch.delenv("CLAUDE_OAUTH_TOKEN_DEFAULT", raising=False)
+    monkeypatch.delenv("CODEX_AUTH_JSON_WORK", raising=False)
+    monkeypatch.delenv("GROK_AUTH_JSON_WORK", raising=False)
 
-    # Ambient conflicts that must NEVER poison child envs
+    expected_conflicts = {
+        "claude": (
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "AGENT_PROVIDER_URL",
+        ),
+        "codex": (
+            "CODEX_HOME",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "AGENT_PROVIDER_URL",
+        ),
+        "grok": (
+            "GROK_HOME",
+            "XAI_API_KEY",
+            "XAI_BASE_URL",
+            "AGENT_PROVIDER_URL",
+        ),
+    }
+
+    def _u_pairs(argv: list[str]) -> list[list[str]]:
+        return [argv[i : i + 2] for i in range(len(argv) - 1)]
+
+    # 0. Unconditional `env -u`: even when reconciler os.environ is CLEAN (none of the
+    # conflict vars or AGENT_ACCOUNT exist in os.environ), window_env STILL emits `-u`
+    # so a pre-existing tmux server/session cannot leak stale values into new panes.
+    all_conflict_vars = {v for group in expected_conflicts.values() for v in group}
+    for var in (*all_conflict_vars, "AGENT_ACCOUNT"):
+        monkeypatch.delenv(var, raising=False)
+
+    argv_clean_def = tmux_ops.window_env("bob", cli="claude", profile="default", tenant="t", cwd=str(tmp_path / "w"))
+    assert ["-u", "AGENT_ACCOUNT"] in _u_pairs(argv_clean_def)
+
+    for cli, conflicts in expected_conflicts.items():
+        argv_clean_priv = tmux_ops.window_env("bob", cli=cli, profile="work", tenant="t", cwd=str(tmp_path / "w"))
+        assert "AGENT_ACCOUNT=work" in argv_clean_priv
+        assert f"XDG_CONFIG_HOME={home / '.config'}" in argv_clean_priv
+        pairs = _u_pairs(argv_clean_priv)
+        for var in conflicts:
+            assert ["-u", var] in pairs, f"missing unconditional -u {var} for {cli}"
+
+    # 1. Poison ALL conflict vars + stale AGENT_ACCOUNT in os.environ and test all 3 CLIs
+    # across both tmux window_env and headless _build_env.
     monkeypatch.setenv("AGENT_ACCOUNT", "stale-ambient")
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/ambient/claude")
-    monkeypatch.setenv("CODEX_HOME", "/ambient/codex")
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-tok")
-    monkeypatch.setenv("AGENT_PROVIDER_URL", "http://ambient-provider:9999")
+    for var in all_conflict_vars:
+        monkeypatch.setenv(var, f"ambient-{var}")
 
-    # 1. tmux window_env: named private account -> AGENT_ACCOUNT=work + scrubs conflicting ambient vars
-    argv_priv = tmux_ops.window_env("bob", cli="claude", profile="work", tenant="t", cwd=str(tmp_path / "w"))
-    assert "AGENT_ACCOUNT=work" in argv_priv
-    assert not any(
-        a.startswith(("CLAUDE_CONFIG_DIR=", "CODEX_HOME=", "CLAUDE_CODE_OAUTH_TOKEN=", "AGENT_PROVIDER_URL="))
-        for a in argv_priv
-    )
-    for var in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CODE_OAUTH_TOKEN", "AGENT_PROVIDER_URL"):
-        assert ["-u", var] in [argv_priv[i : i + 2] for i in range(len(argv_priv) - 1)]
+    for cli, conflicts in expected_conflicts.items():
+        argv_priv = tmux_ops.window_env("bob", cli=cli, profile="work", tenant="t", cwd=str(tmp_path / "w"))
+        assert "AGENT_ACCOUNT=work" in argv_priv
+        assert f"XDG_CONFIG_HOME={home / '.config'}" in argv_priv
+        pairs = _u_pairs(argv_priv)
+        for var in conflicts:
+            assert ["-u", var] in pairs, f"missing -u {var} for {cli}"
+            assert not any(a.startswith(f"{var}=") for a in argv_priv)
+
+        hl_priv = headless_port._build_env(_MiniRedis(), "p", "t", "bob", "work", None, cli=cli)
+        assert hl_priv["AGENT_ACCOUNT"] == "work"
+        assert hl_priv["XDG_CONFIG_HOME"] == str(home / ".config")
+        for var in conflicts:
+            assert var not in hl_priv, f"headless leaked {var} for {cli}"
+
+    # 2. Invalid ambient XDG_CONFIG_HOME (relative or traversal) -> local ports explicitly
+    # export validated `$HOME/.config` alongside AGENT_ACCOUNT so h-agent never sees bad XDG.
+    for bad_xdg in ("relative/xdg", f"{tmp_path}/a/../b"):
+        monkeypatch.setenv("XDG_CONFIG_HOME", bad_xdg)
+        argv_xdg = tmux_ops.window_env("bob", cli="claude", profile="work", tenant="t", cwd=str(tmp_path / "w"))
+        assert "AGENT_ACCOUNT=work" in argv_xdg
+        assert f"XDG_CONFIG_HOME={home / '.config'}" in argv_xdg
+        hl_xdg = headless_port._build_env(_MiniRedis(), "p", "t", "bob", "work", None, cli="claude")
+        assert hl_xdg["AGENT_ACCOUNT"] == "work"
+        assert hl_xdg["XDG_CONFIG_HOME"] == str(home / ".config")
+
+    # Valid custom XDG_CONFIG_HOME -> exported explicitly alongside AGENT_ACCOUNT
+    custom_xdg = tmp_path / "valid-xdg"
+    _make_private(custom_xdg, "claude", "work")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(custom_xdg))
+    argv_cxdg = tmux_ops.window_env("bob", cli="claude", profile="work", tenant="t", cwd=str(tmp_path / "w"))
+    assert "AGENT_ACCOUNT=work" in argv_cxdg
+    assert f"XDG_CONFIG_HOME={custom_xdg}" in argv_cxdg
+    hl_cxdg = headless_port._build_env(_MiniRedis(), "p", "t", "bob", "work", None, cli="claude")
+    assert hl_cxdg["AGENT_ACCOUNT"] == "work"
+    assert hl_cxdg["XDG_CONFIG_HOME"] == str(custom_xdg)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
     # tmux window_env with default profile or local provider -> scrubs stray ambient AGENT_ACCOUNT
     argv_def = tmux_ops.window_env("bob", cli="claude", profile="default", tenant="t", cwd=str(tmp_path / "w"))
     assert not any(a.startswith("AGENT_ACCOUNT=") for a in argv_def)
-    assert ["-u", "AGENT_ACCOUNT"] in [argv_def[i : i + 2] for i in range(len(argv_def) - 1)]
+    assert ["-u", "AGENT_ACCOUNT"] in _u_pairs(argv_def)
 
     argv_prov = tmux_ops.window_env(
         "bob",
@@ -292,16 +369,8 @@ def test_window_env_headless_and_openshell_wire_agent_account_and_scrub_ambient(
         cwd=str(tmp_path / "w"),
     )
     assert not any(a.startswith("AGENT_ACCOUNT=") for a in argv_prov)
-    assert ["-u", "AGENT_ACCOUNT"] in [argv_prov[i : i + 2] for i in range(len(argv_prov) - 1)]
+    assert ["-u", "AGENT_ACCOUNT"] in _u_pairs(argv_prov)
     assert f"CLAUDE_CONFIG_DIR={priv_claude}" in argv_prov
-
-    # 2. headless _build_env: named private account -> AGENT_ACCOUNT=work + strips ambient conflicts
-    hl_priv = headless_port._build_env(_MiniRedis(), "p", "t", "bob", "work", None, cli="codex")
-    assert hl_priv["AGENT_ACCOUNT"] == "work"
-    for conflict in (
-        "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "CLAUDE_CODE_OAUTH_TOKEN", "AGENT_PROVIDER_URL",
-    ):
-        assert conflict not in hl_priv
 
     # headless _build_env with local provider -> strips ambient AGENT_ACCOUNT, sets CODEX_HOME to private dir
     hl_prov = headless_port._build_env(
@@ -314,13 +383,14 @@ def test_window_env_headless_and_openshell_wire_agent_account_and_scrub_ambient(
     hl_def = headless_port._build_env(_MiniRedis(), "p", "t", "bob", None, None, cli="claude")
     assert "AGENT_ACCOUNT" not in hl_def
 
-    # 3. openshell _build_exec_env: named private account -> AGENT_ACCOUNT=work, no host config paths
+    # 3. openshell _build_exec_env & actual _exec_headless:
+    # Named unstaged private account -> AGENT_ACCOUNT=work, no host config paths
     os_priv = openshell_port._build_exec_env(
         agent="bob", cli="claude", profile="work", provider_env=None, skip_permissions=None, claude_tools=None
     )
     assert os_priv == {"AGENT_NAME": "bob", "AGENT_ACCOUNT": "work"}
 
-    # openshell with local provider -> omits AGENT_ACCOUNT (and never inherits ambient AGENT_ACCOUNT)
+    # Local provider -> omits AGENT_ACCOUNT & vendor creds
     os_prov = openshell_port._build_exec_env(
         agent="bob",
         cli="claude",
@@ -332,12 +402,62 @@ def test_window_env_headless_and_openshell_wire_agent_account_and_scrub_ambient(
     assert "AGENT_ACCOUNT" not in os_prov
     assert "CLAUDE_CONFIG_DIR" not in os_prov
 
-    # openshell with staged codex credential env -> omits AGENT_ACCOUNT so staged auth.json is used
-    monkeypatch.setenv("CODEX_AUTH_JSON_WORK", '{"tokens":{}}')
-    os_staged = openshell_port._build_exec_env(
-        agent="bob", cli="codex", profile="work", provider_env=None, skip_permissions=None, claude_tools=None
-    )
-    assert "AGENT_ACCOUNT" not in os_staged
+    # Staged CODEX_AUTH_JSON_WORK and GROK_AUTH_JSON_WORK on actual _exec_headless:
+    # sets CODEX_HOME=/sandbox/.codex and GROK_HOME=/sandbox/.grok without AGENT_ACCOUNT
+    class _FakeStream:
+        def __init__(self, provider_name: str):
+            payload = (
+                f'{{"run_id":"r1","provider":"{provider_name}","sequence":1,"type":"run.started"}}\n'
+                f'{{"run_id":"r1","provider":"{provider_name}","sequence":2,"type":"run.completed",'
+                f'"status":"completed","duration_ms":5,"response":"ok"}}\n'
+            ).encode("utf-8")
+            self._items = [
+                ExecChunk("stdout", payload),
+                ExecResult(0, "", ""),
+            ]
+
+        def __iter__(self):
+            return iter(self._items)
+
+        def cancel(self):
+            pass
+
+    class _FakeOpenShellClient:
+        def __init__(self, provider_name: str):
+            self.provider_name = provider_name
+            self.exec_calls = []
+            self.stream_calls = []
+
+        def get_sandbox(self, name: str):
+            return SimpleNamespace(id="sbx-1", name=name)
+
+        def exec_sandbox(self, sandbox_id, command, stdin=None, env=None, timeout_seconds=None):
+            self.exec_calls.append((sandbox_id, command, stdin, env))
+            return ExecResult(0, "", "")
+
+        def exec_sandbox_stream(self, sandbox_id, command, stdin=None, env=None, timeout_seconds=None):
+            self.stream_calls.append((sandbox_id, command, stdin, env))
+            return _FakeStream(self.provider_name)
+
+    monkeypatch.setenv("CODEX_AUTH_JSON_WORK", '{"tokens":{"access_token":"x"}}')
+    codex_client = _FakeOpenShellClient("codex")
+    res_codex = openshell_port._exec_headless(codex_client, "bob", "codex", "hi", profile="work", agent="bob")
+    assert res_codex.ok
+    assert len(codex_client.stream_calls) == 1
+    codex_exec_env = codex_client.stream_calls[0][3]
+    assert codex_exec_env["CODEX_HOME"] == "/sandbox/.codex"
+    assert "AGENT_ACCOUNT" not in codex_exec_env
+    assert any(cmd[-1] == "/sandbox/.codex/auth.json" for _, cmd, _, _ in codex_client.exec_calls)
+
+    monkeypatch.setenv("GROK_AUTH_JSON_WORK", '{"api_key":"g"}')
+    grok_client = _FakeOpenShellClient("grok")
+    res_grok = openshell_port._exec_headless(grok_client, "bob", "grok", "hi", profile="work", agent="bob")
+    assert res_grok.ok
+    assert len(grok_client.stream_calls) == 1
+    grok_exec_env = grok_client.stream_calls[0][3]
+    assert grok_exec_env["GROK_HOME"] == "/sandbox/.grok"
+    assert "AGENT_ACCOUNT" not in grok_exec_env
+    assert any(cmd[-1] == "/sandbox/.grok/auth.json" for _, cmd, _, _ in grok_client.exec_calls)
 
 
 def test_dockerfile_sets_h_agent_install_ui_zero_and_docs_match():
@@ -349,22 +469,62 @@ def test_dockerfile_sets_h_agent_install_ui_zero_and_docs_match():
     assert "--device-auth" in docs
     assert "named account" in docs.lower()
 
+    os_readme = (REPO_ROOT / "h-app" / "modules" / "openshell" / "README.md").read_text(encoding="utf-8")
+    assert "CODEX_HOME=/sandbox/.codex" in os_readme
+    assert "GROK_HOME=/sandbox/.grok" in os_readme
+    assert "AGENT_ACCOUNT" in os_readme
+    assert "inside the sandbox" in os_readme
+
 
 def test_bootstrap_login_sh_prefers_h_agent_account_login_with_legacy_fallback(tmp_path):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     log_file = tmp_path / "docker.log"
 
+    # Fake h-agent modeling real upstream main: `account login --help` exits 2,
+    # while `account --help` exits 0 and lists `h-agent account login <cli> <name>`.
+    fake_h_agent = fake_bin / "h-agent"
+    fake_h_agent.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "account" ] && [ "$2" = "login" ] && [ "$3" = "--help" ]; then\n'
+        '    echo "error: usage: h-agent account login <cli> <name>" >&2\n'
+        "    exit 2\n"
+        "fi\n"
+        'if [ "$1" = "account" ] && [ "$2" = "--help" ]; then\n'
+        '    case "${FAKE_PROBE_MODE:-modern}" in\n'
+        "        modern)\n"
+        '            echo "Usage: h-agent account login <cli> <name>"\n'
+        '            echo "       h-agent account status <cli> <name>"\n'
+        "            exit 0 ;;\n"
+        "        no_login_help)\n"
+        '            echo "Usage: h-agent account status <cli> <name>"\n'
+        "            exit 0 ;;\n"
+        "        legacy)\n"
+        '            echo "unknown command: account" >&2\n'
+        "            exit 2 ;;\n"
+        "    esac\n"
+        "fi\n"
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    fake_h_agent.chmod(0o755)
+
     fake_docker = fake_bin / "docker"
     fake_docker.write_text(
         "#!/usr/bin/env bash\n"
         f'printf "%s\\n" "$*" >> "{log_file}"\n'
-        'if [[ "$*" == *"h-agent account login --help"* ]]; then\n'
-        '    case "${FAKE_PROBE_MODE:-modern}" in\n'
-        '        modern) exit 0 ;;\n'
-        '        legacy) exit 42 ;;\n'
-        '        down)   echo "service h-mesh is not running" >&2; exit 1 ;;\n'
-        "    esac\n"
+        'if [[ "$*" == *"exec -T h-mesh sh -c"* ]]; then\n'
+        '    if [ "${FAKE_PROBE_MODE:-modern}" = "down" ]; then\n'
+        '        echo "service h-mesh is not running" >&2\n'
+        "        exit 1\n"
+        "    fi\n"
+        '    while [ $# -gt 0 ]; do\n'
+        '        if [ "$1" = "sh" ] && [ "$2" = "-c" ]; then\n'
+        '            shift 2\n'
+        '            exec sh -c "$1"\n'
+        "        fi\n"
+        "        shift\n"
+        "    done\n"
         "fi\n"
         "exit 0\n",
         encoding="utf-8",
@@ -415,7 +575,7 @@ def test_bootstrap_login_sh_prefers_h_agent_account_login_with_legacy_fallback(t
             timeout=10,
         )
 
-    # 1. Modern h-agent: prefers `h-agent account login <cli> <account>`
+    # 1. Modern h-agent (`account --help` lists `account login`, even though `account login --help` exits 2)
     r_mod = run_login(["codex"], "modern")
     assert r_mod.returncode == 0, r_mod.stderr
     assert log_file.read_text().splitlines()[-1].endswith("exec h-mesh h-agent account login codex default")
@@ -424,16 +584,17 @@ def test_bootstrap_login_sh_prefers_h_agent_account_login_with_legacy_fallback(t
     assert r_mod_named.returncode == 0, r_mod_named.stderr
     assert log_file.read_text().splitlines()[-1].endswith("exec h-mesh h-agent account login claude work")
 
-    # 2. Older h-agent (probe exits 42): falls back cleanly (with --device-auth for Codex)
+    # 2. Older h-agent (probe exits 42): falls back cleanly matching upstream h-agent commands
     r_leg_codex = run_login(["codex"], "legacy")
     assert r_leg_codex.returncode == 0, r_leg_codex.stderr
     assert log_file.read_text().splitlines()[-1].endswith("exec h-mesh codex login --device-auth")
 
-    r_leg_codex_flag = run_login(["codex", "--device-auth"], "legacy")
-    assert r_leg_codex_flag.returncode == 0, r_leg_codex_flag.stderr
-    tail = log_file.read_text().splitlines()[-1]
-    assert tail.endswith("exec h-mesh codex login --device-auth")
-    assert tail.count("--device-auth") == 1
+    # Native option passed to Codex: do NOT inject --device-auth alongside it
+    r_leg_codex_opt = run_login(["codex", "--with-api-key"], "legacy")
+    assert r_leg_codex_opt.returncode == 0, r_leg_codex_opt.stderr
+    tail_opt = log_file.read_text().splitlines()[-1]
+    assert tail_opt.endswith("exec h-mesh codex login --with-api-key")
+    assert "--device-auth" not in tail_opt
 
     r_leg_codex_work = run_login(["codex", "work"], "legacy")
     assert r_leg_codex_work.returncode == 0, r_leg_codex_work.stderr
@@ -441,14 +602,39 @@ def test_bootstrap_login_sh_prefers_h_agent_account_login_with_legacy_fallback(t
     assert 'CODEX_HOME="$HOME/.codex-$acct"' in tail_cw
     assert "-- work --device-auth" in tail_cw
 
+    r_leg_claude = run_login(["claude"], "legacy")
+    assert r_leg_claude.returncode == 0, r_leg_claude.stderr
+    assert log_file.read_text().splitlines()[-1].endswith("exec h-mesh claude auth login")
+
     r_leg_claude_work = run_login(["claude", "work"], "legacy")
     assert r_leg_claude_work.returncode == 0, r_leg_claude_work.stderr
     tail_cl = log_file.read_text().splitlines()[-1]
-    assert 'CLAUDE_CONFIG_DIR="$HOME/.claude-$acct"' in tail_cl
+    assert 'CLAUDE_CONFIG_DIR="$HOME/.claude-$acct" claude auth login' in tail_cl
     assert "-- work" in tail_cl
+
+    r_leg_agy = run_login(["agy"], "legacy")
+    assert r_leg_agy.returncode == 0, r_leg_agy.stderr
+    assert log_file.read_text().splitlines()[-1].endswith("exec h-mesh agy login")
+
+    # account --help succeeds without mentioning `account login` -> falls back cleanly
+    r_no_login = run_login(["agy"], "no_login_help")
+    assert r_no_login.returncode == 0, r_no_login.stderr
+    assert log_file.read_text().splitlines()[-1].endswith("exec h-mesh agy login")
 
     # 3. Container down / Docker error (probe exits 1): exits non-zero without falling back
     r_down = run_login(["codex"], "down")
     assert r_down.returncode == 1
     assert "service h-mesh is not running" in r_down.stderr
     assert len(log_file.read_text().splitlines()) == 1
+
+    # 4. Account name validation aligned with upstream `^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}$` (no `..`)
+    r_underscore = run_login(["claude", "_team_1"], "modern")
+    assert r_underscore.returncode == 0, r_underscore.stderr
+    assert log_file.read_text().splitlines()[-1].endswith("exec h-mesh h-agent account login claude _team_1")
+
+    long_valid = "a" * 100
+    r_long_ok = run_login(["claude", long_valid], "modern")
+    assert r_long_ok.returncode == 0, r_long_ok.stderr
+
+    r_too_long = run_login(["claude", "a" * 256], "modern")
+    assert r_too_long.returncode == 2

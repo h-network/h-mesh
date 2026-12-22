@@ -67,7 +67,7 @@ from lib.h_agent_contract import (
     parse_json_result,
     safe_error,
 )
-from lib.profile_env import resolve_claude_profile_env
+from lib.profile_env import agent_account_conflict_vars, resolve_claude_profile_env
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.reply_correlation import record_delivered
 from lib.run_control import cancel_key
@@ -109,6 +109,10 @@ _CREDENTIAL_ENV_VARS = {
     "codex": "CODEX_AUTH_JSON",
     "agy": "AGY_AUTH_JSON",
     "grok": "GROK_AUTH_JSON",
+}
+_STAGED_CONFIG_HOME_ENV = {
+    "codex": ("CODEX_HOME", "/sandbox/.codex"),
+    "grok": ("GROK_HOME", "/sandbox/.grok"),
 }
 
 
@@ -398,12 +402,23 @@ def _build_exec_env(
         env["AGENT_CLAUDE_TOOLS"] = claude_tools
     cred_env_name = _CREDENTIAL_ENV_VARS.get(cli)
     has_staged_cred = bool(
-        cred_env_name and os.environ.get(f"{cred_env_name}_{_profile_env_suffix(profile)}")
+        provider_env is None
+        and cred_env_name
+        and os.environ.get(f"{cred_env_name}_{_profile_env_suffix(profile)}")
     )
+    if has_staged_cred:
+        # Explicitly direct upstream h-agent to the staged sandbox config home
+        # so it reads the staged auth.json instead of its private default dir.
+        staged_home = _STAGED_CONFIG_HOME_ENV.get(cli)
+        if staged_home is not None:
+            env[staged_home[0]] = staged_home[1]
+        return env
     profile_env = resolve_claude_profile_env(
         profile, cli=cli, has_local_provider=bool(provider_env),
     )
-    if "AGENT_ACCOUNT" in profile_env and not has_staged_cred:
+    if "AGENT_ACCOUNT" in profile_env:
+        for conflict_var in agent_account_conflict_vars(cli):
+            env.pop(conflict_var, None)
         env["AGENT_ACCOUNT"] = profile_env["AGENT_ACCOUNT"]
     elif cli == "claude" and provider_env is None and "CLAUDE_CODE_OAUTH_TOKEN" in profile_env:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = profile_env["CLAUDE_CODE_OAUTH_TOKEN"]

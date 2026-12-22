@@ -24,6 +24,30 @@ import stat
 _SUPPORTED_CLIS = frozenset({"claude", "codex", "grok"})
 # Matches upstream h-agent's h_agent_account.py account name contract.
 _ACCOUNT_NAME_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}$")
+# Matches upstream h-agent's per-CLI conflict sets (h-app/h-agent:724-732,772-779)
+# that are rejected when a named AGENT_ACCOUNT is active.
+_AGENT_ACCOUNT_CONFLICT_VARS: dict[str, tuple[str, ...]] = {
+    "claude": (
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "AGENT_PROVIDER_URL",
+    ),
+    "codex": (
+        "CODEX_HOME",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "AGENT_PROVIDER_URL",
+    ),
+    "grok": (
+        "GROK_HOME",
+        "XAI_API_KEY",
+        "XAI_BASE_URL",
+        "AGENT_PROVIDER_URL",
+    ),
+}
 
 
 def is_default_profile(profile: str | None) -> bool:
@@ -88,6 +112,28 @@ def _resolve_home_and_xdg(
     if xdg_base is None:
         xdg_base = home / ".config"
     return home, xdg_base
+
+
+def effective_xdg_config_home(
+    *,
+    home_dir: str | Path | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Return the validated effective XDG config root (``XDG_CONFIG_HOME`` if valid, else ``<home>/.config``)."""
+    _home, xdg_base = _resolve_home_and_xdg(home_dir=home_dir, environ=environ)
+    return xdg_base
+
+
+def agent_account_conflict_vars(cli: str | None) -> tuple[str, ...]:
+    """Return env vars upstream ``h-agent`` rejects alongside a named ``AGENT_ACCOUNT``."""
+    if cli in _AGENT_ACCOUNT_CONFLICT_VARS:
+        return _AGENT_ACCOUNT_CONFLICT_VARS[cli]
+    seen: list[str] = []
+    for group in _AGENT_ACCOUNT_CONFLICT_VARS.values():
+        for var in group:
+            if var not in seen:
+                seen.append(var)
+    return tuple(seen)
 
 
 def _validate_private_cli_root(xdg_base: Path, cli: str) -> Path | None:

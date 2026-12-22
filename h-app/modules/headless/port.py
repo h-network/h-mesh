@@ -56,7 +56,11 @@ from lib.h_agent_contract import (
 )
 from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workdir
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
-from lib.profile_env import resolve_claude_profile_env
+from lib.profile_env import (
+    agent_account_conflict_vars,
+    effective_xdg_config_home,
+    resolve_claude_profile_env,
+)
 from lib.reply_correlation import record_delivered
 from lib.run_control import cancel_key
 from modules.tmux.ops import write_agent_guide
@@ -138,11 +142,9 @@ def _build_env(
         profile, cli=cli, has_local_provider=bool(provider), environ=os.environ,
     )
     if "AGENT_ACCOUNT" in profile_env:
-        for conflict_var in (
-            "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME",
-            "CLAUDE_CODE_OAUTH_TOKEN", "AGENT_PROVIDER_URL",
-        ):
+        for conflict_var in agent_account_conflict_vars(cli):
             env.pop(conflict_var, None)
+        env["XDG_CONFIG_HOME"] = str(effective_xdg_config_home(environ=os.environ))
     env.update(profile_env)
     if provider:
         env["AGENT_PROVIDER_URL"] = provider["url"]

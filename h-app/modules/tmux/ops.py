@@ -20,8 +20,10 @@ from lib.paths import (
     build_pane_path, ensure_workdir_ownership, get_agent_workdir, get_workdir_root, resolve_venv_bin,
 )
 from lib.profile_env import (
+    agent_account_conflict_vars,
     claude_state_path,
     cli_config_dir,
+    effective_xdg_config_home,
     has_symlink_component,
     is_default_profile,
     private_account_dir,
@@ -536,13 +538,13 @@ def window_env(
         profile, cli=cli, has_local_provider=bool(provider),
     )
     if "AGENT_ACCOUNT" in profile_env:
-        for conflict_var in (
-            "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME",
-            "CLAUDE_CODE_OAUTH_TOKEN", "AGENT_PROVIDER_URL",
-        ):
-            if conflict_var in os.environ:
-                env_vars[1:1] = ["-u", conflict_var]
-    elif "AGENT_ACCOUNT" in os.environ:
+        # Unconditionally scrub every per-CLI conflict var: an already-running
+        # tmux server/session may carry stale credentials or config dirs even
+        # when the reconciler's own os.environ does not.
+        for conflict_var in agent_account_conflict_vars(cli):
+            env_vars[1:1] = ["-u", conflict_var]
+        env_vars.append(f"XDG_CONFIG_HOME={effective_xdg_config_home()}")
+    else:
         env_vars[1:1] = ["-u", "AGENT_ACCOUNT"]
     env_vars.extend(f"{key}={value}" for key, value in profile_env.items())
 
