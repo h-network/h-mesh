@@ -24,28 +24,40 @@ import stat
 _SUPPORTED_CLIS = frozenset({"claude", "codex", "grok"})
 # Matches upstream h-agent's h_agent_account.py account name contract.
 _ACCOUNT_NAME_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}$")
-# Matches upstream h-agent's per-CLI conflict sets (h-app/h-agent:724-732,772-779)
-# that are rejected when a named AGENT_ACCOUNT is active.
+# Matches upstream h-agent's per-CLI conflict sets (h-app/h-agent:724-733,772-779)
+# plus cross-CLI config/token/provider scrubs that must never coexist with AGENT_ACCOUNT.
+_COMMON_AGENT_ACCOUNT_CONFLICT_VARS: tuple[str, ...] = (
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GROK_HOME",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "AGENT_PROVIDER_URL",
+)
 _AGENT_ACCOUNT_CONFLICT_VARS: dict[str, tuple[str, ...]] = {
     "claude": (
-        "CLAUDE_CONFIG_DIR",
-        "CLAUDE_CODE_OAUTH_TOKEN",
+        *_COMMON_AGENT_ACCOUNT_CONFLICT_VARS,
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
         "ANTHROPIC_BASE_URL",
-        "AGENT_PROVIDER_URL",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
     ),
     "codex": (
-        "CODEX_HOME",
+        *_COMMON_AGENT_ACCOUNT_CONFLICT_VARS,
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
-        "AGENT_PROVIDER_URL",
+        "CODEX_API_KEY",
     ),
     "grok": (
-        "GROK_HOME",
+        *_COMMON_AGENT_ACCOUNT_CONFLICT_VARS,
         "XAI_API_KEY",
         "XAI_BASE_URL",
-        "AGENT_PROVIDER_URL",
+        "GROK_API_KEY",
+        "GROK_AUTH_PATH",
+        "GROK_AUTH_PROVIDER_COMMAND",
+        "GROK_MODELS_BASE_URL",
+        "GROK_MODELS_LIST_URL",
     ),
 }
 

@@ -267,26 +267,44 @@ def test_window_env_headless_and_openshell_wire_agent_account_and_scrub_ambient(
     monkeypatch.delenv("CODEX_AUTH_JSON_WORK", raising=False)
     monkeypatch.delenv("GROK_AUTH_JSON_WORK", raising=False)
 
+    # Literal expected scrubbed keys per CLI (independent of agent_account_conflict_vars)
     expected_conflicts = {
         "claude": (
             "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "GROK_HOME",
             "CLAUDE_CODE_OAUTH_TOKEN",
+            "AGENT_PROVIDER_URL",
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
-            "AGENT_PROVIDER_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
         ),
         "codex": (
+            "CLAUDE_CONFIG_DIR",
             "CODEX_HOME",
+            "GROK_HOME",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "AGENT_PROVIDER_URL",
             "OPENAI_API_KEY",
             "OPENAI_BASE_URL",
-            "AGENT_PROVIDER_URL",
+            "CODEX_API_KEY",
         ),
         "grok": (
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
             "GROK_HOME",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "AGENT_PROVIDER_URL",
             "XAI_API_KEY",
             "XAI_BASE_URL",
-            "AGENT_PROVIDER_URL",
+            "GROK_API_KEY",
+            "GROK_AUTH_PATH",
+            "GROK_AUTH_PROVIDER_COMMAND",
+            "GROK_MODELS_BASE_URL",
+            "GROK_MODELS_LIST_URL",
         ),
     }
 
