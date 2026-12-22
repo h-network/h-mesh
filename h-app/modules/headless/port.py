@@ -764,15 +764,15 @@ def _run_headless_turn(
         raise DeadLetter(f"h-agent run did not complete: status={result.status} exit={result.returncode} code={code}")
 
     if memory is not None and raw_text is not None:
-        memory.commit_exchange(
+        committed = memory.commit_exchange(
             context, raw_text, result.response,
             stream_id=stream_id,
             ttl_seconds=CHAT_MEMORY_TTL_SECONDS,
             hot_keep_count=CHAT_MEMORY_HOT_KEEP_COUNT,
         )
-        # Best effort and idempotent (the index dedups by stream_id): index the exchange, and only once it
-        # is queued may the opt-in rollover trim the hot buffer.
-        if enqueue_exchange_memory(
+        # Only a NEW exchange is indexed (a replayed stream_id wrote nothing, so its reply is not the one in
+        # ChatMemory). Best effort: index it, and only once it is queued may the opt-in rollover trim.
+        if committed is True and enqueue_exchange_memory(
             r, pod, tenant, agent, context=context, stream_id=stream_id, user_text=raw_text,
             assistant_text=result.response, cli=cli, source=MODULE,
         ):

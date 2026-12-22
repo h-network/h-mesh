@@ -1052,7 +1052,7 @@ def _finish_delivery(
         )
 
     if context is not None and memory is not None and raw_text is not None:
-        memory.commit_exchange(
+        committed = memory.commit_exchange(
             context,
             raw_text,
             result.response,
@@ -1060,9 +1060,10 @@ def _finish_delivery(
             ttl_seconds=CHAT_MEMORY_TTL_SECONDS,
             hot_keep_count=CHAT_MEMORY_HOT_KEEP_COUNT,
         )
-        # Best effort and idempotent (the index dedups by stream_id), run on the office host: index the
-        # exchange, and only once it is queued may the opt-in rollover trim the hot buffer.
-        if enqueue_exchange_memory(
+        # Only a NEW exchange is indexed (a replayed stream_id wrote nothing, so its reply is not the one in
+        # ChatMemory). Best effort, on the office host: index it, and only once it is queued may the opt-in
+        # rollover trim the hot buffer.
+        if committed is True and enqueue_exchange_memory(
             r, pod, tenant, agent, context=context, stream_id=envelope.get("stream_id"), user_text=raw_text,
             assistant_text=result.response, cli=cli, source=MODULE,
         ):

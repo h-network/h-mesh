@@ -35,7 +35,9 @@ from lib.vector_memory import (
     MAX_TEXT_CHARS,
     SOCKET_NAME,
     MemoryClient,
+    VectorMemoryStore,
     agent_scope,
+    chunk_text,
     clean_text,
     enqueue_index_job,
     format_untrusted_recall,
@@ -52,17 +54,24 @@ ROLLOVER_BYTES_VAR = "HEADLESS_ROLLOVER_BYTES"
 DEFAULT_KEEP_EXCHANGES = 2
 RECALL_CONNECT_TIMEOUT_S = 0.15
 RECALL_READ_TIMEOUT_S = 1.0
+RECALL_TOTAL_TIMEOUT_S = 1.2  # the whole call, so a peer trickling bytes cannot stall a turn
 RECALL_QUERY_MAX_CHARS = 2000
-_JOB_BUDGET_BYTES = MAX_REQUEST_BYTES - 4096  # room for the queue's own framing
+_CONTENT_BUDGET_BYTES = MAX_REQUEST_BYTES - 8192  # for the exchange's strings; the rest is the job's metadata
 
 
 def _env(enabled_env: Mapping[str, str] | None) -> Mapping[str, str]:
     return os.environ if enabled_env is None else enabled_env
 
 
+def _switch(env: Mapping[str, str], name: str) -> str:
+    """A switch's value without surrounding whitespace (as ``daemons.memory_indexer_skip_reason`` reads it)."""
+    value = env.get(name)
+    return value.strip() if isinstance(value, str) else ""
+
+
 def memory_enabled(enabled_env: Mapping[str, str] | None = None) -> bool:
     """Long-term memory is on unless ``H_MESH_MEMORY_ENABLED`` is ``0`` (the daemon's own switch)."""
-    return _env(enabled_env).get(ENABLED_VAR) != "0"
+    return _switch(_env(enabled_env), ENABLED_VAR) != "0"
 
 
 def _socket_path(tenant: str | None) -> Path:
@@ -71,20 +80,48 @@ def _socket_path(tenant: str | None) -> Path:
     return default_run_dir(tenant or "") / SOCKET_NAME
 
 
-def _job_size(job: dict[str, Any]) -> int:
+def _json_bytes(value: str) -> int:
     import json
 
-    return len(json.dumps(job, separators=(",", ":")).encode("utf-8"))
+    return len(json.dumps(value).encode("utf-8"))
 
 
-def _fit(job: dict[str, Any]) -> dict[str, Any]:
-    """`job` cut until its JSON fits the queue: first the replay pairs, then the text itself."""
-    if _job_size(job) <= _JOB_BUDGET_BYTES:
-        return job
-    job = {k: v for k, v in job.items() if k != "pairs"}
-    while _job_size(job) > _JOB_BUDGET_BYTES and len(job["text"]) > 1:
-        job["text"] = job["text"][: len(job["text"]) // 2]
-    return job
+def _fitted_exchange(user_text: str, assistant_text: str) -> tuple[str, str, str, bool]:
+    """``(text, user, assistant, with_pairs)`` exactly as an exchange is queued, cut to fit the queue.
+
+    A pure function of the two texts (never of the job's metadata), so the hot-buffer dedup in
+    :func:`recall_for_turn` reproduces the indexed text of an exchange it still holds. The replay pairs
+    go first when the three strings do not fit the request limit, then the text is halved until it does.
+    """
+    user = user_text[:MAX_TEXT_CHARS]
+    assistant = assistant_text[:MAX_TEXT_CHARS]
+    text = f"{user_text}\n{assistant_text}"[:MAX_TEXT_CHARS]
+    if _json_bytes(text) + _json_bytes(user) + _json_bytes(assistant) <= _CONTENT_BUDGET_BYTES:
+        return text, user, assistant, True
+    while _json_bytes(text) > _CONTENT_BUDGET_BYTES and len(text) > 1:
+        text = text[: len(text) // 2]
+    return text, user, assistant, False
+
+
+def _indexed_text(user_text: str, assistant_text: str) -> str:
+    """The text the index holds for this exchange (queued text, control characters cleaned)."""
+    return clean_text(_fitted_exchange(user_text, assistant_text)[0])
+
+
+def source_id_for(stream_id: object) -> str:
+    """The index ``source_id`` of an exchange: ``s<stream_id>``.
+
+    A 32-hex envelope id with no a-f digit is all digits, which ``validate_segment`` rejects as a segment;
+    the ``s`` prefix (as ``ChatMemory`` and ``reply_correlation`` do) makes it never all-digit, whatever the
+    id. Deterministic, so a redelivery maps to the same source. ValueError for anything that is not a
+    non-empty string that is a valid segment once prefixed (no dots, control characters, uppercase...).
+    """
+    if not isinstance(stream_id, str) or not stream_id:
+        raise ValueError("stream_id must be a non-empty string")
+    try:
+        return validate_segment(f"s{stream_id}")
+    except KeyError:
+        raise ValueError("stream_id is not usable as an index source id") from None
 
 
 def enqueue_exchange_memory(
@@ -96,34 +133,41 @@ def enqueue_exchange_memory(
 
     Skipped (False, silently) when memory is switched off, the turn has no `context`, or the server
     has no Vector Sets. Never raises: a Redis or validation problem is logged and the delivery goes on.
-    The index job's ``source_id`` is the exchange's `stream_id`, so a redelivery is a no-op in the index.
+    The index job's ``source_id`` is ``s<stream_id>`` (:func:`source_id_for`), so a redelivery is a no-op
+    in the index. Any failure after the commit (Redis, validation, anything else) is logged and swallowed:
+    it must never stop the reply.
     """
     if context is None or not memory_enabled(enabled_env):
         return False
     try:
         if not isinstance(stream_id, str):
             return False
-        validate_segment(stream_id)  # the index keys its dedup marker by this
+        source_id = source_id_for(stream_id)
         agent_scope(agent)
         if not supports_vector_sets(r):
             return False
         stamp = ts or now_iso()
         user_text = user_text if isinstance(user_text, str) else str(user_text)
         assistant_text = assistant_text if isinstance(assistant_text, str) else str(assistant_text)
+        user_text.encode("utf-8"), assistant_text.encode("utf-8")  # a lone surrogate is UnicodeError: never queued
+        text, user, assistant, with_pairs = _fitted_exchange(user_text, assistant_text)
         job: dict[str, Any] = {
-            "scope": "agent", "agent": agent, "context": context, "source_id": stream_id,
-            "text": f"{user_text}\n{assistant_text}"[:MAX_TEXT_CHARS], "source": source, "ts": stamp,
-            "pairs": [
-                {"role": "user", "content": user_text[:MAX_TEXT_CHARS], "ts": stamp},
-                {"role": "assistant", "content": assistant_text[:MAX_TEXT_CHARS], "ts": stamp},
-            ],
+            "scope": "agent", "agent": agent, "context": context, "source_id": source_id, "text": text,
+            "source": source, "ts": stamp,
         }
+        if with_pairs:
+            job["pairs"] = [{"role": "user", "content": user, "ts": stamp}, {"role": "assistant", "content": assistant, "ts": stamp}]
         if cli:
             job["cli"] = cli
-        enqueue_index_job(r, pod, tenant, _fit(job))
+        # What the indexer would check before indexing: a job it would drop or index as nothing (control-only
+        # text, no chunks) is never queued, so nothing is trimmed for an exchange that is not in the index.
+        VectorMemoryStore(r, pod, tenant).check_index_job(job)
+        if not chunk_text(clean_text(text)):
+            return False
+        enqueue_index_job(r, pod, tenant, job)
         return True
-    except (redis.RedisError, ValueError, KeyError, TypeError, UnicodeError) as exc:
-        logger.warning("memory enqueue skipped for %s/%s: %s", agent, context, type(exc).__name__)
+    except Exception as exc:  # best effort: nothing after the commit may keep the reply from going out
+        logger.warning("memory enqueue skipped for %s/%s: %s", ascii(agent), ascii(context), type(exc).__name__)
         return False
 
 
@@ -138,7 +182,7 @@ def _hot_exchange_texts(hot_turns: list[dict]) -> set[str]:
         if turn.get("role") == "user":
             pending = turn["content"]
         elif turn.get("role") == "assistant" and pending is not None:
-            seen.add(clean_text(f"{pending}\n{turn['content']}"))
+            seen.add(_indexed_text(pending, turn["content"]))
             pending = None
         else:
             pending = None
@@ -161,13 +205,14 @@ def recall_for_turn(
     env = _env(enabled_env)
     if context is None or not isinstance(prompt, str) or not prompt.strip():
         return [], ""
-    if not memory_enabled(env) or env.get(RECALL_VAR) == "0":
+    if not memory_enabled(env) or _switch(env, RECALL_VAR) == "0":
         return [], ""
     try:
         scope = agent_scope(agent)
         client = MemoryClient(
             socket_path if socket_path is not None else _socket_path(tenant),
             connect_timeout=RECALL_CONNECT_TIMEOUT_S, read_timeout=RECALL_READ_TIMEOUT_S,
+            total_timeout=RECALL_TOTAL_TIMEOUT_S,
         )
         found = client.recall(
             prompt.strip()[:RECALL_QUERY_MAX_CHARS], scopes=[{"scope": "agent", "agent": scope.agent}],
@@ -184,7 +229,7 @@ def recall_for_turn(
         block = format_untrusted_recall(hits, max_bytes=max_bytes) if hits else ""
         return (hits, block) if block else ([], "")
     except Exception as exc:  # recall is a convenience: nothing in it may fail a turn
-        logger.warning("memory recall skipped for %s/%s: %s", agent, context, type(exc).__name__)
+        logger.warning("memory recall skipped for %s/%s: %s", ascii(agent), ascii(context), type(exc).__name__)
         return [], ""
 
 
@@ -231,6 +276,6 @@ def maybe_rollover_hot_memory(
         if not over:
             return False
         return memory.trim_hot(context, 2 * max(1, int(keep_exchanges))) > 0
-    except (redis.RedisError, ValueError, TypeError) as exc:
-        logger.warning("memory rollover skipped for %s: %s", context, type(exc).__name__)
+    except Exception as exc:  # best effort, like the enqueue: the reply still goes out
+        logger.warning("memory rollover skipped for %s: %s", ascii(context), type(exc).__name__)
         return False

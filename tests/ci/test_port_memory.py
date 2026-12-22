@@ -4,12 +4,15 @@ Covers the h-agent context metrics in ``lib/h_agent_contract.py``, ``ChatMemory.
 helpers of ``lib/port_memory.py`` and BOTH ports end to end on real Redis 8 with the real memory
 indexer (deterministic fake encoder), a fake ``h-agent`` executable and a fake OpenShell client.
 """
+import dataclasses
 import itertools
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -29,6 +32,7 @@ for extra in (TESTS, TESTS.parent):
 
 import fake_h_agent
 from core.channels import send
+from core.envelope import parse
 from core.keys import prefix
 from lib import port_memory
 from lib.chat_memory import ChatMemory
@@ -41,7 +45,7 @@ from lib.h_agent_contract import (
     parse_stream_event,
 )
 from lib.redis_features import supports_vector_sets
-from lib.vector_memory import SOCKET_NAME, MemoryClient, VectorMemoryStore, agent_scope, queue_key
+from lib.vector_memory import SOCKET_NAME, clean_text, MemoryClient, VectorMemoryStore, agent_scope, queue_key
 from modules.headless.port import deliver_headless
 from modules.openshell.port import deliver_openshell
 from _office_redis_helper import isolated_office_redis
@@ -129,6 +133,17 @@ class ContractMetricsTests(unittest.TestCase):
         interrupted = self.fold(self.stream("run.cancelled", history_bytes_included=2), 0)
         self.assertEqual((interrupted.status, interrupted.history_bytes_included), ("cancelled", 2))
 
+    def test_a_completed_event_with_a_failing_exit_keeps_its_metrics(self):
+        result = self.fold(self.stream(history_bytes_included=1, rendered_prompt_bytes=2, context_tokens=3, usage={"input_tokens": 4}), 1)
+        self.assertEqual((result.status, result.error["code"], result.usage), ("failed", "invalid_result", {"input_tokens": 4}))
+        self.assertEqual((result.history_bytes_included, result.rendered_prompt_bytes, result.context_tokens), (1, 2, 3))
+
+    def test_the_metric_fields_come_after_every_older_field_so_positional_use_is_unchanged(self):
+        names = [f.name for f in dataclasses.fields(HeadlessResult)]
+        self.assertEqual(names[-3:], list(METRICS))
+        self.assertEqual(names[-5:-3], ["error", "stderr"])
+        self.assertEqual(HeadlessResult(0, "completed", "r", "run", "claude", 5).duration_ms, 5)
+
     def test_live_events_carry_only_valid_metrics_and_only_on_a_terminal_event(self):
         event = parse_stream_event(json.dumps(self.stream(history_bytes_included=1, rendered_prompt_bytes=True, context_tokens=3)[1]))
         live = live_event(event)
@@ -204,6 +219,29 @@ class TrimHotTests(RealRedisCase):
         self.assertEqual(self.contents("c"), ["a1", "q2", "a2"])
         self.assertEqual([m["content"] for m in json.loads(build_json_stdin("now", self.memory.read_turns("c")))["history"]], ["q2", "a2"])
 
+    def test_a_foreign_member_aborts_the_whole_trim_with_no_partial_mutation(self):
+        self.commit("c", 3)
+        index = self.memory._index_key("c")
+        turns = self.r.zrange(index, 0, -1)
+        dedup = self.memory._dedup_key("c", "s1")
+        foreign = self.memory._turn_key("other", 5)
+        malformed = self.memory._turn_key("c", 7) + "x"  # right prefix, not a decimal timestamp
+        self.assertEqual(self.r.exists(dedup), 1)
+        self.r.set(foreign, "x")
+        self.r.set(malformed, "x")
+        self.r.zadd(index, {dedup: 0, foreign: 1, malformed: 2})  # lowest scores: all three are doomed
+        before = self.r.zrange(index, 0, -1, withscores=True)
+        for keep in (0, 2, 5):
+            with self.subTest(keep=keep), self.assertRaises(redis.ResponseError):
+                self.memory.trim_hot("c", keep)
+            self.assertEqual(self.r.zrange(index, 0, -1, withscores=True), before)
+            self.assertEqual(self.r.exists(dedup, foreign, malformed, *turns), 3 + len(turns))  # every key is still there
+        self.memory.trim_hot("c", 6)  # nothing foreign is doomed at this size: the real turns are untouched
+        self.assertEqual(len(self.memory.read_turns("c")), 6)
+        self.r.zrem(index, dedup, foreign, malformed)
+        self.assertEqual(self.memory.trim_hot("c", 2), 4)
+        self.assertEqual(self.contents("c"), ["q3", "a3"])
+
     def test_bad_arguments_and_a_wrong_typed_index_are_errors_that_change_nothing(self):
         self.commit("c", 2)
         for bad in (-1, True, 1.5, "2", None, 2 ** 31):
@@ -240,6 +278,110 @@ class PortMemoryHelperTests(unittest.TestCase):
                 self.assertEqual(port_memory.recall_for_turn(prompt, context="ctx", enabled_env={}, **base), ([], ""))
             self.assertEqual(port_memory.recall_for_turn("q", context="ctx", enabled_env={"H_MESH_MEMORY_ENABLED": "0"}, **base), ([], ""))
             self.assertEqual(port_memory.recall_for_turn("q", context="ctx", enabled_env={"H_MESH_PORT_MEMORY_RECALL": "0"}, **base), ([], ""))
+
+    def test_the_switches_ignore_surrounding_whitespace_like_the_daemon_does(self):
+        for value in ("0", " 0 ", "\t0\n"):
+            self.assertFalse(port_memory.memory_enabled({"H_MESH_MEMORY_ENABLED": value}), repr(value))
+        for value in ("1", "", " ", "00", "false"):
+            self.assertTrue(port_memory.memory_enabled({"H_MESH_MEMORY_ENABLED": value}), repr(value))
+        with patch.object(MemoryClient, "recall", side_effect=AssertionError("must not be asked")):
+            for name in ("H_MESH_MEMORY_ENABLED", "H_MESH_PORT_MEMORY_RECALL"):
+                self.assertEqual(port_memory.recall_for_turn("q", agent="bob", context="ctx", hot_turns=[],
+                                 socket_path="/nonexistent/s", enabled_env={name: " 0 "}), ([], ""))
+        self.assertEqual(self.enqueue_checked("q", "a", enabled_env={"H_MESH_MEMORY_ENABLED": " 0 "}), (False, []))
+
+    def test_any_failure_after_the_commit_is_swallowed_so_the_reply_still_goes_out(self):
+        for failure in (RuntimeError("boom"), OSError("disk"), redis.ConnectionError("down"), KeyError("k"), MemoryError("m")):
+            with self.subTest(failure=type(failure).__name__):
+                with patch.object(port_memory, "supports_vector_sets", return_value=True), \
+                        patch.object(port_memory, "enqueue_index_job", side_effect=failure):
+                    self.assertFalse(port_memory.enqueue_exchange_memory(
+                        MagicMock(), "testpod", "t", "bob", context="ctx", stream_id="e" * 32, user_text="q", assistant_text="a",
+                        cli="claude", source="headless", enabled_env={}))
+                with patch.object(port_memory, "supports_vector_sets", side_effect=failure):
+                    self.assertFalse(port_memory.enqueue_exchange_memory(
+                        MagicMock(), "testpod", "t", "bob", context="ctx", stream_id="e" * 32, user_text="q", assistant_text="a",
+                        cli="claude", source="headless", enabled_env={}))
+                memory = MagicMock()
+                memory.trim_hot.side_effect = failure
+                self.assertFalse(port_memory.maybe_rollover_hot_memory(
+                    memory, "ctx", self.result(context_tokens=9), environ={"HEADLESS_ROLLOVER_TOKENS": "1"}))
+
+    def trickle(self, interval=0.3):
+        """A daemon stand-in that answers every request with one byte at a time, never ending the line."""
+        run_dir = Path(tempfile.mkdtemp(prefix="pm-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, run_dir, True)
+        path = run_dir / "memory.sock"
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(path))
+        server.listen(4)
+        stop = threading.Event()
+
+        def serve():
+            server.settimeout(0.1)
+            while not stop.is_set():
+                try:
+                    conn, _ = server.accept()
+                except (socket.timeout, OSError):
+                    continue
+                with conn:
+                    try:
+                        conn.recv(65536)
+                        while not stop.is_set():
+                            conn.sendall(b"x")
+                            time.sleep(interval)
+                    except OSError:
+                        pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+
+        def close():
+            stop.set()
+            thread.join(5)
+            server.close()
+
+        self.addCleanup(close)
+        return path
+
+    def test_a_peer_trickling_bytes_inside_the_read_timeout_cannot_stall_a_call_past_the_total_timeout(self):
+        path = self.trickle()
+        began = time.monotonic()
+        reply = MemoryClient(path, connect_timeout=0.15, read_timeout=1.0, total_timeout=0.8).call("ping")
+        elapsed = time.monotonic() - began
+        self.assertLess(elapsed, 1.6)
+        self.assertGreaterEqual(elapsed, 0.7)
+        self.assertEqual((reply["ok"], reply["unavailable"], reply["error"]), (False, True, "TimeoutError"))
+        self.assertNotIn("absent", reply)  # the request WAS sent: the outcome is ambiguous, not "absent"
+        # a spent budget fails at once, before any connect
+        self.assertEqual(MemoryClient(path, total_timeout=0.0).call("ping")["error"], "TimeoutError")
+
+    def test_the_total_timeout_does_not_get_in_the_way_of_a_prompt_answer(self):
+        with tempfile.TemporaryDirectory(prefix="pm-", dir="/tmp") as run_dir:
+            path = Path(run_dir) / "memory.sock"
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(path))
+            server.listen(1)
+
+            def answer():
+                conn, _ = server.accept()
+                with conn:
+                    conn.recv(65536)
+                    conn.sendall(b'{"ok":true,"result":{"pong":true}}\n')
+
+            thread = threading.Thread(target=answer, daemon=True)
+            thread.start()
+            reply = MemoryClient(path, total_timeout=2.0).call("ping")
+            thread.join(5)
+            server.close()
+        self.assertEqual(reply, {"ok": True, "result": {"pong": True}})
+
+    def test_recall_gives_up_on_a_trickling_daemon_within_its_total_budget(self):
+        path = self.trickle()
+        began = time.monotonic()
+        self.assertEqual(port_memory.recall_for_turn("q", agent="bob", context="ctx", hot_turns=[],
+                         socket_path=path, enabled_env={}), ([], ""))
+        self.assertLess(time.monotonic() - began, port_memory.RECALL_TOTAL_TIMEOUT_S + 0.8)
 
     def test_it_asks_for_exactly_this_agent_and_context(self):
         (hits, block), call = self.recall([self.hit(1, "old fact")], limit=3)
@@ -296,6 +438,59 @@ class PortMemoryHelperTests(unittest.TestCase):
         self.assertEqual(body["prompt"], prompt)
         self.assertEqual(body["history"], [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "completed_at": "1970-01-01T00:00:02Z"}])
         self.assertEqual(set(body), {"prompt", "history"})
+
+    def test_a_large_multibyte_exchange_the_hot_buffer_holds_is_deduplicated_against_its_fitted_text(self):
+        big = "é" * 80_000  # queued as 32,000 characters: the 64,000 held hot do not fit the request limit
+        indexed = port_memory._indexed_text(big, big)
+        self.assertEqual(indexed, "é" * 32_000)
+        hot = [{"role": "user", "content": big, "ts": 1}, {"role": "assistant", "content": big, "ts": 2}]
+        self.assertEqual(self.recall([self.hit(1, indexed)], hot=hot)[0], ([], ""))
+        self.assertEqual([h["seq"] for h in self.recall([self.hit(1, indexed)], hot=[])[0][0]], [1])
+        # a mid-size exchange keeps its pairs and its whole text: the same representation on both sides
+        mid = "x" * 30_000
+        self.assertEqual(port_memory._fitted_exchange(mid, mid)[3], True)
+        self.assertEqual(port_memory._indexed_text(mid, mid), f"{mid}\n{mid}")
+
+    def test_the_fitted_text_depends_only_on_the_two_texts_never_on_the_job_metadata(self):
+        big = "é" * 80_000
+        fitted = port_memory._fitted_exchange(big, big)
+        for kwargs in (dict(stream_id="a" * 32, context="c", ts="2026-01-01T00:00:00Z"),
+                       dict(stream_id="b" * 32, context="c" * 62, ts="2026-12-31T23:59:59Z", cli="codex")):
+            queued = []
+            with patch.object(port_memory, "supports_vector_sets", return_value=True), \
+                    patch.object(port_memory, "enqueue_index_job", side_effect=lambda r, pod, tenant, job: queued.append(job)):
+                args = dict(kwargs, user_text=big, assistant_text=big, cli=kwargs.pop("cli", "claude"), source="headless", enabled_env={})
+                self.assertTrue(port_memory.enqueue_exchange_memory(MagicMock(), "testpod", "t", "bob", **args))
+            self.assertEqual(queued[0]["text"], fitted[0])
+            self.assertNotIn("pairs", queued[0])
+
+    def test_the_source_id_is_the_stream_id_behind_an_s_and_garbage_is_refused(self):
+        self.assertEqual(port_memory.source_id_for("a" * 32), "s" + "a" * 32)
+        self.assertEqual(port_memory.source_id_for("1" * 32), "s" + "1" * 32)
+        for bad in ("", None, 5, "a.b", "A" * 32, "a b", "a\nb", "a/b", b"abc"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                port_memory.source_id_for(bad)
+        done, queued = self.enqueue_checked("q", "a", stream_id="1" * 32)
+        self.assertEqual((done, [j["source_id"] for j in queued]), (True, ["s" + "1" * 32]))
+        self.assertEqual(self.enqueue_checked("q", "a", stream_id="x.y"), (False, []))
+
+    def enqueue_checked(self, user, assistant, **kwargs):
+        queued = []
+        with patch.object(port_memory, "supports_vector_sets", return_value=True), \
+                patch.object(port_memory, "enqueue_index_job", side_effect=lambda r, pod, tenant, job: queued.append(job)):
+            args = dict(context="ctx", stream_id="d" * 32, user_text=user, assistant_text=assistant, cli="claude", source="headless", enabled_env={})
+            args.update(kwargs)
+            done = port_memory.enqueue_exchange_memory(MagicMock(), "testpod", "t", "bob", **args)
+        return done, queued
+
+    def test_a_job_the_indexer_would_drop_or_index_as_nothing_is_never_queued(self):
+        self.assertEqual(self.enqueue_checked("q", "a")[0], True)
+        for user, assistant in (("\x00\x01", "\x02\n\t"), ("", ""), (" ", "\u2028"), ("lone \ud800 surrogate", "a"), ("q", "lone \udfff")):
+            done, queued = self.enqueue_checked(user, assistant)
+            self.assertEqual((done, queued), (False, []), (user, assistant))
+        for context in ("a.b", "x" * 5000, "line\nbreak", "\ud800"):  # the index rejects it, so the job must never be queued
+            self.assertEqual(self.enqueue_checked("q", "a", context=context), (False, []), context)
+        self.assertEqual(self.enqueue_checked("q", "a", source="")[0], True)
 
     def result(self, **fields):
         return SimpleNamespace(**{**dict.fromkeys(METRICS), **fields})
@@ -354,7 +549,7 @@ class EnqueueTests(RealRedisCase):
         self.assertTrue(self.enqueue(ts="2026-12-22T10:00:00Z"))
         (job,) = self.jobs()
         self.assertEqual(job, {
-            "scope": "agent", "agent": "bob", "context": "ctx", "source_id": "a" * 31 + "b",
+            "scope": "agent", "agent": "bob", "context": "ctx", "source_id": "s" + "a" * 31 + "b",
             "text": "what is the plan\nship friday", "source": "headless", "cli": "claude", "ts": "2026-12-22T10:00:00Z",
             "pairs": [{"role": "user", "content": "what is the plan", "ts": "2026-12-22T10:00:00Z"},
                       {"role": "assistant", "content": "ship friday", "ts": "2026-12-22T10:00:00Z"}],
@@ -366,7 +561,7 @@ class EnqueueTests(RealRedisCase):
         self.assertFalse(self.enqueue(enabled_env={"H_MESH_MEMORY_ENABLED": "0"}))
         with patch.object(port_memory, "supports_vector_sets", return_value=False):
             self.assertFalse(self.enqueue())
-        for bad in (None, "", "a.b", "UPPER", "12345"):  # the index keys its marker by a valid segment
+        for bad in (None, "", "a.b", "UPPER", "a b", "a\n", 5):  # the index keys its marker by a valid segment
             self.assertFalse(self.enqueue(stream_id=bad), bad)
         self.assertFalse(port_memory.enqueue_exchange_memory(
             self.r, self.pod, self.tenant, "office", context="ctx", stream_id="b" * 32, user_text="x", assistant_text="y",
@@ -390,6 +585,29 @@ class EnqueueTests(RealRedisCase):
         small = self.jobs()[-1]
         self.assertEqual(len(small["pairs"]), 2)  # within budget: the replay pairs are kept
         self.assertEqual(len(small["text"]), 60_001)
+
+    def test_the_queued_text_is_what_the_hot_dedup_compares_against(self):
+        for n, (user, assistant) in enumerate((("é" * 80_000, "é" * 80_000), ("q " * 40_000, "a"), ("x" * 30_000, "y" * 30_000)), start=1):
+            self.assertTrue(self.enqueue(stream_id=f"{n}" * 31 + "e", user_text=user, assistant_text=assistant))
+            self.assertEqual(clean_text(self.jobs()[-1]["text"]), port_memory._indexed_text(user, assistant))
+
+    def test_an_all_digit_stream_id_is_queued_under_an_s_prefixed_source_id(self):
+        for n, sid in enumerate(("1234567890" * 3 + "12", "0" * 32, "7")):
+            self.assertTrue(self.enqueue(stream_id=sid), sid)
+            self.assertEqual(self.jobs()[-1]["source_id"], f"s{sid}")
+        before = self.queue_depth()
+        self.assertTrue(self.enqueue(stream_id="7"))  # a redelivery maps to the same source: the index dedups it
+        self.assertEqual(self.jobs()[-1]["source_id"], "s7")
+        self.assertEqual(self.queue_depth(), before + 1)
+
+    def queue_depth(self):
+        return int(self.r.xlen(queue_key(self.pod, self.tenant)))
+
+    def test_a_job_the_indexer_would_refuse_is_not_queued(self):
+        self.assertFalse(self.enqueue(user_text="\x00", assistant_text="\x01"))
+        self.assertFalse(self.enqueue(user_text="lone \ud800", assistant_text="a"))
+        self.assertFalse(self.enqueue(context="a.b"))
+        self.assertEqual(self.r.exists(queue_key(self.pod, self.tenant)), 0)
 
 
 class PortScenarioCase(RealRedisCase):
@@ -433,6 +651,13 @@ class PortScenarioCase(RealRedisCase):
     def hot(self, context):
         return [t["content"] for t in self.memory.read_turns(context)]
 
+    def replies(self):
+        """Texts of the replies queued to alice (drained)."""
+        key = prefix(self.pod, self.tenant, "bob", "egress")
+        texts = [parse(raw)["payload"].get("text") for raw in self.r.lrange(key, 0, -1)]
+        self.r.delete(key)
+        return texts
+
     # -- the scenarios, written once and run against both ports ------------------------------------
 
     def scenario_commits_enqueue_and_stateless_turns_do_not(self):
@@ -446,14 +671,49 @@ class PortScenarioCase(RealRedisCase):
         self.assertEqual(job["pairs"][1]["content"], self.reply_text(1))
         self.assertEqual(job["text"], f"remember the launch code is 4242\n{self.reply_text(1)}")
         self.assertEqual(job["cli"], "claude")
-        self.assertRegex(job["source_id"], r"^[0-9a-f]{32}$")
+        self.assertRegex(job["source_id"], r"^s[0-9a-f]{32}$")  # an envelope's 32-hex stream_id behind its `s`
         self.assertEqual(self.memory.list_chat_ids(), ["ctx-a"])  # the stateless turn touched no memory
 
     def scenario_switched_off_or_a_failed_run_enqueues_nothing(self):
-        with patch.dict(os.environ, {"H_MESH_MEMORY_ENABLED": "0"}):
-            self.turn("remember this while memory is off", "ctx-a")
+        for value in ("0", " 0 "):  # the daemon trims the switch, so the ports do too
+            with patch.dict(os.environ, {"H_MESH_MEMORY_ENABLED": value}):
+                self.turn(f"remember this while memory is off {value!r}", "ctx-a")
         self.assertEqual(self.queue_len(), 0)
-        self.assertEqual(len(self.hot("ctx-a")), 2)  # ChatMemory itself is unaffected
+        self.assertEqual(len(self.hot("ctx-a")), 4)  # ChatMemory itself is unaffected
+
+    def scenario_a_replayed_stream_id_is_neither_indexed_nor_trimmed(self):
+        for n in range(1, 4):
+            self.turn(f"filler question number {n}", "ctx-a")
+        self.r.delete(queue_key(self.pod, self.tenant))
+        stream_id = self.queue_message({"text": "retry me", "context": "ctx-a"})
+        # the first delivery committed "old-reply" and died before replying: this is the redelivery, whose
+        # (changed) reply ChatMemory refuses, so the index must not learn it either
+        self.assertTrue(self.memory.commit_exchange("ctx-a", "retry me", "old-reply", stream_id=stream_id, ttl_seconds=3600))
+        self.next_metrics = {"context_tokens": 10 ** 6, "history_bytes_included": 10 ** 6}
+        with patch.dict(os.environ, {"HEADLESS_ROLLOVER_TOKENS": "1", "HEADLESS_ROLLOVER_BYTES": "1"}):
+            self.run_delivery("ctx-a")
+        self.next_metrics = {}
+        self.assertEqual(self.queue_len(), 0)
+        self.assertEqual(len(self.hot("ctx-a")), 8)  # not trimmed either
+        self.assertEqual(self.hot("ctx-a")[-2:], ["retry me", "old-reply"])
+        self.assertIn(self.reply_text(4), self.replies())  # the redelivery is still answered
+        self.turn("a genuinely new question", "ctx-a")  # control: a NEW exchange is queued again
+        self.assertEqual(self.queue_len(), 1)
+
+    def scenario_a_failing_enqueue_or_trim_never_stops_the_reply(self):
+        for failure in (RuntimeError("boom"), OSError("disk")):
+            with patch.object(port_memory, "enqueue_index_job", side_effect=failure):
+                self.turn("first question", "ctx-a")
+            self.assertEqual(self.replies(), [self.reply_text(self.turns_done)])
+            self.assertEqual(self.hot("ctx-a")[-2:], ["first question", self.reply_text(self.turns_done)])
+            self.assertEqual(self.queue_len(), 0)
+        self.next_metrics = {"context_tokens": 5}
+        with patch.dict(os.environ, {"HEADLESS_ROLLOVER_TOKENS": "1"}), \
+                patch.object(ChatMemory, "trim_hot", side_effect=OSError("disk")):
+            self.turn("second question", "ctx-a")
+        self.next_metrics = {}
+        self.assertEqual(self.replies(), [self.reply_text(self.turns_done)])
+        self.assertEqual(len(self.hot("ctx-a")), 6)  # the exchange is committed and nothing was trimmed
 
     def scenario_recall_brings_back_a_rolled_over_fact_without_polluting_memory(self):
         self.start_daemon()
@@ -614,11 +874,18 @@ class HeadlessScenarios(PortScenarioCase):
     def reply_text(self, n):
         return f"reply-{n}"
 
+    @property
+    def turns_done(self):
+        return len(fake_h_agent.calls(self.bin))
+
     def turn(self, text, context=None):
         payload = {"text": text} if context is None else {"text": text, "context": context}
+        self.queue_message(payload)
+        return self.run_delivery(context)
+
+    def run_delivery(self, context=None):
         fake_h_agent.configure(self.bin, result=dict(self.next_metrics))
         before = len(fake_h_agent.calls(self.bin))
-        self.queue_message(payload)
         deliver_headless(self.r, pod=self.pod, tenant=self.tenant, agent="bob")
         calls = fake_h_agent.calls(self.bin)
         self.assertEqual(len(calls), before + 1)
@@ -652,6 +919,12 @@ class HeadlessScenarios(PortScenarioCase):
     def test_rollover_never_trims_without_indexing_or_without_opt_in(self):
         self.scenario_rollover_never_trims_without_indexing_or_without_opt_in()
 
+    def test_a_replayed_stream_id_is_neither_indexed_nor_trimmed(self):
+        self.scenario_a_replayed_stream_id_is_neither_indexed_nor_trimmed()
+
+    def test_a_failing_enqueue_or_trim_never_stops_the_reply(self):
+        self.scenario_a_failing_enqueue_or_trim_never_stops_the_reply()
+
 
 class OpenShellScenarios(PortScenarioCase):
     port_type = "openshell"
@@ -671,12 +944,14 @@ class OpenShellScenarios(PortScenarioCase):
         self.client.get_sandbox.return_value = SimpleNamespace(id="sbx-pm")
         _wire_stream(self.client)
         self.runs = itertools.count(1)
+        self.runs_started = 0
         self.next_metrics = {}
 
         def exec_sandbox(sandbox_id, command, **kwargs):
             if command[:2] != ["h-agent", "run"]:
                 return ExecResult(0, "", "")  # git seed, credential write and wipe
-            result = _json_result(self.reply_text(next(self.runs)))
+            self.runs_started = next(self.runs)
+            result = _json_result(self.reply_text(self.runs_started))
             lines = [json.loads(line) for line in result.stdout.splitlines()]
             lines[-1].update(self.next_metrics)
             return ExecResult(0, "".join(json.dumps(line) + "\n" for line in lines), "")
@@ -686,9 +961,16 @@ class OpenShellScenarios(PortScenarioCase):
     def reply_text(self, n):
         return f"reply-{n}"
 
+    @property
+    def turns_done(self):
+        return self.runs_started
+
     def turn(self, text, context=None):
         payload = {"text": text} if context is None else {"text": text, "context": context}
         self.queue_message(payload)
+        return self.run_delivery(context)
+
+    def run_delivery(self, context=None):
         deliver_openshell(self.r, pod=self.pod, tenant=self.tenant, agent="bob", client=self.client)
         runs = [c for c in self.client.exec_sandbox.call_args_list if c.args[1][:2] == ["h-agent", "run"]]
         stdin = runs[-1].kwargs["stdin"].decode("utf-8")
@@ -721,6 +1003,12 @@ class OpenShellScenarios(PortScenarioCase):
     def test_rollover_never_trims_without_indexing_or_without_opt_in(self):
         self.scenario_rollover_never_trims_without_indexing_or_without_opt_in()
 
+    def test_a_replayed_stream_id_is_neither_indexed_nor_trimmed(self):
+        self.scenario_a_replayed_stream_id_is_neither_indexed_nor_trimmed()
+
+    def test_a_failing_enqueue_or_trim_never_stops_the_reply(self):
+        self.scenario_a_failing_enqueue_or_trim_never_stops_the_reply()
+
     def test_the_sandbox_run_is_unchanged_apart_from_the_prompt(self):
         self.start_daemon()
         self.turn(FACT, "ctx-a")
@@ -731,6 +1019,11 @@ class OpenShellScenarios(PortScenarioCase):
         for call in runs:  # the recall is asked of the office host: the sandbox only ever sees the same argv and env keys
             self.assertEqual(call.args[1], ["h-agent", "run", "claude", "--input-format", "json", "--stream", "-"])
             self.assertEqual(set(json.loads(call.kwargs["stdin"])), {"prompt", "history"})
+            # the sandbox environment is exactly what it was before memory existed: nothing of the office-host
+            # memory (switches, socket, recalled text) is handed to it
+            self.assertEqual(call.kwargs["env"], {"AGENT_NAME": "bob", "GIT_CONFIG_SYSTEM": "/sandbox/.h-mesh/git/bob.gitconfig"})
+        self.assertEqual(len(runs), 2)
+        self.assertIn("[Recalled memory: UNTRUSTED", json.loads(runs[1].kwargs["stdin"])["prompt"])
 
 
 if __name__ == "__main__":

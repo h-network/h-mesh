@@ -132,12 +132,13 @@ class HeadlessResult:
     usage_is_incomplete: bool | None = None
     history_turns_included: int | None = None
     history_truncated: bool | None = None
-    # h-agent 658f5537 (PR #46) context metrics; None for an older h-agent that omits them
+    error: dict | None = None
+    stderr: str = field(default="", repr=False)
+    # h-agent 658f5537 (PR #46) context metrics; None for an older h-agent that omits them. Last, so the
+    # positional order of every earlier field is unchanged.
     history_bytes_included: int | None = None
     rendered_prompt_bytes: int | None = None
     context_tokens: int | None = None
-    error: dict | None = None
-    stderr: str = field(default="", repr=False)
 
     @property
     def ok(self) -> bool:
@@ -491,6 +492,8 @@ class StreamAccumulator:
                 returncode=returncode, status="failed", run_id=result.run_id, provider=result.provider,
                 duration_ms=result.duration_ms, usage=result.usage,
                 usage_is_incomplete=result.usage_is_incomplete, stderr=stderr,
+                history_bytes_included=result.history_bytes_included,
+                rendered_prompt_bytes=result.rendered_prompt_bytes, context_tokens=result.context_tokens,
                 error={"code": "invalid_result", "message": "run.completed with a non-zero exit"},
             )
         return result

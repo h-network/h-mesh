@@ -287,17 +287,17 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   exchanges of THIS `context` that the hot buffer no longer holds and prepends
   them to the prompt as one quoted, untrusted `[Recalled memory ...]` block
   (top 3, at most 4 KiB, scoped strictly to this agent and context, 0.15 s
-  connect / 1 s read, skipped silently when the daemon is down; never part of
+  connect / 1 s read / 1.2 s for the whole call, skipped silently when the daemon is down; never part of
   `history`, and the raw `text` is what `ChatMemory` commits);
   (2) after the commit, queues the exchange on `mem.queue` for indexing
-  (`source_id` = the `stream_id`); (3) opt-in rollover: with
+  (`source_id` = `s<stream_id>`, only for a newly committed exchange); (3) opt-in rollover: with
   `HEADLESS_ROLLOVER_TOKENS=N` (`context_tokens >= N`) or
   `HEADLESS_ROLLOVER_BYTES=N` (`history_bytes_included`, else
   `rendered_prompt_bytes`, both optional h-agent `658f5537` metrics) the hot
   buffer is trimmed to the newest 2 exchanges, only after the exchange was
   committed and queued. A stateless turn does none of this.
   `H_MESH_MEMORY_ENABLED=0` disables all three; `H_MESH_PORT_MEMORY_RECALL=0`
-  disables recall only.
+  disables recall only. Rollover is not an instant-recovery guarantee: the exchange is queued with `XADD`, which succeeds on Redis 8 even when `memory_indexer` is not running (jobs wait in `mem.queue`, capped at 10,000 entries, and are indexed once the daemon runs), so a turn trimmed from the hot buffer is recallable only after the indexer has drained its job. Retention and deletion: hot `ChatMemory` turns expire on their TTL (at most 24 h) and `DELETE /agents/{agent}/contexts/{context}` clears hot turns ONLY; the long-term vector memory of a context is removed with `DELETE /agents/{agent}/memory?context=...`, and a job still pending in `mem.queue` is indexed after such a delete, so let the queue drain first (or repeat the delete).
 - **`ListContexts`**: replies with `{"contexts": [...]}` from
   `ChatMemory.list_chat_ids()`.
 - **`Command`**, **`Attachment`**, and **`AddTicket`**: `Command` sends raw
