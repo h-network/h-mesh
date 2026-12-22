@@ -372,14 +372,16 @@ provider `/compact` or modifying Claude's `statusLine` / CLI config:
   aborts without respawning if no exchanges can be extracted (e.g. `grok`) or if
   synchronous indexing via `MemoryClient.call("index", ...)` does not strictly
   confirm non-retryable `indexed: true` / `duplicate` (`source_id` is a
-  collision-free SHA-256 hash over full `session_id`, content, and occurrence),
-  re-verifies under the agent's `delivery_lock` that enrollment/port_type/
-  incarnation/CLI/profile/cwd/pane_id/pane_pid/idle/empty-ingress/eligibility
-  are all unchanged, builds the command and bounded handoff message BEFORE
-  atomically publishing `tmux.fresh-session` (1 h TTL) and `tmux.rolled-session`
-  (unwinding only owned markers on pre-respawn error), respawns the exact pane
-  via `tmux respawn-pane -k -t <pane_id>` (`resume=False`), and admits the
-  handoff message under the same `delivery_lock` using configured `INGRESS_MAX`.
+  tail-invariant SHA-256 hash over full `session_id`, absolute file byte
+  offsets, and full untruncated turn text), runs the PID re-probe and builds the
+  command and bounded handoff message under `delivery_lock`, then re-verifies
+  pane identity and fresh presence and atomically validates enrollment/
+  port_type/incarnation/CLI/profile/not-paused/empty-ingress/idle/eligibility in
+  ONE Lua script that publishes `tmux.fresh-session` (1 h TTL) and
+  `tmux.rolled-session` (unwinding only owned markers on pre-respawn error or
+  shutdown), respawns the exact pane via `tmux respawn-pane -k -t <pane_id>`
+  (`resume=False`), and admits the handoff message under the same
+  `delivery_lock` using configured `INGRESS_MAX`.
 - **`tmux/reconciler.py` integration:** while `tmux.fresh-session` is set (or
   fails closed on a Redis error reading it), missing-window launches pass
   `resume=False` (ignoring prior session history). Once `context_monitor`

@@ -11,6 +11,7 @@ from core.logging import log_record, mirror
 from core.registry import members
 from lib.paths import get_agent_workdir
 from lib.profile_env import cli_config_dir
+from modules.tmux.context_monitor import resolve_claude_project_dir
 
 
 def _now() -> str:
@@ -400,14 +401,11 @@ class ActivityTailer:
             return [(path, "agy")] if path.is_file() else []
         profile = self._profile(agent)
         home_arg = self.home_root if self._explicit_home_root else None
-        claude = (
-            cli_config_dir("claude", profile, home_dir=home_arg)
-            / "projects"
-            / get_agent_workdir(agent).replace("/", "-")
-        )
+        claude_projects = cli_config_dir("claude", profile, home_dir=home_arg) / "projects"
+        claude = resolve_claude_project_dir(claude_projects, get_agent_workdir(agent))
         codex = cli_config_dir("codex", profile, home_dir=home_arg) / "sessions"
         candidates = []
-        if cli in (None, "claude"):
+        if cli in (None, "claude") and claude is not None:
             candidates.extend((path, "claude") for path in claude.glob("*.jsonl"))
         if cli in (None, "codex"):
             candidates.extend((path, "codex") for path in codex.glob("**/rollout-*.jsonl"))

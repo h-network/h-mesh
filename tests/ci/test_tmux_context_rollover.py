@@ -23,7 +23,7 @@ if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
 from core.envelope import build as build_envelope, encode as encode_envelope, parse as parse_envelope
-from core.keys import incarnation_key, prefix
+from core.keys import delivery_lock_key, incarnation_key, prefix
 from lib.agentlifecycle.lifecycle import stop_agent
 from lib.board_interaction import serialize_ticket
 from lib.redis_features import supports_vector_sets
@@ -32,6 +32,7 @@ from modules.api.server import ApiSettings, create_app
 from modules.office import port as office_port
 from modules.tmux import context_monitor as cm
 from modules.tmux.reconciler import TmuxReconciler
+from modules.watchdog.activity import ActivityTailer
 from modules.watchdog.service import Watchdog
 from services.memory_indexer import MemoryIndexer
 from _office_redis_helper import isolated_office_redis
@@ -418,7 +419,7 @@ class ContextMonitorUnitTests(unittest.TestCase):
         )
         self.assertTrue(ok_res)
 
-        # Ambiguous tmux panes return None, exact ={session_name} is targeted, and other sessions are ignored.
+        # Ambiguous tmux panes return None, exact ={session_name}: is targeted, and other sessions are ignored.
         with patch(
             "modules.tmux.ops.run_tmux",
             return_value=(
@@ -431,8 +432,26 @@ class ContextMonitorUnitTests(unittest.TestCase):
             self.assertEqual(cm.resolve_unique_agent_pane("s", "bob"), ("%3", 300))
             self.assertIsNone(cm.resolve_unique_agent_pane("s", "carol"))
             args = mock_tmux.call_args[0]
-            self.assertEqual(args[:4], ("list-panes", "-s", "-t", "=s"))
+            self.assertEqual(args[:4], ("list-panes", "-s", "-t", "=s:"))
             self.assertIn("#{session_name}", args[5])
+
+        # ActivityTailer uses the same upstream Claude slug ([^A-Za-z0-9] -> -) for paths like /work/team_x.
+        tmp_act = Path(tempfile.mkdtemp(prefix="cm-act-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, tmp_act, True)
+        act_claude_dir = tmp_act / ".claude" / "projects" / "-work-team-x-alice"
+        act_claude_dir.mkdir(parents=True)
+        act_transcript = act_claude_dir / "sess-act-1.jsonl"
+        act_transcript.write_text('{"type":"user"}\n', encoding="utf-8")
+        act_r = MagicMock()
+        act_r.get.side_effect = lambda k: b"claude" if k.endswith(":launch") else None
+        tailer = ActivityTailer(act_r, pod="p", tenant="t", home_root=tmp_act)
+        with patch.dict(
+            os.environ,
+            {"H_MESH_WORKDIR": "/work/team_x", "XDG_CONFIG_HOME": str(tmp_act / "xdg")},
+            clear=False,
+        ):
+            found_candidates = tailer._candidates("alice")
+        self.assertEqual(found_candidates, [(act_transcript, "claude")])
 
         # ContextMonitor.tick() and poll_agent() skip missing/ambiguous panes WITHOUT probing.
         fake_r = MagicMock()
@@ -690,7 +709,7 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         self.assertEqual(respawn_seen, [])
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
 
-        # 2b. Pane PID changing during indexing aborts cleanly without respawning
+        # 2b. Pane PID changing during indexing/re-probe aborts cleanly without markers or respawning
         pid_seq = iter(["office-sess\talice\t%7\t4321\n", "office-sess\talice\t%7\t9999\n"])
 
         def _changing_pid_tmux(*args, **kwargs):
@@ -702,6 +721,7 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
             patch("modules.tmux.ops.run_tmux", side_effect=_changing_pid_tmux),
+            patch("modules.tmux.context_monitor.probe_session_context", return_value=reading),
         ):
             res_changed = cm.perform_rollover(
                 self.r, pod=self.pod, tenant=self.tenant, agent="alice",
@@ -711,6 +731,7 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         self.assertEqual(res_changed, {"rolled": False, "reason": "pane_changed"})
         self.assertEqual(respawn_seen, [])
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE)))
 
         # 2c. Re-probe by PID detecting changed observed_at/session_id/step_index aborts without respawning
         def _same_pane_tmux(*args, **kwargs):
@@ -779,45 +800,131 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE)))
 
-        # 2f. pipe.execute() applying on Redis then raising (reply dropped) unwinds owned markers cleanly
-        class _DropReplyPipe:
-            def __init__(self, real_pipe):
-                self._real = real_pipe
-
-            def __getattr__(self, name):
-                return getattr(self._real, name)
-
-            def execute(self, *args, **kwargs):
-                self._real.execute(*args, **kwargs)
-                raise redis.ConnectionError("reply dropped after EXEC")
-
-        class _DropReplyRedis:
+        # 2f. Atomic marker-publish EVAL applying on Redis then raising (reply dropped) unwinds owned markers cleanly
+        class _DropReplyEvalRedis:
             def __init__(self, real_r):
                 self._real = real_r
 
             def __getattr__(self, name):
                 return getattr(self._real, name)
 
-            def pipeline(self, *args, **kwargs):
-                return _DropReplyPipe(self._real.pipeline(*args, **kwargs))
+            def eval(self, script, numkeys, *args, **kwargs):
+                res = self._real.eval(script, numkeys, *args, **kwargs)
+                if script == cm._PUBLISH_ROLLOVER_MARKERS_LUA:
+                    raise redis.ConnectionError("reply dropped after EVAL")
+                return res
 
         with (
             patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
             patch("modules.tmux.ops.run_tmux", side_effect=_same_pane_tmux),
             patch("modules.tmux.context_monitor.probe_session_context", return_value=reading),
         ):
-            res_pipe_err = cm.perform_rollover(
-                _DropReplyRedis(self.r), pod=self.pod, tenant=self.tenant, agent="alice",
+            res_eval_err = cm.perform_rollover(
+                _DropReplyEvalRedis(self.r), pod=self.pod, tenant=self.tenant, agent="alice",
                 session_name="office-sess", reading=reading, cli="claude", cwd=cwd,
                 home_dir=self.home_dir, run_dir=self.run_dir,
             )
-        self.assertEqual(res_pipe_err["rolled"], False)
-        self.assertEqual(res_pipe_err["reason"], "marker_publish_failed")
+        self.assertEqual(res_eval_err["rolled"], False)
+        self.assertEqual(res_eval_err["reason"], "marker_publish_failed")
         self.assertEqual(respawn_seen, [])
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE)))
 
-        # 2g. Server-side expected_incarnation fence in MemoryIndexer rejects stale/retired writes under lock
+        # 2g. Setting stop_event INSIDE atomic marker publication unwinds owned markers without respawning
+        stop_during_pub = threading.Event()
+
+        class _StopDuringPublishRedis:
+            def __init__(self, real_r):
+                self._real = real_r
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+            def eval(self, script, numkeys, *args, **kwargs):
+                res = self._real.eval(script, numkeys, *args, **kwargs)
+                if script == cm._PUBLISH_ROLLOVER_MARKERS_LUA:
+                    stop_during_pub.set()
+                return res
+
+        with (
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
+            patch("modules.tmux.ops.run_tmux", side_effect=_same_pane_tmux),
+            patch("modules.tmux.context_monitor.probe_session_context", return_value=reading),
+        ):
+            res_stop_pub = cm.perform_rollover(
+                _StopDuringPublishRedis(self.r), pod=self.pod, tenant=self.tenant, agent="alice",
+                session_name="office-sess", reading=reading, cli="claude", cwd=cwd,
+                home_dir=self.home_dir, run_dir=self.run_dir, stop_event=stop_during_pub,
+            )
+        self.assertEqual(res_stop_pub, {"rolled": False, "reason": "stopping"})
+        self.assertEqual(respawn_seen, [])
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE)))
+
+        # 2h. Mutations happening DURING the re-probe hook (paused, ingress, working, pane_pid, retirement)
+        # all abort cleanly without publishing markers or respawning!
+        def _run_mid_reprobe_mutation(mutate_fn, expected_reason, *, pane_override=None):
+            pane_state = ["office-sess\talice\t%7\t4321\n"]
+
+            def _tmux_mut(*args, **kwargs):
+                if args and args[0] == "list-panes":
+                    return 0, pane_state[0], ""
+                respawn_seen.append(args)
+                return 0, "", ""
+
+            def _reprobe_mut(*args, **kwargs):
+                mutate_fn(pane_state)
+                return reading
+
+            with (
+                patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
+                patch("modules.tmux.ops.run_tmux", side_effect=_tmux_mut),
+                patch("modules.tmux.context_monitor.probe_session_context", side_effect=_reprobe_mut),
+            ):
+                res_m = cm.perform_rollover(
+                    self.r, pod=self.pod, tenant=self.tenant, agent="alice",
+                    session_name="office-sess", reading=reading, cli="claude", cwd=cwd,
+                    home_dir=self.home_dir, run_dir=self.run_dir,
+                )
+            self.assertEqual(res_m, {"rolled": False, "reason": expected_reason})
+            self.assertEqual(respawn_seen, [])
+            self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+            self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE)))
+
+        # (i) Paused during re-probe
+        _run_mid_reprobe_mutation(
+            lambda _ps: self.r.set(prefix(self.pod, self.tenant, "alice", "paused"), "1"),
+            "paused",
+        )
+        self.r.delete(prefix(self.pod, self.tenant, "alice", "paused"))
+        # (ii) Ingress queued during re-probe
+        _run_mid_reprobe_mutation(
+            lambda _ps: self.r.rpush(prefix(self.pod, self.tenant, "alice", "ingress"), "msg"),
+            "ingress_non_empty",
+        )
+        self.r.delete(prefix(self.pod, self.tenant, "alice", "ingress"))
+        # (iii) Presence flips to working during re-probe
+        _run_mid_reprobe_mutation(
+            lambda _ps: self.r.hset(prefix(self.pod, self.tenant, "alice", "presence"), "state", "working"),
+            "not_idle",
+        )
+        self.r.hset(prefix(self.pod, self.tenant, "alice", "presence"), "state", "idle")
+        # (iv) Pane PID replaced during re-probe
+        _run_mid_reprobe_mutation(
+            lambda ps: ps.__setitem__(0, "office-sess\talice\t%7\t8888\n"),
+            "pane_changed",
+        )
+        # (v) Retired (removed from registry + delivery lock deleted) during re-probe
+        _run_mid_reprobe_mutation(
+            lambda _ps: (
+                self.r.hdel(registry, "alice"),
+                self.r.delete(delivery_lock_key(self.pod, self.tenant, "alice")),
+            ),
+            "not_enrolled",
+        )
+        self.r.hset(registry, "alice", "tmux")
+
+        # 2i. Server-side expected_incarnation fence in MemoryIndexer rejects stale/retired writes under lock
         self.r.set(incarnation_key(self.pod, self.tenant, "alice"), "inc-live")
         stale_reply = self.client.call(
             "index",
@@ -979,6 +1086,20 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
             )
         )
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+
+        # 1c. Canonical dedup: stored snapshot with malformed extra key (reason: []) is overwritten & repaired immediately
+        corrupt_with_matching_fields = {**valid_reading, "updated_at": "2026-12-22T18:10:00Z", "reason": []}
+        self.r.set(
+            prefix(self.pod, self.tenant, "alice", cm.CONTEXT_RESOURCE),
+            json.dumps(corrupt_with_matching_fields),
+        )
+        self.assertIsNone(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"))
+        self.assertTrue(
+            cm.write_agent_context_fenced(
+                self.r, self.pod, self.tenant, "alice", valid_reading, expected_incarnation="inc-1",
+            )
+        )
+        self.assertEqual(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"), valid_reading)
 
         # 2. Stale-poll fencing: incarnation change during probe atomically rejects write & preserves fresh-session
         self.r.set(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE), "rolled-old")

@@ -83,6 +83,81 @@ _CLEAR_IF_MATCH_LUA = (
     "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
 )
 
+# Atomic rollover precondition check + marker publication.
+# Verifies every mutable Redis guard at the exact instant markers are published
+# (AFTER the up-to-5s re-probe and command/handoff build), so a concurrent pause,
+# ingress message, presence flip, config change, or StopAgent retirement can
+# never be overwritten or slip through to respawn-pane.
+# KEYS[1]  = registry hash
+# KEYS[2]  = incarnation key
+# KEYS[3]  = launch key
+# KEYS[4]  = profile key
+# KEYS[5]  = paused key
+# KEYS[6]  = ingress list
+# KEYS[7]  = presence hash
+# KEYS[8]  = tasks.doing list
+# KEYS[9]  = tmux.fresh-session key
+# KEYS[10] = tmux.rolled-session key
+# ARGV[1]  = agent name
+# ARGV[2]  = expected_incarnation_present ("1" or "0")
+# ARGV[3]  = expected_incarnation ("" when absent)
+# ARGV[4]  = expected_cli
+# ARGV[5]  = expected_profile ("" when None)
+# ARGV[6]  = session_id
+# ARGV[7]  = fresh_ttl_seconds
+# ARGV[8]  = rolled_ttl_seconds
+# ARGV[9]  = soft_mode ("1" when soft watermark applies, "0" otherwise)
+# ARGV[10] = allowed_since (exact presence.since that satisfied soft_idle_seconds, or "")
+_PUBLISH_ROLLOVER_MARKERS_LUA = """
+local pt = redis.call('HGET', KEYS[1], ARGV[1])
+if not pt then
+    return 'not_enrolled'
+end
+if pt ~= 'tmux' then
+    return 'port_changed'
+end
+local cur_inc = redis.call('GET', KEYS[2])
+if ARGV[2] == '1' then
+    if not cur_inc or cur_inc ~= ARGV[3] then
+        return 'incarnation_changed'
+    end
+else
+    if cur_inc then
+        return 'incarnation_changed'
+    end
+end
+local cur_cli = redis.call('GET', KEYS[3])
+local cur_prof = redis.call('GET', KEYS[4]) or ''
+if cur_cli ~= ARGV[4] or cur_prof ~= ARGV[5] then
+    return 'config_changed'
+end
+local paused = redis.call('GET', KEYS[5])
+if paused and paused ~= '' then
+    return 'paused'
+end
+if redis.call('LLEN', KEYS[6]) > 0 then
+    return 'ingress_non_empty'
+end
+local pstate = redis.call('HGET', KEYS[7], 'state')
+if pstate ~= 'idle' then
+    return 'not_idle'
+end
+if ARGV[9] == '1' then
+    if redis.call('LLEN', KEYS[8]) > 0 then
+        local psince = redis.call('HGET', KEYS[7], 'since')
+        if ARGV[10] == '' or not psince or psince ~= ARGV[10] then
+            return 'no_longer_eligible'
+        end
+    end
+end
+if redis.call('GET', KEYS[10]) == ARGV[6] then
+    return 'already_rolled'
+end
+redis.call('SET', KEYS[9], ARGV[6], 'EX', tonumber(ARGV[7]))
+redis.call('SET', KEYS[10], ARGV[6], 'EX', tonumber(ARGV[8]))
+return 'ok'
+"""
+
 # Atomic fenced context write + TTL + conditional fresh-session clear.
 # Prevents a stale background poll from resurrecting context or clearing a
 # rehired agent's fresh-session marker across a concurrent StopAgent retirement.
@@ -122,15 +197,31 @@ local outcome = 1
 if existing_raw then
     local ok, ex = pcall(cjson.decode, existing_raw)
     if ok and type(ex) == 'table' then
+        local canonical = true
+        for k, _ in pairs(ex) do
+            if (
+                k ~= 'session_id'
+                and k ~= 'observed_at'
+                and k ~= 'context_tokens'
+                and k ~= 'estimated'
+                and k ~= 'updated_at'
+                and not (k == 'step_index' and ARGV[8] ~= '')
+            ) then
+                canonical = false
+                break
+            end
+        end
         local step_match = false
         if ARGV[8] == '' then
-            step_match = (ex['step_index'] == nil or ex['step_index'] == cjson.null)
+            step_match = (ex['step_index'] == nil)
         else
             step_match = (type(ex['step_index']) == 'number' and ex['step_index'] == tonumber(ARGV[8]))
         end
         local ex_est = (type(ex['estimated']) == 'boolean') and (ex['estimated'] and '1' or '0') or ''
         if (
-            type(ex['session_id']) == 'string' and ex['session_id'] == ARGV[6]
+            canonical
+            and type(ex['updated_at']) == 'string'
+            and type(ex['session_id']) == 'string' and ex['session_id'] == ARGV[6]
             and type(ex['observed_at']) == 'string' and ex['observed_at'] == ARGV[7]
             and step_match
             and type(ex['context_tokens']) == 'number' and ex['context_tokens'] == tonumber(ARGV[9])
@@ -707,6 +798,17 @@ def _resolve_claude_project_dir_rel(projects_root: Path, norm_cwd: str) -> str |
     return matches[0]
 
 
+def resolve_claude_project_dir(projects_root: Path, cwd: str) -> Path | None:
+    """Resolve Claude's project dir for `cwd` using upstream `[^A-Za-z0-9]` -> `-` & >200-char prefix rules."""
+    norm_cwd = _normalize_abs_cwd(cwd)
+    if norm_cwd is None:
+        return None
+    rel = _resolve_claude_project_dir_rel(projects_root, norm_cwd)
+    if rel is None:
+        return None
+    return projects_root / rel
+
+
 def _extract_claude_turns(
     data: bytes,
     *,
@@ -886,6 +988,17 @@ def _find_codex_rollout_rel(sessions_dir: Path, session_id: str) -> tuple[str, .
     if len(matches) != 1:
         return None
     return matches[0]
+
+
+def resolve_claude_project_dir(projects_root: Path, cwd: str) -> Path | None:
+    """Resolve Claude's project dir for `cwd` using upstream `[^A-Za-z0-9]` -> `-` & >200-char prefix rules."""
+    norm_cwd = _normalize_abs_cwd(cwd)
+    if norm_cwd is None:
+        return None
+    rel = _resolve_claude_project_dir_rel(projects_root, norm_cwd)
+    if rel is None:
+        return None
+    return projects_root / rel
 
 
 def _extract_agy_text(obj: Any) -> str:
@@ -1196,14 +1309,15 @@ def _list_unique_window_panes(
 ) -> dict[str, tuple[str, int] | None]:
     """Map exact `window_name` -> ``(pane_id, pane_pid)`` when unique and valid, else ``None``.
 
-    Targets ``={session_name}`` to disable tmux session-name prefix matching and
-    verifies ``#{session_name} == session_name`` on every returned row.
+    Targets ``={session_name}:`` to disable tmux session-name prefix matching
+    and window-name fallback (`cmd-find.c`), and verifies ``#{session_name} == session_name``
+    on every returned row.
     """
     if not isinstance(session_name, str) or not session_name:
         return {}
     try:
         rc, output, _ = tmux_ops.run_tmux(
-            "list-panes", "-s", "-t", f"={session_name}",
+            "list-panes", "-s", "-t", f"={session_name}:",
             "-F", "#{session_name}\t#{window_name}\t#{pane_id}\t#{pane_pid}",
             socket=socket,
         )
@@ -1457,60 +1571,11 @@ def perform_rollover(
     queue_limit = ingress_max if (isinstance(ingress_max, int) and ingress_max > 0) else _parse_ingress_max()
 
     with delivery_lock(r, pod=pod, tenant=tenant, agent=agent, acquire_timeout=5.0):
-        # Re-verify every safety precondition under the agent's delivery lock before respawning.
+        # 1. Run the up-to-5s re-probe and command/handoff build FIRST, BEFORE final mutable
+        # guards and atomic marker publication, so mutations during the re-probe cannot slip through.
         if stop_event is not None and stop_event.is_set():
             return {"rolled": False, "reason": "stopping"}
-        if presence_fresh is not None and not presence_fresh():
-            return {"rolled": False, "reason": "stale_presence"}
-        if not is_member(r, pod=pod, tenant=tenant, agent=agent):
-            return {"rolled": False, "reason": "not_enrolled"}
-        if port_type(r, pod=pod, tenant=tenant, agent=agent) not in TUI_PORT_TYPES:
-            return {"rolled": False, "reason": "port_changed"}
-        try:
-            current_incarnation = _read_incarnation(r, pod, tenant, agent)
-        except Exception:
-            return {"rolled": False, "reason": "redis_error"}
-        if current_incarnation != expected_incarnation:
-            return {"rolled": False, "reason": "incarnation_changed"}
-        current_cli = _text(r.get(prefix(pod, tenant, agent, "launch")))
-        current_profile = _text(r.get(prefix(pod, tenant, agent, "profile"))) or None
-        if current_cli != cli or current_profile != profile or _normalize_abs_cwd(get_agent_workdir(agent)) != norm_cwd:
-            return {"rolled": False, "reason": "config_changed"}
-        if r.get(prefix(pod, tenant, agent, "paused")):
-            return {"rolled": False, "reason": "paused"}
-        ingress_depth = int(r.llen(prefix(pod, tenant, agent, "ingress")) or 0)
-        if ingress_depth > 0:
-            return {"rolled": False, "reason": "ingress_non_empty"}
-        raw_presence = r.hgetall(prefix(pod, tenant, agent, "presence")) or {}
-        presence_state = _text(raw_presence.get(b"state") or raw_presence.get("state")) or "unknown"
-        presence_since = _parse_timestamp(_text(raw_presence.get(b"since") or raw_presence.get("since")))
-        if presence_state != "idle":
-            return {"rolled": False, "reason": "not_idle"}
-        if rollover_tokens is not None:
-            has_doing = r.lindex(prefix(pod, tenant, agent, "tasks.doing"), 0) is not None
-            if evaluate_rollover(
-                context_tokens=valid["context_tokens"],
-                rollover_tokens=rollover_tokens,
-                presence_state=presence_state,
-                presence_since=presence_since,
-                ingress_depth=ingress_depth,
-                paused=False,
-                has_doing_ticket=has_doing,
-                now=now,
-                soft_idle_seconds=soft_idle_seconds,
-            ) is None:
-                return {"rolled": False, "reason": "no_longer_eligible"}
-        if _text(r.get(rolled_key)) == session_id:
-            return {"rolled": False, "reason": "already_rolled"}
-        current_pane = resolve_unique_agent_pane(session_name, agent, socket=socket)
-        if current_pane != expected_pane:
-            log_record(
-                "tmux", "warning", destination=agent,
-                reason=f"rollover aborted for session {session_id[:12]}: pane changed during indexing",
-            )
-            return {"rolled": False, "reason": "pane_changed"}
 
-        # Re-probe the same pane PID under lock to confirm no new turn or session switch occurred while indexing.
         reprobed = probe_session_context(
             cli,
             norm_cwd,
@@ -1532,7 +1597,6 @@ def perform_rollover(
         if stop_event is not None and stop_event.is_set():
             return {"rolled": False, "reason": "stopping"}
 
-        # Build respawn command & bounded handoff text BEFORE publishing any Redis markers.
         try:
             cmd = (
                 tmux_ops.window_env(
@@ -1559,13 +1623,73 @@ def perform_rollover(
             r, pod=pod, tenant=tenant, agent=agent, session_id=session_id, office_cmd=office_cmd,
         )
 
-        # Publish both markers atomically in a single Redis transaction.
-        # Unwind owned markers if EXEC applied on Redis before its reply dropped.
+        # 2. Re-verify non-Redis guards (shutdown, fresh presence, cwd, exact pane) AFTER re-probe & build.
+        if stop_event is not None and stop_event.is_set():
+            return {"rolled": False, "reason": "stopping"}
+        if presence_fresh is not None and not presence_fresh():
+            return {"rolled": False, "reason": "stale_presence"}
+        if _normalize_abs_cwd(get_agent_workdir(agent)) != norm_cwd:
+            return {"rolled": False, "reason": "config_changed"}
+        current_pane = resolve_unique_agent_pane(session_name, agent, socket=socket)
+        if current_pane != expected_pane:
+            log_record(
+                "tmux", "warning", destination=agent,
+                reason=f"rollover aborted for session {session_id[:12]}: pane changed before respawn",
+            )
+            return {"rolled": False, "reason": "pane_changed"}
+
+        # Compute soft-watermark parameters for atomic verification inside Lua.
+        soft_mode = "0"
+        allowed_since = ""
+        if rollover_tokens is not None:
+            if rollover_tokens < MIN_ROLLOVER_TOKENS:
+                return {"rolled": False, "reason": "no_longer_eligible"}
+            if valid["context_tokens"] < rollover_tokens:
+                if valid["context_tokens"] < int(rollover_tokens * 0.75):
+                    return {"rolled": False, "reason": "no_longer_eligible"}
+                soft_mode = "1"
+                try:
+                    raw_since = r.hget(prefix(pod, tenant, agent, "presence"), "since")
+                except Exception:
+                    return {"rolled": False, "reason": "redis_error"}
+                since_text = _text(raw_since)
+                since_dt = _parse_timestamp(since_text)
+                if since_dt is not None and since_text:
+                    current_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+                    if (current_now - since_dt).total_seconds() >= soft_idle_seconds:
+                        allowed_since = since_text
+
+        # 3. Atomically verify every mutable Redis guard (enrollment, tmux port_type, incarnation,
+        # launch/profile, not paused, empty ingress, idle presence, soft doing-ticket rule, not already
+        # rolled) AND publish both markers in ONE Lua call. Unwind owned markers if EVAL applied
+        # before its reply dropped.
         try:
-            pipe = r.pipeline(transaction=True)
-            pipe.set(fresh_key, session_id, ex=FRESH_SESSION_TTL_SECONDS)
-            pipe.set(rolled_key, session_id, ex=ROLLED_SESSION_TTL_SECONDS)
-            pipe.execute()
+            publish_res = _text(
+                r.eval(
+                    _PUBLISH_ROLLOVER_MARKERS_LUA,
+                    10,
+                    prefix(pod, tenant, resource="registry"),
+                    incarnation_key(pod, tenant, agent),
+                    prefix(pod, tenant, agent, "launch"),
+                    prefix(pod, tenant, agent, "profile"),
+                    prefix(pod, tenant, agent, "paused"),
+                    prefix(pod, tenant, agent, "ingress"),
+                    prefix(pod, tenant, agent, "presence"),
+                    prefix(pod, tenant, agent, "tasks.doing"),
+                    fresh_key,
+                    rolled_key,
+                    agent,
+                    "1" if expected_incarnation is not None else "0",
+                    "" if expected_incarnation is None else expected_incarnation,
+                    cli,
+                    "" if profile is None else profile,
+                    session_id,
+                    str(int(FRESH_SESSION_TTL_SECONDS)),
+                    str(int(ROLLED_SESSION_TTL_SECONDS)),
+                    soft_mode,
+                    allowed_since,
+                )
+            )
         except Exception as exc:
             _unwind_owned_markers(r, fresh_key, rolled_key, session_id)
             log_record(
@@ -1573,6 +1697,14 @@ def perform_rollover(
                 reason=f"rollover marker publish failed for session {session_id[:12]}: {type(exc).__name__}",
             )
             return {"rolled": False, "reason": "marker_publish_failed", "detail": type(exc).__name__}
+
+        if publish_res != "ok":
+            return {"rolled": False, "reason": publish_res or "marker_publish_rejected"}
+
+        # 4. Final shutdown check immediately before respawn-pane; unwind owned markers if stopping.
+        if stop_event is not None and stop_event.is_set():
+            _unwind_owned_markers(r, fresh_key, rolled_key, session_id)
+            return {"rolled": False, "reason": "stopping"}
 
         target_pane_id = expected_pane[0]
         try:
