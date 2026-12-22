@@ -6,8 +6,10 @@ model). Where a test needs the daemon gone, the app is pointed at a socket nobod
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -22,6 +24,7 @@ from core.keys import prefix
 from lib.coop_tokens import grant
 from lib.redis_features import supports_vector_sets
 from lib.vector_memory import OFFICE, SOCKET_NAME, MemoryClient, VectorMemoryStore, agent_scope
+from modules.api import server as server_module
 from modules.api.server import ApiSettings, create_app
 from services.memory_indexer import MemoryIndexer
 from _office_redis_helper import isolated_office_redis
@@ -45,10 +48,13 @@ class MemoryApiCase(unittest.TestCase):
         self.run_dir = Path(tempfile.mkdtemp(prefix="ma-", dir="/tmp"))
         self.addCleanup(shutil.rmtree, self.run_dir, True)
         self.encoder = BagEncoder()
-        self.indexer = MemoryIndexer(self.r, self.pod, self.tenant, self.run_dir, encoder=self.encoder)
+        self.indexer = MemoryIndexer(self.make_indexer_redis(), self.pod, self.tenant, self.run_dir, encoder=self.encoder)
         self.addCleanup(self.indexer.shutdown)
         self.sock = self.run_dir / SOCKET_NAME
         self.daemon = MemoryClient(self.sock)
+
+    def make_indexer_redis(self):
+        return self.r
 
     def run_daemon(self):
         self.indexer.start()
@@ -263,6 +269,9 @@ class ValidationTests(MemoryApiCase):
             {"text": "ok", "ttl_seconds": 10 ** 11}, {"text": "ok", "ttl_seconds": True}, {"text": "ok", "ttl_seconds": "60"},
             {"text": "ok", "ttl_seconds": 1.5}, {"text": "ok", "source_id": ""}, {"text": "ok", "source_id": "A.b"},
             {"text": "ok", "source_id": "has space"}, {"text": "ok", "source_id": 7}, {"text": "ok", "source_id": "x" * 64},
+            {"text": "ok", "source_id": "-leading"}, {"text": "ok", "source_id": "12345"}, {"text": "ok", "source_id": "all"},
+            {"text": "ok", "source_id": "pod"}, {"text": "ok", "source_id": "tenant"}, {"text": "ok", "source_id": "agent"},
+            {"text": "\u0000\u0007"}, {"text": "\u0001 \u001f\u007f"}, {"text": "\u0000" * 500},
         ]
         for body in bad:
             with self.subTest(body=str(body)[:60]):
@@ -271,7 +280,204 @@ class ValidationTests(MemoryApiCase):
         self.assertEqual(self.status("POST", "/memory", raw=b'{"text": "ok", "source_id": "\\udfff"}'), 400)
         for raw in (b"[1]", b"nope", b'"text"'):
             self.assertEqual(self.status("POST", "/memory", raw=raw), 422, raw)
+        deep = b"[" * 100_000 + b"]" * 100_000  # the parser gives up: a refusal, not a 500
+        for raw in (deep, b'{"text": ' + deep + b"}"):
+            for path in ("/memory", "/providers", "/agents"):
+                self.assertEqual(self.status("POST", path, raw=raw), 422, path)
         self.assertEqual(self.records(OFFICE), 0)
+
+
+class EnrolledOfficeAndRedisOutageTests(MemoryApiCase):
+    """`office` is the shared scope's name, never an agent; a Redis failure is never a 500."""
+
+    def setUp(self):
+        super().setUp()
+        self.office.seed_registry({"office": "headless"})  # someone enrolled the shared scope's name
+
+    def test_office_is_refused_even_when_it_is_enrolled_with_or_without_the_daemon(self):
+        self.run_daemon()
+        self.daemon.index(scope="office", source_id="o1", text="office note")
+        for socket_path in (self.sock, NOBODY):
+            app = self.app(socket_path)
+            for method, path in (("GET", "/agents/office/memory/search?q=note"), ("DELETE", "/agents/office/memory"),
+                                 ("DELETE", "/agents/office/memory?context=main")):
+                self.assertEqual(self.call(app, method, path)[0], 404, (method, path))
+        self.assertEqual(self.records(OFFICE), 1)  # the shared memory was not touched through the agent door
+
+    def test_a_redis_failure_while_checking_the_agent_is_not_a_500(self):
+        self.run_daemon()
+        app = self.app()
+        with patch.object(server_module, "is_member", side_effect=redis.ConnectionError("down")):
+            status, body = self.call(app, "GET", "/agents/bob/memory/search?q=note")
+            self.assertEqual((status, body), (200, {"agent": "bob", "available": False, "hits": [], "untrusted_block": ""}))
+            self.assertEqual(self.call(app, "DELETE", "/agents/bob/memory")[0], 503)
+            self.assertEqual(self.call(app, "DELETE", "/agents/bob/memory?context=main")[0], 503)
+
+
+class RedisOutageWithALiveIndexerTests(MemoryApiCase):
+    def make_indexer_redis(self):
+        self.indexer_redis = redis.Redis.from_url(os.environ["REDIS_URL"])  # its own connection: only it fails
+        self.addCleanup(self.indexer_redis.close)
+        return self.indexer_redis
+
+    def outage(self):
+        down = redis.ConnectionError("Redis went away")
+        stack = [patch.object(self.indexer_redis, "execute_command", side_effect=down),
+                 patch.object(self.indexer_redis, "ping", side_effect=down)]
+        for item in stack:
+            item.start()
+            self.addCleanup(item.stop)
+        return stack
+
+    def test_a_redis_outage_is_not_available_and_never_an_empty_available_answer(self):
+        self.run_daemon()
+        self.daemon.index(scope="agent", agent="bob", source_id="b1", text="deploy window note")
+        self.daemon.index(scope="office", source_id="o1", text="deploy window office note")
+        app = self.app()
+        for path in ("/agents/bob/memory/search?q=deploy+window+note", "/memory/search?q=deploy+window+note"):
+            self.assertEqual(self.call(app, "GET", path)[1]["available"], True, path)
+            self.assertTrue(self.call(app, "GET", path)[1]["hits"], path)
+        self.assertEqual(self.call(app, "GET", "/capabilities")[1]["memory"], {"available": True})
+        stack = self.outage()
+        for path in ("/agents/bob/memory/search?q=deploy+window+note", "/memory/search?q=deploy+window+note"):
+            status, body = self.call(app, "GET", path)
+            self.assertEqual((status, body["available"], body["hits"], body["untrusted_block"]), (200, False, [], ""), path)
+        self.assertEqual(self.call(app, "GET", "/capabilities")[1]["memory"], {"available": False})
+        self.assertEqual(self.daemon.call("recall", query="deploy", scopes=[{"scope": "office"}])["error"], "redis_unavailable")
+        self.assertEqual(self.daemon.call("ping")["error"], "redis_unavailable")
+        for item in stack:
+            item.stop()
+        self.assertEqual(self.call(app, "GET", "/memory/search?q=deploy+window+note")[1]["available"], True)  # and it recovers
+
+    def test_a_server_without_vector_sets_still_degrades_to_an_available_empty_answer(self):
+        self.run_daemon()
+        app = self.app()
+        with patch("lib.vector_memory.supports_vector_sets", return_value=False):  # a reachable Redis 7
+            status, body = self.call(app, "GET", "/memory/search?q=anything")
+        self.assertEqual((status, body["available"], body["hits"]), (200, True, []))
+
+
+class AmbiguousDaemonFailureTests(MemoryApiCase):
+    """A deletion falls back to Redis only when nothing listens; anything ambiguous is a 503."""
+
+    def fake_daemon(self, behaviour):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(server.close)
+        server.bind(str(self.sock))
+        server.listen(4)
+        server.settimeout(5)
+        held = []
+        self.addCleanup(lambda: [c.close() for c in held])
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                held.append(conn)
+                conn.settimeout(2)
+                try:
+                    conn.recv(65536)
+                    behaviour(conn)
+                except OSError:
+                    pass
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def seed(self):
+        store = self.store()
+        store.index_record(scope="agent", agent="bob", source_id="b1", text="bob note", context="main")
+        store.index_record(scope="office", source_id="o1", text="office note")
+
+    def run_case(self, behaviour, *, read_timeout=0.4):
+        self.fake_daemon(behaviour)
+        self.seed()
+        with patch.object(server_module, "MEMORY_READ_TIMEOUT_S", read_timeout):
+            app = self.app()
+        with patch.object(VectorMemoryStore, "forget_agent", side_effect=AssertionError("no direct fallback")), \
+                patch.object(VectorMemoryStore, "forget_context", side_effect=AssertionError("no direct fallback")), \
+                patch.object(VectorMemoryStore, "forget_office", side_effect=AssertionError("no direct fallback")):
+            statuses = [self.call(app, "DELETE", path)[0] for path in (
+                "/agents/bob/memory", "/agents/bob/memory?context=main", "/memory")]
+        self.assertEqual(statuses, [503, 503, 503])
+        self.assertEqual((self.records(agent_scope("bob")), self.records(OFFICE)), (1, 1))  # nothing was removed behind it
+
+    def test_a_daemon_that_never_answers_is_a_503_and_never_a_direct_delete(self):
+        self.run_case(lambda conn: threading.Event().wait(1.5))
+
+    def test_a_connection_reset_after_the_request_was_sent_is_a_503(self):
+        self.run_case(lambda conn: conn.close())
+
+    def test_a_malformed_or_truncated_reply_is_a_503(self):
+        self.run_case(lambda conn: conn.sendall(b"{not json\n"))
+
+    def test_a_stopping_or_busy_daemon_is_a_503(self):
+        for error in ("shutting_down", "busy", "internal"):
+            with self.subTest(error=error):
+                self.tearDown_fake()
+                self.run_case(lambda conn, e=error: conn.sendall(json.dumps({"ok": False, "error": e}).encode() + b"\n"))
+
+    def tearDown_fake(self):
+        if os.path.lexists(self.sock):
+            os.unlink(self.sock)
+
+    def test_a_write_the_daemon_wants_retried_or_cannot_confirm_is_a_503_never_a_201(self):
+        for reply in (
+            {"ok": True, "result": {"indexed": False, "reason": "in_progress", "retryable": True}},
+            {"ok": True, "result": {"indexed": False, "reason": "lease_lost", "retryable": True}},
+            {"ok": True, "result": {"indexed": False, "reason": "redis_unavailable", "retryable": True}},
+            {"ok": True, "result": {"indexed": False, "reason": "vector_sets_unsupported", "retryable": True}},
+            {"ok": False, "error": "busy"}, {"ok": False, "error": "shutting_down"},
+            {"ok": False, "error": "redis_unavailable"}, {"ok": False, "error": "internal"},
+        ):
+            with self.subTest(reply=reply):
+                self.tearDown_fake()
+                self.fake_daemon(lambda conn, r=reply: conn.sendall(json.dumps(r).encode() + b"\n"))
+                app = self.app()
+                status, body = self.call(app, "POST", "/memory", body={"text": "keep me", "source_id": "retry-me"})
+                self.assertEqual(status, 503, body)
+        for behaviour in (lambda conn: threading.Event().wait(1.5), lambda conn: conn.close(), lambda conn: conn.sendall(b"{nope\n")):
+            self.tearDown_fake()
+            self.fake_daemon(behaviour)
+            with patch.object(server_module, "MEMORY_READ_TIMEOUT_S", 0.4):
+                app = self.app()
+            self.assertEqual(self.call(app, "POST", "/memory", body={"text": "keep me"})[0], 503)
+        self.assertEqual(self.records(OFFICE), 0)
+
+    def test_a_search_reply_over_the_clients_cap_is_not_available_not_an_error(self):
+        self.fake_daemon(lambda conn: conn.sendall(b"x" * (4 * 1024 * 1024 + 4096)))
+        app = self.app()
+        for path in ("/memory/search?q=x&limit=50", "/agents/bob/memory/search?q=x"):
+            status, body = self.call(app, "GET", path)
+            self.assertEqual((status, body["available"], body["hits"], body["untrusted_block"]), (200, False, [], ""), path)
+
+    def test_an_unreadable_socket_is_ambiguous_and_never_falls_back(self):
+        self.seed()
+        app = self.app()
+        refused = {"ok": False, "unavailable": True, "error": "PermissionError"}
+        with patch.object(server_module.MemoryClient, "call", return_value=refused), \
+                patch.object(VectorMemoryStore, "forget_office", side_effect=AssertionError("no direct fallback")):
+            self.assertEqual(self.call(app, "DELETE", "/memory")[0], 503)
+        self.assertEqual(self.records(OFFICE), 1)
+
+    def test_a_refused_connection_or_missing_socket_is_the_only_thing_that_falls_back(self):
+        absent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)  # bound then closed: the file stays, nobody listens
+        absent.bind(str(self.sock))
+        absent.close()
+        for socket_path in (self.sock, NOBODY):
+            self.seed()
+            app = self.app(socket_path)
+            self.assertEqual(MemoryClient(socket_path).call("ping").get("absent"), True)
+            self.assertEqual(self.call(app, "DELETE", "/memory")[1], {"scope": "office", "deleted": True})
+            self.assertEqual(self.call(app, "DELETE", "/agents/bob/memory")[1]["deleted"], True)
+            self.assertEqual((self.records(agent_scope("bob")), self.records(OFFICE)), (0, 0))
+
+    def test_only_a_connect_time_failure_is_marked_absent_by_the_client(self):
+        self.fake_daemon(lambda conn: threading.Event().wait(1.0))
+        slow = MemoryClient(self.sock, read_timeout=0.2).call("ping")
+        self.assertEqual((slow["unavailable"], slow.get("absent"), slow["error"]), (True, None, "TimeoutError"))
+        self.assertEqual(MemoryClient(NOBODY).call("ping"), {"ok": False, "unavailable": True, "absent": True, "error": "FileNotFoundError"})
 
 
 class WriteBoundsTests(MemoryApiCase):

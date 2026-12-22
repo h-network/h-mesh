@@ -228,6 +228,11 @@ def _segment(value: Any, what: str) -> str:
         raise ValueError(f"invalid {what}: must be a lowercase name of letters, digits and hyphens") from None
 
 
+def clean_text(text: str) -> str:
+    """The text as it is indexed: control characters become spaces, then cut to MAX_TEXT_CHARS."""
+    return _CONTROL.sub(" ", text)[:MAX_TEXT_CHARS]
+
+
 def _utf8(value: str, what: str) -> None:
     """Refuse text that cannot be encoded as UTF-8 (a lone surrogate): no tokenizer can ever take it."""
     try:
@@ -374,7 +379,7 @@ class VectorMemoryStore:
                 if not isinstance(value, str):
                     raise ValueError(f"{name} must be a string")
                 _utf8(value, name)
-        clean = _CONTROL.sub(" ", text)[:MAX_TEXT_CHARS]
+        clean = clean_text(text)
         if ttl_seconds is not None and (not isinstance(ttl_seconds, int) or isinstance(ttl_seconds, bool) or not 1 <= ttl_seconds <= MAX_TTL_SECONDS):
             raise ValueError(f"ttl_seconds must be an integer from 1 to {MAX_TTL_SECONDS}")
         kept_pairs = None
@@ -647,18 +652,25 @@ class VectorMemoryStore:
     def recall(
         self, query: str, *, scopes: Iterable[Scope | Mapping[str, Any] | str], limit: int = 5,
         min_score: float = 0.55, context: str | None = None, expand_supersession: bool = True,
-        supersession_min_score: float = 0.72,
+        supersession_min_score: float = 0.72, raise_on_unavailable: bool = False,
     ) -> list[dict[str, Any]]:
         """Top `limit` memories for `query`, oldest first (so a correction follows what it corrects).
 
         Semantic ``VSIM`` over each requested scope; a forward-in-time ``VSIM ELE`` pass that
         adds NEWER records close to a hit; an exact-identifier boost for opaque ids.
-        An unsupported server, an empty scope or an empty query give ``[]``.
+        An unsupported server (Redis 7), an empty scope or an empty query give ``[]``. A Redis that
+        cannot be ASKED (down, timing out) is not "unsupported": with ``raise_on_unavailable`` it raises
+        ``redis.ConnectionError`` instead of answering ``[]``, so a caller can tell an outage from no hits.
         """
         resolved = [coerce_scope(s) for s in scopes]
         wanted = _context(context)
         limit = max(1, min(int(limit), 50))
-        if not isinstance(query, str) or not query.strip() or not resolved or not self.supported():
+        if not isinstance(query, str) or not query.strip() or not resolved:
+            return []
+        state = self._vector_sets_state()
+        if state == "unknown" and raise_on_unavailable:
+            raise redis.ConnectionError("Redis cannot be reached to check for Vector Sets")
+        if state != "supported":
             return []
         query_vector = self.encoder.encode([query])[0]
         overfetch = min(max(limit * 8, 32), 256)
@@ -951,14 +963,23 @@ class MemoryClient:
         return cls(Path(run_dir) / SOCKET_NAME, **kwargs)
 
     def call(self, method: str, **params: Any) -> dict[str, Any]:
-        """The daemon's reply, or ``{"ok": False, "unavailable": True, "error": ...}`` if it cannot be reached."""
+        """The daemon's reply, or ``{"ok": False, "unavailable": True, "error": ...}`` if it cannot be reached.
+
+        ``"absent": True`` is added ONLY when the connection itself was refused or the socket does not exist:
+        nothing was sent, so no request can be in flight. Any other failure (a timeout, a reset, a bad or
+        oversized reply, a permission error) is ambiguous: the daemon may have received, even done, the request.
+        """
         try:
             payload = json.dumps({"method": method, "params": params}, separators=(",", ":")).encode("utf-8") + b"\n"
             if len(payload) > MAX_REQUEST_BYTES:
                 return {"ok": False, "error": "request_too_large"}
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                 conn.settimeout(self.connect_timeout)
-                conn.connect(self.socket_path)
+                try:
+                    conn.connect(self.socket_path)
+                except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError) as exc:
+                    # Nothing listens: the request was never sent, so nothing can be in flight.
+                    return {"ok": False, "unavailable": True, "absent": True, "error": type(exc).__name__}
                 conn.settimeout(self.read_timeout)
                 conn.sendall(payload)
                 buffer = b""

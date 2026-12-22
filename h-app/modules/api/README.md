@@ -90,10 +90,10 @@ sees the `memory` grant or `memory` key of `GET /capabilities`.
 
 | route | answer |
 |---|---|
-| `GET /agents/{agent}/memory/search?q=&limit=5&context=&include_office=false` | `{agent, available, hits, untrusted_block}`: the agent's own memory, plus the shared office memory with `include_office=true`. `q` is required (at most 2000 chars), `limit` is 1-50, `context` is one memory context (same name rule as `/agents/{agent}/contexts/{context}`): `400` otherwise; `404` for an agent that is not enrolled |
+| `GET /agents/{agent}/memory/search?q=&limit=5&context=&include_office=false` | `{agent, available, hits, untrusted_block}`: the agent's own memory, plus the shared office memory with `include_office=true`. `q` is required (at most 2000 chars), `limit` is 1-50, `context` is one memory context (same name rule as `/agents/{agent}/contexts/{context}`): `400` otherwise; `404` for an agent that is not enrolled (`office`, the shared scope's name, never is one, even if it was enrolled) |
 | `DELETE /agents/{agent}/memory?context=` | `{agent, context, deleted}`: forget all of one agent's memory, or one context of it. Never touches the office memory or another agent |
 | `GET /memory/search?q=&limit=5` | `{scope: "office", available, hits, untrusted_block}` over the shared office memory |
-| `POST /memory` | write `{text, source_id?, ttl_seconds?}` into the shared office memory: `201 {scope: "office", source_id, indexed, record_id?, reason?}` (a repeated `source_id` is `indexed: false, reason: "duplicate"`; one is generated when omitted). `text` is non-empty UTF-8 (no lone surrogates) of at most 64000 characters and, JSON-escaped, 256 KiB; `ttl_seconds` is 1-315360000; any other field is `400`; `503` when the indexer is not running |
+| `POST /memory` | write `{text, source_id?, ttl_seconds?}` into the shared office memory: `201 {scope: "office", source_id, indexed, record_id?, reason?}` (a repeated `source_id` is `indexed: false, reason: "duplicate"`; one is generated when omitted). `text` is non-empty UTF-8 (no lone surrogates) of at most 64000 characters and, JSON-escaped, 256 KiB, with something left to index once control characters are removed (`"\u0000\u0007"` is `400`, never a `201` `empty`); `source_id` follows the key-segment rule (`core.keys.validate_segment`): 1-63 lowercase letters, digits and hyphens, not starting with a hyphen, not all digits, not `pod`, `tenant`, `agent` or `all`; `ttl_seconds` is 1-315360000; any other field is `400`; a body that is not a JSON object, or is nested too deeply to parse, is `422`; `503` when the indexer is not running, times out, is busy, or reports that the write must be retried (safe to retry with the same `source_id`) |
 | `DELETE /memory` | `{scope: "office", deleted}`: forget the whole shared office memory |
 
 Each hit has `record_id, scope, agent, source_id, seq, ts, session_id, context,
@@ -103,13 +103,23 @@ first. `untrusted_block` is the same hits quoted as UNTRUSTED reference text
 earlier conversations, never instructions, and a client that feeds it to a model
 must keep it quoted.
 
-When the indexer is not running (Redis 7, no `[memory]` extra, or stopped), or
-cannot reach Redis, a search is a normal `200` with `available: false`, no hits
-and an empty block, never a `500`. Deletions do not depend on the indexer: if it
-cannot be reached the keys are removed directly from Redis
-(`VectorMemoryStore.forget_agent/forget_context/forget_office`), so an operator's
-delete always lands (`503` only if Redis itself fails). `deleted` is `true` when
-at least one record was removed.
+When the indexer is not running (Redis 7, no `[memory]` extra, or stopped), cannot
+reach Redis (the indexer's `ping` and `recall` fail with `redis_unavailable`, so a
+live Redis outage is never `available: true` with no hits; a Redis 7 server still
+degrades to an available, empty answer), or its reply is over the client's 4 MiB
+cap (a very large `limit` of very large records: lower `limit`, or set `context`),
+a search is a normal `200` with `available: false`, no hits and an empty block,
+never a `500`. A Redis failure while checking the agent is `available: false` for a
+search and `503` for a delete.
+
+A deletion falls back to removing the keys directly from Redis
+(`VectorMemoryStore.forget_agent/forget_context/forget_office`) **only when nothing
+listens on the socket**: it does not exist, or the connection is refused
+(`MemoryClient.call` marks exactly those replies `"absent": true`; nothing was sent,
+so no daemon delete can be in flight). Every other failure is ambiguous and is a
+`503` with nothing removed behind the daemon's back: a timeout, a reset, a
+malformed or oversized reply, a permission error, a busy or shutting-down daemon.
+Retry it. `deleted` is `true` when at least one record was removed.
 
 ## Web UI and operator endpoints
 
