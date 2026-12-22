@@ -219,9 +219,12 @@ of implying that an otherwise valid cross-board id does not exist. Coordinate
 with the assignee to return, cancel, or delete work in their custody.
 
 `office purge AGENT --cli {claude,codex,agy} [--profile ACCOUNT] --confirm AGENT`
-permanently deletes a *retired* agent's on-disk CLI session history, the
-deliberate complement to `hire --fresh` (which only ignores it) and to `let-go`
-(which leaves it so a later `--resume` works). It is irreversible, so:
+permanently deletes a *retired* agent's on-disk CLI session history and also
+performs a best-effort irreversible wipe of that agent's private vector memory
+(even when 0 on-disk session files exist), the deliberate complement to
+`hire --fresh` (which only ignores session history) and to `let-go` (which
+leaves on-disk session history so a later `--resume` works while triggering a
+best-effort private vector-memory wipe). It is irreversible, so:
 
 - It refuses while `AGENT` is still in the registry (let it go first: a live
   session may rewrite its own history), and refuses if the registry cannot be
@@ -243,6 +246,10 @@ deliberate complement to `hire --fresh` (which only ignores it) and to `let-go`
   if the file changed while it was being built, and fails with nothing removed
   after five tries. A line appended in the microseconds between the final check
   and the replace can still be lost; closing that needs agy's cooperation.
+- After purging on-disk session history, `purge` re-verifies under the `host`
+  delivery lock that `AGENT` is still retired before wiping its private vector
+  memory; if the agent was re-enrolled concurrently or enrollment cannot be
+  verified, the vector-memory wipe is skipped with a warning.
 - Not covered: `headless` agents' memory contexts (`lib/chat_memory.py`), a
   different store and a separate concern.
 
@@ -650,3 +657,20 @@ permission errors when creating `.venv` or editing files in-repo (#28).
 ## Usage report
 
 `usage_report.py` holds the data side of `office usage`: `collect_usage(r, pod, tenant, agent=None, since_dt=None)` returns `{rows, total_usd, headless}` and `headless_usage_rows` the native-counter rows. The CLI prints it; `GET /usage` in `modules/api` serves the same data, so the two cannot drift.
+
+## Long-term vector memory
+
+Four subcommands expose the shared `memory_indexer` daemon (`$H_MESH_RUN_DIR/memory.sock`, defaulting to `~/.h-mesh/run/<tenant>/memory.sock`):
+
+- `office recall QUERY [--limit N] [--scope agent|office|all] [--context CTX] [--json]`
+  Searches calling agent's own private memory (`--scope agent`), shared office memory (`--scope office`), or both (`--scope all`, default). Agent scope is bound strictly to `$AGENT_NAME`; one agent cannot query another agent's private scope. `--limit` is `1..50` (default `5`). Text output renders `format_untrusted_recall(hits)` (or `No matching memories.` / `Memory indexer unavailable.`); `--json` outputs `{"available": bool, "hits": [...], "untrusted_block": "..."}`. Exits `0` cleanly when the indexer is unavailable or no memories match, and non-zero on invalid arguments.
+- `office remember [TEXT] [--stdin] [--scope agent|office] [--source-id ID] [--context CTX] [--ttl SECONDS] [--json]`
+  Stores an explicit note or decision in the caller's own private memory (`--scope agent`, default) or shared office memory (`--scope office`). Generates a random `note-<hex>` `source_id` when `--source-id` is omitted; re-running with the same `--source-id` is idempotent (`duplicate`). Validates `--ttl` in `1..315360000`. Rejects empty text, text exceeding `64,000` characters (`MAX_TEXT_CHARS`), and JSON-encoded requests exceeding `256 KiB` (`MAX_REQUEST_BYTES`) before IPC rather than truncating, and exits non-zero when `memory_indexer` is unavailable or indexing fails.
+- `office memory-stats [--scope agent|office|all] [--json]`
+  Prints record, chunk, vector, and sequence counts for the caller's own private scope and/or shared office scope. Exits `0` cleanly with an unavailable status when the indexer is not running.
+- `office forget-memory [--scope agent|office] [--context CTX] [--yes] [--json]`
+  Permanently deletes memory from the caller's own private scope (`--scope agent`, optionally narrowed to one `--context`) or shared office scope (`--scope office`, **lead only** via the same advisory `lead` check as `office-add`/`coop-grant`; `--context` is refused with `--scope office`). Prompts on an interactive TTY unless `--yes` is passed, and fails closed without `--yes` in non-interactive mode. Calls `memory_indexer`'s `forget` RPC first so deletion serialises with in-flight indexing, and falls back directly to `VectorMemoryStore` over Redis only when `MemoryClient` proves connect-time daemon absence (`absent: true`, set exclusively on connect-time `FileNotFoundError`, `ConnectionRefusedError`, or `NotADirectoryError`); ambiguous/live-daemon states (`busy`, `shutting_down`, timeouts, resets, permission errors, malformed replies) fail closed without writing Redis directly, and any transient failure or queued `mem.queue` job may require re-running `forget-memory`.
+
+### Automatic cleanup on retire (`let-go`) and `purge`
+
+Both `StopAgent` handling in `modules/office/port.py` (`deliver_office`) and `office purge` (`modules/office/cli.py`) run a **best-effort** irreversible private vector memory wipe (`wipe_agent_vector_memory`) for the retired/purged agent after the lifecycle or session-history step succeeds (`purge` re-verifies retirement under the `host` delivery lock before wiping and runs even when 0 session files were found on disk). It tries `memory_indexer`'s `forget(agent=NAME)` RPC first and falls back directly to `VectorMemoryStore.forget_agent(NAME)` over Redis only when `MemoryClient` proves connect-time daemon absence (`absent: true`). Shared `office` memory is never touched, and uncertain daemon states or failures (Redis 7, busy/timed-out daemon, or transient Redis errors) are logged as warnings without failing retirement or purge. Because cleanup is best-effort and asynchronous `mem.queue` jobs may still be pending, transient failures or in-flight queue entries can require re-running `office purge` for that retired agent before rehiring the same agent name (`office forget-memory` acts only on the calling agent's own private memory, or shared `--scope office`, never another agent's private memory).
