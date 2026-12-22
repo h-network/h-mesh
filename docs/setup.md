@@ -131,6 +131,7 @@ The install makes the top-level `core`, `lib`, `modules`, and `services` package
 - `h-mesh-openshell-port AGENT` — direct OpenShell delivery-port invocation
 - `h-mesh-session` — the tmux control-mode session daemon
 - `h-mesh-tmux-reconciler` — the tmux registry reconciler daemon
+- `h-mesh-memory-indexer` — the shared vector-memory indexer daemon (also `h-mesh memory-indexer`; `h-mesh start` runs it only when the `[memory]` extra, a verified model and Redis 8 Vector Sets are present)
 - `h-mesh-watchdog` — the delivery and presence watchdog daemon
 - `h-mesh-tmux-port AGENT` — direct tmux delivery-port invocation
 - `h-mesh` — the unified command dispatcher (`h-mesh start`, `h-mesh upgrade`, ...)

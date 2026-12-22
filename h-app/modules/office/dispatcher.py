@@ -28,6 +28,9 @@ _SERVICE_ROUTES: dict[str, _Route] = {
     "headless-port": _Route(
         "run the headless port", "modules.headless.port", accepts_argv=True
     ),
+    "memory-indexer": _Route(
+        "run the shared vector-memory indexer", "services.memory_indexer"
+    ),
     "openshell-port": _Route(
         "run the OpenShell port", "modules.openshell.port", accepts_argv=True
     ),
