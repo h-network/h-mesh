@@ -20,10 +20,13 @@ from lib.paths import (
     build_pane_path, ensure_workdir_ownership, get_agent_workdir, get_workdir_root, resolve_venv_bin,
 )
 from lib.profile_env import (
+    agent_account_conflict_vars,
     claude_state_path,
     cli_config_dir,
+    effective_xdg_config_home,
     has_symlink_component,
     is_default_profile,
+    private_account_dir,
     private_default_dir,
     resolve_claude_profile_env,
 )
@@ -360,10 +363,7 @@ def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
     """
     try:
         config_path = claude_state_path(profile)
-        is_private = (
-            is_default_profile(profile)
-            and config_path.parent.parts[-4:] == ("h-agent", "accounts", "claude", "default")
-        )
+        is_private = private_account_dir("claude", profile) == config_path.parent
         if (
             config_path.is_symlink()
             or config_path.parent.is_symlink()
@@ -409,10 +409,7 @@ def ensure_codex_project_trusted(cwd: str, profile: str | None = None) -> None:
     try:
         codex_dir = cli_config_dir("codex", profile)
         config_path = codex_dir / "config.toml"
-        is_private = (
-            is_default_profile(profile)
-            and codex_dir.parts[-4:] == ("h-agent", "accounts", "codex", "default")
-        )
+        is_private = private_account_dir("codex", profile) == codex_dir
         if (
             codex_dir.is_symlink()
             or config_path.is_symlink()
@@ -493,6 +490,7 @@ def window_env(
     *,
     tenant: str = "default",
     cwd: str | None = None,
+    cli: str | None = None,
     profile: str | None = None,
     provider: dict | None = None,
     skip_permissions: bool | None = None,
@@ -536,7 +534,18 @@ def window_env(
     # lib/profile_env.py for the shared resolution logic (also used by the
     # headless port, which needs the same mapping for its own one-off
     # `h-agent run` calls).
-    profile_env = resolve_claude_profile_env(profile)
+    profile_env = resolve_claude_profile_env(
+        profile, cli=cli, has_local_provider=bool(provider),
+    )
+    if "AGENT_ACCOUNT" in profile_env:
+        # Unconditionally scrub every per-CLI conflict var: an already-running
+        # tmux server/session may carry stale credentials or config dirs even
+        # when the reconciler's own os.environ does not.
+        for conflict_var in agent_account_conflict_vars(cli):
+            env_vars[1:1] = ["-u", conflict_var]
+        env_vars.append(f"XDG_CONFIG_HOME={effective_xdg_config_home()}")
+    else:
+        env_vars[1:1] = ["-u", "AGENT_ACCOUNT"]
     env_vars.extend(f"{key}={value}" for key, value in profile_env.items())
 
     try:
@@ -1103,6 +1112,8 @@ def _seed_profile_dirs(profile: str | None) -> set[str]:
             if not _seed_profile_from_private_default(cli, priv_src, dst_dir):
                 failed.add(cli)
             continue
+        if private_account_dir(cli, profile) is not None:
+            continue
         if seed_profile_missing:
             continue
         try:
@@ -1667,7 +1678,7 @@ def create_window(
         return 0, "", ""
 
     if not command:
-        command = window_env(agent_name, tenant=tenant, cwd=cwd, profile=profile, log_file=log_file) + ["bash", "-il"]
+        command = window_env(agent_name, tenant=tenant, cwd=cwd, cli=cli, profile=profile, log_file=log_file) + ["bash", "-il"]
 
     args = ["new-window", "-t", f"{session_name}:", "-n", agent_name]
     if cwd:

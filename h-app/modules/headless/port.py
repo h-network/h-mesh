@@ -56,7 +56,11 @@ from lib.h_agent_contract import (
 )
 from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workdir
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
-from lib.profile_env import resolve_claude_profile_env
+from lib.profile_env import (
+    agent_account_conflict_vars,
+    effective_xdg_config_home,
+    resolve_claude_profile_env,
+)
 from lib.reply_correlation import record_delivered
 from lib.run_control import cancel_key
 from modules.tmux.ops import write_agent_guide
@@ -115,6 +119,7 @@ def _agent_provider(r, pod: str, tenant: str, agent: str) -> dict | None:
 def _build_env(
     r, pod: str, tenant: str, agent: str, profile: str | None, provider: dict | None,
     venv_bin: str | None = None,
+    cli: str | None = None,
 ) -> dict[str, str]:
     """Subprocess environment; this process's own ``os.environ`` is never touched.
 
@@ -132,7 +137,15 @@ def _build_env(
     env["POD"] = pod
     env["TENANT"] = tenant
     env["AGENT_NAME"] = agent
-    env.update(resolve_claude_profile_env(profile))
+    env.pop("AGENT_ACCOUNT", None)
+    profile_env = resolve_claude_profile_env(
+        profile, cli=cli, has_local_provider=bool(provider), environ=os.environ,
+    )
+    if "AGENT_ACCOUNT" in profile_env:
+        for conflict_var in agent_account_conflict_vars(cli):
+            env.pop(conflict_var, None)
+        env["XDG_CONFIG_HOME"] = str(effective_xdg_config_home(environ=os.environ))
+    env.update(profile_env)
     if provider:
         env["AGENT_PROVIDER_URL"] = provider["url"]
         if provider.get("token"):
@@ -674,7 +687,7 @@ def _run_headless_turn(
     else:
         stdin = prompt
 
-    env = _build_env(r, pod, tenant, agent, profile, provider)
+    env = _build_env(r, pod, tenant, agent, profile, provider, cli=cli)
     cwd, custom_cwd = cwd_info if cwd_info is not None else _agent_cwd(r, pod, tenant, agent)
     _seed_guide(r, pod, tenant, agent, cwd, custom_cwd, profile, cli)
 

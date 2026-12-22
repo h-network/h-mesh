@@ -210,7 +210,7 @@ class TmuxReconciler:
                     cmd_args = ["bash", "-il"]
                 cmd.extend(
                     window_env(
-                        initial_window, tenant=self.tenant, cwd=cwd, profile=profile, provider=provider,
+                        initial_window, tenant=self.tenant, cwd=cwd, cli=cli, profile=profile, provider=provider,
                         skip_permissions=skip_permissions, claude_tools=claude_tools, log_file=self.log_file,
                     )
                     + cmd_args
@@ -255,7 +255,7 @@ class TmuxReconciler:
     ) -> bool:
         cwd = get_agent_workdir(agent_name, cwd)
         env_args = window_env(
-            agent_name, tenant=self.tenant, cwd=cwd, profile=profile, provider=provider,
+            agent_name, tenant=self.tenant, cwd=cwd, cli=cli, profile=profile, provider=provider,
             skip_permissions=skip_permissions, claude_tools=claude_tools, log_file=self.log_file,
         )
 

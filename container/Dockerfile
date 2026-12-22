@@ -122,7 +122,7 @@ RUN url="${H_AGENT_INSTALLER_URL:-https://raw.githubusercontent.com/h-network/h-
     esac \
     && (curl -fsSL --globoff --url "$url" -o /tmp/h-agent-install.sh \
         || curl -fsSL --globoff --url "$url" -o /tmp/h-agent-install.sh)
-RUN H_AGENT_VERSION="$H_AGENT_VERSION" bash /tmp/h-agent-install.sh && rm -f /tmp/h-agent-install.sh && command -v h-agent
+RUN H_AGENT_VERSION="$H_AGENT_VERSION" H_AGENT_INSTALL_UI=0 bash /tmp/h-agent-install.sh && rm -f /tmp/h-agent-install.sh && command -v h-agent
 
 # ⚠ modules/tmux/ops.py's _seed_profile_dirs says outright: "Unprofiled
 # agents need nothing -- they read ~/.claude directly, which the image

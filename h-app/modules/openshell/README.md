@@ -129,21 +129,35 @@ Credentials are never placed in `create_sandbox(..., environment=...)`; they
 are scoped strictly to one `ExecSandbox` call:
 
 - Profile suffix rule: `(profile or "default").upper().replace("-", "_")`.
-- **Claude** (when no local `provider` is configured): reads
-  `CLAUDE_OAUTH_TOKEN_<SUFFIX>` and injects `CLAUDE_CODE_OAUTH_TOKEN` into the
-  single exec environment.
-- **Codex**, **agy**, and **grok** (when no local `provider` is configured):
-  read `CODEX_AUTH_JSON_<SUFFIX>`, `AGY_AUTH_JSON_<SUFFIX>`, or
-  `GROK_AUTH_JSON_<SUFFIX>`, write the credential file with `0600` permissions
-  immediately before exec (`/sandbox/.codex/auth.json`,
-  `/sandbox/.gemini/antigravity-cli/antigravity-oauth-token`, or
-  `/sandbox/.grok/auth.json`), and wipe it in a `finally` block afterward.
-- **Local provider**: when Redis `provider` is set, it is resolved by
-  `lib/provider_config.py` on every exec (runtime `provider-add` / `provider-rm`
-  are live; otherwise host `PROVIDER_<UPPER>_URL` -- required, a missing one
-  dead-letters pre-exec rather than falling back to vendor billing --
-  `_TOKEN`, `_MODEL`, and `_SMALL_MODEL`) and forwarded as `AGENT_PROVIDER_*`;
-  vendor credentials are not injected, and `--model` is omitted.
+- **Credential precedence** (highest to lowest):
+  1. **Local provider**: when Redis `provider` is set, it is resolved by
+     `lib/provider_config.py` on every exec (runtime `provider-add` /
+     `provider-rm` are live; otherwise host `PROVIDER_<UPPER>_URL` -- required,
+     a missing one dead-letters pre-exec rather than falling back to vendor
+     billing -- `_TOKEN`, `_MODEL`, and `_SMALL_MODEL`) and forwarded as
+     `AGENT_PROVIDER_*`; vendor credentials and `AGENT_ACCOUNT` are never
+     injected, and `--model` is omitted.
+  2. **Explicit staged credentials** (when no local `provider` is configured):
+     - **Claude**: reads `CLAUDE_OAUTH_TOKEN_<SUFFIX>` and injects
+       `CLAUDE_CODE_OAUTH_TOKEN` into the single exec environment (omitting
+       `AGENT_ACCOUNT`).
+     - **Codex**, **agy**, and **grok**: read `CODEX_AUTH_JSON_<SUFFIX>`,
+       `AGY_AUTH_JSON_<SUFFIX>`, or `GROK_AUTH_JSON_<SUFFIX>`, write the
+       credential file with `0600` permissions immediately before exec
+       (`/sandbox/.codex/auth.json`,
+       `/sandbox/.gemini/antigravity-cli/antigravity-oauth-token`, or
+       `/sandbox/.grok/auth.json`), set `CODEX_HOME=/sandbox/.codex` or
+       `GROK_HOME=/sandbox/.grok` (omitting `AGENT_ACCOUNT` so `h-agent` reads
+       the staged `auth.json` instead of its private default directory), and
+       wipe the file in a `finally` block afterward.
+  3. **Named unstaged `AGENT_ACCOUNT`**: when neither a local `provider` nor an
+     explicit staged credential applies and the agent's named `profile` resolves
+     to a validated `h-agent` private account, the exec receives
+     `AGENT_ACCOUNT=<profile>` (with conflicting vendor credential/endpoint vars
+     scrubbed and no host config paths leaked). Because `h-agent` executes
+     inside the OpenShell sandbox, using an unstaged named `AGENT_ACCOUNT`
+     requires a matching private account directory to exist inside the sandbox
+     itself (not merely on the host).
 - Every exec receives `AGENT_NAME=<agent>`, plus `GIT_CONFIG_SYSTEM=/sandbox/.h-mesh/git/<agent>.gitconfig`
   only after confirming the file exists and is readable inside the sandbox
   (seeding it atomically if absent and omitting `GIT_CONFIG_SYSTEM` on seed
