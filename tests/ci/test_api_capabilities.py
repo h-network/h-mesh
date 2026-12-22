@@ -38,7 +38,7 @@ def host_accounts():
 OPERATOR_OFFICE_GRANTS = [
     "overview", "agents_read", "agents_admin", "providers", "board_read", "board_write",
     "documents", "usage", "alerts", "messages_feed", "events_stream", "deliveries", "broadcast",
-    "offices", "coops", "terminal_watch",
+    "offices", "coops", "terminal_watch", "memory",
 ]
 OPERATOR_TARGET_GRANTS = {
     "headless": ["submit", "cancel", "contexts", "attachments"],
@@ -126,7 +126,8 @@ class CapabilitiesRouteTests(unittest.TestCase):
     def setUp(self):
         self.redis = FakeRedis()
         self.app = create_app(
-            settings=ApiSettings(pod=POD, tenant=TENANT, api_token=TOKEN), redis_client=self.redis
+            settings=ApiSettings(pod=POD, tenant=TENANT, api_token=TOKEN), redis_client=self.redis,
+            memory_socket="/nonexistent/memory.sock",  # no indexer: `memory.available` is false, whatever this host runs
         )
         self.token_id, self.coop = grant(self.redis, POD, TENANT, "coop-a")
         self.redis.registry["coop-a"] = "api"
@@ -153,6 +154,7 @@ class CapabilitiesRouteTests(unittest.TestCase):
             },
             "limits": OPERATOR_LIMITS,
             "accounts": HOST_ACCOUNTS,
+            "memory": {"available": False},
         })
 
     def test_cooperation_token_gets_a_narrowed_view(self):
@@ -177,6 +179,8 @@ class CapabilitiesRouteTests(unittest.TestCase):
             self.assertEqual(body[key], self.get(TOKEN)[1][key])
         self.assertNotIn(self.coop.rsplit(".", 1)[1], json.dumps(body))
         self.assertNotIn("accounts", body)  # the host's account inventory is the operator's alone
+        self.assertNotIn("memory", body)  # as is the memory indexer's state, and no `memory` grant either
+        self.assertNotIn("memory", body["grants"]["office_grants"])
         self.assertNotIn("work", json.dumps(body))
         # GET-only: other methods never reach a handler (the router answers 405 before any auth)
         for token in (self.coop, TOKEN):
@@ -274,7 +278,7 @@ class AgentDetailTests(unittest.TestCase):
         bob = details["bob"]
         self.assertEqual((bob["agent"], bob["port_type"], bob["cli"], bob["provider"]), ("bob", "headless", "claude", "local"))
         self.assertEqual(sorted(bob), sorted([
-            "agent", "port_type", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities",
+            "agent", "port_type", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities", "context",
         ]))
         self.assertEqual(details["api"]["cli"], None)
         self.assertEqual(details["api"]["provider"], None)
@@ -721,6 +725,16 @@ class PureAccountBuilderTests(unittest.TestCase):
             coop={"kinds": ["Message"]}, accounts={"claude": ["default", "work"]}, **self.OFFICE,
         )
         self.assertNotIn("accounts", coop)
+
+    def test_memory_availability_is_operator_only_and_absent_unless_given(self):
+        self.assertNotIn("memory", capabilities.capabilities_response(coop=None, **self.OFFICE))  # as before
+        self.assertEqual(capabilities.capabilities_response(coop=None, memory_available=True, **self.OFFICE)["memory"], {"available": True})
+        self.assertEqual(capabilities.capabilities_response(coop=None, memory_available=False, **self.OFFICE)["memory"], {"available": False})
+        for flag in (None, True, False):
+            coop = capabilities.capabilities_response(coop={"kinds": ["Message"]}, memory_available=flag, **self.OFFICE)
+            self.assertNotIn("memory", coop)
+        self.assertIn("memory", capabilities.OPERATOR_OFFICE_GRANTS)
+        self.assertNotIn("memory", capabilities.grants({"kinds": ["Message"]})["office_grants"])
 
     def test_names_are_sorted_deduplicated_and_default_first(self):
         body = capabilities.capabilities_response(

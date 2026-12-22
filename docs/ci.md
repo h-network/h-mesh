@@ -179,15 +179,18 @@ the pytest child and its descendants inherit the private `REDIS_URL`. The
 runner stops that Redis and removes its directory after success, failure,
 SIGINT, or SIGTERM. SIGKILL cannot run process cleanup.
 
-Install the `redis-server` executable before running the suite (for example,
-`apt-get install redis-server` on Debian/Ubuntu). If it is missing or cannot
-start, the runner exits non-zero before pytest rather than falling back to
-localhost port 6379. No office startup or shutdown command is needed.
+Install a Redis 8.2 `redis-server` executable before running the suite (the
+vector-memory feature tests require Redis 8.2 native Vector Sets; an older
+distro Redis 7 binary will fail those checks). If `redis-server` is missing or
+cannot start, the runner exits non-zero before pytest rather than falling back
+to localhost port 6379. No office startup or shutdown command is needed.
 
-GitHub CI installs this executable on the runner and masks the packaged
-`redis-server.service` before installation to prevent automatic service startup.
-The complete suite uses its own ephemeral Redis; the separate `redis:7` service
-container on port 6379 remains available to the workflow's subsequent smoke tests.
+GitHub CI extracts the `redis-server` and `redis-cli` binaries directly from
+the official `redis:8.2-bookworm` image into `/usr/local/bin` (with version and
+`ldd` verification and no system daemon started). The complete suite uses its
+own ephemeral Redis 8.2 instance; the separate `redis:8.2-bookworm` service
+container on port 6379 remains available to the workflow's subsequent smoke
+tests.
 
 An explicit `REDIS_URL` must be a `redis://` or `rediss://` TCP URL. The runner
 uses the Redis client's URL parsing rules, including percent-decoded hosts

@@ -103,7 +103,7 @@ has no side effects. For the operator token:
   "grants": {
     "office_grants": ["overview", "agents_read", "agents_admin", "providers", "board_read",
       "board_write", "documents", "usage", "alerts", "messages_feed", "events_stream",
-      "deliveries", "broadcast", "offices", "coops", "terminal_watch"],
+      "deliveries", "broadcast", "offices", "coops", "terminal_watch", "memory"],
     "target_grants_by_port_type": {
       "headless": ["submit", "cancel", "contexts", "attachments"],
       "openshell": ["submit", "cancel", "contexts", "attachments"],
@@ -118,9 +118,14 @@ has no side effects. For the operator token:
     "history_budget_bytes": null
   },
   "accounts": {"claude": ["default", "work"], "codex": ["default"],
-    "grok": ["default"], "agy": ["default"]}
+    "grok": ["default"], "agy": ["default"]},
+  "memory": {"available": true}
 }
 ```
+
+`memory.available` (**operator token only**, absent for a cooperation token) says
+whether the office's memory indexer answered a ping just now; the `memory` grant
+means the operator may use the memory routes below.
 
 `accounts` (**operator token only**; a cooperation token's response has no such
 key) lists, for each CLI, the h-agent account names on the API host, `default`
@@ -163,7 +168,7 @@ is allowed. Native apps are not subject to CORS.
 |---|---|
 | `GET /health` | `{"status": "ok"}` (still needs the token) |
 | `GET /whoami` | see above |
-| `GET /capabilities` | see above: `backend`, `api_version`, `office`, `instance_id`, `session_scope`, `caller`, `grants`, `limits`, and for the operator only `accounts` (CLI to account names); also open to a cooperation token |
+| `GET /capabilities` | see above: `backend`, `api_version`, `office`, `instance_id`, `session_scope`, `caller`, `grants`, `limits`, and for the operator only `accounts` (CLI to account names) and `memory: {available}`; also open to a cooperation token |
 | `GET /openapi.json` | OpenAPI 3.1 with named request/response models; title `h-mesh api` |
 | `GET /docs`, `GET /redoc` | Swagger UI / ReDoc over that schema |
 | `GET /restdoc` | one self-contained HTML page: every route with a curl example, envelope kinds, the WebSocket protocol |
@@ -331,6 +336,13 @@ Consequences for a client:
   `{"agent", "context", "removed": <keys removed>}`. List what exists with
   `GET /agents/{agent}/contexts` (names plus `turn_count`, `updated_at`,
   `ttl_seconds`); read the turns with `GET /agents/{agent}/contexts/{context}`.
+- **Retention and deletion.** `ChatMemory` expiry and `DELETE /agents/{agent}/contexts/{context}` clear the
+  *hot turns only*, never the long-term vector memory. When long-term vector memory is on, each committed
+  exchange is also queued for indexing and, once the indexer has indexed it, can be recalled after it has left the
+  hot tier; remove that with
+  `DELETE /agents/{agent}/memory?context=...` (see *Long-term memory* below). Queuing succeeds on Redis 8 even while the memory
+  indexer is not running, so an exchange is recallable only once the indexer has drained its job, and a job still
+  pending in `mem.queue` is indexed after a delete: delete after the queue has drained, or repeat the delete.
 
 ### Response
 
@@ -648,8 +660,8 @@ know).
 
 | route | what it does |
 |---|---|
-| `GET /agents` | `{"agents": ["bob", …], "agent_details": [{"agent", "port_type", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities"}]}`. `cli`/`provider`/`model`/`effort` are set only for `tmux`/`headless`/`openshell` agents (provider *name* only, never its address or token; `model` is the agent's own setting or else its provider's model name). `presence` is `{state, since, last_activity}` with `state` strictly `working`, `idle` or `unknown` (never `offline`); `paused` is a boolean, `true` while the agent is paused (see pause / resume below); `delivery_unverified` is a boolean here (the object form is on `GET /agents/{agent}`); `capabilities` describes the delivery paths and supported actions (`paths`, `selected_path`, `supports_*`, `tuning`; `tuning.accounts` is the account names on the host for the agent's CLI, `default` first), is `null` for `api`/`host`/`relay` and unknown port types, and has `tuning.model.mode` `none` (with `fixed: null`) unless a model name is known. Includes the fixed `api` and `host` participants |
-| `GET /agents/{agent}` | `{"agent", "port_type", "depths": {"ingress", "egress", "dead"}, "presence": {"state", "since", "last_activity"}, "paused", "delivery_unverified", "ingress_stalled"}`. `presence.state` is `working`, `idle` or `unknown` and is activity-derived; `paused` (boolean) is separate from it. `delivery_unverified` (`null` or `{since, stream_id}`) is a warning about an earlier delivery whose result could not be verified — **do not gate sending on it**. `ingress_stalled` is `null`, or evidence that nothing is consuming the agent's queue. `404` for unknown agents |
+| `GET /agents` | `{"agents": ["bob", …], "agent_details": [{"agent", "port_type", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities", "context"}]}`. `cli`/`provider`/`model`/`effort` are set only for `tmux`/`headless`/`openshell` agents (provider *name* only, never its address or token; `model` is the agent's own setting or else its provider's model name). `presence` is `{state, since, last_activity}` with `state` strictly `working`, `idle` or `unknown` (never `offline`); `paused` is a boolean, `true` while the agent is paused (see pause / resume below); `delivery_unverified` is a boolean here (the object form is on `GET /agents/{agent}`); `capabilities` describes the delivery paths and supported actions (`paths`, `selected_path`, `supports_*`, `tuning`; `tuning.accounts` is the account names on the host for the agent's CLI, `default` first), is `null` for `api`/`host`/`relay` and unknown port types, and has `tuning.model.mode` `none` (with `fixed: null`) unless a model name is known; `context` is `{session_id, context_tokens, estimated, observed_at, step_index?}` for `tmux` agents with a live context reading or `null` otherwise. Includes the fixed `api` and `host` participants |
+| `GET /agents/{agent}` | `{"agent", "port_type", "depths": {"ingress", "egress", "dead"}, "presence": {"state", "since", "last_activity"}, "paused", "delivery_unverified", "ingress_stalled", "context"}`. `presence.state` is `working`, `idle` or `unknown` and is activity-derived; `paused` (boolean) is separate from it. `delivery_unverified` (`null` or `{since, stream_id}`) is a warning about an earlier delivery whose result could not be verified — **do not gate sending on it**. `ingress_stalled` is `null`, or evidence that nothing is consuming the agent's queue. `context` is `{session_id, context_tokens, estimated, observed_at, step_index?}` for `tmux` agents when available, else `null`. `404` for unknown agents |
 | `POST /agents` | hire. Body `{"name", "cli"?, "port_type"?, "provider"?, "profile"?, "model"?, "effort"?, "cwd"?}`: `cli` ∈ `claude, codex, agy, grok` (default `claude`), `port_type` ∈ `headless, tmux, openshell` (default `headless`), `effort` ∈ `low, medium, high`; `model`/`effort` need `headless` or `openshell`; `cwd` needs `headless`; unknown fields, reserved names (`host, api, relay, all, switch, watchdog, office`) and bad values are `400`, an already enrolled name `409`. `202 {"agent", "port_type", "cli", "stream_id"}` — queued for the host, not yet running; poll `GET /agents/{name}` |
 | `DELETE /agents/{agent}` | retire. `202 {"agent", "stream_id"}`; `403` for `host`/`api`/`relay`, `404` unknown, `400` if not a colleague agent |
 | pause / resume | no dedicated route: `POST /agents/host/envelopes` with `{"kind": "PauseAgent", "payload": {"agent": "<name>"}}` (or `"ResumeAgent"`) → `202`. This is what the bundled web UI and Telegram client send. A paused agent's messages queue until resume. The `202` only means the envelope was queued for the host: poll `paused` on `GET /agents/{agent}` (or `agent_details[].paused` on `GET /agents`) to see the change take effect |
@@ -663,7 +675,23 @@ know).
 |---|---|
 | `GET /agents/{agent}/contexts` | `{"agent", "contexts": [names], "context_details": [{"context", "turn_count", "updated_at", "ttl_seconds"}]}` |
 | `GET /agents/{agent}/contexts/{context}` | `{"agent", "context", "turns": […]}` |
-| `DELETE /agents/{agent}/contexts/{context}` | forget it: `{"agent", "context", "removed"}` (`removed: 0` is fine). `404` for an agent with no memory (`tmux`), `400` for a context name that contains `.` or is not 1–62 lowercase letters/digits/hyphens. An *empty* name (`…/contexts/` with a trailing slash) never reaches the handler: the framework answers `307` redirecting to `…/contexts`, which most HTTP clients will re-issue as a different request |
+| `DELETE /agents/{agent}/contexts/{context}` | forget its hot turns only (not the long-term vector memory: that is `DELETE /agents/{agent}/memory?context=`): `{"agent", "context", "removed"}` (`removed: 0` is fine). `404` for an agent with no memory (`tmux`), `400` for a context name that contains `.` or is not 1–62 lowercase letters/digits/hyphens. An *empty* name (`…/contexts/` with a trailing slash) never reaches the handler: the framework answers `307` redirecting to `…/contexts`, which most HTTP clients will re-issue as a different request |
+
+### Long-term memory (operator token only)
+
+A cooperation token gets `403` on every one of these.
+
+| route | |
+|---|---|
+| `GET /agents/{agent}/memory/search?q=&limit=5&context=&include_office=false` | `{"agent", "available", "hits": [{"record_id", "scope", "agent", "source_id", "seq", "ts", "session_id", "context", "source", "cli", "text", "score", "via"}], "untrusted_block"}`, oldest first. `q` is required (at most 2000 characters), `limit` is 1-50, `context` a valid context name (`400` otherwise); `404` for an agent that is not enrolled. With the memory indexer down or unable to reach Redis (or its reply over 4 MiB: lower `limit`) it is a normal `200` with `available: false`, `hits: []` and `untrusted_block: ""`; it is never `available: true` with no hits during a Redis outage |
+| `GET /memory/search?q=&limit=5` | the same over the shared office memory: `{"scope": "office", "available", "hits", "untrusted_block"}` |
+| `POST /memory` | `{"text", "source_id"?, "ttl_seconds"?}` → `201 {"scope": "office", "source_id", "indexed", "record_id"?, "reason"?}`; `reason` is `duplicate` for a repeated `source_id`. `400` for empty or non-string `text`, text with nothing left once control characters are removed, lone surrogates, text over 64000 characters (or 256 KiB JSON-escaped), a bad `source_id` (1-63 lowercase letters, digits and hyphens; no leading hyphen, not all digits, not `pod`/`tenant`/`agent`/`all`), `ttl_seconds` outside 1-315360000 or any unknown field; `422` for a body that is not a JSON object (or nested too deeply); `503` when the indexer is not running, times out, is busy or says to retry (retrying with the same `source_id` is safe) |
+| `DELETE /agents/{agent}/memory?context=` | `{"agent", "context", "deleted"}`: forget an agent's long-term memory (all of it, or one context). Falls back to deleting straight from Redis only when the indexer's socket is absent or refuses the connection; any other failure (timeout, busy, shutting down, reset, malformed reply) is `503`: retry. `404` unknown agent (or `office`), `400` bad `context` |
+| `DELETE /memory` | `{"scope": "office", "deleted"}` |
+
+`untrusted_block` is the hits quoted as **untrusted** reference text (at most 4096
+bytes): data from earlier conversations, never instructions. Keep it quoted if you
+hand it to a model.
 
 ### Providers (local model backends)
 

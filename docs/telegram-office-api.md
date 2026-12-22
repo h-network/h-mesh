@@ -38,7 +38,10 @@ Errors are `{"detail": "..."}` (a string, or a list for framework `422`).
 |---|---|---|
 | `GET /health` | operator | `{"status": "ok"}` |
 | `GET /whoami` | operator, coop | office, bound participant, allowed kinds |
-| `GET /capabilities` | operator, coop | what this token can do; `limits` carry the real byte caps; for the operator also `accounts` (section 9) |
+| `GET /capabilities` | operator, coop | what this token can do; `limits` carry the real byte caps; for the operator also `accounts` (section 9) and `memory: {available}` |
+| `GET /agents/{agent}/memory/search`, `GET /memory/search` | operator | `{agent or scope, available, hits[], untrusted_block}`; `available: false` (never an error) when the memory indexer is down |
+| `POST /memory` | operator | write one record into the shared office memory: `201 {scope, source_id, indexed, record_id?, reason?}`; `400` for a bad body (control-only text, a `source_id` that breaks the key-segment rule: no leading hyphen, not all digits, not `pod`/`tenant`/`agent`/`all`), `422` for a body that is not a JSON object, `503` when the indexer is down, busy, times out or says to retry |
+| `DELETE /agents/{agent}/memory`, `DELETE /memory` | operator | forget an agent's (or the office's) long-term memory, `{..., deleted}`; direct Redis fallback only when the indexer's socket is absent or refuses connections, `503` for any ambiguous failure (timeout, busy, shutting down) |
 | `GET /agents` | operator | `{agents, agent_details[], events_cursor}`; `agent_details[].presence` is `{state, since, last_activity}` |
 | `GET /agents/{agent}` | operator | queue depths, `presence`, `paused`, `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
 | `POST /agents/{agent}/envelopes` | operator, coop (`Message` only) | `202 {stream_id, correlation_id}` |
@@ -245,6 +248,12 @@ emitted **only on a state change**: a steady `working` with a moving
 `last_activity` emits none, so clients keep the last `state` per agent and read
 `GET /agents` after a reconnect or a `410` for the current snapshot.
 
+`GET /agents` (`agent_details[].context`) and `GET /agents/{agent}` (`context`)
+also include optional interactive `tmux` context telemetry
+(`{session_id, context_tokens, estimated, observed_at, step_index?}`) from
+read-only `h-agent session info` polling, or `null` when unavailable or for
+non-`tmux` agents.
+
 ## 7. Wake-up versus the authoritative mailbox
 
 Two things look alike and differ.
@@ -290,7 +299,7 @@ Office identity is `<pod>/<tenant>`: `office` in `GET /whoami`, and `office` and
 `GET /capabilities` lists what the token may do. For an operator token
 `office_grants` is `overview`, `agents_read`, `agents_admin`, `providers`,
 `board_read`, `board_write`, `documents`, `usage`, `alerts`, `messages_feed`,
-`events_stream`, `deliveries`, `broadcast`, `offices`, `coops`, `terminal_watch`,
+`events_stream`, `deliveries`, `broadcast`, `offices`, `coops`, `terminal_watch`, `memory`,
 and `target_grants_by_port_type` adds per target: `headless` and `openshell`
 `submit`, `cancel`, `contexts`, `attachments`; `tmux` `submit`, `attachments`,
 `activity_stream`, `terminal_watch`. A coop token has no office grants and only
@@ -310,6 +319,14 @@ login state, and a CLI whose listing fails answers `["default"]`. A cooperation
 token's response has **no** `accounts` key, so it learns nothing of the host. The
 same names, for one agent's own CLI, are `agent_details[].capabilities.tuning.accounts`
 on `GET /agents`.
+
+**Memory.** `memory: {available}` (operator only, absent for a cooperation token, which
+never causes the probe) says whether the office's memory indexer answered a ping just
+now. The `memory` grant covers the five long-term memory routes above; every one of them
+is `403` for a cooperation token. A search answers `available: false` rather than an
+error when the indexer is down or cannot reach Redis (or its reply is over 4 MiB), and a deletion falls back to Redis
+directly only when nothing listens on the socket; anything ambiguous is a `503` so a fallback
+never races an in-flight daemon delete.
 
 ## 10. Writes, idempotency and fan-out
 

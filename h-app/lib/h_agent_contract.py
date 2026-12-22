@@ -1,7 +1,9 @@
 """Pure helpers for the ``h-agent run`` headless contract.
 
 Pinned to h-network/h-agent ``h-agent-dev/middleware`` @ afec06a
-(docs/run.md, docs/sessions.md). Nothing here touches Redis, the
+(docs/run.md, docs/sessions.md), plus the three optional context metrics of
+658f5537 (``history_bytes_included``, ``rendered_prompt_bytes``,
+``context_tokens``), which an older h-agent simply omits. Nothing here touches Redis, the
 environment or a subprocess, so any port that shells out to
 ``h-agent run`` (``modules/headless/port.py`` today, OpenShell later) can
 share one implementation of the argv, the structured stdin and the JSON
@@ -132,6 +134,11 @@ class HeadlessResult:
     history_truncated: bool | None = None
     error: dict | None = None
     stderr: str = field(default="", repr=False)
+    # h-agent 658f5537 (PR #46) context metrics; None for an older h-agent that omits them. Last, so the
+    # positional order of every earlier field is unchanged.
+    history_bytes_included: int | None = None
+    rendered_prompt_bytes: int | None = None
+    context_tokens: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -186,6 +193,20 @@ _OPTIONAL_TYPES = {
 
 def _is_type(value: object, kind: type) -> bool:
     return isinstance(value, kind) and (kind is bool or not isinstance(value, bool))
+
+
+# h-agent 658f5537 context metrics: each is advisory, so a value that is not a non-negative
+# integer (a bool, a float, a string, a negative) reads as absent and never fails the run.
+_METRIC_KEYS = ("history_bytes_included", "rendered_prompt_bytes", "context_tokens")
+
+
+def _metric(obj: dict, key: str) -> int | None:
+    value = obj.get(key)
+    return value if _is_type(value, int) and value >= 0 else None
+
+
+def _metrics(obj: dict) -> dict[str, int | None]:
+    return {key: _metric(obj, key) for key in _METRIC_KEYS}
 
 
 def _opt(obj: dict, key: str, kind: type | tuple) -> object | None:
@@ -273,6 +294,7 @@ def parse_json_result(
         usage_is_incomplete=_opt(obj, "usage_is_incomplete", bool),
         history_turns_included=_opt(obj, "history_turns_included", int),
         history_truncated=_opt(obj, "history_truncated", bool),
+        **_metrics(obj),
         error=error,
         stderr=stderr,
     )
@@ -335,7 +357,9 @@ def live_event(event: dict) -> dict:
 
     Only ``run_id``, ``provider``, ``sequence``, ``type`` and a whitelist of
     per-type fields survive: draft ``text`` (cut), ``tool`` / ``call_id``,
-    terminal ``status`` / ``duration_ms`` / ``usage`` and a failure's
+    terminal ``status`` / ``duration_ms`` / ``usage`` / the context metrics
+    (``history_bytes_included``, ``rendered_prompt_bytes``, ``context_tokens``,
+    each only when a non-negative integer) and a failure's
     ``error.code`` / ``message`` / ``exit_code``. Tool arguments, raw output,
     the terminal ``response`` and anything else are dropped.
     """
@@ -361,6 +385,7 @@ def live_event(event: dict) -> dict:
             out["duration_ms"] = event["duration_ms"]
         if isinstance(event.get("usage"), dict):
             out["usage"] = event["usage"]
+        out.update({key: value for key, value in _metrics(event).items() if value is not None})
         error = event.get("error")
         if isinstance(error, dict):
             safe = {"code": _short(error.get("code")), "message": _short(error.get("message"), 500)}
@@ -429,6 +454,8 @@ class StreamAccumulator:
             usage=usage if isinstance(usage, dict) else result.usage,
             usage_is_incomplete=_opt(terminal, "usage_is_incomplete", bool) if terminal else result.usage_is_incomplete,
             duration_ms=duration if _is_type(duration, int) and duration >= 0 else result.duration_ms,
+            **{key: getattr(result, key) if getattr(result, key) is not None else value
+               for key, value in _metrics(terminal).items()},
         )
 
     def finalize(self, returncode: int, stderr: str = "") -> HeadlessResult:
@@ -451,7 +478,7 @@ class StreamAccumulator:
                 duration_ms=duration if _is_type(duration, int) and duration >= 0 else None,
                 usage=usage if isinstance(usage, dict) else None,
                 usage_is_incomplete=_opt(terminal, "usage_is_incomplete", bool),
-                stderr=stderr,
+                stderr=stderr, **_metrics(terminal),
                 # Fixed text: the declared value is arbitrary data and is not echoed.
                 error={"code": "invalid_result", "message": "terminal status is missing or does not match its event type"},
             )
@@ -465,6 +492,8 @@ class StreamAccumulator:
                 returncode=returncode, status="failed", run_id=result.run_id, provider=result.provider,
                 duration_ms=result.duration_ms, usage=result.usage,
                 usage_is_incomplete=result.usage_is_incomplete, stderr=stderr,
+                history_bytes_included=result.history_bytes_included,
+                rendered_prompt_bytes=result.rendered_prompt_bytes, context_tokens=result.context_tokens,
                 error={"code": "invalid_result", "message": "run.completed with a non-zero exit"},
             )
         return result

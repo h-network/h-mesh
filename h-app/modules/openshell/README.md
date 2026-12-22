@@ -83,9 +83,44 @@ local provider endpoint) whenever setting a custom policy, for example:
   "run_as_user": "sandbox",
   "run_as_group": "sandbox",
   "network_allow": {
-    "inference": [
-      {"host": "api.anthropic.com", "port": 443, "protocol": "https"}
-    ]
+    "inference": {
+      "endpoints": [
+        {"host": "api.anthropic.com", "port": 443}
+      ],
+      "binaries": ["/**"]
+    }
+  }
+}
+```
+
+Omit `protocol` on port-443 HTTPS endpoints for L4 TLS passthrough (OpenShell
+v0.1.12 rejects `protocol: "https"` as unknown; use `protocol: "rest"` only
+when L7 HTTP/REST inspection is intended). Each entry in `network_allow`
+accepts either the legacy list of endpoint dicts or a rule object
+`{"endpoints": [...], "binaries": [...]}` (where each binary entry is a path
+string like `"/usr/bin/curl"` or `"/**"`, or `{"path": "..."}`). On
+**OpenShell v0.1.12+**, Landlock/netfilter rejects outbound connections with
+`EACCES` unless `binaries` is populated on the matching `NetworkPolicyRule`.
+For a plaintext **local HTTP provider** on v0.1.12 (with the OpenShell `0.1.x`
+SDK, which exposes the `NETWORK_TLS_MODE_SKIP` enum value on `NetworkEndpoint.tls`),
+specify a hostname together with `protocol: "rest"`,
+`tls: "NETWORK_TLS_MODE_SKIP"`, `allowed_ips`, and `binaries`:
+
+```json
+{
+  "network_allow": {
+    "local_llm": {
+      "endpoints": [
+        {
+          "host": "local-llm",
+          "port": 8000,
+          "protocol": "rest",
+          "tls": "NETWORK_TLS_MODE_SKIP",
+          "allowed_ips": ["172.16.0.11"]
+        }
+      ],
+      "binaries": ["/**"]
+    }
   }
 }
 ```
@@ -136,7 +171,11 @@ are scoped strictly to one `ExecSandbox` call:
      a missing one dead-letters pre-exec rather than falling back to vendor
      billing -- `_TOKEN`, `_MODEL`, and `_SMALL_MODEL`) and forwarded as
      `AGENT_PROVIDER_*`; vendor credentials and `AGENT_ACCOUNT` are never
-     injected, and `--model` is omitted.
+     injected, and `--model` is omitted. For `claude`, `codex`, and `grok`,
+     the exec also receives the sandbox-local config home
+     (`CLAUDE_CONFIG_DIR=/sandbox/.claude`, `CODEX_HOME=/sandbox/.codex`, or
+     `GROK_HOME=/sandbox/.grok` -- never a host path) so upstream `h-agent`
+     skips `h_agent_account.py prepare` under OpenShell's Landlock sandbox.
   2. **Explicit staged credentials** (when no local `provider` is configured):
      - **Claude**: reads `CLAUDE_OAUTH_TOKEN_<SUFFIX>` and injects
        `CLAUDE_CODE_OAUTH_TOKEN` into the single exec environment (omitting
@@ -242,6 +281,23 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   `completed` success (`HeadlessResult.ok`). Failed, cancelled, malformed, or
   contradictory runs preserve raw `usage` and dead-letter cleanly without
   committing, recording delivery provenance, or sending a reply.
+- **Long-term memory (vector memory)**: for a `context` turn the port, on the
+  office host (nothing is added to the sandbox, its image or `network_allow`),
+  (1) asks the shared memory indexer (`lib/port_memory.py`) for the agent's older
+  exchanges of THIS `context` that the hot buffer no longer holds and prepends
+  them to the prompt as one quoted, untrusted `[Recalled memory ...]` block
+  (top 3, at most 4 KiB, scoped strictly to this agent and context, 0.15 s
+  connect / 1 s read / 1.2 s for the whole call, skipped silently when the daemon is down; never part of
+  `history`, and the raw `text` is what `ChatMemory` commits);
+  (2) after the commit, queues the exchange on `mem.queue` for indexing
+  (`source_id` = `s<stream_id>`, only for a newly committed exchange); (3) opt-in rollover: with
+  `HEADLESS_ROLLOVER_TOKENS=N` (`context_tokens >= N`) or
+  `HEADLESS_ROLLOVER_BYTES=N` (`history_bytes_included`, else
+  `rendered_prompt_bytes`, both optional h-agent `658f5537` metrics) the hot
+  buffer is trimmed to the newest 2 exchanges, only after the exchange was
+  committed and queued. A stateless turn does none of this.
+  `H_MESH_MEMORY_ENABLED=0` disables all three; `H_MESH_PORT_MEMORY_RECALL=0`
+  disables recall only. Rollover is not an instant-recovery guarantee: the exchange is queued with `XADD`, which succeeds on Redis 8 even when `memory_indexer` is not running (jobs wait in `mem.queue`, capped at 10,000 entries, and are indexed once the daemon runs), so a turn trimmed from the hot buffer is recallable only after the indexer has drained its job. Retention and deletion: hot `ChatMemory` turns expire on their TTL (at most 24 h) and `DELETE /agents/{agent}/contexts/{context}` clears hot turns ONLY; the long-term vector memory of a context is removed with `DELETE /agents/{agent}/memory?context=...`, and a job still pending in `mem.queue` is indexed after such a delete, so let the queue drain first (or repeat the delete).
 - **`ListContexts`**: replies with `{"contexts": [...]}` from
   `ChatMemory.list_chat_ids()`.
 - **`Command`**, **`Attachment`**, and **`AddTicket`**: `Command` sends raw

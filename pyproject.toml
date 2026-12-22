@@ -20,6 +20,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+memory = [
+  "numpy>=2,<3",
+  "onnxruntime>=1.20,<2",
+  "tokenizers>=0.20,<1",
+]
 test = ["pytest>=8,<9"]
 
 [project.scripts]
@@ -33,6 +38,7 @@ h-mesh-switch = "core.service:main"
 h-mesh-tmux-port = "modules.tmux.port:main"
 h-mesh-tmux-reconciler = "services.tmux_reconciler:main"
 h-mesh-watchdog = "services.watchdog:main"
+h-mesh-memory-indexer = "services.memory_indexer:main"
 h-mesh-office = "modules.office.cli:main"
 h-mesh-clone-to-all = "modules.office.cli:clone_to_all_entrypoint"
 h-mesh-upgrade = "services.upgrade:main"

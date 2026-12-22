@@ -93,6 +93,42 @@ return 1
 """
 
 
+# Keep only the newest `keep` indexed turns of one chat: delete the older turn keys and their index entries.
+# KEYS: index   ARGV: keep   Returns the number of turns removed. Dedup markers are never touched.
+_TRIM_HOT = """
+-- chat memory trim hot v1
+local keep = tonumber(ARGV[1])
+if keep == nil or keep ~= math.floor(keep) or keep < 0 then
+    return redis.error_reply('ERR invalid keep_count')
+end
+local index_type = redis.call('TYPE', KEYS[1])['ok']
+if index_type == 'none' then
+    return 0
+end
+if index_type ~= 'zset' then
+    return redis.error_reply('WRONGTYPE index key is not a sorted set')
+end
+local doomed = redis.call('ZRANGE', KEYS[1], 0, -(keep + 1))
+-- Preflight EVERY doomed member before anything is deleted: only this chat's own turn keys
+-- (ARGV[2] .. decimal ts_ns) may go; a foreign member (a dedup key, another chat's key...) aborts the
+-- whole trim with no mutation.
+local turn_prefix = ARGV[2]
+for _, key in ipairs(doomed) do
+    if string.sub(key, 1, #turn_prefix) ~= turn_prefix
+        or not string.match(string.sub(key, #turn_prefix + 1), '^%d+$') then
+        return redis.error_reply('ERR index holds a member that is not a turn key of this chat')
+    end
+end
+for _, key in ipairs(doomed) do
+    redis.call('DEL', key)
+end
+if #doomed > 0 then
+    redis.call('ZREMRANGEBYRANK', KEYS[1], 0, -(keep + 1))
+end
+return #doomed
+"""
+
+
 def _check_segment_id(name: str, value: str) -> None:
     # chat_id / stream_id become dot-composed key segments: a "." inside one
     # would let forget("a") glob-match the keys of chat "a.sb". commit_exchange
@@ -268,6 +304,25 @@ class ChatMemory:
             "" if hot_keep_count is None else hot_keep_count,
         )
         return int(result) == 1
+
+    def trim_hot(self, chat_id: str, keep_count: int) -> int:
+        """Keep only the newest `keep_count` turns of `chat_id` in the hot buffer; return how many were removed.
+
+        The older turns' keys are deleted along with their index entries, atomically (one Lua
+        script). Dedup markers are NOT touched, so a retried `stream_id` still does not commit
+        twice. Idempotent: a chat with `keep_count` turns or fewer (or none) removes nothing. Every
+        doomed index member is checked first against this chat's turn-key prefix plus a decimal
+        `ts_ns`; if any is foreign (a dedup key, another chat's key) the script errors
+        (`ResponseError`) and nothing at all is deleted or unindexed.
+        `keep_count` counts turns, two per exchange; an odd count may leave the oldest kept turn
+        unpaired, which `h_agent_contract.format_history_pairs` drops from the history it sends.
+        Raises ValueError for an empty or dotted `chat_id`, or a `keep_count` that is not an
+        integer from 0 to 2147483647.
+        """
+        _check_segment_id("chat_id", chat_id)
+        if isinstance(keep_count, bool) or not isinstance(keep_count, int) or not 0 <= keep_count <= _INT_MAX:
+            raise ValueError(f"keep_count must be an integer in [0, {_INT_MAX}]")
+        return int(self._client.eval(_TRIM_HOT, 1, self._index_key(chat_id), keep_count, self._turn_key(chat_id, 0)[:-1]))
 
     def forget(self, chat_id: str) -> int:
         """Delete everything stored for `chat_id`; return the keys removed.

@@ -323,6 +323,10 @@ to confirm it arrived intact.
     {cmd} let-go NAME
     {cmd} contexts -a AGENT                    list headless/openshell contexts
     {cmd} contexts forget -a AGENT CONTEXT     forget one context
+    {cmd} recall QUERY [--scope agent|office|all] [--limit N] [--context CTX] [--json]
+    {cmd} remember [TEXT | --stdin] [--scope agent|office] [--source-id ID] [--context CTX] [--ttl S]
+    {cmd} memory-stats [--scope agent|office|all] [--json]
+    {cmd} forget-memory [--scope agent|office] [--context CTX] [--yes]
     {cmd} providers                            list configured model providers
 {lead_commands}
 Run `{cmd} --help` or `{cmd} <cmd> --help` for all commands and options.

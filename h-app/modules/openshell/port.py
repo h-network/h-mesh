@@ -67,6 +67,12 @@ from lib.h_agent_contract import (
     parse_json_result,
     safe_error,
 )
+from lib.port_memory import (
+    enqueue_exchange_memory,
+    maybe_rollover_hot_memory,
+    recall_for_turn,
+    with_recalled_context,
+)
 from lib.profile_env import agent_account_conflict_vars, resolve_claude_profile_env
 from lib.presence_events import decode_presence_state, publish_presence_transition
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
@@ -111,7 +117,8 @@ _CREDENTIAL_ENV_VARS = {
     "agy": "AGY_AUTH_JSON",
     "grok": "GROK_AUTH_JSON",
 }
-_STAGED_CONFIG_HOME_ENV = {
+_SANDBOX_CONFIG_HOME_ENV = {
+    "claude": ("CLAUDE_CONFIG_DIR", "/sandbox/.claude"),
     "codex": ("CODEX_HOME", "/sandbox/.codex"),
     "grok": ("GROK_HOME", "/sandbox/.grok"),
 }
@@ -410,7 +417,7 @@ def _build_exec_env(
     if has_staged_cred:
         # Explicitly direct upstream h-agent to the staged sandbox config home
         # so it reads the staged auth.json instead of its private default dir.
-        staged_home = _STAGED_CONFIG_HOME_ENV.get(cli)
+        staged_home = _SANDBOX_CONFIG_HOME_ENV.get(cli)
         if staged_home is not None:
             env[staged_home[0]] = staged_home[1]
         return env
@@ -421,6 +428,13 @@ def _build_exec_env(
         for conflict_var in agent_account_conflict_vars(cli):
             env.pop(conflict_var, None)
         env["AGENT_ACCOUNT"] = profile_env["AGENT_ACCOUNT"]
+    elif provider_env:
+        # OpenShell Landlock sandboxes forbid walking/creating `/`: setting the
+        # sandbox-local config home makes upstream h-agent skip
+        # `h_agent_account.py prepare <cli> default` for local-provider runs.
+        sandbox_home = _SANDBOX_CONFIG_HOME_ENV.get(cli)
+        if sandbox_home is not None:
+            env[sandbox_home[0]] = sandbox_home[1]
     elif cli == "claude" and provider_env is None and "CLAUDE_CODE_OAUTH_TOKEN" in profile_env:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = profile_env["CLAUDE_CODE_OAUTH_TOKEN"]
     return env
@@ -1025,6 +1039,7 @@ def _finish_delivery(
     context: str | None = None,
     raw_text: str | None = None,
     memory: ChatMemory | None = None,
+    cli: str | None = None,
 ) -> None:
     """Commit and reply for a finished run; only a validated ``completed`` run gets here intact."""
     if result.status == "cancelled":
@@ -1037,7 +1052,7 @@ def _finish_delivery(
         )
 
     if context is not None and memory is not None and raw_text is not None:
-        memory.commit_exchange(
+        committed = memory.commit_exchange(
             context,
             raw_text,
             result.response,
@@ -1045,6 +1060,14 @@ def _finish_delivery(
             ttl_seconds=CHAT_MEMORY_TTL_SECONDS,
             hot_keep_count=CHAT_MEMORY_HOT_KEEP_COUNT,
         )
+        # Only a NEW exchange is indexed (a replayed stream_id wrote nothing, so its reply is not the one in
+        # ChatMemory). Best effort, on the office host: index it, and only once it is queued may the opt-in
+        # rollover trim the hot buffer.
+        if committed is True and enqueue_exchange_memory(
+            r, pod, tenant, agent, context=context, stream_id=envelope.get("stream_id"), user_text=raw_text,
+            assistant_text=result.response, cli=cli, source=MODULE,
+        ):
+            maybe_rollover_hot_memory(memory, context, result)
 
     _reply(r, pod, tenant, agent, destination, envelope, result.response)
 
@@ -1082,7 +1105,12 @@ def _deliver_text(
         memory = ChatMemory(
             r, pod, tenant, agent, ttl_seconds_max=CHAT_MEMORY_TTL_SECONDS
         )
-        stdin_text = build_json_stdin(prompt, memory.read_turns(context))
+        hot_turns = memory.read_turns(context)
+        # Older exchanges of this (agent, context) that the hot buffer no longer holds, as ONE quoted
+        # untrusted block in front of the prompt (never as history, never stored: `text` is committed).
+        # Asked of the memory indexer on the office host: nothing here reaches into the sandbox.
+        _, recalled = recall_for_turn(text, agent=agent, context=context, hot_turns=hot_turns, tenant=tenant)
+        stdin_text = build_json_stdin(with_recalled_context(prompt, recalled), hot_turns)
         input_format = "json"
 
     log_record(
@@ -1109,6 +1137,7 @@ def _deliver_text(
         context=context,
         raw_text=text,
         memory=memory,
+        cli=config["cli"],
     )
 
 

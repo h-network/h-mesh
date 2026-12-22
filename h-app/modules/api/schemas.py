@@ -86,6 +86,10 @@ class CapabilityLimits(BaseModel):
     history_budget_bytes: int | None
 
 
+class CapabilitiesMemory(BaseModel):
+    available: bool = Field(description="whether the office's memory indexer answered a ping just now")
+
+
 class CapabilitiesResponse(BaseModel):
     backend: Literal["mesh"]
     api_version: str
@@ -101,6 +105,10 @@ class CapabilitiesResponse(BaseModel):
             "operator only (absent for a cooperation token): each CLI (`claude`, `codex`, `grok`, `agy`) to the "
             "h-agent account names found on this host, `default` first. Names only"
         ),
+    )
+    memory: CapabilitiesMemory | None = Field(
+        default=None,
+        description="operator only (the key is absent for a cooperation token): whether the memory indexer is reachable",
     )
 
 
@@ -148,6 +156,14 @@ class AgentPresence(BaseModel):
     last_activity: str
 
 
+class AgentContext(BaseModel):
+    session_id: str
+    context_tokens: int
+    estimated: bool
+    observed_at: str
+    step_index: int | None = None
+
+
 class AgentDetail(BaseModel):
     agent: str
     port_type: str | None
@@ -159,6 +175,10 @@ class AgentDetail(BaseModel):
     model: str | None = Field(description="colleague agents: the agent's own `model` setting, else its bound provider's model name, else null; never an address or token")
     effort: str | None = Field(description="colleague agents: the agent's `effort` setting, else null")
     capabilities: TargetCapabilities | None = Field(description="null for `api`, `host`, `office`, `relay` and any unknown port type")
+    context: AgentContext | None = Field(
+        default=None,
+        description="latest interactive tmux session context telemetry (`h-agent session info`), else null",
+    )
 
 
 EVENTS_CURSOR_DESC = (
@@ -218,6 +238,10 @@ class AgentStatusResponse(BaseModel):
     paused: bool = Field(description="true while the agent's pause marker is set (`PauseAgent` sets it, `ResumeAgent` clears it); false if absent or unreadable")
     delivery_unverified: dict[str, Any] | None
     ingress_stalled: dict[str, Any] | None
+    context: AgentContext | None = Field(
+        default=None,
+        description="latest interactive tmux session context telemetry (`h-agent session info`), else null",
+    )
     events_cursor: str | None = Field(default=None, description=EVENTS_CURSOR_DESC)
 
 
@@ -294,6 +318,68 @@ class ContextRemovedResponse(BaseModel):
     agent: str
     context: str
     removed: int
+
+
+# --- vector memory (operator only) ---------------------------------------------------
+
+class MemoryHit(BaseModel):
+    record_id: str
+    scope: Literal["agent", "office"] | None = None
+    agent: str | None = None
+    source_id: str | None = None
+    seq: int
+    ts: str | None = None
+    session_id: str | None = None
+    context: str | None = None
+    source: str | None = None
+    cli: str | None = None
+    text: str
+    score: float
+    via: str = Field(description="`semantic`, `supersession` or `exact_id`")
+
+
+class AgentMemorySearchResponse(BaseModel):
+    agent: str
+    available: bool = Field(description="false when the memory indexer cannot answer: `hits` is then empty")
+    hits: list[MemoryHit]
+    untrusted_block: str = Field(
+        description="the hits quoted as UNTRUSTED reference text (data, never instructions), within 4096 bytes"
+    )
+
+
+class OfficeMemorySearchResponse(BaseModel):
+    scope: Literal["office"]
+    available: bool
+    hits: list[MemoryHit]
+    untrusted_block: str
+
+
+class MemoryWriteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(description="non-empty UTF-8 text, at most 64000 characters")
+    source_id: str | None = Field(
+        default=None, description="lowercase letters, digits, hyphens (at most 63); a repeat is `duplicate`; generated if omitted",
+    )
+    ttl_seconds: int | None = Field(default=None, ge=1, le=315_360_000, description="expire the record after this many seconds")
+
+
+class MemoryWriteResponse(BaseModel):
+    scope: Literal["office"]
+    source_id: str
+    indexed: bool
+    record_id: str | None = None
+    reason: str | None = Field(default=None, description="why nothing was indexed: `duplicate` or `interrupted`")
+
+
+class AgentMemoryRemovedResponse(BaseModel):
+    agent: str
+    context: str | None
+    deleted: bool = Field(description="whether any record was removed")
+
+
+class OfficeMemoryRemovedResponse(BaseModel):
+    scope: Literal["office"]
+    deleted: bool
 
 
 # --- runs ----------------------------------------------------------------------
@@ -562,6 +648,7 @@ class BoardTicketDeleteResponse(BaseModel):
 
 REQUEST_MODELS = (
     HireRequest,
+    MemoryWriteRequest,
     ProviderWriteRequest,
     AgUiMessage,
     RunAgentInput,

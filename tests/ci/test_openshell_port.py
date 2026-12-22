@@ -571,6 +571,7 @@ class OpenShellPortTests(unittest.TestCase):
                 "AGENT_PROVIDER_TOKEN": "local-tok",
                 "AGENT_PROVIDER_MODEL": "qwen4-35b",
                 "AGENT_PROVIDER_SMALL_MODEL": "qwen4-mini",
+                "CLAUDE_CONFIG_DIR": "/sandbox/.claude",
             },
         )
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", call.kwargs["env"])

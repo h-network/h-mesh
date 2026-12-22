@@ -32,6 +32,16 @@ from services.tenant_config import write_tenant_env
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(autouse=True)
+def _memory_indexer_is_not_a_variable_of_these_tests(monkeypatch):
+    """Whether the shared memory indexer would start depends on the host's [memory] extra, model
+    and Redis version; the daemon sets asserted below must not. Its own tests are in
+    test_memory_indexer.py."""
+    monkeypatch.setattr(
+        "services.daemons.memory_indexer_skip_reason", lambda env: "off for the daemon-set tests",
+    )
+
+
 def _env(pod: str, tenant: str, tmpdir: str) -> dict:
     # ⚠ tmux_reconciler is one of the daemons this starts, and it acts on
     # whatever tmux server/session its env points at. Without an isolated

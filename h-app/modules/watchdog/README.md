@@ -15,7 +15,7 @@ module was built to.
 | `activity.py` | `ActivityTailer` -- tails each agent's CLI session files (claude/codex/agy) into a privacy-reduced per-agent `activity` stream, and emits token usage records (`grok` has no verified on-disk transcript format and is skipped cleanly) |
 | `presence.py` | `PresenceSampler` -- derives `working`/`idle`/`unknown` per agent from recency of that activity stream (`grok` tmux agents stay `unknown` rather than false `idle` until a verified transcript format exists) and publishes transition-only `event: presence` records onto the tenant `events` stream (`lib/presence_events.py`) |
 | `verification.py` | `DeliveryVerifier` -- judges aged `pending.verify` markers (written by `modules.tmux.port.mark_delivery_pending` for `VERIFIABLE_CLIS = {claude, codex, agy}` — `grok` is excluded so tmux `grok` never suffers false `blocked` states) against later activity, and sets/clears the `blocked` hash |
-| `service.py` | `Watchdog` -- polls stalls, blocked deliveries, credential expiry, and the doing/todo/hold/unreplied/ack-loop alert family; `main()` runs all four (three observers plus the alerting poll) as one daemon loop |
+| `service.py` | `Watchdog` -- polls stalls, blocked deliveries, credential expiry, and the doing/todo/hold/unreplied/ack-loop alert family; `main()` runs the three observers, a periodic best-effort `modules.tmux.context_monitor.ContextMonitor` pass (`TMUX_CONTEXT_POLL_SECONDS`, default `30`, with opt-in `TMUX_ROLLOVER_TOKENS` clean rollover), and the alerting poll in one daemon loop |
 
 The daemon's *entrypoint* lives in `h-app/services/watchdog.py` (a thin
 launcher, same shape as `services/tmux_reconciler.py`), but the daemon's
@@ -242,6 +242,14 @@ deliberately rather than by accident (2026-09-02):
 `core.registry` (`is_member`/`members`/`port_type`), `core.keys` (`prefix`),
 `core.policy` (`require_allowed`), `core.envelope` (`EnvelopeError`/`build`/
 `encode`), `core.logging` (`log_record`/`mirror`), `core.queues`
-(`admit_ingress`), and `modules.tmux` (`run_tmux`, `deliver_tmux`). No new
+(`admit_ingress`), and `modules.tmux` (`run_tmux`, `deliver_tmux`,
+`context_monitor.ContextMonitor`). No new
 third-party dependency: `redis` is already ambient in h-mesh
 (`core/service.py`, `modules/tmux/reconciler.py`).
+
+`Watchdog.poll_context()` runs `ContextMonitor.tick()` inside its own error
+boundary (`_error("context_monitor", exc)`) on the `TMUX_CONTEXT_POLL_SECONDS`
+cadence (default `30` s, still running as telemetry when `WATCHDOG_ENABLED=0`),
+so probe failures never disrupt watchdog health or alerting. Automatic pane
+respawn stays disabled unless the operator explicitly opts in via
+`TMUX_ROLLOVER_TOKENS` (`>= 1000`).
