@@ -26,7 +26,7 @@ OPERATOR_OFFICE_GRANTS = (
     "overview", "agents_read", "agents_admin", "providers",
     "board_read", "board_write", "documents", "usage",
     "alerts", "messages_feed", "events_stream", "deliveries", "broadcast", "offices", "coops",
-    "terminal_watch",
+    "terminal_watch", "memory",
 )
 OPERATOR_TARGET_GRANTS = {
     "headless": ("submit", "cancel", "contexts", "attachments"),
@@ -161,10 +161,12 @@ def grants(coop: dict[str, Any] | None) -> dict[str, Any]:
 def capabilities_response(
     *, pod: str, tenant: str, coop: dict[str, Any] | None, participant: str | None,
     kinds: list[str], prompt_bytes: int, envelope_bytes: int, attachment_bytes: int, document_bytes: int,
-    accounts: Mapping[str, Sequence[str]] | None = None,
+    accounts: Mapping[str, Sequence[str]] | None = None, memory_available: bool | None = None,
 ) -> dict[str, Any]:
     """``accounts`` (CLI name to the account names found on this host) is shown to the operator
-    only; a cooperation token never sees the host's account inventory."""
+    only; a cooperation token never sees the host's account inventory. ``memory_available`` (whether
+    the memory indexer answered, probed by the caller) is likewise operator only: ``None`` or a
+    cooperation token leaves the ``memory`` key out entirely."""
     office = f"{pod}/{tenant}"
     if coop is None:
         role = "operator"
@@ -200,4 +202,6 @@ def capabilities_response(
     }
     if coop is None:
         response["accounts"] = accounts_by_cli(accounts)
+        if memory_available is not None:
+            response["memory"] = {"available": bool(memory_available)}
     return response

@@ -38,7 +38,10 @@ Errors are `{"detail": "..."}` (a string, or a list for framework `422`).
 |---|---|---|
 | `GET /health` | operator | `{"status": "ok"}` |
 | `GET /whoami` | operator, coop | office, bound participant, allowed kinds |
-| `GET /capabilities` | operator, coop | what this token can do; `limits` carry the real byte caps; for the operator also `accounts` (section 9) |
+| `GET /capabilities` | operator, coop | what this token can do; `limits` carry the real byte caps; for the operator also `accounts` (section 9) and `memory: {available}` |
+| `GET /agents/{agent}/memory/search`, `GET /memory/search` | operator | `{agent or scope, available, hits[], untrusted_block}`; `available: false` (never an error) when the memory indexer is down |
+| `POST /memory` | operator | write one record into the shared office memory: `201 {scope, source_id, indexed, record_id?, reason?}`, `503` when the indexer is down |
+| `DELETE /agents/{agent}/memory`, `DELETE /memory` | operator | forget an agent's (or the office's) long-term memory, `{..., deleted}`; works without the indexer |
 | `GET /agents` | operator | `{agents, agent_details[], events_cursor}`; `agent_details[].presence` is `{state, since, last_activity}` |
 | `GET /agents/{agent}` | operator | queue depths, `presence`, `paused`, `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
 | `POST /agents/{agent}/envelopes` | operator, coop (`Message` only) | `202 {stream_id, correlation_id}` |
@@ -290,7 +293,7 @@ Office identity is `<pod>/<tenant>`: `office` in `GET /whoami`, and `office` and
 `GET /capabilities` lists what the token may do. For an operator token
 `office_grants` is `overview`, `agents_read`, `agents_admin`, `providers`,
 `board_read`, `board_write`, `documents`, `usage`, `alerts`, `messages_feed`,
-`events_stream`, `deliveries`, `broadcast`, `offices`, `coops`, `terminal_watch`,
+`events_stream`, `deliveries`, `broadcast`, `offices`, `coops`, `terminal_watch`, `memory`,
 and `target_grants_by_port_type` adds per target: `headless` and `openshell`
 `submit`, `cancel`, `contexts`, `attachments`; `tmux` `submit`, `attachments`,
 `activity_stream`, `terminal_watch`. A coop token has no office grants and only
@@ -310,6 +313,13 @@ login state, and a CLI whose listing fails answers `["default"]`. A cooperation
 token's response has **no** `accounts` key, so it learns nothing of the host. The
 same names, for one agent's own CLI, are `agent_details[].capabilities.tuning.accounts`
 on `GET /agents`.
+
+**Memory.** `memory: {available}` (operator only, absent for a cooperation token, which
+never causes the probe) says whether the office's memory indexer answered a ping just
+now. The `memory` grant covers the five long-term memory routes above; every one of them
+is `403` for a cooperation token. A search answers `available: false` rather than an
+error when the indexer is down, and a deletion falls back to Redis directly so it always
+lands.
 
 ## 10. Writes, idempotency and fan-out
 

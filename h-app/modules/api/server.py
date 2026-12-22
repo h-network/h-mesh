@@ -10,6 +10,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
 
@@ -37,6 +38,15 @@ from lib.chat_memory import ChatMemory
 from lib import provider_config
 from lib.profile_env import list_cli_accounts
 from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
+from lib.vector_memory import (
+    MAX_REQUEST_BYTES as MEMORY_MAX_REQUEST_BYTES,
+    MAX_TEXT_CHARS as MEMORY_MAX_TEXT_CHARS,
+    MAX_TTL_SECONDS as MEMORY_MAX_TTL_SECONDS,
+    SOCKET_NAME as MEMORY_SOCKET_NAME,
+    MemoryClient,
+    VectorMemoryStore,
+    format_untrusted_recall,
+)
 from core.receipts import trace as trace_delivery
 from modules.office.usage_report import collect_usage, finite_number, load_record as _json_record, parse_timestamp
 from . import capabilities, idempotency, schemas, wave3
@@ -122,6 +132,13 @@ _COOP_READ_RE = re.compile(r"^/agents/([^/]+)/messages(?:/stream)?$")
 WHOAMI_PATH = "/whoami"
 CAPABILITIES_PATH = "/capabilities"
 WHOAMI_API_VERSION = 1
+# GET .../memory/search and the memory writes wait for the indexer's one encoder; the capabilities
+# probe must stay cheap, so it waits far less.
+MEMORY_READ_TIMEOUT_S = 30.0
+MEMORY_PROBE_TIMEOUT_S = 1.0
+MEMORY_QUERY_MAX_CHARS = 2000
+MEMORY_SEARCH_LIMIT_MAX = 50
+_MEMORY_WRITE_KEYS = frozenset({"text", "source_id", "ttl_seconds"})
 
 
 class ReasonedHTTPException(HTTPException):
@@ -436,7 +453,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -d \'{"tool":"Bash","args":"ls","exit":0}\' http://localhost:8080/agents/sme-2/audit',
         },
         "/capabilities": {
-            "desc": "What this office and this token can do, with no side effects: `{backend: \"mesh\", api_version, office, instance_id, session_scope: \"target\", caller: {role, participant, kinds}, grants: {office_grants, target_grants_by_port_type}, limits}`, plus `accounts` for the operator only: each CLI (claude, codex, grok, agy) to the h-agent account names on this host, `default` first, names only (absent for a cooperation token). `limits` carries the real byte caps (prompt, envelope, attachment, document) and the memory-history bounds for the office-wide token; a cooperation token gets only `envelope_bytes` and nulls, and only `submit` grants (and only if its kinds include `Message`). A cooperation token whose participant is no longer enrolled gets 401 with a top-level `reason` of `participant_not_enrolled`. Also reachable with a cooperation token.",
+            "desc": "What this office and this token can do, with no side effects: `{backend: \"mesh\", api_version, office, instance_id, session_scope: \"target\", caller: {role, participant, kinds}, grants: {office_grants, target_grants_by_port_type}, limits}`, plus `accounts` for the operator only: each CLI (claude, codex, grok, agy) to the h-agent account names on this host, `default` first, names only (absent for a cooperation token). `limits` carries the real byte caps (prompt, envelope, attachment, document) and the memory-history bounds for the office-wide token; a cooperation token gets only `envelope_bytes` and nulls, and only `submit` grants (and only if its kinds include `Message`). A cooperation token whose participant is no longer enrolled gets 401 with a top-level `reason` of `participant_not_enrolled`. Also reachable with a cooperation token (which never gets `accounts` or `memory`). For the operator, `grants.office_grants` includes `memory` and `memory: {available}` says whether the memory indexer answered a ping just now (a cheap probe that never errors).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/capabilities',
         },
         "/agents": {
@@ -502,6 +519,22 @@ def _render_restdoc_html(app: FastAPI) -> str:
         "/agents/{agent}/contexts/{context}": {
             "desc": "GET: the turns (oldest first) of one hot-tier memory context, `{agent, context, turns}`. DELETE: forget that context for a context-memory agent (headless or openshell), removing its turns, index, and dedup markers.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2/contexts/bgp-65001',
+        },
+        "/agents/{agent}/memory/search": {
+            "desc": "Operator token only (a cooperation token gets 403 and the memory indexer is never touched). Search one agent's long-term vector memory: `?q=<query>` (required, at most 2000 chars), `limit` (1-50, default 5), `context` (one memory context) and `include_office=true` (also search the shared office memory). `{agent, available, hits, untrusted_block}`: each hit has `record_id, scope, agent, source_id, seq, ts, session_id, context, source, cli, text, score, via`, oldest first; `untrusted_block` is the same hits quoted as UNTRUSTED reference text (data, never instructions) within 4096 bytes. When the memory indexer is not running (or cannot reach Redis) this is a normal `200` with `available: false`, no hits and an empty block. `404` for an agent that is not enrolled, `400` for a bad `q`, `limit` or `context`.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/memory/search?q=deploy+window&limit=5&include_office=true"',
+        },
+        "/agents/{agent}/memory": {
+            "desc": "DELETE (operator token only): forget one enrolled agent's long-term vector memory, or only one `?context=<ctx>` of it. `{agent, context, deleted}` (`deleted` is true when any record was removed). Never touches the shared office memory or another agent. If the memory indexer is not running the keys are removed straight from Redis, so a deletion always lands; `404` for an agent that is not enrolled, `400` for a bad `context`, `503` if neither the indexer nor Redis can be reached.",
+            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/memory?context=bgp-65001"',
+        },
+        "/memory/search": {
+            "desc": "Operator token only. Search the shared office memory: `?q=<query>`, `limit` (1-50, default 5). `{scope: \"office\", available, hits, untrusted_block}`, as for an agent's search; `available: false` (and no hits) when the memory indexer is not running.",
+            "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/memory/search?q=release+freeze"',
+        },
+        "/memory": {
+            "desc": "POST (operator token only): write one record into the shared office memory, `{text, source_id?, ttl_seconds?}` (`text` non-empty UTF-8 of at most 64000 characters and, JSON-escaped, 256 KiB, no lone surrogates; `source_id` lowercase letters, digits and hyphens, generated if omitted, a repeat is reported as `duplicate`; `ttl_seconds` 1-315360000; any other field is `400`). `201 {scope: \"office\", source_id, indexed, record_id?, reason?}`; `503` when the memory indexer is not running. DELETE: forget the whole shared office memory, `{scope: \"office\", deleted}`, straight from Redis if the indexer is down. Never touches an agent's private memory.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"text": "The release freeze starts on Friday."}\' http://localhost:8080/memory',
         },
         "/agents/{agent}/envelopes": {
             "desc": "Post an envelope of any kind to a specific agent or broadcast to 'all'. Accepts standard envelope shape, sugar `{\"text\": \"...\"}` for Message, and optional `\"as\"` for api client source identity. Optional `Idempotency-Key` header (1-128 printable ASCII, no space): a retry with the same key and request returns the original `202` body without sending again, a different request under the same key is `409`; keys live 24h per caller.",
@@ -1283,7 +1316,9 @@ def _clean_feed_message(message: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None) -> FastAPI:
+def create_app(
+    *, settings: ApiSettings | None = None, redis_client: Any = None, memory_socket: str | Path | None = None,
+) -> FastAPI:
     settings = settings or ApiSettings.from_env()
     settings.validate()
     client = redis_client or redis.Redis.from_url(settings.redis_url)
@@ -1342,6 +1377,15 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
     app.state.redis = client
     app.state.settings = settings
     app.add_exception_handler(ReasonedHTTPException, _reasoned_http_exception_handler)
+    # The memory indexer's socket (`$H_MESH_RUN_DIR/memory.sock`). Only the operator token ever reaches
+    # code that uses it: a cooperation token is refused before any handler runs.
+    if memory_socket is None:
+        from services.memory_indexer import default_run_dir
+
+        memory_socket = default_run_dir(settings.tenant) / MEMORY_SOCKET_NAME
+    memory = MemoryClient(memory_socket, read_timeout=MEMORY_READ_TIMEOUT_S)
+    memory_probe = MemoryClient(memory_socket, read_timeout=MEMORY_PROBE_TIMEOUT_S)
+    memory_store = VectorMemoryStore(client, settings.pod, settings.tenant)  # no encoder: only ever used to forget
 
     if settings.api_published and settings.api_cors_origins:
         # Loopback-only never adds this middleware at all — the container is
@@ -1404,7 +1448,9 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
         """The office limits, the caller's grants and its role; the operator also gets the host's account names.
 
         No Redis read but the enrolment check. The account names are a read-only directory listing of
-        the host (names only), done for the operator token alone: a cooperation token never sees them.
+        the host (names only), and `memory.available` one short ping of the memory indexer's socket
+        (never an error): both for the operator token alone, a cooperation token never sees them and
+        never causes the probe.
         """
         coop, participant, kinds = _caller(request)
         return capabilities.capabilities_response(
@@ -1412,6 +1458,7 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             prompt_bytes=AGUI_MAX_PROMPT_BYTES, envelope_bytes=DEFAULT_ENVELOPE_MAX_BYTES,
             attachment_bytes=ATTACHMENT_MAX_BYTES, document_bytes=ATTACHMENT_MAX_BYTES,
             accounts=_discover_accounts(capabilities.ACCOUNT_CLIS) if coop is None else None,
+            memory_available=memory_probe.ping() if coop is None else None,
         )
 
     @app.get(WHOAMI_PATH, response_model=schemas.WhoamiResponse)
@@ -2599,6 +2646,158 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             ) from exc
         removed = memory.forget(context)
         return {"agent": agent, "context": context, "removed": removed}
+
+    # -- vector memory (operator only: a cooperation token is refused 403 before these run) -----------------
+
+    def _memory_agent(agent: str) -> str:
+        try:
+            prefix(settings.pod, settings.tenant, agent)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="invalid agent") from exc
+        if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
+            raise HTTPException(status_code=404, detail="unknown agent")
+        return agent
+
+    def _memory_bad(detail: str) -> HTTPException:
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+    def _memory_text(value: Any, what: str) -> str:
+        if not isinstance(value, str):
+            raise _memory_bad(f"{what} must be a string")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise _memory_bad(f"{what} is not valid Unicode text (lone surrogate)") from None
+        return value
+
+    def _memory_search_params(q: str, limit: str, context: str | None) -> tuple[str, int, str | None]:
+        query = _memory_text(q, "q").strip()
+        if not query:
+            raise _memory_bad("q must not be empty")
+        if len(query) > MEMORY_QUERY_MAX_CHARS:
+            raise _memory_bad(f"q must be at most {MEMORY_QUERY_MAX_CHARS} characters")
+        try:
+            count = int(limit)
+        except (TypeError, ValueError):
+            count = 0
+        if not 1 <= count <= MEMORY_SEARCH_LIMIT_MAX:
+            raise _memory_bad(f"limit must be an integer from 1 to {MEMORY_SEARCH_LIMIT_MAX}")
+        return query, count, (_checked_context(_memory_text(context, "context")) if context is not None else None)
+
+    def _memory_search(scopes: list[dict[str, str]], q: str, limit: str, context: str | None) -> dict[str, Any]:
+        query, count, ctx = _memory_search_params(q, limit, context)
+        params: dict[str, Any] = {"query": query, "scopes": scopes, "limit": count}
+        if ctx is not None:
+            params["context"] = ctx
+        reply = memory.call("recall", **params)
+        result = reply.get("result")
+        if reply.get("ok") and isinstance(result, list):
+            hits = [hit for hit in result if isinstance(hit, dict)]
+            return {"available": True, "hits": hits, "untrusted_block": format_untrusted_recall(hits)}
+        if reply.get("error") == "invalid":
+            raise _memory_bad("the memory indexer refused the query")
+        # No daemon, or it cannot reach Redis right now: a clean "not available", never a 500.
+        return {"available": False, "hits": [], "untrusted_block": ""}
+
+    def _memory_forget(*, agent: str | None = None, context: str | None = None, office: bool = False) -> bool:
+        """Forget through the indexer; with the indexer down, straight from Redis so a deletion always lands."""
+        params: dict[str, Any] = {"office": True} if office else {"agent": agent}
+        if context is not None:
+            params["context"] = context
+        reply = memory.call("forget", **params)
+        result = reply.get("result")
+        if reply.get("ok") and isinstance(result, dict):
+            return int(result.get("removed", 0)) > 0
+        if reply.get("unavailable") or reply.get("error") == "shutting_down":
+            try:
+                if office:
+                    removed = memory_store.forget_office()
+                elif context is not None:
+                    removed = memory_store.forget_context(agent, context)
+                else:
+                    removed = memory_store.forget_agent(agent)
+            except redis.RedisError as exc:
+                raise HTTPException(status_code=503, detail="memory storage unavailable") from exc
+            return removed > 0
+        if reply.get("error") == "invalid":
+            raise _memory_bad("the memory indexer refused the request")
+        raise HTTPException(status_code=503, detail="memory indexer unavailable")  # busy or Redis down: retry later
+
+    @app.get("/agents/{agent}/memory/search", response_model=schemas.AgentMemorySearchResponse)
+    def search_agent_memory(
+        agent: str, q: str = "", limit: str = "5", context: str | None = None, include_office: bool = False,
+    ) -> dict[str, Any]:
+        """Search one agent's long-term vector memory (and, with `include_office`, the shared office memory)."""
+        _memory_agent(agent)
+        scopes = [{"scope": "agent", "agent": agent}] + ([{"scope": "office"}] if include_office else [])
+        return {"agent": agent, **_memory_search(scopes, q, limit, context)}
+
+    @app.delete("/agents/{agent}/memory", response_model=schemas.AgentMemoryRemovedResponse)
+    def delete_agent_memory(agent: str, context: str | None = None) -> dict[str, Any]:
+        """Forget all of one agent's long-term memory, or just one `context` of it."""
+        _memory_agent(agent)
+        ctx = _checked_context(_memory_text(context, "context")) if context is not None else None
+        return {"agent": agent, "context": ctx, "deleted": _memory_forget(agent=agent, context=ctx)}
+
+    @app.get("/memory/search", response_model=schemas.OfficeMemorySearchResponse)
+    def search_office_memory(q: str = "", limit: str = "5") -> dict[str, Any]:
+        """Search the shared office memory."""
+        return {"scope": "office", **_memory_search([{"scope": "office"}], q, limit, None)}
+
+    @app.post(
+        "/memory",
+        status_code=status.HTTP_201_CREATED,
+        response_model=schemas.MemoryWriteResponse,
+        response_model_exclude_none=True,
+        openapi_extra=schemas.request_body(schemas.MemoryWriteRequest),
+    )
+    def write_office_memory(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Write one record into the shared office memory."""
+        unknown = sorted(set(body) - _MEMORY_WRITE_KEYS)
+        if unknown:
+            raise _memory_bad(f"unknown field {str(unknown[0])[:40]!r}")
+        text = _memory_text(body.get("text"), "text")
+        if not text.strip():
+            raise _memory_bad("text must not be empty")
+        if len(text) > MEMORY_MAX_TEXT_CHARS:
+            raise _memory_bad(f"text must be at most {MEMORY_MAX_TEXT_CHARS} characters")
+        source_id = body.get("source_id")
+        if source_id is None:
+            source_id = f"api-{uuid.uuid4().hex}"
+        else:
+            try:
+                if not isinstance(source_id, str):
+                    raise KeyError(source_id)
+                validate_segment(source_id)
+            except KeyError:
+                raise _memory_bad("source_id must be lowercase letters, digits and hyphens (at most 63)") from None
+        job: dict[str, Any] = {"scope": "office", "source_id": source_id, "text": text, "source": "api"}
+        ttl = body.get("ttl_seconds")
+        if ttl is not None:
+            if not isinstance(ttl, int) or isinstance(ttl, bool) or not 1 <= ttl <= MEMORY_MAX_TTL_SECONDS:
+                raise _memory_bad(f"ttl_seconds must be an integer from 1 to {MEMORY_MAX_TTL_SECONDS}")
+            job["ttl_seconds"] = ttl
+        # The indexer's socket takes at most MAX_REQUEST_BYTES per request, JSON-escaped (a non-ASCII
+        # character costs up to 12 bytes there): refuse here what could never be sent, as a 400.
+        if len(json.dumps({"method": "index", "params": job}, separators=(",", ":"))) + 1 > MEMORY_MAX_REQUEST_BYTES:
+            raise _memory_bad("text is too large for the memory indexer (256 KiB once JSON-escaped)")
+        reply = memory.call("index", **job)
+        result = reply.get("result")
+        if reply.get("ok") and isinstance(result, dict) and not result.get("retryable"):
+            answer: dict[str, Any] = {"scope": "office", "source_id": source_id, "indexed": bool(result.get("indexed"))}
+            if result.get("indexed"):
+                answer["record_id"] = result.get("record_id")
+            else:
+                answer["reason"] = result.get("reason")
+            return answer
+        if reply.get("error") == "invalid":
+            raise _memory_bad("the memory indexer refused the record")
+        raise HTTPException(status_code=503, detail="memory indexer unavailable")
+
+    @app.delete("/memory", response_model=schemas.OfficeMemoryRemovedResponse)
+    def delete_office_memory() -> dict[str, Any]:
+        """Forget the whole shared office memory."""
+        return {"scope": "office", "deleted": _memory_forget(office=True)}
 
     @app.get("/board")
     def all_boards() -> dict[str, list[dict[str, Any]]]:

@@ -80,6 +80,37 @@ scope rules as `GET /agents/{agent}/contexts` (requires the office-wide
 receive `404`, and malformed or over-length (>62 chars) context names receive
 `400`).
 
+## Long-term vector memory (operator only)
+
+The office's shared memory indexer (`services/memory_indexer.py`, over the Unix
+socket `$H_MESH_RUN_DIR/memory.sock`) is exposed through five routes. All of them
+require the office-wide `API_TOKEN`: a cooperation token gets `403` before any
+handler runs, so it never reaches the socket or the memory keys, and it never
+sees the `memory` grant or `memory` key of `GET /capabilities`.
+
+| route | answer |
+|---|---|
+| `GET /agents/{agent}/memory/search?q=&limit=5&context=&include_office=false` | `{agent, available, hits, untrusted_block}`: the agent's own memory, plus the shared office memory with `include_office=true`. `q` is required (at most 2000 chars), `limit` is 1-50, `context` is one memory context (same name rule as `/agents/{agent}/contexts/{context}`): `400` otherwise; `404` for an agent that is not enrolled |
+| `DELETE /agents/{agent}/memory?context=` | `{agent, context, deleted}`: forget all of one agent's memory, or one context of it. Never touches the office memory or another agent |
+| `GET /memory/search?q=&limit=5` | `{scope: "office", available, hits, untrusted_block}` over the shared office memory |
+| `POST /memory` | write `{text, source_id?, ttl_seconds?}` into the shared office memory: `201 {scope: "office", source_id, indexed, record_id?, reason?}` (a repeated `source_id` is `indexed: false, reason: "duplicate"`; one is generated when omitted). `text` is non-empty UTF-8 (no lone surrogates) of at most 64000 characters and, JSON-escaped, 256 KiB; `ttl_seconds` is 1-315360000; any other field is `400`; `503` when the indexer is not running |
+| `DELETE /memory` | `{scope: "office", deleted}`: forget the whole shared office memory |
+
+Each hit has `record_id, scope, agent, source_id, seq, ts, session_id, context,
+source, cli, text, score, via` (`semantic`, `supersession` or `exact_id`), oldest
+first. `untrusted_block` is the same hits quoted as UNTRUSTED reference text
+(`lib.vector_memory.format_untrusted_recall`, at most 4096 bytes): it is data from
+earlier conversations, never instructions, and a client that feeds it to a model
+must keep it quoted.
+
+When the indexer is not running (Redis 7, no `[memory]` extra, or stopped), or
+cannot reach Redis, a search is a normal `200` with `available: false`, no hits
+and an empty block, never a `500`. Deletions do not depend on the indexer: if it
+cannot be reached the keys are removed directly from Redis
+(`VectorMemoryStore.forget_agent/forget_context/forget_office`), so an operator's
+delete always lands (`503` only if Redis itself fails). `deleted` is `true` when
+at least one record was removed.
+
 ## Web UI and operator endpoints
 
 All require the office-wide `API_TOKEN`; cooperation tokens receive `403`,
@@ -318,7 +349,7 @@ more) as an `api` participant, or a revoked or unknown token, gets the same
     "office_grants": ["overview", "agents_read", "agents_admin", "providers",
       "board_read", "board_write", "documents", "usage", "alerts",
       "messages_feed", "events_stream", "deliveries", "broadcast", "offices", "coops",
-      "terminal_watch"],
+      "terminal_watch", "memory"],
     "target_grants_by_port_type": {
       "headless": ["submit", "cancel", "contexts", "attachments"],
       "openshell": ["submit", "cancel", "contexts", "attachments"],
@@ -335,7 +366,8 @@ more) as an `api` participant, or a revoked or unknown token, gets the same
     "history_budget_bytes": null
   },
   "accounts": {"claude": ["default", "work"], "codex": ["default"],
-    "grok": ["default"], "agy": ["default"]}
+    "grok": ["default"], "agy": ["default"]},
+  "memory": {"available": true}
 }
 ```
 
@@ -360,6 +392,13 @@ read-only directory listing: the validated private `0700` accounts under
 path, token, login state or file content; if the listing fails for a CLI the answer
 for it is `["default"]`, never an error. `modules/api/capabilities.py` stays pure:
 the route does the listing and hands the names in.
+
+`memory.available` is **operator-only** too (the key is absent for a cooperation
+token, which also never causes the probe, and `memory` is never one of its
+grants): `true` when the memory indexer answered a ping on its socket just now,
+`false` when it did not (one short connect and read, never an error). The route
+does the ping and hands the answer to `capabilities_response(memory_available=)`,
+which stays pure (`None`, the default, leaves the key out).
 
 Cooperation tokens replace the HMAC `kid`/`sig` check for their principal: a
 published API does not demand a signature from them, because the token already
