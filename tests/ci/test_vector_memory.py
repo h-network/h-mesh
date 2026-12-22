@@ -249,7 +249,7 @@ class PureTests(unittest.TestCase):
     def test_the_client_reports_a_missing_daemon_as_a_normal_answer(self):
         client = MemoryClient("/nonexistent/memory.sock")
         self.assertFalse(client.ping())
-        self.assertEqual(client.call("ping"), {"ok": False, "unavailable": True, "error": "FileNotFoundError"})
+        self.assertEqual(client.call("ping"), {"ok": False, "unavailable": True, "absent": True, "error": "FileNotFoundError"})
         self.assertEqual(client.index(scope="office", source_id="x", text="t"), {"indexed": False, "reason": "unavailable"})
         self.assertEqual(client.recall("q", scopes=[{"scope": "office"}]), [])
         self.assertEqual(client.stats(), {"unavailable": True})
