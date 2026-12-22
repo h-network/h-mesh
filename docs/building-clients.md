@@ -116,9 +116,17 @@ has no side effects. For the operator token:
     "history_turns": {"default": 10, "max": 10},
     "history_age_seconds": {"default": 86400, "max": 86400},
     "history_budget_bytes": null
-  }
+  },
+  "accounts": {"claude": ["default", "work"], "codex": ["default"],
+    "grok": ["default"], "agy": ["default"]}
 }
 ```
+
+`accounts` (**operator token only**; a cooperation token's response has no such
+key) lists, for each CLI, the h-agent account names on the API host, `default`
+first: names only, never a path, token or login state, and `["default"]` if the
+host cannot be read. `agent_details[].capabilities.tuning.accounts` on `GET /agents`
+holds the names for that agent's own CLI.
 
 `grants` are flat action names — never delivery paths or UI actions. For a
 cooperation token `caller` is `{"role": "coop", "participant": "<name>", "kinds":
@@ -155,7 +163,7 @@ is allowed. Native apps are not subject to CORS.
 |---|---|
 | `GET /health` | `{"status": "ok"}` (still needs the token) |
 | `GET /whoami` | see above |
-| `GET /capabilities` | see above: `backend`, `api_version`, `office`, `instance_id`, `session_scope`, `caller`, `grants`, `limits`; also open to a cooperation token |
+| `GET /capabilities` | see above: `backend`, `api_version`, `office`, `instance_id`, `session_scope`, `caller`, `grants`, `limits`, and for the operator only `accounts` (CLI to account names); also open to a cooperation token |
 | `GET /openapi.json` | OpenAPI 3.1 with named request/response models; title `h-mesh api` |
 | `GET /docs`, `GET /redoc` | Swagger UI / ReDoc over that schema |
 | `GET /restdoc` | one self-contained HTML page: every route with a curl example, envelope kinds, the WebSocket protocol |
@@ -614,7 +622,7 @@ know).
 
 | route | what it does |
 |---|---|
-| `GET /agents` | `{"agents": ["bob", …], "agent_details": [{"agent", "port_type", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities"}]}`. `cli`/`provider`/`model`/`effort` are set only for `tmux`/`headless`/`openshell` agents (provider *name* only, never its address or token; `model` is the agent's own setting or else its provider's model name). `presence` is `{state, since, last_activity}` with `state` strictly `working`, `idle` or `unknown` (never `offline`); `paused` is a boolean, `true` while the agent is paused (see pause / resume below); `delivery_unverified` is a boolean here (the object form is on `GET /agents/{agent}`); `capabilities` describes the delivery paths and supported actions (`paths`, `selected_path`, `supports_*`, `tuning`), is `null` for `api`/`host`/`relay` and unknown port types, and has `tuning.model.mode` `none` (with `fixed: null`) unless a model name is known. Includes the fixed `api` and `host` participants |
+| `GET /agents` | `{"agents": ["bob", …], "agent_details": [{"agent", "port_type", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities"}]}`. `cli`/`provider`/`model`/`effort` are set only for `tmux`/`headless`/`openshell` agents (provider *name* only, never its address or token; `model` is the agent's own setting or else its provider's model name). `presence` is `{state, since, last_activity}` with `state` strictly `working`, `idle` or `unknown` (never `offline`); `paused` is a boolean, `true` while the agent is paused (see pause / resume below); `delivery_unverified` is a boolean here (the object form is on `GET /agents/{agent}`); `capabilities` describes the delivery paths and supported actions (`paths`, `selected_path`, `supports_*`, `tuning`; `tuning.accounts` is the account names on the host for the agent's CLI, `default` first), is `null` for `api`/`host`/`relay` and unknown port types, and has `tuning.model.mode` `none` (with `fixed: null`) unless a model name is known. Includes the fixed `api` and `host` participants |
 | `GET /agents/{agent}` | `{"agent", "port_type", "depths": {"ingress", "egress", "dead"}, "presence": {"state", "since", "last_activity"}, "paused", "delivery_unverified", "ingress_stalled"}`. `presence.state` is `working`, `idle` or `unknown` and is activity-derived; `paused` (boolean) is separate from it. `delivery_unverified` (`null` or `{since, stream_id}`) is a warning about an earlier delivery whose result could not be verified — **do not gate sending on it**. `ingress_stalled` is `null`, or evidence that nothing is consuming the agent's queue. `404` for unknown agents |
 | `POST /agents` | hire. Body `{"name", "cli"?, "port_type"?, "provider"?, "profile"?, "model"?, "effort"?, "cwd"?}`: `cli` ∈ `claude, codex, agy, grok` (default `claude`), `port_type` ∈ `headless, tmux, openshell` (default `headless`), `effort` ∈ `low, medium, high`; `model`/`effort` need `headless` or `openshell`; `cwd` needs `headless`; unknown fields, reserved names (`host, api, relay, all, switch, watchdog, office`) and bad values are `400`, an already enrolled name `409`. `202 {"agent", "port_type", "cli", "stream_id"}` — queued for the host, not yet running; poll `GET /agents/{name}` |
 | `DELETE /agents/{agent}` | retire. `202 {"agent", "stream_id"}`; `403` for `host`/`api`/`relay`, `404` unknown, `400` if not a colleague agent |

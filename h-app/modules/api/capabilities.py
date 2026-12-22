@@ -11,6 +11,7 @@ deliberately flat lists of action names: delivery *paths* (``ag_ui``,
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from lib.chat_memory import HOT_KEEP_COUNT, TTL_SECONDS_MAX
@@ -18,6 +19,8 @@ from lib.chat_memory import HOT_KEEP_COUNT, TTL_SECONDS_MAX
 BACKEND = "mesh"
 API_VERSION = "2.0"
 SESSION_SCOPE = "target"
+# The CLIs h-agent can run, in the order GET /capabilities lists their accounts.
+ACCOUNT_CLIS = ("claude", "codex", "grok", "agy")
 
 OPERATOR_OFFICE_GRANTS = (
     "overview", "agents_read", "agents_admin", "providers",
@@ -49,12 +52,17 @@ def _no_model_tuning() -> dict[str, Any]:
     return {"mode": "none", "fixed": None, "choices": []}
 
 
-def target_capabilities(port_type: str | None, cli: str | None, model: str | None) -> dict[str, Any] | None:
+def target_capabilities(
+    port_type: str | None, cli: str | None, model: str | None, *, accounts: Sequence[str] | None = None,
+) -> dict[str, Any] | None:
     """What a colleague target supports; ``None`` for anything that is not one.
 
     ``tuning.model`` is ``fixed`` only for a non-empty model name, never a
-    ``fixed`` mode with a ``null`` value.
+    ``fixed`` mode with a ``null`` value. ``tuning.accounts`` is the account
+    names the caller already discovered for the target's CLI (names only), or
+    ``[]`` when none were given.
     """
+    tuned_accounts = list(accounts) if accounts is not None else []
     if port_type in ("headless", "openshell"):
         granularity = text_granularity(cli)
         common = {
@@ -83,7 +91,7 @@ def target_capabilities(port_type: str | None, cli: str | None, model: str | Non
             "tuning": {
                 "model": model_tuning,
                 "efforts": [],
-                "accounts": [],
+                "accounts": list(tuned_accounts),
                 "profile_fixed": True,
                 "profiles": [],
             },
@@ -109,12 +117,25 @@ def target_capabilities(port_type: str | None, cli: str | None, model: str | Non
             "tuning": {
                 "model": _no_model_tuning(),
                 "efforts": [],
-                "accounts": [],
+                "accounts": list(tuned_accounts),
                 "profile_fixed": True,
                 "profiles": [],
             },
         }
     return None
+
+
+def account_names(names: Sequence[str] | None) -> list[str]:
+    """Sorted, deduplicated account names with ``default`` first; ``["default"]`` for none."""
+    unique = {name for name in (names or ()) if isinstance(name, str) and name}
+    unique.discard("default")
+    return ["default", *sorted(unique)]
+
+
+def accounts_by_cli(discovered: Mapping[str, Sequence[str]] | None) -> dict[str, list[str]]:
+    """Every supported CLI mapped to its normalised account names (a missing CLI is ``["default"]``)."""
+    found = discovered or {}
+    return {cli: account_names(found.get(cli)) for cli in ACCOUNT_CLIS}
 
 
 def grants(coop: dict[str, Any] | None) -> dict[str, Any]:
@@ -140,7 +161,10 @@ def grants(coop: dict[str, Any] | None) -> dict[str, Any]:
 def capabilities_response(
     *, pod: str, tenant: str, coop: dict[str, Any] | None, participant: str | None,
     kinds: list[str], prompt_bytes: int, envelope_bytes: int, attachment_bytes: int, document_bytes: int,
+    accounts: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
+    """``accounts`` (CLI name to the account names found on this host) is shown to the operator
+    only; a cooperation token never sees the host's account inventory."""
     office = f"{pod}/{tenant}"
     if coop is None:
         role = "operator"
@@ -164,7 +188,7 @@ def capabilities_response(
             "history_age_seconds": None,
             "history_budget_bytes": None,
         }
-    return {
+    response = {
         "backend": BACKEND,
         "api_version": API_VERSION,
         "office": office,
@@ -174,3 +198,6 @@ def capabilities_response(
         "grants": grants(coop),
         "limits": limits,
     }
+    if coop is None:
+        response["accounts"] = accounts_by_cli(accounts)
+    return response

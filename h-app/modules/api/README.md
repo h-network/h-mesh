@@ -110,6 +110,9 @@ except `GET /capabilities`, which a cooperation token may also call (see
     `envelope` path with no streaming or cancel. `text_granularity` comes from
     the agent's CLI: `codex` is `message`, `agy` is `delta`, `claude`, `grok`,
     an unknown or missing CLI is `both` (`none` for `tmux`).
+    `tuning.accounts` is the h-agent account names found on this host for the
+    agent's own CLI (`default` first; `[]` when the agent has no known CLI), the
+    same names `GET /capabilities` lists under `accounts`.
     `tuning.model` is `{"mode": "fixed", "fixed": "<model>", "choices": []}`
     only when a model name is known, else `{"mode": "none", "fixed": null,
     "choices": []}`; it is never `fixed` with a `null`.
@@ -320,7 +323,9 @@ more) as an `api` participant, or a revoked or unknown token, gets the same
     "history_turns": {"default": 10, "max": 10},
     "history_age_seconds": {"default": 86400, "max": 86400},
     "history_budget_bytes": null
-  }
+  },
+  "accounts": {"claude": ["default", "work"], "codex": ["default"],
+    "grok": ["default"], "agy": ["default"]}
 }
 ```
 
@@ -334,6 +339,17 @@ token (`caller` is `{"role": "coop", "participant": "<name>", "kinds": [...]}`)
 it cannot use the routes the other limits describe. `history_turns` is the
 number of exchanges ChatMemory keeps per context and `history_age_seconds` how
 long it keeps them (both from `lib/chat_memory.py`).
+
+`accounts` maps each CLI h-agent runs (`claude`, `codex`, `grok`, `agy`) to the
+account names present on the API host, sorted with `default` first. It is
+**operator-only**: a cooperation token's response has no `accounts` key at all,
+so it learns nothing of the host. `lib.profile_env.list_cli_accounts` does a
+read-only directory listing: the validated private `0700` accounts under
+`${XDG_CONFIG_HOME:-~/.config}/h-agent/accounts/<cli>/` plus legacy
+`~/.<cli>-<name>` directories; `agy` is always `["default"]`. Names only, never a
+path, token, login state or file content; if the listing fails for a CLI the answer
+for it is `["default"]`, never an error. `modules/api/capabilities.py` stays pure:
+the route does the listing and hands the names in.
 
 Cooperation tokens replace the HMAC `kid`/`sig` check for their principal: a
 published API does not demand a signature from them, because the token already
