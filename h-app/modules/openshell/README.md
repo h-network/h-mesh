@@ -83,9 +83,40 @@ local provider endpoint) whenever setting a custom policy, for example:
   "run_as_user": "sandbox",
   "run_as_group": "sandbox",
   "network_allow": {
-    "inference": [
-      {"host": "api.anthropic.com", "port": 443, "protocol": "https"}
-    ]
+    "inference": {
+      "endpoints": [
+        {"host": "api.anthropic.com", "port": 443, "protocol": "https"}
+      ],
+      "binaries": ["/**"]
+    }
+  }
+}
+```
+
+Each entry in `network_allow` accepts either the legacy list of endpoint dicts
+or a rule object `{"endpoints": [...], "binaries": [...]}` (where each binary
+entry is a path string like `"/usr/bin/curl"` or `"/**"`, or `{"path": "..."}`).
+On **OpenShell v0.1.12+**, Landlock/netfilter rejects outbound connections with
+`EACCES` unless `binaries` is populated on the matching `NetworkPolicyRule`.
+For a plaintext **local HTTP provider** on v0.1.12, specify a hostname together
+with `protocol: "rest"`, `tls: "NETWORK_TLS_MODE_SKIP"`, `allowed_ips`, and
+`binaries`:
+
+```json
+{
+  "network_allow": {
+    "local_llm": {
+      "endpoints": [
+        {
+          "host": "local-llm",
+          "port": 8000,
+          "protocol": "rest",
+          "tls": "NETWORK_TLS_MODE_SKIP",
+          "allowed_ips": ["172.16.0.11"]
+        }
+      ],
+      "binaries": ["/**"]
+    }
   }
 }
 ```
@@ -136,7 +167,11 @@ are scoped strictly to one `ExecSandbox` call:
      a missing one dead-letters pre-exec rather than falling back to vendor
      billing -- `_TOKEN`, `_MODEL`, and `_SMALL_MODEL`) and forwarded as
      `AGENT_PROVIDER_*`; vendor credentials and `AGENT_ACCOUNT` are never
-     injected, and `--model` is omitted.
+     injected, and `--model` is omitted. For `claude`, `codex`, and `grok`,
+     the exec also receives the sandbox-local config home
+     (`CLAUDE_CONFIG_DIR=/sandbox/.claude`, `CODEX_HOME=/sandbox/.codex`, or
+     `GROK_HOME=/sandbox/.grok` -- never a host path) so upstream `h-agent`
+     skips `h_agent_account.py prepare` under OpenShell's Landlock sandbox.
   2. **Explicit staged credentials** (when no local `provider` is configured):
      - **Claude**: reads `CLAUDE_OAUTH_TOKEN_<SUFFIX>` and injects
        `CLAUDE_CODE_OAUTH_TOKEN` into the single exec environment (omitting

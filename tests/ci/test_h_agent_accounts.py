@@ -609,7 +609,8 @@ def test_window_env_headless_and_openshell_wire_agent_account_and_scrub_ambient(
         claude_tools=None,
     )
     assert "AGENT_ACCOUNT" not in os_prov
-    assert "CLAUDE_CONFIG_DIR" not in os_prov
+    assert os_prov["CLAUDE_CONFIG_DIR"] == "/sandbox/.claude"
+    assert str(priv_claude) not in os_prov.values()
 
     # Staged CODEX_AUTH_JSON_WORK and GROK_AUTH_JSON_WORK on actual _exec_headless:
     # sets CODEX_HOME=/sandbox/.codex and GROK_HOME=/sandbox/.grok without AGENT_ACCOUNT

@@ -234,7 +234,7 @@ class OpenShellClient:
         include_workdir: bool | None = None,
         run_as_user: str | None = None,
         run_as_group: str | None = None,
-        network_allow: Mapping[str, Sequence[Mapping[str, object]]] | None = None,
+        network_allow: Mapping[str, object] | None = None,
     ) -> SandboxRef:
         """Create a sandbox named `name` in this client's workspace, and
         block until it is ready to accept `exec_sandbox`.
@@ -258,14 +258,13 @@ class OpenShellClient:
         Omitting all of them (the default) omits `SandboxSpec.policy`
         entirely, unchanged from before this was added: the sandbox then
         discovers its policy from the image's own baked-in default, exactly
-        as it always has. `network_allow` maps a rule name to a list of
-        endpoint dicts passed through close to verbatim as
-        `NetworkEndpoint` fields (`host`, `port`, `protocol`, ...) — this
-        method does not attempt to default or validate them beyond what the
-        proto itself requires, since the full `NetworkEndpoint` shape (L7
-        rules, GraphQL/MCP-specific options, credential binding) is real
-        but not verified here; only the plain `host`/`port`/`protocol`
-        fields have actually been exercised against the live gateway.
+        as it always has. `network_allow` maps a rule name either to a list of
+        endpoint dicts (legacy form) or to a rule dict
+        ``{"endpoints": [...], "binaries": [...]}`` (where each binary entry is
+        a path string or ``{"path": "..."}``, populating
+        ``NetworkPolicyRule.binaries`` required by OpenShell v0.1.12+ Landlock).
+        Each endpoint dict is passed through as ``NetworkEndpoint`` fields
+        (`host`, `port`, `protocol`, `tls`, `allowed_ips`, ...).
         """
         self.ensure_workspace()
         try:
@@ -296,6 +295,90 @@ class OpenShellClient:
             raise OpenShellUnavailable(f"create_sandbox({name!r}) failed: {exc}") from exc
 
     @staticmethod
+    def _parse_network_rule(rule_name: object, rule_spec: object) -> sandbox_pb2.NetworkPolicyRule:
+        if not isinstance(rule_name, str) or not rule_name.strip():
+            raise ValueError(f"create_sandbox: network_allow rule name must be a non-empty string: {rule_name!r}")
+
+        raw_binaries: object = None
+        if isinstance(rule_spec, Mapping):
+            unknown = set(rule_spec.keys()) - {"endpoints", "binaries"}
+            if unknown:
+                raise ValueError(
+                    f"create_sandbox: network_allow[{rule_name!r}] contains unsupported keys: "
+                    f"{', '.join(sorted(str(k) for k in unknown))}"
+                )
+            if "endpoints" not in rule_spec:
+                raise ValueError(
+                    f"create_sandbox: network_allow[{rule_name!r}] dict must include 'endpoints'"
+                )
+            raw_endpoints = rule_spec["endpoints"]
+            raw_binaries = rule_spec.get("binaries")
+        elif isinstance(rule_spec, Sequence) and not isinstance(rule_spec, (str, bytes, bytearray)):
+            raw_endpoints = rule_spec
+        else:
+            raise ValueError(
+                f"create_sandbox: network_allow[{rule_name!r}] must be a list of endpoint dicts "
+                "or a dict with 'endpoints' and optional 'binaries'"
+            )
+
+        if not isinstance(raw_endpoints, Sequence) or isinstance(raw_endpoints, (str, bytes, bytearray)):
+            raise ValueError(
+                f"create_sandbox: network_allow[{rule_name!r}] 'endpoints' must be a list of endpoint dicts"
+            )
+        endpoints: list[sandbox_pb2.NetworkEndpoint] = []
+        for idx, endpoint in enumerate(raw_endpoints):
+            if not isinstance(endpoint, Mapping):
+                raise ValueError(
+                    f"create_sandbox: network_allow[{rule_name!r}].endpoints[{idx}] must be a dict"
+                )
+            try:
+                endpoints.append(sandbox_pb2.NetworkEndpoint(**endpoint))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"create_sandbox: invalid network_allow[{rule_name!r}].endpoints[{idx}]: {exc}"
+                ) from exc
+
+        rule_kwargs: dict[str, object] = {"name": rule_name, "endpoints": endpoints}
+        if raw_binaries is not None:
+            if not isinstance(raw_binaries, Sequence) or isinstance(raw_binaries, (str, bytes, bytearray)):
+                raise ValueError(
+                    f"create_sandbox: network_allow[{rule_name!r}] 'binaries' must be a list of paths or dicts"
+                )
+            binary_paths: list[str] = []
+            for idx, entry in enumerate(raw_binaries):
+                if isinstance(entry, str):
+                    path = entry
+                elif isinstance(entry, Mapping):
+                    unknown_bin = set(entry.keys()) - {"path"}
+                    if unknown_bin or "path" not in entry or not isinstance(entry["path"], str):
+                        raise ValueError(
+                            f"create_sandbox: network_allow[{rule_name!r}].binaries[{idx}] "
+                            "must be a path string or {'path': '<binary-path>'}"
+                        )
+                    path = entry["path"]
+                else:
+                    raise ValueError(
+                        f"create_sandbox: network_allow[{rule_name!r}].binaries[{idx}] "
+                        "must be a path string or {'path': '<binary-path>'}"
+                    )
+                if not path.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
+                    raise ValueError(
+                        f"create_sandbox: network_allow[{rule_name!r}].binaries[{idx}] path must be non-empty printable text"
+                    )
+                binary_paths.append(path)
+
+            if binary_paths:
+                binary_cls = getattr(sandbox_pb2, "NetworkBinary", None)
+                rule_fields = getattr(sandbox_pb2.NetworkPolicyRule.DESCRIPTOR, "fields_by_name", {})
+                if binary_cls is None or "binaries" not in rule_fields:
+                    raise ValueError(
+                        "create_sandbox: installed openshell SDK does not support NetworkPolicyRule.binaries"
+                    )
+                rule_kwargs["binaries"] = [binary_cls(path=p) for p in binary_paths]
+
+        return sandbox_pb2.NetworkPolicyRule(**rule_kwargs)
+
+    @staticmethod
     def _build_policy(
         *,
         filesystem_read_only: Sequence[str],
@@ -303,7 +386,7 @@ class OpenShellClient:
         include_workdir: bool | None,
         run_as_user: str | None,
         run_as_group: str | None,
-        network_allow: Mapping[str, Sequence[Mapping[str, object]]] | None,
+        network_allow: Mapping[str, object] | None,
     ) -> sandbox_pb2.SandboxPolicy | None:
         """Build a `SandboxPolicy` only from whatever the caller actually
         supplied — never set `policy` at all if nothing was, so a sandbox
@@ -323,6 +406,10 @@ class OpenShellClient:
         raises `ValueError` up front instead, before ever calling the
         gateway, rather than let a caller hit that opaquely later.
         """
+        if network_allow is not None and not isinstance(network_allow, Mapping):
+            raise ValueError(
+                "create_sandbox: network_allow must be a mapping of rule names to endpoint lists or rule dicts"
+            )
         has_filesystem = bool(filesystem_read_only) or bool(filesystem_read_write) or include_workdir is not None
         has_process = run_as_user is not None or run_as_group is not None
         has_network = bool(network_allow)
@@ -350,11 +437,8 @@ class OpenShellClient:
             )
         if has_network:
             policy_kwargs["network_policies"] = {
-                rule_name: sandbox_pb2.NetworkPolicyRule(
-                    name=rule_name,
-                    endpoints=[sandbox_pb2.NetworkEndpoint(**endpoint) for endpoint in endpoints],
-                )
-                for rule_name, endpoints in network_allow.items()
+                rule_name: OpenShellClient._parse_network_rule(rule_name, rule_spec)
+                for rule_name, rule_spec in network_allow.items()
             }
         return sandbox_pb2.SandboxPolicy(**policy_kwargs)
 
