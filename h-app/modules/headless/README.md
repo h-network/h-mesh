@@ -34,10 +34,12 @@ drained through `core.channels.receive`. Hire with `office hire --headless`.
   `CLAUDE_OAUTH_TOKEN_*` for non-Claude CLIs, and per-CLI conflict vars when
   `AGENT_ACCOUNT` is active) plus `AGENT_NAME`, the hired CLI's scoped account
   override from `lib/profile_env.py` (`AGENT_ACCOUNT` + validated
-  `XDG_CONFIG_HOME` for named private accounts without conflicts; otherwise the
-  CLI's own `CLAUDE_CONFIG_DIR` + optional `CLAUDE_CODE_OAUTH_TOKEN` for
-  `claude`, `CODEX_HOME` for `codex`, `GROK_HOME` for `grok`, or none for
-  `agy`), `AGENT_PROVIDER_*`, and `AGENT_SKIP_PERMISSIONS` /
+  `XDG_CONFIG_HOME` for named private accounts without conflicts; default
+  profiles add no config-dir override, emitting `CLAUDE_CODE_OAUTH_TOKEN` only
+  for `claude` when `CLAUDE_OAUTH_TOKEN_DEFAULT` is set; legacy or local-provider
+  named profiles emit only the CLI's own `CLAUDE_CONFIG_DIR` + optional
+  `CLAUDE_CODE_OAUTH_TOKEN` for `claude`, `CODEX_HOME` for `codex`, `GROK_HOME`
+  for `grok`, or none for `agy`), `AGENT_PROVIDER_*`, and `AGENT_SKIP_PERMISSIONS` /
   `AGENT_CLAUDE_TOOLS` only when configured (`""` for tools is a real value,
   not "unset"). This process's own `os.environ` is never modified.
 

@@ -484,6 +484,7 @@ def test_window_env_headless_and_openshell_wire_agent_account_and_scrub_ambient(
         monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_DEFAULT", "tok-def-secret")
         monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_LEGACY", "tok-leg-secret")
         monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_OTHER", "tok-other-secret")
+        monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_TEAM.A", "tok-punct-secret")
         for cli, expected_scrubs in unrelated_matrix.items():
             hl_env = headless_port._build_env(_MiniRedis(), "p", "t", "bob", prof, None, cli=cli)
             assert "AGENT_ACCOUNT" not in hl_env
@@ -499,8 +500,14 @@ def test_window_env_headless_and_openshell_wire_agent_account_and_scrub_ambient(
                     "CLAUDE_OAUTH_TOKEN_DEFAULT",
                     "CLAUDE_OAUTH_TOKEN_LEGACY",
                     "CLAUDE_OAUTH_TOKEN_OTHER",
+                    "CLAUDE_OAUTH_TOKEN_TEAM.A",
                 ):
                     assert tok_var not in hl_env, f"headless leaked {tok_var} into {cli}/{prof}"
+                for tok_var in (
+                    "CLAUDE_OAUTH_TOKEN_DEFAULT",
+                    "CLAUDE_OAUTH_TOKEN_LEGACY",
+                    "CLAUDE_OAUTH_TOKEN_OTHER",
+                ):
                     assert ["-u", tok_var] in pairs, f"tmux missing -u {tok_var} for {cli}/{prof}"
         if prof == "legacy":
             # Same-CLI config dir is still emitted (not unset) for legacy profiles
@@ -520,8 +527,70 @@ def test_window_env_headless_and_openshell_wire_agent_account_and_scrub_ambient(
         pairs_aa = _u_pairs(argv_aa)
         assert ["-u", "CLAUDE_OAUTH_TOKEN_DEFAULT"] in pairs_aa
         assert ["-u", "CLAUDE_OAUTH_TOKEN_WORK"] in pairs_aa
-    for tok_var in ("CLAUDE_OAUTH_TOKEN_DEFAULT", "CLAUDE_OAUTH_TOKEN_LEGACY", "CLAUDE_OAUTH_TOKEN_WORK", "CLAUDE_OAUTH_TOKEN_OTHER"):
+    for tok_var in (
+        "CLAUDE_OAUTH_TOKEN_DEFAULT",
+        "CLAUDE_OAUTH_TOKEN_LEGACY",
+        "CLAUDE_OAUTH_TOKEN_WORK",
+        "CLAUDE_OAUTH_TOKEN_OTHER",
+        "CLAUDE_OAUTH_TOKEN_TEAM.A",
+    ):
         monkeypatch.delenv(tok_var, raising=False)
+
+    # 2c. Execution-boundary prefix scrub in tmux.window_env:
+    # Even when CLAUDE_OAUTH_TOKEN_OTHER (or punctuated CLAUDE_OAUTH_TOKEN_TEAM.A) is
+    # ABSENT from the reconciler's os.environ and present ONLY in the spawned child's
+    # inherited env (stale tmux server/session), executing window_env + cmd strips ALL
+    # CLAUDE_OAUTH_TOKEN_* while preserving exact argv, exit code, and same-CLI overrides.
+    monkeypatch.delenv("CLAUDE_OAUTH_TOKEN_OTHER", raising=False)
+    monkeypatch.delenv("CLAUDE_OAUTH_TOKEN_EXTRA_99", raising=False)
+    monkeypatch.delenv("CLAUDE_OAUTH_TOKEN_TEAM.A", raising=False)
+    probe_code = (
+        "import json, os, sys; "
+        "print(json.dumps({"
+        "'argv': sys.argv[1:], "
+        "'leaked': sorted(k for k in os.environ if k.startswith('CLAUDE_OAUTH_TOKEN_')), "
+        "'AGENT_ACCOUNT': os.environ.get('AGENT_ACCOUNT'), "
+        "'XDG_CONFIG_HOME': os.environ.get('XDG_CONFIG_HOME'), "
+        "'CODEX_HOME': os.environ.get('CODEX_HOME'), "
+        "'GROK_HOME': os.environ.get('GROK_HOME'), "
+        "'AGENT_NAME': os.environ.get('AGENT_NAME')"
+        "})); "
+        "sys.exit(7)"
+    )
+    stale_tmux_env = {
+        **os.environ,
+        "CLAUDE_OAUTH_TOKEN_OTHER": "stale-tmux-server-secret",
+        "CLAUDE_OAUTH_TOKEN_EXTRA_99": "stale-tmux-extra-secret",
+        "CLAUDE_OAUTH_TOKEN_TEAM.A": "stale-tmux-punct-secret",
+    }
+    for cli in ("codex", "grok", "agy"):
+        for prof in ("work", "legacy"):
+            argv_exec = tmux_ops.window_env("bob", cli=cli, profile=prof, tenant="t", cwd=str(tmp_path / "w"))
+            proc = subprocess.run(
+                argv_exec + [sys.executable, "-c", probe_code, "--flag", "arg with spaces"],
+                env=stale_tmux_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert proc.returncode == 7, f"{cli}/{prof} exit={proc.returncode} stderr={proc.stderr}"
+            data = json.loads(proc.stdout)
+            assert data["argv"] == ["--flag", "arg with spaces"]
+            assert data["leaked"] == [], f"{cli}/{prof} leaked {data['leaked']}"
+            assert data["AGENT_NAME"] == "bob"
+            if prof == "work" and cli in ("codex", "grok"):
+                assert data["AGENT_ACCOUNT"] == "work"
+                assert data["XDG_CONFIG_HOME"] == str(home / ".config")
+            elif prof == "legacy" and cli == "codex":
+                assert data["AGENT_ACCOUNT"] is None
+                assert data["CODEX_HOME"] == str(home / ".codex-legacy")
+            elif prof == "legacy" and cli == "grok":
+                assert data["AGENT_ACCOUNT"] is None
+                assert data["GROK_HOME"] == str(home / ".grok-legacy")
+            elif cli == "agy":
+                assert data["AGENT_ACCOUNT"] is None
+                assert data["CODEX_HOME"] is None
+                assert data["GROK_HOME"] is None
 
     # 3. openshell _build_exec_env & actual _exec_headless:
     # Named unstaged private account -> AGENT_ACCOUNT=work, no host config paths

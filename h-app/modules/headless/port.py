@@ -58,7 +58,6 @@ from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workd
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.profile_env import (
     agent_account_conflict_vars,
-    claude_oauth_token_vars_to_scrub,
     effective_xdg_config_home,
     resolve_claude_profile_env,
     unrelated_cli_env_vars,
@@ -151,8 +150,9 @@ def _build_env(
         for unrelated_var in unrelated_cli_env_vars(cli):
             if unrelated_var not in profile_env:
                 env.pop(unrelated_var, None)
-    for tok_var in claude_oauth_token_vars_to_scrub(cli, profile, environ=os.environ):
-        env.pop(tok_var, None)
+    if cli in ("codex", "grok", "agy"):
+        for tok_var in [k for k in env if k.startswith("CLAUDE_OAUTH_TOKEN_")]:
+            env.pop(tok_var, None)
     env.update(profile_env)
     if provider:
         env["AGENT_PROVIDER_URL"] = provider["url"]

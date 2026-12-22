@@ -7,6 +7,7 @@ import stat
 import tempfile
 import shutil
 import subprocess
+import sys
 import time
 import tomllib
 from pathlib import Path
@@ -618,6 +619,21 @@ def window_env(
             env_vars.append(f"AGENT_PROVIDER_MODEL={model}")
             if provider.get("small_model"):
                 env_vars.append(f"AGENT_PROVIDER_SMALL_MODEL={provider['small_model']}")
+    if cli in ("codex", "grok", "agy"):
+        # Execution-boundary prefix scrub: an already-running tmux server/session
+        # can retain arbitrary `CLAUDE_OAUTH_TOKEN_*` variables (e.g.
+        # `CLAUDE_OAUTH_TOKEN_OTHER`) absent from the reconciler's own
+        # `os.environ`. Strip every matching prefix in the new child immediately
+        # before `os.execvp` replaces the process with the target command.
+        env_vars.extend([
+            sys.executable,
+            "-c",
+            (
+                "import os, sys; "
+                "[os.environ.pop(k, None) for k in list(os.environ) if k.startswith('CLAUDE_OAUTH_TOKEN_')]; "
+                "sys.exit(127) if len(sys.argv) < 2 else os.execvp(sys.argv[1], sys.argv[1:])"
+            ),
+        ])
     return env_vars
 
 
