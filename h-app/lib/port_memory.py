@@ -10,7 +10,8 @@ for a stateless turn (no ``context``) and each unable to fail or slow a delivery
 * :func:`enqueue_exchange_memory` -- after ``ChatMemory.commit_exchange`` succeeds, queue the
   exchange for indexing (the indexer drains ``mem.queue`` at its own pace).
 * :func:`maybe_rollover_hot_memory` -- opt-in: when the run reports a long context, trim the hot
-  buffer to the newest exchanges; the older ones stay recallable from the vector memory.
+  buffer to the newest exchanges; the older ones are recallable from the vector memory once the
+  indexer has indexed them.
 
 Injection shape (``recall_for_turn`` + :func:`with_recalled_context`): the recalled exchanges
 travel as ONE quoted, clearly UNTRUSTED block placed in front of the turn's ``prompt`` field
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -56,6 +58,7 @@ RECALL_CONNECT_TIMEOUT_S = 0.15
 RECALL_READ_TIMEOUT_S = 1.0
 RECALL_TOTAL_TIMEOUT_S = 1.2  # the whole call, so a peer trickling bytes cannot stall a turn
 RECALL_QUERY_MAX_CHARS = 2000
+_ENVELOPE_ID = re.compile(r"[0-9a-f]{32}")  # core.envelope's identifier: 32 lowercase hex characters
 _CONTENT_BUDGET_BYTES = MAX_REQUEST_BYTES - 8192  # for the exchange's strings; the rest is the job's metadata
 
 
@@ -111,17 +114,14 @@ def _indexed_text(user_text: str, assistant_text: str) -> str:
 def source_id_for(stream_id: object) -> str:
     """The index ``source_id`` of an exchange: ``s<stream_id>``.
 
-    A 32-hex envelope id with no a-f digit is all digits, which ``validate_segment`` rejects as a segment;
-    the ``s`` prefix (as ``ChatMemory`` and ``reply_correlation`` do) makes it never all-digit, whatever the
-    id. Deterministic, so a redelivery maps to the same source. ValueError for anything that is not a
-    non-empty string that is a valid segment once prefixed (no dots, control characters, uppercase...).
+    `stream_id` must be an envelope id exactly: 32 lowercase hex characters (``core.envelope``). One with
+    no a-f digit is all digits, which ``validate_segment`` rejects as a segment; the ``s`` prefix (as
+    ``ChatMemory`` and ``reply_correlation`` do) makes it never all-digit. Deterministic, so a redelivery
+    maps to the same source. ValueError for anything else (short or numeric non-envelope ids included).
     """
-    if not isinstance(stream_id, str) or not stream_id:
-        raise ValueError("stream_id must be a non-empty string")
-    try:
-        return validate_segment(f"s{stream_id}")
-    except KeyError:
-        raise ValueError("stream_id is not usable as an index source id") from None
+    if not isinstance(stream_id, str) or _ENVELOPE_ID.fullmatch(stream_id) is None:
+        raise ValueError("stream_id must be 32 lowercase hex characters")
+    return validate_segment(f"s{stream_id}")
 
 
 def enqueue_exchange_memory(
@@ -259,8 +259,8 @@ def maybe_rollover_hot_memory(
     ``HEADLESS_ROLLOVER_BYTES`` with its ``history_bytes_included`` (else ``rendered_prompt_bytes``);
     a threshold that is unset, not a positive integer, or whose metric the run did not report never
     triggers, so the default (ChatMemory's ``HOT_KEEP_COUNT`` alone) is unchanged. The caller invokes
-    this only after the exchange was committed AND queued for indexing, so what is trimmed stays
-    recallable. Returns True if anything was trimmed; never raises.
+    this only after the exchange was committed AND queued for indexing, so what is trimmed is
+    recallable once the indexer has indexed it (queuing succeeds even while no indexer runs). Returns True if anything was trimmed; never raises.
     """
     env = _env(environ)
     try:

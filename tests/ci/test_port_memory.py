@@ -219,28 +219,59 @@ class TrimHotTests(RealRedisCase):
         self.assertEqual(self.contents("c"), ["a1", "q2", "a2"])
         self.assertEqual([m["content"] for m in json.loads(build_json_stdin("now", self.memory.read_turns("c")))["history"]], ["q2", "a2"])
 
+    def foreign_members(self, chat):
+        """One member of each kind `_TRIM_HOT` must refuse, with the key it names present in Redis."""
+        members = {
+            "a dedup key": self.memory._dedup_key(chat, "s1"),
+            "another chat's turn": self.memory._turn_key("other", 5),
+            "a malformed timestamp": self.memory._turn_key(chat, 7) + "x",
+            "no timestamp": self.memory._turn_key(chat, 7)[:-1],
+        }
+        for key in members.values():
+            self.r.set(key, "x")  # the dedup marker already exists; a plain value stands in for the rest
+        return members
+
     def test_a_foreign_member_aborts_the_whole_trim_with_no_partial_mutation(self):
         self.commit("c", 3)
         index = self.memory._index_key("c")
         turns = self.r.zrange(index, 0, -1)
-        dedup = self.memory._dedup_key("c", "s1")
-        foreign = self.memory._turn_key("other", 5)
-        malformed = self.memory._turn_key("c", 7) + "x"  # right prefix, not a decimal timestamp
-        self.assertEqual(self.r.exists(dedup), 1)
-        self.r.set(foreign, "x")
-        self.r.set(malformed, "x")
-        self.r.zadd(index, {dedup: 0, foreign: 1, malformed: 2})  # lowest scores: all three are doomed
+        foreign = list(self.foreign_members("c").values())
+        self.r.zadd(index, {key: n for n, key in enumerate(foreign)})  # the lowest scores: all four sort first
         before = self.r.zrange(index, 0, -1, withscores=True)
-        for keep in (0, 2, 5):
+        self.assertEqual(len(before), len(turns) + len(foreign))
+        for keep in (0, 2, 5, 6, len(before) - 1):  # every size that dooms at least one foreign member
             with self.subTest(keep=keep), self.assertRaises(redis.ResponseError):
                 self.memory.trim_hot("c", keep)
             self.assertEqual(self.r.zrange(index, 0, -1, withscores=True), before)
-            self.assertEqual(self.r.exists(dedup, foreign, malformed, *turns), 3 + len(turns))  # every key is still there
-        self.memory.trim_hot("c", 6)  # nothing foreign is doomed at this size: the real turns are untouched
+            self.assertEqual(self.r.exists(*foreign, *turns), len(foreign) + len(turns))  # every key is still there
+        self.assertEqual(self.memory.trim_hot("c", len(before)), 0)  # nothing is doomed: a no-op, not an error
+        self.assertEqual(self.r.zrange(index, 0, -1, withscores=True), before)
+        self.r.zrem(index, *foreign)
         self.assertEqual(len(self.memory.read_turns("c")), 6)
-        self.r.zrem(index, dedup, foreign, malformed)
         self.assertEqual(self.memory.trim_hot("c", 2), 4)
         self.assertEqual(self.contents("c"), ["q3", "a3"])
+
+    def test_every_kind_of_foreign_member_is_refused_before_a_legitimate_turn_is_deleted(self):
+        kinds = self.foreign_members("probe")
+        for n, (kind, key) in enumerate(kinds.items()):
+            chat = f"kind{n}"
+            self.commit(chat, 3)
+            index = self.memory._index_key(chat)
+            turns = self.r.zrange(index, 0, -1)
+            scores = [score for _, score in self.r.zrange(index, 0, -1, withscores=True)]
+            member = key.replace("probe", chat)
+            self.r.set(member, "x")
+            # sorted AFTER the oldest exchange but before the rest: the legitimate turns ahead of it would be
+            # deleted first if the check ran per member instead of as a preflight
+            self.r.zadd(index, {member: (scores[1] + scores[2]) / 2})
+            before = self.r.zrange(index, 0, -1, withscores=True)
+            self.assertEqual([m for m, _ in before][2], member.encode(), kind)
+            with self.subTest(kind=kind), self.assertRaises(redis.ResponseError):
+                self.memory.trim_hot(chat, 4)
+            self.assertEqual(self.r.zrange(index, 0, -1, withscores=True), before, kind)
+            self.assertEqual(self.r.exists(member, *turns), 1 + len(turns), kind)
+            self.r.zrem(index, member)
+            self.assertEqual(self.memory.trim_hot(chat, 4), 2, kind)  # without it the same trim goes through
 
     def test_bad_arguments_and_a_wrong_typed_index_are_errors_that_change_nothing(self):
         self.commit("c", 2)
@@ -464,15 +495,17 @@ class PortMemoryHelperTests(unittest.TestCase):
             self.assertEqual(queued[0]["text"], fitted[0])
             self.assertNotIn("pairs", queued[0])
 
-    def test_the_source_id_is_the_stream_id_behind_an_s_and_garbage_is_refused(self):
+    def test_the_source_id_is_the_stream_id_behind_an_s_and_anything_but_an_envelope_id_is_refused(self):
         self.assertEqual(port_memory.source_id_for("a" * 32), "s" + "a" * 32)
-        self.assertEqual(port_memory.source_id_for("1" * 32), "s" + "1" * 32)
-        for bad in ("", None, 5, "a.b", "A" * 32, "a b", "a\nb", "a/b", b"abc"):
+        self.assertEqual(port_memory.source_id_for("1" * 32), "s" + "1" * 32)  # all digits: valid once prefixed
+        for bad in ("", None, 5, "7", "12345", "a" * 31, "a" * 33, "A" * 32, "g" * 32, "a" * 31 + ".", "a b" + "c" * 29,
+                    "a\n" + "b" * 30, "a/b" + "c" * 29, b"a" * 32, "ａ" * 32):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 port_memory.source_id_for(bad)
         done, queued = self.enqueue_checked("q", "a", stream_id="1" * 32)
         self.assertEqual((done, [j["source_id"] for j in queued]), (True, ["s" + "1" * 32]))
-        self.assertEqual(self.enqueue_checked("q", "a", stream_id="x.y"), (False, []))
+        for bad in ("x.y", "7", "12345"):
+            self.assertEqual(self.enqueue_checked("q", "a", stream_id=bad), (False, []), bad)
 
     def enqueue_checked(self, user, assistant, **kwargs):
         queued = []
@@ -592,12 +625,15 @@ class EnqueueTests(RealRedisCase):
             self.assertEqual(clean_text(self.jobs()[-1]["text"]), port_memory._indexed_text(user, assistant))
 
     def test_an_all_digit_stream_id_is_queued_under_an_s_prefixed_source_id(self):
-        for n, sid in enumerate(("1234567890" * 3 + "12", "0" * 32, "7")):
+        for sid in ("1234567890" * 3 + "12", "0" * 32):
             self.assertTrue(self.enqueue(stream_id=sid), sid)
             self.assertEqual(self.jobs()[-1]["source_id"], f"s{sid}")
         before = self.queue_depth()
-        self.assertTrue(self.enqueue(stream_id="7"))  # a redelivery maps to the same source: the index dedups it
-        self.assertEqual(self.jobs()[-1]["source_id"], "s7")
+        self.assertTrue(self.enqueue(stream_id="0" * 32))  # a redelivery maps to the same source: the index dedups it
+        self.assertEqual(self.jobs()[-1]["source_id"], "s" + "0" * 32)
+        self.assertEqual(self.queue_depth(), before + 1)
+        for short in ("7", "12345"):  # numeric but not an envelope id
+            self.assertFalse(self.enqueue(stream_id=short), short)
         self.assertEqual(self.queue_depth(), before + 1)
 
     def queue_depth(self):
