@@ -61,6 +61,30 @@ _INDEX_FIELDS = (
 )
 
 
+def _pin(path: str | os.PathLike[str]) -> int | None:
+    """An `O_PATH` handle on whatever is at `path` (never following a symlink), or None where unsupported.
+
+    While it is open the inode cannot be freed, so no new file can be given the same (st_dev, st_ino):
+    an identity match against a pinned inode proves the path still names that very file, which a bare
+    inode number does not (ext4 hands a just-freed inode straight to the next file created).
+    """
+    flag = getattr(os, "O_PATH", None)
+    if flag is None:
+        return None
+    return os.open(path, flag | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def _same_file(path: str | os.PathLike[str], pin: int | None, expected: tuple[int, int]) -> bool:
+    """`path` is, right now, the socket `expected` (and, with a pin, that file is still linked)."""
+    try:
+        current = os.lstat(path)
+        if pin is not None and os.fstat(pin).st_nlink < 1:
+            return False  # unlinked since it was pinned: whatever is at the path now is something else
+    except OSError:
+        return False
+    return stat.S_ISSOCK(current.st_mode) and (current.st_dev, current.st_ino) == expected
+
+
 class SocketPathError(RuntimeError):
     """The socket path is unsafe (a symlink, or another indexer already serves it)."""
 
@@ -87,6 +111,7 @@ class MemoryIndexer:
         self.stop = threading.Event()
         self._server: socket.socket | None = None
         self._socket_id: tuple[int, int] | None = None  # (st_dev, st_ino) of the socket THIS instance bound
+        self._socket_pin: int | None = None  # O_PATH handle that keeps that inode from being reused
         self._threads: list[threading.Thread] = []
         self._conns: set[socket.socket] = set()
         self._conn_threads: set[threading.Thread] = set()
@@ -117,38 +142,75 @@ class MemoryIndexer:
         if existing is not None:
             if not stat.S_ISSOCK(existing.st_mode):
                 raise SocketPathError(f"{self.socket_path} exists and is not a socket")
+            self._replace_stale_socket(existing)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            # Mode 0600 from the first instant: bind() creates the file with the umask applied.
+            previous = os.umask(0o177)
+            try:
+                server.bind(str(self.socket_path))
+            finally:
+                os.umask(previous)
+            self._own_socket()
+            os.chmod(self.socket_path, 0o600)
+            server.listen(MAX_CONNECTIONS)
+            server.settimeout(0.5)
+        except BaseException as exc:
+            server.close()
+            self._remove_own_socket()
+            if isinstance(exc, OSError) and not isinstance(exc, SocketPathError):
+                raise SocketPathError(f"could not set up {self.socket_path}: {type(exc).__name__}") from None
+            raise
+        return server
+
+    def _replace_stale_socket(self, existing: os.stat_result) -> None:
+        """Remove the socket at the path if, and only if, it is that same file and nobody listens on it."""
+        path = self.socket_path
+        try:
+            pin = _pin(path)  # held until we are done: the inode cannot be recycled under us
+        except OSError:
+            raise SocketPathError(f"{path} changed while it was being checked") from None
+        try:
+            identity = (existing.st_dev, existing.st_ino)
+            pinned = os.fstat(pin) if pin is not None else None
+            if pinned is not None and (pinned.st_dev, pinned.st_ino) != identity:
+                raise SocketPathError(f"{path} changed while it was being checked")
             probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             probe.settimeout(0.5)
             try:
-                probe.connect(str(self.socket_path))
+                probe.connect(str(path))
             except ConnectionRefusedError:
                 # Stale: the file is there and nobody listens. Anything else (a busy backlog, a timeout, a
                 # permission error) does not prove that, so it is never grounds to remove a socket.
-                current = os.lstat(self.socket_path)
-                if (current.st_dev, current.st_ino) != (existing.st_dev, existing.st_ino) or not stat.S_ISSOCK(current.st_mode):
-                    raise SocketPathError(f"{self.socket_path} changed while it was being checked") from None
-                os.unlink(self.socket_path)
+                if not _same_file(path, pin, identity):
+                    raise SocketPathError(f"{path} changed while it was being checked") from None
+                os.unlink(path)
             except OSError as exc:
                 raise SocketPathError(
-                    f"cannot tell whether {self.socket_path} is in use ({errno.errorcode.get(exc.errno, type(exc).__name__)})"
+                    f"cannot tell whether {path} is in use ({errno.errorcode.get(exc.errno, type(exc).__name__)})"
                 ) from None
             else:
                 raise SocketPathError("another memory indexer is already serving this socket")
             finally:
                 probe.close()
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        # Mode 0600 from the first instant: bind() creates the file with the umask applied.
-        previous = os.umask(0o177)
-        try:
-            server.bind(str(self.socket_path))
         finally:
-            os.umask(previous)
-        os.chmod(self.socket_path, 0o600)
-        bound = os.lstat(self.socket_path)
-        self._socket_id = (bound.st_dev, bound.st_ino)
-        server.listen(MAX_CONNECTIONS)
-        server.settimeout(0.5)
-        return server
+            if pin is not None:
+                os.close(pin)
+
+    def _own_socket(self) -> None:
+        """Record (and pin) the socket this instance just bound, so shutdown removes that one only."""
+        path = self.socket_path
+        pin = _pin(path)
+        try:
+            bound = os.fstat(pin) if pin is not None else os.lstat(path)
+            identity = (bound.st_dev, bound.st_ino)
+            if not _same_file(path, pin, identity):
+                raise SocketPathError(f"{path} was replaced while it was being created")
+        except BaseException:
+            if pin is not None:
+                os.close(pin)
+            raise
+        self._socket_id, self._socket_pin = identity, pin
 
     def start(self) -> None:
         """Bind the socket and start the socket and queue workers (returns at once)."""
@@ -194,14 +256,18 @@ class MemoryIndexer:
 
     def _remove_own_socket(self) -> None:
         bound, self._socket_id = self._socket_id, None
-        if bound is None:
-            return  # this instance never bound one (a refused start): whatever is there is not ours
+        pin, self._socket_pin = self._socket_pin, None
         try:
-            current = os.lstat(self.socket_path)
-            if stat.S_ISSOCK(current.st_mode) and (current.st_dev, current.st_ino) == bound:
-                os.unlink(self.socket_path)
-        except OSError:
-            pass
+            if bound is None:
+                return  # this instance never bound one (a refused start): whatever is there is not ours
+            if _same_file(self.socket_path, pin, bound):
+                try:
+                    os.unlink(self.socket_path)
+                except OSError:
+                    pass
+        finally:
+            if pin is not None:
+                os.close(pin)
 
     def _check_running(self) -> None:
         if self.stop.is_set():
@@ -232,15 +298,29 @@ class MemoryIndexer:
                 continue
             except OSError:
                 return
-            if self.stop.is_set() or not self._slots.acquire(blocking=False):
-                self._send(conn, {"ok": False, "error": "shutting_down" if self.stop.is_set() else "busy"})
+            if not self._slots.acquire(blocking=False):
+                self._send(conn, {"ok": False, "error": "busy"})
                 conn.close()
                 continue
             thread = threading.Thread(target=self._connection, args=(conn,), name="memory-conn", daemon=True)
+            # Check `stop`, register and start under ONE lock: shutdown() (which sets `stop` first and then
+            # snapshots under this lock) either sees this client and joins a started thread, or this
+            # refuses it. It can never miss a client nor join a thread that was never started.
             with self._track:
-                self._conns.add(conn)
-                self._conn_threads.add(thread)
-            thread.start()
+                accepted = not self.stop.is_set()
+                if accepted:
+                    self._conns.add(conn)
+                    self._conn_threads.add(thread)
+                    try:
+                        thread.start()
+                    except BaseException:
+                        self._conns.discard(conn)
+                        self._conn_threads.discard(thread)
+                        accepted = False
+            if not accepted:
+                self._slots.release()
+                self._send(conn, {"ok": False, "error": "shutting_down"})
+                conn.close()
 
     @staticmethod
     def _same_user(conn: socket.socket) -> bool:
@@ -356,7 +436,11 @@ class MemoryIndexer:
         missing = [k for k in ("scope", "source_id", "text") if k not in job]
         if missing:
             raise ValueError(f"missing {', '.join(missing)}")
-        return self.store.index_record(**job)
+        self.store.check_index_job(**job)  # a ValueError is the caller's; one from indexing itself is ours
+        try:
+            return self.store.index_record(**job)
+        except ValueError as exc:
+            raise RuntimeError("indexing failed") from exc
 
     def _recall(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         scopes = params.get("scopes")
@@ -423,21 +507,26 @@ class MemoryIndexer:
                 return
 
     def _cycle_forever(self) -> None:
-        """Each cycle: retry what is pending once, THEN read new entries, THEN back off if anything
-        had to be retried. A job that keeps failing therefore never starves the ones behind it."""
+        """Each cycle: retry a slice of what is pending, THEN read new entries, THEN back off if anything
+        had to be retried. The pending cursor carries over between cycles and wraps to the start only
+        after the end of the pending list, so neither a stuck job nor a hundred of them can starve the
+        entries behind them, pending or new."""
+        position = "0"
         while not self.stop.is_set():
             self._claim_orphans()
-            retry = False
-            position, handled = "0", 0
+            retry, handled, reached_end = False, 0, False
             while not self.stop.is_set() and handled < MAX_PENDING_PER_CYCLE:
                 reply = self.r.xreadgroup(GROUP, CONSUMER, {self.queue_key: position}, count=QUEUE_BATCH)
                 entries = reply[0][1] if reply else []
                 if not entries:
+                    reached_end = True
                     break
                 for entry_id, fields in entries:
                     position = entry_id.decode() if isinstance(entry_id, bytes) else str(entry_id)
                     handled += 1
                     retry |= self._settle(entry_id, fields)
+            if reached_end:
+                position = "0"  # the whole pending list has had its turn
             reply = self.r.xreadgroup(
                 GROUP, CONSUMER, {self.queue_key: ">"}, count=QUEUE_BATCH, block=None if retry else QUEUE_BLOCK_MS,
             )
@@ -464,7 +553,12 @@ class MemoryIndexer:
         return "retry"
 
     def _process(self, fields: dict[Any, Any]) -> str:
-        """'done', 'dropped' (can never succeed) or 'retry' (left pending, nothing acknowledged)."""
+        """'done', 'dropped' (can never succeed) or 'retry' (left pending, nothing acknowledged).
+
+        Only reading and validating the entry can make it permanently bad. Once it is a valid job,
+        every failure of indexing it (the encoder, Redis, a lost lease) is the daemon's problem, not
+        the job's, so it stays pending and is retried.
+        """
         raw = fields.get(b"job", fields.get("job"))
         try:
             if isinstance(raw, str):
@@ -474,26 +568,26 @@ class MemoryIndexer:
             job = json.loads(raw)
             if not isinstance(job, dict):
                 raise ValueError("job is not an object")
-            with self._operation():
-                result = self.store.index_record(**{k: job[k] for k in _INDEX_FIELDS if k in job})
-        except ShuttingDown:
-            return "retry"  # leave it pending for the next run
+            job = {k: job[k] for k in _INDEX_FIELDS if k in job}
+            self.store.check_index_job(**job)
         except (ValueError, TypeError, KeyError, RecursionError, UnicodeDecodeError) as exc:
-            # Malformed for good (bad JSON, too deep, wrong shape, invalid names): retrying would loop forever.
             self.dropped += 1
             logger.warning("dropped a malformed memory job: %s", type(exc).__name__)
             return "dropped"
-        except redis.RedisError as exc:
-            return self._retry(type(exc).__name__)
-        except Exception as exc:  # an encoder failure is transient until proven otherwise
+        try:
+            with self._operation():
+                result = self.store.index_record(**job)
+        except ShuttingDown:
+            return "retry"  # leave it pending for the next run
+        except Exception as exc:  # Redis, the encoder, anything else: transient until proven otherwise
             return self._retry(type(exc).__name__)
         if result.get("indexed") or result.get("reason") in ("duplicate", "empty"):
             self._last_retry = None
             return "done"
         if result.get("reason") == "interrupted":
-            self.dropped += 1  # forgotten while it was being indexed: the forget wins
+            self.dropped += 1  # provably forgotten while it was being indexed: the forget wins
             return "dropped"
-        # in_progress, redis_unavailable, vector_sets_unsupported: nothing was indexed, so nothing may be acked.
+        # in_progress, lease_lost, redis_unavailable, vector_sets_unsupported: nothing was indexed, so nothing may be acked.
         return self._retry(str(result.get("reason")))
 
 

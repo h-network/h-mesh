@@ -4,17 +4,19 @@ The encoder is a bag-of-words hash into 384 dimensions: texts sharing words are
 close, so retrieval behaviour is exact and no ONNX model is needed. Tests that
 need Vector Sets skip cleanly where REDIS_URL is unset or the server is Redis 7.
 """
-import importlib.util
 import json
 import math
 import os
+import socket
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import redis
 
@@ -40,6 +42,10 @@ from lib.vector_memory import (
     queue_key,
 )
 from _office_redis_helper import isolated_office_redis
+
+
+def vector_memory_seq(record_id):
+    return int(record_id.split("-", 1)[0])
 
 
 class BagEncoder:
@@ -183,10 +189,52 @@ class PureTests(unittest.TestCase):
         self.assertNotIn("", lines[1:-1])  # no blank, unquoted line from a CRLF pair
 
     def test_a_reply_nested_too_deep_is_an_unavailable_daemon_not_a_crash(self):
-        client = MemoryClient(Path("/nonexistent/x.sock"))
-        self.assertEqual(client.call("ping")["unavailable"], True)
-        with patch.object(vector_memory.json, "loads", side_effect=RecursionError):
-            self.assertEqual(client.call("ping")["unavailable"], True)
+        with tempfile.TemporaryDirectory(prefix="vm-", dir="/tmp") as run_dir:
+            path = Path(run_dir) / "memory.sock"
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(server.close)
+            server.bind(str(path))
+            server.listen(1)
+            served = []
+
+            def reply_with_deep_json():
+                conn, _ = server.accept()
+                with conn:
+                    conn.recv(65536)
+                    conn.sendall(b"[" * 100_000 + b"]" * 100_000 + b"\n")
+                    served.append(True)
+
+            worker = threading.Thread(target=reply_with_deep_json)
+            worker.start()
+            with patch.object(vector_memory.json, "loads", wraps=json.loads) as parse:
+                answer = MemoryClient(path, read_timeout=5).call("ping")
+            worker.join(5)
+        self.assertEqual(served, [True])
+        self.assertEqual(parse.call_count, 1)  # the reply really reached the JSON parser ...
+        self.assertEqual(answer, {"ok": False, "unavailable": True, "error": "RecursionError"})  # ... and it refused it
+
+    def test_a_client_with_a_missing_daemon_is_unavailable(self):
+        self.assertEqual(MemoryClient(Path("/nonexistent/x.sock")).call("ping")["unavailable"], True)
+
+    def test_vectors_are_unit_length_in_float64_and_a_bad_row_is_refused(self):
+        def length(blob):
+            return math.sqrt(sum(v * v for v in struct.unpack(f"<{VECTOR_DIM}f", blob)))
+
+        ordinary = [float(i % 7) - 3.0 for i in range(VECTOR_DIM)]
+        rows = [ordinary, [x * 1e200 for x in ordinary], [x * 1e-200 for x in ordinary]]  # squares overflow / underflow
+        blobs = vector_memory.unit_vectors(rows)
+        self.assertEqual(len(blobs), 3)
+        for blob in blobs:
+            self.assertAlmostEqual(length(blob), 1.0, places=5)
+        self.assertEqual(blobs[0], blobs[1])  # the direction is what matters, not the scale
+        self.assertEqual(blobs[0], blobs[2])
+        for bad in (
+            [0.0] * VECTOR_DIM, [float("nan")] + [1.0] * (VECTOR_DIM - 1), [float("inf")] + [1.0] * (VECTOR_DIM - 1),
+            [-float("inf")] + [1.0] * (VECTOR_DIM - 1), [1.0] * (VECTOR_DIM - 1), [1.0] * (VECTOR_DIM + 1),
+        ):
+            with self.subTest(bad=bad[:2]), self.assertRaises(RuntimeError):
+                vector_memory.unit_vectors([ordinary, bad])
+        self.assertEqual(vector_memory.unit_vectors([]), [])
 
     def test_the_module_imports_without_the_memory_extra_and_its_encoder_fails_clearly(self):
         code = "import sys; import lib.vector_memory as m; " \
@@ -197,29 +245,6 @@ class PureTests(unittest.TestCase):
         with patch.dict(os.environ, {"H_MESH_MEMORY_MODEL_DIR": "/nonexistent/model"}):
             with self.assertRaises(RuntimeError):
                 vector_memory.MiniLMEncoder()
-
-    @unittest.skipUnless(importlib.util.find_spec("numpy"), "numpy ([memory] extra) not installed")
-    def test_the_encoder_normalises_in_float64_and_refuses_a_non_finite_or_zero_vector(self):
-        import numpy as np
-        encoder = vector_memory.MiniLMEncoder.__new__(vector_memory.MiniLMEncoder)
-        encoder._np = np
-        encoder._input_names = {"input_ids", "attention_mask"}
-        encoder._tokenizer = MagicMock()
-        encoder._tokenizer.encode_batch.side_effect = lambda texts: [MagicMock(ids=[1, 2], attention_mask=[1, 1]) for _ in texts]
-
-        def encode_with(value):
-            hidden = np.full((1, 2, VECTOR_DIM), value, dtype=np.float32)
-            encoder._session = MagicMock()
-            encoder._session.run.return_value = [hidden]
-            return encoder.encode(["x"])
-
-        huge = struct.unpack(f"<{VECTOR_DIM}f", encode_with(3e30)[0])  # squared in float32 this is inf
-        self.assertAlmostEqual(math.sqrt(sum(v * v for v in huge)), 1.0, places=4)
-        tiny = struct.unpack(f"<{VECTOR_DIM}f", encode_with(1e-30)[0])  # squared in float32 this is 0
-        self.assertAlmostEqual(math.sqrt(sum(v * v for v in tiny)), 1.0, places=4)
-        for bad in (0.0, float("nan"), float("inf")):
-            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
-                encode_with(bad)
 
     def test_the_client_reports_a_missing_daemon_as_a_normal_answer(self):
         client = MemoryClient("/nonexistent/memory.sock")
@@ -237,9 +262,11 @@ class IndexingTests(VectorSetCase):
         self.assertEqual((done["indexed"], done["chunks"], done["seq"]), (True, 3, 1))
         self.assertEqual(self.vcard(agent_scope("bob")), 3)
         chunks = self.r.hgetall(self.store.key(agent_scope("bob"), "mem.chunks"))
-        self.assertEqual({k.decode(): v.decode() for k, v in chunks.items()}, {"1#0": "1", "1#1": "1", "1#2": "1"})
+        rid = done["record_id"]
+        self.assertRegex(rid, r"^1-[0-9a-f]{16}$")  # the seq, then a random suffix: never reused after a forget
+        self.assertEqual({k.decode(): v.decode() for k, v in chunks.items()}, {f"{rid}#0": rid, f"{rid}#1": rid, f"{rid}#2": rid})
         hits = self.store.recall("w300 w301 w302 w303", scopes=[agent_scope("bob")], min_score=0.0)
-        self.assertEqual([h["record_id"] for h in hits], ["1"])  # three chunks, one record
+        self.assertEqual([h["record_id"] for h in hits], [rid])  # three chunks, one record
         self.assertIn("w359", hits[0]["text"])  # the whole turn comes back, not a fragment
         self.assertEqual(hits[0]["context"], "main")
 
@@ -283,8 +310,8 @@ class IndexingTests(VectorSetCase):
         self.assertEqual(self.add("empty", "   ")["reason"], "empty")
 
     def test_pairs_are_kept_for_lossless_replay(self):
-        self.add("s1", "alpha beta", pairs=[{"role": "user", "content": "hi", "ts": "t1", "junk": 1}, {"role": "assistant", "content": "yo"}])
-        record = json.loads(self.r.hget(self.store.key(agent_scope("bob"), "mem.records"), "1"))
+        done = self.add("s1", "alpha beta", pairs=[{"role": "user", "content": "hi", "ts": "t1", "junk": 1}, {"role": "assistant", "content": "yo"}])
+        record = json.loads(self.r.hget(self.store.key(agent_scope("bob"), "mem.records"), done["record_id"]))
         self.assertEqual(record["pairs"], [{"role": "user", "content": "hi", "ts": "t1"}, {"role": "assistant", "content": "yo"}])
 
     def test_a_ttl_expires_the_record_and_recall_prunes_its_vector(self):
@@ -313,12 +340,12 @@ class RecallTests(VectorSetCase):
     def test_a_later_correction_is_recovered_by_vsim_ele_even_when_the_query_misses_it(self):
         original = "alpha beta gamma delta epsilon zeta"
         correction = "alpha beta gamma delta epsilon zeta eta theta"
-        self.add("fact", original, context="main")
-        self.add("fix", correction, context="main")
+        fact = self.add("fact", original, context="main")["record_id"]
+        fix = self.add("fix", correction, context="main")["record_id"]
         vec = self.store.key(agent_scope("bob"), "mem.vec")
         query = "alpha beta gamma"
-        s_original, s_correction = self.score(vec, query, "1#0"), self.score(vec, query, "2#0")
-        s_between = self.score(vec, original, "2#0")
+        s_original, s_correction = self.score(vec, query, f"{fact}#0"), self.score(vec, query, f"{fix}#0")
+        s_between = self.score(vec, original, f"{fix}#0")
         self.assertGreater(s_original - s_correction, 0.01)  # the query favours the original fact
         self.assertGreater(s_between, s_correction)  # but the correction hugs the original
         floor = (s_original + s_correction) / 2
@@ -334,11 +361,11 @@ class RecallTests(VectorSetCase):
         self.assertEqual([h["source_id"] for h in only_new], ["fix"])
 
     def test_supersession_stays_inside_its_context_and_scope(self):
-        self.add("fact", "alpha beta gamma delta epsilon zeta", context="one")
-        self.add("fix-other-context", "alpha beta gamma delta epsilon zeta eta theta", context="two")
+        fact = self.add("fact", "alpha beta gamma delta epsilon zeta", context="one")["record_id"]
+        fix = self.add("fix-other-context", "alpha beta gamma delta epsilon zeta eta theta", context="two")["record_id"]
         self.add("fix-office", "alpha beta gamma delta epsilon zeta eta theta", scope="office", context="one")
         vec = self.store.key(agent_scope("bob"), "mem.vec")
-        floor = (self.score(vec, "alpha beta gamma", "1#0") + self.score(vec, "alpha beta gamma", "2#0")) / 2
+        floor = (self.score(vec, "alpha beta gamma", f"{fact}#0") + self.score(vec, "alpha beta gamma", f"{fix}#0")) / 2
         hits = self.store.recall("alpha beta gamma", scopes=[agent_scope("bob")], min_score=floor, supersession_min_score=0.0)
         self.assertEqual([h["source_id"] for h in hits], ["fact"])
 
@@ -389,7 +416,8 @@ class IsolationTests(VectorSetCase):
         self.assertEqual(self.store.forget_agent("bob"), 2)
         self.assertEqual(self.store.stats(self.bob)["records"], 0)
         self.assertEqual(self.vcard(self.bob), 0)
-        self.assertEqual(self.r.keys(prefix(self.pod, self.tenant, "bob") + ":mem.*"), [])  # seq and dedup markers too
+        # seq and dedup markers too; only the epoch survives, so an index in flight can tell it was forgotten
+        self.assertEqual(self.r.keys(prefix(self.pod, self.tenant, "bob") + ":mem.*"), [self.store.key(self.bob, "mem.epoch").encode()])
         self.assertEqual((self.vcard(self.alice), self.vcard(OFFICE)), (1, 1))
         self.assertEqual(self.add("b1", "alpha beta shared words")["seq"], 1)  # a clean slate
         with self.assertRaises(ValueError):
@@ -460,10 +488,11 @@ class AtomicIndexingTests(VectorSetCase):
         with self.failing_pipeline(execute=commit_but_report_failed_expiry), self.assertRaises(RuntimeError):
             self.add("s1", "temporary fact", ttl_seconds=60)
         self.nothing_left()  # the half-committed record and its marker were withdrawn
-        self.assertEqual(self.add("s1", "temporary fact", ttl_seconds=60)["indexed"], True)
-        record = self.r.hget(self.store.key(agent_scope("bob"), "mem.records"), "2")
-        self.assertIsNotNone(record)
-        self.assertEqual(self.r.execute_command("HTTL", self.store.key(agent_scope("bob"), "mem.records"), "FIELDS", 1, "2")[0] > 0, True)
+        done = self.add("s1", "temporary fact", ttl_seconds=60)
+        self.assertEqual(done["indexed"], True)
+        records = self.store.key(agent_scope("bob"), "mem.records")
+        self.assertIsNotNone(self.r.hget(records, done["record_id"]))
+        self.assertGreater(self.r.execute_command("HTTL", records, "FIELDS", 1, done["record_id"])[0], 0)
 
     def test_the_marker_is_a_lease_while_indexing_and_committed_afterwards(self):
         seen = []
@@ -504,7 +533,8 @@ class AtomicIndexingTests(VectorSetCase):
                 return super().encode(texts)
 
         self.store._encoder = TakenOver()
-        self.assertEqual(self.add("s1", "hello"), {"indexed": False, "reason": "interrupted", "retryable": False})
+        # An expired or taken-over lease is NOT a forget: the job is retried, never dropped.
+        self.assertEqual(self.add("s1", "hello"), {"indexed": False, "reason": "lease_lost", "retryable": True})
         self.assertEqual(self.r.get(dedup), b"pending:someone-else")  # theirs, untouched
         self.assertEqual(self.vcard(agent_scope("bob")), 0)
         self.assertEqual(self.r.hlen(self.store.key(agent_scope("bob"), "mem.records")), 0)
@@ -527,6 +557,172 @@ class AtomicIndexingTests(VectorSetCase):
         self.assertEqual(self.store.stats(agent_scope("bob"))["seq"], 0)  # and it did not resurrect a seq
         self.store._encoder = BagEncoder()
         self.assertEqual(self.add("new", "this one is fine")["seq"], 1)
+
+
+    def test_an_expired_lease_is_retryable_and_leaves_nothing_behind_unlike_a_proven_forget(self):
+        dedup = self.store.dedup_key(agent_scope("bob"), "s1")
+        outer = self
+
+        class Slow(BagEncoder):
+            def encode(self, texts):
+                outer.r.delete(dedup)  # the 60 s lease ran out while encoding
+                return super().encode(texts)
+
+        self.store._encoder = Slow()
+        self.assertEqual(self.add("s1", "hello"), {"indexed": False, "reason": "lease_lost", "retryable": True})
+        self.nothing_left()
+        self.store._encoder = BagEncoder()
+        self.assertEqual(self.add("s1", "hello")["indexed"], True)  # the retry succeeds
+
+    def test_a_watch_conflict_or_dropped_connection_before_exec_is_reconciled_not_dropped(self):
+        for failure, expected in ((redis.WatchError("conflict"), "lease_lost"), (redis.ConnectionError("dropped"), None)):
+            with self.subTest(failure=type(failure).__name__):
+                def not_executed(original, *a, _failure=failure, **k):
+                    raise _failure
+                with self.failing_pipeline(execute=not_executed):
+                    if expected is None:
+                        with self.assertRaises(redis.ConnectionError):
+                            self.add("s1", "hello world")
+                    else:
+                        self.assertEqual(self.add("s1", "hello world"), {"indexed": False, "reason": expected, "retryable": True})
+                self.nothing_left()  # the lease was ours and nothing committed: all undone, marker released
+                self.assertEqual(self.add("s1", "hello world")["indexed"], True)
+                self.store.forget_agent("bob")
+
+    def test_an_exec_that_succeeded_but_lost_its_reply_is_a_success_not_a_rollback(self):
+        def committed_then_dropped(original, *a, **k):
+            original(*a, **k)
+            raise redis.ConnectionError("reply lost")
+        with self.failing_pipeline(execute=committed_then_dropped):
+            done = self.add("s1", " ".join(f"w{i}" for i in range(200)))
+        self.assertEqual((done["indexed"], done["chunks"]), (True, 2))
+        scope = agent_scope("bob")
+        self.assertEqual(self.vcard(scope), 2)  # nothing was undone
+        self.assertEqual(self.r.hlen(self.store.key(scope, "mem.chunks")), 2)
+        self.assertIsNotNone(self.r.hget(self.store.key(scope, "mem.records"), done["record_id"]))
+        self.assertEqual(self.r.get(self.store.dedup_key(scope, "s1")), done["record_id"].encode())
+        self.assertEqual(self.add("s1", "again")["reason"], "duplicate")
+
+    def test_when_the_outcome_cannot_be_checked_nothing_is_rolled_back_and_the_error_surfaces(self):
+        def dropped(original, *a, **k):
+            original(*a, **k)
+            raise redis.ConnectionError("reply lost")
+        real_get = self.r.get
+        state = {"fail": False}
+
+        def get(key, *a, **k):
+            if state["fail"]:
+                raise redis.ConnectionError("still down")
+            return real_get(key, *a, **k)
+
+        def drop_then_stay_down(original, *a, **k):
+            state["fail"] = True
+            return dropped(original, *a, **k)
+
+        with patch.object(self.r, "get", side_effect=get), self.failing_pipeline(execute=drop_then_stay_down):
+            with self.assertRaises(redis.ConnectionError):
+                self.add("s1", "hello world")
+        state["fail"] = False
+        scope = agent_scope("bob")
+        self.assertEqual(self.r.hlen(self.store.key(scope, "mem.records")), 1)  # the commit that did happen is whole
+        self.assertEqual(self.add("s1", "hello world")["reason"], "duplicate")
+
+    def test_every_chunk_is_registered_for_rollback_before_its_vadd_is_sent(self):
+        real = self.r.execute_command
+        vadds = []
+
+        def lossy(*args, **kwargs):
+            outcome = real(*args, **kwargs)
+            if args and str(args[0]).upper() == "VADD":
+                vadds.append(args[4])
+                if len(vadds) == 2:
+                    raise redis.ConnectionError("VADD ran, its reply was lost")
+            return outcome
+
+        with patch.object(self.r, "execute_command", side_effect=lossy), self.assertRaises(redis.ConnectionError):
+            self.add("s1", " ".join(f"w{i}" for i in range(400)))  # three chunks
+        self.assertEqual(len(vadds), 2)
+        self.nothing_left()  # the second vector exists on the server, and was still withdrawn
+        self.assertEqual(self.add("s1", "hello again")["indexed"], True)
+
+    def test_the_marker_is_released_by_an_atomic_compare_and_delete(self):
+        dedup = self.store.dedup_key(agent_scope("bob"), "s1")
+        self.r.set(dedup, "pending:other")
+        with patch.object(self.r, "get", side_effect=AssertionError("GET then DELETE is racy")), \
+                patch.object(self.r, "delete", side_effect=AssertionError("DELETE is racy")):
+            self.store._release(dedup, ["pending:mine"])
+            self.assertEqual(self.r.exists(dedup), 1)  # not ours: untouched
+            self.r.set(dedup, "pending:mine")
+            self.store._release(dedup, ["pending:mine", "7-abc"])
+        self.assertEqual(self.r.exists(dedup), 0)
+        self.store._release(dedup, [])  # nothing owned, nothing done
+
+    def test_a_paused_worker_rolling_back_after_a_forget_and_a_new_commit_cannot_touch_the_new_record(self):
+        scope = agent_scope("bob")
+        self.add("old", "an older memory")
+        fresh = {}
+        fired = []
+
+        def pause_then_forget_and_recommit():
+            if fired:
+                return
+            fired.append(True)
+            self.store.forget_agent("bob")  # seq is reset ...
+            fresh.update(self.add("new", "the replacement record"))  # ... and the new record gets seq 1 again
+
+        self.store.before_publish = pause_then_forget_and_recommit
+        paused = self.add("paused", "the worker that was paused after its VADD")
+        self.store.before_publish = None
+        self.assertEqual(paused, {"indexed": False, "reason": "interrupted", "retryable": False})
+        self.assertEqual(fresh["seq"], 1)
+        self.assertEqual(vector_memory_seq(fresh["record_id"]), 1)
+        # The stale worker's chunk and record ids are unique, so its rollback left the replacement whole.
+        self.assertEqual(self.vcard(scope), 1)
+        self.assertEqual(list(self.r.hkeys(self.store.key(scope, "mem.records"))), [fresh["record_id"].encode()])
+        self.assertEqual(list(self.r.hkeys(self.store.key(scope, "mem.chunks"))), [f"{fresh['record_id']}#0".encode()])
+        self.assertEqual(self.r.get(self.store.dedup_key(scope, "new")), fresh["record_id"].encode())
+        self.assertFalse(self.r.exists(self.store.dedup_key(scope, "paused")))
+        hits = self.store.recall("the replacement record", scopes=[scope], min_score=0.0)
+        self.assertEqual([h["source_id"] for h in hits], ["new"])
+
+    def test_the_last_stop_check_runs_after_the_final_read_and_just_before_exec(self):
+        order = []
+        real = self.r.pipeline
+
+        def factory(*args, **kwargs):
+            pipe = real(*args, **kwargs)
+            for name in ("get", "execute"):
+                original = getattr(pipe, name)
+                setattr(pipe, name, lambda *a, _o=original, _n=name, **k: (order.append(_n), _o(*a, **k))[1])
+            return pipe
+
+        self.store.before_publish = lambda: order.append("stop-check")
+        with patch.object(self.r, "pipeline", side_effect=factory):
+            self.assertEqual(self.add("s1", "hello world")["indexed"], True)
+        self.assertEqual(order[-2:], ["stop-check", "execute"])
+        self.assertLess(max(i for i, name in enumerate(order) if name == "get"), order.index("stop-check"))
+        # ... and a check that trips there commits nothing and undoes the vectors
+        def stop():
+            raise RuntimeError("shutting down")
+        self.store.before_publish = stop
+        with self.assertRaises(RuntimeError):
+            self.add("s2", "never committed")
+        self.store.before_publish = None
+        self.assertEqual(self.vcard(agent_scope("bob")), 1)
+        self.assertFalse(self.r.exists(self.store.dedup_key(agent_scope("bob"), "s2")))
+
+    def test_a_job_that_could_never_be_indexed_is_recognised_without_touching_redis(self):
+        base = dict(scope="agent", agent="bob", source_id="s1", text="hello")
+        self.store.check_index_job(**base)
+        for change in (
+            dict(scope="nowhere"), dict(agent=None), dict(source_id="a.b"), dict(text=5), dict(context="a.b"),
+            dict(ttl_seconds=0), dict(ttl_seconds=True), dict(pairs="no"), dict(ts=5), dict(cli=["x"]), dict(extra=1),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.store.check_index_job(**{**base, **change})
+        with self.assertRaises(ValueError):
+            self.store.check_index_job(scope="office", text="x")  # no source_id
+        self.assertEqual(self.r.keys(prefix(self.pod, self.tenant) + ":*"), [])
 
 
 class ExactIdRecallTests(VectorSetCase):

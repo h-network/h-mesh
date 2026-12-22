@@ -9,7 +9,7 @@ Two strictly separate scopes, both under ``core.keys.prefix``:
 
 Per scope: ``mem.vec`` (the Vector Set, one element per chunk), ``mem.chunks``
 (hash, ``<record_id>#<idx>`` -> ``<record_id>``), ``mem.records`` (hash,
-``<record_id>`` -> JSON), ``mem.seq`` (monotonic counter) and one
+``<record_id>`` -> JSON), ``mem.seq`` (monotonic counter), ``mem.epoch`` (bumped by every forget of the scope) and one
 ``mem.dedup.<source_id>`` marker per indexed source.
 
 Importing this module needs only ``redis``: ``numpy``, ``onnxruntime`` and
@@ -24,8 +24,11 @@ operation degrades to a structured "unsupported" result and never raises.
 from __future__ import annotations
 
 import json
+import math
 import re
+import secrets
 import socket
+import struct
 import time
 import unicodedata
 from uuid import uuid4
@@ -52,6 +55,15 @@ EXACT_ID_MAX = 8
 EXACT_ID_BOOST_SCORE = 1.0
 LEASE_SECONDS = 60
 LEASE_PREFIX = "pending:"
+_INDEX_ARGS = frozenset((
+    "scope", "agent", "source_id", "text", "pairs", "ts", "session_id", "context", "source", "cli", "ttl_seconds",
+))
+# Delete KEYS[1] only if it holds one of ARGV (our lease token, or our own record's id).
+_RELEASE_SCRIPT = (
+    "local v = redis.call('GET', KEYS[1]) "
+    "if v then for i = 1, #ARGV do if v == ARGV[i] then return redis.call('DEL', KEYS[1]) end end end "
+    "return 0"
+)
 SOCKET_NAME = "memory.sock"
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -64,13 +76,40 @@ _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 class LeaseLost(Exception):
-    """The in-flight index no longer owns its dedup marker (forgotten, or the lease expired)."""
+    """The in-flight index no longer owns its dedup marker (the lease expired or was taken over)."""
+
+
+class Forgotten(Exception):
+    """The scope was forgotten while the index was in flight (its epoch moved): proven, not a guess."""
+
+
+class ExpiryFailed(RuntimeError):
+    """The record was committed but its expiry could not be set; the index is undone."""
 
 
 class Encoder(Protocol):
     """Turns texts into 384-d unit-normalised little-endian float32 vectors."""
 
     def encode(self, texts: list[str]) -> list[bytes]: ...
+
+
+def unit_vectors(rows: Sequence[Sequence[float]]) -> list[bytes]:
+    """Each row scaled to unit length as little-endian float32 bytes (plain Python floats: float64).
+
+    Scaling by the largest magnitude first means neither a huge nor a tiny row can overflow or
+    underflow when squared. A row that is not finite, is all zero or is not VECTOR_DIM long is refused.
+    """
+    out = []
+    for row in rows:
+        if len(row) != VECTOR_DIM or not all(math.isfinite(x) for x in row):
+            raise RuntimeError("MiniLM produced a non-finite or misshapen vector")
+        peak = max(abs(x) for x in row)
+        if peak == 0.0:
+            raise RuntimeError("MiniLM produced a zero vector")
+        scaled = [x / peak for x in row]
+        length = math.sqrt(math.fsum(x * x for x in scaled))
+        out.append(struct.pack(f"<{VECTOR_DIM}f", *(x / length for x in scaled)))
+    return out
 
 
 class MiniLMEncoder:
@@ -115,10 +154,7 @@ class MiniLMEncoder:
         pooled = (hidden.astype(np.float64) * weights).sum(axis=1) / np.maximum(weights.sum(axis=1), 1e-9)
         if pooled.ndim != 2 or pooled.shape != (len(texts), VECTOR_DIM):
             raise RuntimeError(f"unexpected MiniLM output shape {getattr(pooled, 'shape', None)}")
-        lengths = np.linalg.norm(pooled, axis=1, keepdims=True)
-        if not (np.isfinite(pooled).all() and np.isfinite(lengths).all() and (lengths > 0).all()):
-            raise RuntimeError("MiniLM produced a non-finite or zero vector")
-        return [row.astype("<f4").tobytes() for row in pooled / lengths]
+        return unit_vectors(pooled.tolist())
 
 
 @dataclass(frozen=True)
@@ -286,6 +322,43 @@ class VectorMemoryStore:
 
     # -- indexing -----------------------------------------------------------
 
+    def check_index_job(self, **job: Any) -> None:
+        """Raise ValueError if `job` could never be indexed (bad names, types, sizes); touches nothing."""
+        unknown = set(job) - _INDEX_ARGS
+        if unknown:
+            raise ValueError(f"unknown index field {sorted(unknown)[0]!r}")
+        missing = [name for name in ("scope", "source_id", "text") if name not in job]
+        if missing:
+            raise ValueError(f"missing {', '.join(missing)}")
+        self._prepare(**job)
+
+    def _prepare(
+        self, *, scope: str, source_id: str, text: str, agent: str | None = None,
+        pairs: Sequence[Mapping[str, Any]] | None = None, ts: str | None = None,
+        session_id: str | None = None, context: str | None = None, source: str | None = None,
+        cli: str | None = None, ttl_seconds: int | None = None,
+    ) -> tuple[Scope, str | None, str, list[str], list[dict[str, str]] | None]:
+        target = Scope(scope, agent)
+        _segment(source_id, "source_id")
+        ctx = _context(context)
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        for name, value in (("ts", ts), ("session_id", session_id), ("source", source), ("cli", cli)):
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{name} must be a string")
+        clean = _CONTROL.sub(" ", text)[:MAX_TEXT_CHARS]
+        if ttl_seconds is not None and (not isinstance(ttl_seconds, int) or isinstance(ttl_seconds, bool) or ttl_seconds < 1):
+            raise ValueError("ttl_seconds must be a positive integer")
+        kept_pairs = None
+        if pairs is not None:
+            if not isinstance(pairs, (list, tuple)):
+                raise ValueError("pairs must be a list")
+            kept_pairs = [
+                {k: v for k, v in pair.items() if k in ("role", "content", "ts") and isinstance(v, str)}
+                for pair in pairs if isinstance(pair, Mapping)
+            ][:200]
+        return target, ctx, clean, chunk_text(clean), kept_pairs
+
     def index_record(
         self, *, scope: str, agent: str | None = None, source_id: str, text: str,
         pairs: Sequence[Mapping[str, Any]] | None = None, ts: str | None = None,
@@ -295,34 +368,30 @@ class VectorMemoryStore:
         """Index one source once. Never raises for a missing Vector Set; ValueError for bad input.
 
         Returns ``{"indexed": True, "record_id", "seq", "chunks"}`` or ``{"indexed": False, "reason": ...}``:
-        ``duplicate`` (already committed), ``empty``, ``interrupted`` (forgotten while indexing: nothing
-        written), or, with ``"retryable": True``, ``in_progress`` (another worker holds the 60 s lease; a
-        crashed one's lease expires on its own), ``redis_unavailable`` and ``vector_sets_unsupported``.
-        All-or-nothing: any failure leaves no vector, record, chunk map or marker behind and raises.
+        ``duplicate`` (already committed), ``empty``, ``interrupted`` (a forget of the scope PROVABLY
+        happened while indexing: nothing written, never retried), or, with ``"retryable": True``,
+        ``in_progress`` (another worker holds the 60 s lease; a crashed one's lease expires on its
+        own), ``lease_lost`` (the lease expired or was taken over: nothing of ours was left behind),
+        ``redis_unavailable`` and ``vector_sets_unsupported``. Any other failure raises; when it is
+        known that nothing was committed, no vector, record, chunk map or marker is left behind.
+        If the failure leaves the outcome unknowable (Redis unreachable while checking), nothing is
+        rolled back: a commit that did happen stays whole, one that did not leaves only vectors
+        without a record, which recall skips and prunes, and the lease expires by itself.
         """
-        target = Scope(scope, agent)
-        _segment(source_id, "source_id")
-        ctx = _context(context)
-        if not isinstance(text, str):
-            raise ValueError("text must be a string")
-        clean = _CONTROL.sub(" ", text)[:MAX_TEXT_CHARS]
-        chunks = chunk_text(clean)
+        target, ctx, clean, chunks, kept_pairs = self._prepare(
+            scope=scope, agent=agent, source_id=source_id, text=text, pairs=pairs, ts=ts, session_id=session_id,
+            context=context, source=source, cli=cli, ttl_seconds=ttl_seconds,
+        )
         if not chunks:
             return {"indexed": False, "reason": "empty"}
-        if ttl_seconds is not None and (not isinstance(ttl_seconds, int) or isinstance(ttl_seconds, bool) or ttl_seconds < 1):
-            raise ValueError("ttl_seconds must be a positive integer")
-        kept_pairs = None
-        if pairs is not None:
-            kept_pairs = [
-                {k: v for k, v in pair.items() if k in ("role", "content", "ts") and isinstance(v, str)}
-                for pair in pairs if isinstance(pair, Mapping)
-            ][:200]
         state = self._vector_sets_state()
         if state != "supported":
             reason = "vector_sets_unsupported" if state == "unsupported" else "redis_unavailable"
             return {"indexed": False, "reason": reason, "retryable": True}
 
         dedup = self.dedup_key(target, source_id)
+        epoch_key = self.key(target, "mem.epoch")
+        epoch = self._epoch(epoch_key)  # read BEFORE the lease: a forget after this point is provable
         token = LEASE_PREFIX + uuid4().hex
         for _attempt in range(2):
             if self.r.set(dedup, token, nx=True, ex=LEASE_SECONDS):
@@ -337,15 +406,17 @@ class VectorMemoryStore:
             return {"indexed": False, "reason": "in_progress", "retryable": True}
 
         record_id = None
-        added: list[str] = []
         chunk_ids: list[str] = []
+        publishing = False
         try:
             vectors = self.encoder.encode(chunks)
             if len(vectors) != len(chunks) or any(len(v) != VECTOR_DIM * 4 for v in vectors):
                 raise RuntimeError("encoder returned vectors of the wrong shape")
-            self._require_lease(dedup, token)
+            self._require_lease(dedup, token, epoch_key, epoch)
             seq = int(self.r.incr(self.key(target, "mem.seq")))
-            record_id = str(seq)
+            # Globally unique: a forget resets `seq`, and a stale worker's rollback must never be able
+            # to hit the id of a record committed after it. `seq` stays in the record for ordering.
+            record_id = f"{seq}-{secrets.token_hex(8)}"
             vec_key = self.key(target, "mem.vec")
             chunk_ids = [f"{record_id}#{index}" for index in range(len(chunks))]
             record = {
@@ -355,23 +426,47 @@ class VectorMemoryStore:
             }
             if kept_pairs is not None:
                 record["pairs"] = kept_pairs
-            # Vectors first, then ONE atomic step that makes the record, its chunk map, its
-            # expiry and the committed marker visible together. Until that step nothing is
-            # recallable (a vector without a record is skipped and pruned); if it does not
-            # happen, everything done so far is undone below.
+            # Vectors first, then ONE atomic step that makes the record, its chunk map, its expiry
+            # and the committed marker visible together. Until that step nothing is recallable (a
+            # vector without a record is skipped and pruned). Every chunk id is already known to the
+            # rollback BEFORE its VADD is sent, so a VADD that ran but lost its reply is still undone.
             for chunk_id, vector in zip(chunk_ids, vectors):
                 self.r.execute_command("VADD", vec_key, "FP32", vector, chunk_id, "NOQUANT")
-                added.append(chunk_id)
-            if self.before_publish is not None:
-                self.before_publish()  # a stopping daemon raises here: nothing commits, all is rolled back
-            self._publish(target, dedup, token, record_id, record, chunk_ids, ttl_seconds)
+            publishing = True
+            self._publish(target, dedup, token, epoch_key, epoch, record_id, record, chunk_ids, ttl_seconds)
             return {"indexed": True, "record_id": record_id, "seq": seq, "chunks": len(chunks)}
-        except LeaseLost:
-            self._rollback(target, dedup, None, record_id, added, chunk_ids)  # not ours any more: leave the marker
+        except Forgotten:
+            self._rollback(target, dedup, [token], record_id, chunk_ids)
             return {"indexed": False, "reason": "interrupted", "retryable": False}
-        except BaseException:
-            self._rollback(target, dedup, token, record_id, added, chunk_ids)
+        except LeaseLost:
+            self._rollback(target, dedup, [], record_id, chunk_ids)  # the marker is not ours any more
+            return {"indexed": False, "reason": "lease_lost", "retryable": True}
+        except ExpiryFailed:
+            self._rollback(target, dedup, [token, record_id], record_id, chunk_ids)  # committed, but must not live forever
             raise
+        except BaseException as exc:
+            if not publishing:
+                self._rollback(target, dedup, [token], record_id, chunk_ids)
+                raise
+            # The commit may or may not have happened (a lost EXEC reply, a dropped connection, a
+            # conflicting WATCH): look before undoing anything.
+            try:
+                outcome = self._commit_state(target, dedup, token, epoch_key, epoch, record_id)
+            except redis.RedisError:
+                raise exc from None  # cannot tell: leave everything as it is
+            if outcome == "committed":
+                return {"indexed": True, "record_id": record_id, "seq": seq, "chunks": len(chunks)}
+            if outcome == "forgotten":
+                self._rollback(target, dedup, [token], record_id, chunk_ids)
+                return {"indexed": False, "reason": "interrupted", "retryable": False}
+            self._rollback(target, dedup, [token] if outcome == "ours" else [], record_id, chunk_ids)
+            if isinstance(exc, redis.WatchError):
+                return {"indexed": False, "reason": "lease_lost", "retryable": True}
+            raise
+
+    def _epoch(self, epoch_key: str) -> int:
+        value = self.r.get(epoch_key)
+        return int(value) if value is not None else 0
 
     def _vector_sets_state(self) -> str:
         """supported | unsupported (the server answered: no VADD) | unknown (it could not be asked)."""
@@ -383,20 +478,40 @@ class VectorMemoryStore:
             return "unknown"  # a failed probe is not "Redis 7": it is retryable
         return "unsupported"
 
-    def _require_lease(self, dedup: str, token: str) -> None:
+    def _require_lease(self, dedup: str, token: str, epoch_key: str, epoch: int) -> None:
+        if self._epoch(epoch_key) != epoch:
+            raise Forgotten()
         held = self.r.get(dedup)
         if held is None or _text(held) != token:
             raise LeaseLost()
 
+    def _commit_state(
+        self, scope: Scope, dedup: str, token: str, epoch_key: str, epoch: int, record_id: str,
+    ) -> str:
+        """committed | forgotten | ours (lease intact, nothing committed) | gone (lease lost): asks Redis."""
+        if self._epoch(epoch_key) != epoch:
+            return "forgotten"
+        held = self.r.get(dedup)
+        held = None if held is None else _text(held)
+        if held == record_id and self.r.hexists(self.key(scope, "mem.records"), record_id):
+            return "committed"
+        return "ours" if held == token else "gone"
+
     def _publish(
-        self, scope: Scope, dedup: str, token: str, record_id: str, record: dict[str, Any],
-        chunk_ids: list[str], ttl: int | None,
+        self, scope: Scope, dedup: str, token: str, epoch_key: str, epoch: int, record_id: str,
+        record: dict[str, Any], chunk_ids: list[str], ttl: int | None,
     ) -> None:
-        """Record, chunk map, expiry and the committed marker in one MULTI, only while the lease is ours."""
+        """Record, chunk map, expiry and the committed marker in one MULTI, only while the lease is ours.
+
+        Raises Forgotten (the scope was forgotten since the index began), LeaseLost (the lease expired
+        or was taken over) or a Redis error (including WatchError) whose outcome the caller reconciles.
+        """
         records_key, chunks_key = self.key(scope, "mem.records"), self.key(scope, "mem.chunks")
         pipe = self.r.pipeline(transaction=True)
         try:
-            pipe.watch(dedup)
+            pipe.watch(dedup, epoch_key)
+            if self._epoch_via(pipe, epoch_key) != epoch:
+                raise Forgotten()
             held = pipe.get(dedup)
             if held is None or _text(held) != token:
                 raise LeaseLost()
@@ -407,36 +522,48 @@ class VectorMemoryStore:
                 pipe.execute_command("HEXPIRE", records_key, ttl, "FIELDS", 1, record_id)
                 pipe.execute_command("HEXPIRE", chunks_key, ttl, "FIELDS", len(chunk_ids), *chunk_ids)
             pipe.set(dedup, record_id, ex=ttl)
+            if self.before_publish is not None:
+                self.before_publish()  # LAST check before EXEC: a stopping daemon commits nothing
             results = pipe.execute()
-        except redis.WatchError:
-            raise LeaseLost() from None  # the marker changed under us: a forget, or an expired lease
         finally:
-            pipe.reset()
+            try:
+                pipe.reset()
+            except redis.RedisError:
+                pass
         if ttl:
             # ⚠ A failed expiry must fail the whole index: data meant to expire is never kept forever.
             for outcome in results[2:4]:
                 codes = outcome if isinstance(outcome, (list, tuple)) else [outcome]
                 if not codes or any(code != 1 for code in codes):
-                    raise RuntimeError("could not set the record's expiry")
+                    raise ExpiryFailed("could not set the record's expiry")
+
+    @staticmethod
+    def _epoch_via(pipe: Any, epoch_key: str) -> int:
+        value = pipe.get(epoch_key)
+        return int(value) if value is not None else 0
+
+    def _release(self, dedup: str, owned: Sequence[str]) -> None:
+        """Delete the marker only if it still holds one of the values in `owned` (atomic compare-and-delete)."""
+        values = [value for value in owned if value]
+        if values:
+            self.r.eval(_RELEASE_SCRIPT, 1, dedup, *values)
 
     def _rollback(
-        self, scope: Scope, dedup: str, token: str | None, record_id: str | None, added: list[str],
-        chunk_ids: list[str],
+        self, scope: Scope, dedup: str, owned: Sequence[str], record_id: str | None, chunk_ids: list[str],
     ) -> None:
-        """Undo a failed index as far as it got; each step is best effort and none hides the cause."""
+        """Undo a failed index as far as it got; each step is best effort and none hides the cause.
+
+        `chunk_ids` and `record_id` are unique to this attempt, so removing them can never touch
+        anyone else's data, even across a forget that reset `seq`.
+        """
         steps = []
         vec_key, chunks_key, records_key = (self.key(scope, n) for n in ("mem.vec", "mem.chunks", "mem.records"))
-        steps += [lambda cid=cid: self.r.execute_command("VREM", vec_key, cid) for cid in added]
+        steps += [lambda cid=cid: self.r.execute_command("VREM", vec_key, cid) for cid in chunk_ids]
         if chunk_ids:
             steps.append(lambda: self.r.hdel(chunks_key, *chunk_ids))
         if record_id is not None:
             steps.append(lambda: self.r.hdel(records_key, record_id))
-        if token is not None:
-            def release():
-                held = self.r.get(dedup)
-                if held is not None and _text(held) in (token, record_id):
-                    self.r.delete(dedup)  # only our own lease or our own record's marker, never anyone else's
-            steps.append(release)
+        steps.append(lambda: self._release(dedup, owned))
         for step in steps:
             try:
                 step()
@@ -611,6 +738,7 @@ class VectorMemoryStore:
         }
 
     def _forget_scope(self, scope: Scope) -> int:
+        self.r.incr(self.key(scope, "mem.epoch"))  # first: an index in flight sees it and writes nothing
         removed = int(self.r.hlen(self.key(scope, "mem.records")))
         keys = [self.key(scope, name) for name in ("mem.vec", "mem.chunks", "mem.records", "mem.seq")]
         owner = OFFICE_NAME if scope.kind == "office" else scope.agent

@@ -324,6 +324,70 @@ class SocketPathTests(IndexerCase):
             self.indexer.start()
         self.assertTrue(os.path.lexists(self.sock))
 
+    @staticmethod
+    def pinned(path):
+        """True if this process holds an open descriptor on `path` (the O_PATH pin)."""
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                if os.readlink(f"/proc/self/fd/{fd}").removesuffix(" (deleted)") == str(path):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def test_the_socket_inode_is_pinned_across_the_stale_check_and_for_the_life_of_the_daemon(self):
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(str(self.sock))
+        stale.close()
+        seen = []
+        probe, real_socket = MagicMock(), socket.socket
+
+        def refused(_path):
+            seen.append(self.pinned(self.sock))  # held while the probe runs ...
+            os.unlink(self.sock)
+            replacement = real_socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            replacement.bind(str(self.sock))
+            self.addCleanup(replacement.close)
+            seen.append(os.lstat(self.sock).st_ino)
+            raise ConnectionRefusedError()
+
+        stale_inode = os.lstat(self.sock).st_ino
+        probe.connect.side_effect = refused
+        with patch.object(memory_indexer.socket, "socket", return_value=probe), self.assertRaises(SocketPathError):
+            self.indexer.start()
+        self.assertTrue(seen[0])
+        self.assertNotEqual(seen[1], stale_inode)  # ... so the replacement could not reuse the inode number
+        self.assertFalse(self.pinned(self.sock))  # and the pin is released afterwards
+        os.unlink(self.sock)
+        self.start()
+        self.assertTrue(self.pinned(self.sock))  # our own socket stays pinned while we run
+        self.indexer.shutdown()
+        self.assertFalse(self.pinned(self.sock))
+        self.assertFalse(os.path.lexists(self.sock))
+
+    def test_without_o_path_the_daemon_still_binds_and_removes_only_its_own_socket(self):
+        with patch.object(memory_indexer, "_pin", return_value=None):
+            stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stale.bind(str(self.sock))
+            stale.close()
+            self.start()
+            self.assertEqual(self.indexer._socket_pin, None)
+            self.indexer.shutdown()
+        self.assertFalse(os.path.lexists(self.sock))
+
+    def test_a_socket_that_vanishes_between_the_check_and_the_pin_is_refused_cleanly(self):
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(str(self.sock))
+        stale.close()
+        real_pin = memory_indexer._pin
+
+        def vanished(path):
+            os.unlink(path)
+            return real_pin(path)
+
+        with patch.object(memory_indexer, "_pin", side_effect=vanished), self.assertRaises(SocketPathError):
+            self.indexer.start()
+
     def test_shutdown_removes_only_the_socket_this_instance_created(self):
         self.start()
         mine = os.lstat(self.sock)
@@ -565,6 +629,101 @@ class QueueTests(IndexerCase):
             self.start()
             enqueue_index_job(self.r, self.pod, self.tenant, {"scope": "agent", "agent": "bob", "source_id": "b1", "text": "after the blip"})
             self.assertTrue(wait_until(lambda: self.indexed(agent_scope("bob"), "b1")))
+
+
+    def test_an_encoder_failure_of_any_kind_keeps_a_valid_job_pending_instead_of_dropping_it(self):
+        job = {b"job": json.dumps({"scope": "agent", "agent": "bob", "source_id": "e1", "text": "valid job"}).encode()}
+        for failure in (ValueError("encoder said no"), TypeError("encoder tripped"), KeyError("k"), RuntimeError("busy")):
+            with self.subTest(failure=type(failure).__name__), patch.object(self.indexer.store, "index_record", side_effect=failure):
+                self.assertEqual(self.indexer._process(job), "retry")
+        self.assertEqual(self.indexer.dropped, 0)
+
+        class Flaky(BagEncoder):
+            failures = [ValueError("a"), TypeError("b")]
+
+            def encode(self, texts):
+                if self.failures:
+                    raise self.failures.pop(0)
+                return super().encode(texts)
+
+        self.indexer.store._encoder = Flaky()
+        with patch.object(memory_indexer, "QUEUE_RETRY_SECONDS", 0.05):
+            self.start()
+            enqueue_index_job(self.r, self.pod, self.tenant, {"scope": "agent", "agent": "bob", "source_id": "e2", "text": "indexed after two failures"})
+            self.assertTrue(wait_until(lambda: self.indexed(agent_scope("bob"), "e2")))
+        self.assertEqual(self.indexer.dropped, 0)
+        self.assertTrue(wait_until(lambda: self.pending() == 0))
+
+    def test_only_a_malformed_entry_is_dropped_and_each_kind_is_caught_while_reading_it(self):
+        for fields in (
+            {b"job": b"not json"}, {b"job": b"[1]"}, {b"other": b"x"}, {b"job": b"\xff"},
+            {b"job": json.dumps({"scope": "agent", "text": "no source"}).encode()},
+            {b"job": json.dumps({"scope": "agent", "agent": "Bad Name", "source_id": "x", "text": "t"}).encode()},
+            {b"job": json.dumps({"scope": "office", "source_id": "x", "text": 5}).encode()},
+            {b"job": json.dumps({"scope": "office", "source_id": "x", "text": "t", "ttl_seconds": 0}).encode()},
+        ):
+            with self.subTest(fields=fields), patch.object(self.indexer.store, "index_record", side_effect=AssertionError("must not be reached")):
+                self.assertEqual(self.indexer._process(fields), "dropped")
+        self.assertEqual(self.indexer.dropped, 8)
+
+    def test_the_pending_cursor_rotates_so_a_full_slice_of_failing_jobs_cannot_starve_the_next(self):
+        key = queue_key(self.pod, self.tenant)
+        self.r.xgroup_create(key, GROUP, id="0", mkstream=True)
+        for name in ("stuck1", "stuck2", "reachable"):
+            enqueue_index_job(self.r, self.pod, self.tenant, {"scope": "agent", "agent": "bob", "source_id": name, "text": f"job {name}"})
+        self.r.xreadgroup(GROUP, memory_indexer.CONSUMER, {key: ">"}, count=10)  # all three pending, as after a restart
+        self.assertEqual(self.pending(), 3)
+        real = self.indexer.store.index_record
+
+        def index(**job):
+            if job["source_id"].startswith("stuck"):
+                return {"indexed": False, "reason": "in_progress", "retryable": True}
+            return real(**job)
+
+        with patch.object(self.indexer.store, "index_record", side_effect=index), \
+                patch.object(memory_indexer, "MAX_PENDING_PER_CYCLE", 2), patch.object(memory_indexer, "QUEUE_BATCH", 1), \
+                patch.object(memory_indexer, "QUEUE_RETRY_SECONDS", 0.05):
+            self.start()
+            self.assertTrue(wait_until(lambda: self.indexed(agent_scope("bob"), "reachable")))
+            self.assertEqual(self.pending(), 2)  # the stuck ones stay, and are still tried
+
+    def test_a_client_accepted_as_shutdown_begins_is_refused_not_missed_or_joined_unstarted(self):
+        self.start()
+        late = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(late.close)
+        late.settimeout(5)
+        with self.indexer._track:  # the accept loop reaches registration and waits here
+            late.connect(str(self.sock))
+            time.sleep(0.3)
+            self.indexer.stop.set()  # shutdown has begun before the client is registered
+        reply = b""
+        while not reply.endswith(b"\n"):
+            chunk = late.recv(4096)
+            if not chunk:
+                break
+            reply += chunk
+        self.assertEqual(json.loads(reply), {"ok": False, "error": "shutting_down"})
+        self.assertEqual((self.indexer._conns, self.indexer._conn_threads), (set(), set()))
+        self.indexer.shutdown()  # joins only started threads: no RuntimeError
+
+    def test_a_connection_thread_that_cannot_start_is_unregistered_and_its_client_closed(self):
+        self.start()
+        real_start = threading.Thread.start
+
+        def start(thread):
+            if thread.name == "memory-conn":
+                raise RuntimeError("can't start new thread")
+            return real_start(thread)
+
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(client.close)
+        client.settimeout(5)
+        with patch.object(threading.Thread, "start", start):
+            client.connect(str(self.sock))
+            self.assertEqual(json.loads(client.recv(4096)), {"ok": False, "error": "shutting_down"})
+            self.assertEqual((self.indexer._conns, self.indexer._conn_threads), (set(), set()))
+        self.assertTrue(wait_until(self.client.ping))  # the slot was returned and the daemon still serves
+        self.indexer.shutdown()
 
 
 class ConditionalStartTests(unittest.TestCase):
