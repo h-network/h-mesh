@@ -17,6 +17,8 @@ close the socket, remove the socket file and join the workers.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import logging
 import os
@@ -25,6 +27,7 @@ import socket
 import stat
 import struct
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +47,10 @@ from lib.vector_memory import (
 logger = logging.getLogger("memory_indexer")
 
 GROUP = "indexer"
+CONSUMER = "indexer"  # one daemon per office (the socket enforces it): a restart is the same consumer
+CLAIM_MIN_IDLE_MS = 30_000  # entries a dead consumer left pending are taken over after this long
+MAX_PENDING_PER_CYCLE = 100
+SHUTDOWN_SECONDS = 10.0
 CONNECTION_TIMEOUT = 5.0
 MAX_CONNECTIONS = 16
 QUEUE_BATCH = 10
@@ -56,6 +63,10 @@ _INDEX_FIELDS = (
 
 class SocketPathError(RuntimeError):
     """The socket path is unsafe (a symlink, or another indexer already serves it)."""
+
+
+class ShuttingDown(Exception):
+    """The daemon is stopping: no new work may commit."""
 
 
 def default_run_dir(tenant: str) -> Path:
@@ -75,11 +86,20 @@ class MemoryIndexer:
         self.socket_path = self.run_dir / SOCKET_NAME
         self.stop = threading.Event()
         self._server: socket.socket | None = None
+        self._socket_id: tuple[int, int] | None = None  # (st_dev, st_ino) of the socket THIS instance bound
         self._threads: list[threading.Thread] = []
+        self._conns: set[socket.socket] = set()
+        self._conn_threads: set[threading.Thread] = set()
+        self._track = threading.Lock()
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        self._encode_lock = threading.Lock()  # one encoder, one inference at a time: flat RAM
+        # One lock for every operation that reads or changes memory (index, recall, forget, stats and
+        # the queue's indexing): one encoder runs one inference at a time, and a forget can never
+        # interleave with an index.
+        self._lock = threading.Lock()
+        self._last_retry: str | None = None
         self.queue_key = queue_key(pod, tenant)
         self.dropped = 0
+        self.store.before_publish = self._check_running
 
     # -- socket -------------------------------------------------------------
 
@@ -101,8 +121,17 @@ class MemoryIndexer:
             probe.settimeout(0.5)
             try:
                 probe.connect(str(self.socket_path))
-            except OSError:
-                os.unlink(self.socket_path)  # stale: nobody is listening
+            except ConnectionRefusedError:
+                # Stale: the file is there and nobody listens. Anything else (a busy backlog, a timeout, a
+                # permission error) does not prove that, so it is never grounds to remove a socket.
+                current = os.lstat(self.socket_path)
+                if (current.st_dev, current.st_ino) != (existing.st_dev, existing.st_ino) or not stat.S_ISSOCK(current.st_mode):
+                    raise SocketPathError(f"{self.socket_path} changed while it was being checked") from None
+                os.unlink(self.socket_path)
+            except OSError as exc:
+                raise SocketPathError(
+                    f"cannot tell whether {self.socket_path} is in use ({errno.errorcode.get(exc.errno, type(exc).__name__)})"
+                ) from None
             else:
                 raise SocketPathError("another memory indexer is already serving this socket")
             finally:
@@ -115,6 +144,8 @@ class MemoryIndexer:
         finally:
             os.umask(previous)
         os.chmod(self.socket_path, 0o600)
+        bound = os.lstat(self.socket_path)
+        self._socket_id = (bound.st_dev, bound.st_ino)
         server.listen(MAX_CONNECTIONS)
         server.settimeout(0.5)
         return server
@@ -128,21 +159,61 @@ class MemoryIndexer:
             self._threads.append(thread)
 
     def shutdown(self) -> None:
+        """Stop for good within SHUTDOWN_SECONDS: nothing commits once this has returned.
+
+        Closes the listener and every client connection, joins the workers on one shared deadline,
+        waits for any operation still holding the lock, and removes only the socket THIS instance
+        created.
+        """
         self.stop.set()
+        deadline = time.monotonic() + SHUTDOWN_SECONDS
         server, self._server = self._server, None
         if server is not None:
             try:
                 server.close()
             except OSError:
                 pass
-        for thread in self._threads:
-            thread.join(timeout=10)
+        with self._track:
+            clients, workers = list(self._conns), list(self._conn_threads)
+        for conn in clients:
+            for action in (lambda c=conn: c.shutdown(socket.SHUT_RDWR), conn.close):
+                try:
+                    action()
+                except OSError:
+                    pass
+        for thread in [*self._threads, *workers]:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        # An operation that began before `stop` was set finishes (or we give up at the deadline); one
+        # that begins after sees `stop` under the lock and refuses, so none can commit past this point.
+        if self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            self._lock.release()
+        else:
+            logger.warning("memory indexer: an operation was still running at the shutdown deadline")
         self._threads.clear()
+        self._remove_own_socket()
+
+    def _remove_own_socket(self) -> None:
+        bound, self._socket_id = self._socket_id, None
+        if bound is None:
+            return  # this instance never bound one (a refused start): whatever is there is not ours
         try:
-            if stat.S_ISSOCK(os.lstat(self.socket_path).st_mode):
+            current = os.lstat(self.socket_path)
+            if stat.S_ISSOCK(current.st_mode) and (current.st_dev, current.st_ino) == bound:
                 os.unlink(self.socket_path)
         except OSError:
             pass
+
+    def _check_running(self) -> None:
+        if self.stop.is_set():
+            raise ShuttingDown()
+
+    @contextlib.contextmanager
+    def _operation(self):
+        """Serialise memory operations; refuse once the daemon is stopping."""
+        with self._lock:
+            if self.stop.is_set():
+                raise ShuttingDown()
+            yield
 
     def run_forever(self) -> None:
         self.start()
@@ -161,19 +232,29 @@ class MemoryIndexer:
                 continue
             except OSError:
                 return
-            if not self._slots.acquire(blocking=False):
-                self._send(conn, {"ok": False, "error": "busy"})
+            if self.stop.is_set() or not self._slots.acquire(blocking=False):
+                self._send(conn, {"ok": False, "error": "shutting_down" if self.stop.is_set() else "busy"})
                 conn.close()
                 continue
-            threading.Thread(target=self._connection, args=(conn,), name="memory-conn", daemon=True).start()
+            thread = threading.Thread(target=self._connection, args=(conn,), name="memory-conn", daemon=True)
+            with self._track:
+                self._conns.add(conn)
+                self._conn_threads.add(thread)
+            thread.start()
 
     @staticmethod
     def _same_user(conn: socket.socket) -> bool:
+        """Only a peer running as our own user. Fails CLOSED wherever credentials exist but cannot be read."""
+        option = getattr(socket, "SO_PEERCRED", None)
+        if option is None:
+            return True  # no peer credentials on this platform: the 0600 socket is the only guard
         try:
-            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        except (OSError, AttributeError):
-            return True  # no peer credentials on this platform: the 0600 socket is the guard
-        _pid, uid, _gid = struct.unpack("3i", creds)
+            creds = conn.getsockopt(socket.SOL_SOCKET, option, struct.calcsize("3i"))
+            if len(creds) != struct.calcsize("3i"):
+                return False
+            _pid, uid, _gid = struct.unpack("3i", creds)
+        except (OSError, struct.error, TypeError, ValueError):
+            return False
         return uid == os.geteuid()
 
     @staticmethod
@@ -221,12 +302,16 @@ class MemoryIndexer:
                 self._reject_oversized(conn)
                 return
             self._send(conn, self.handle(line))
-        except socket.timeout:
-            pass
         except OSError:
             pass
         finally:
-            conn.close()
+            try:
+                conn.close()
+            except OSError:
+                pass
+            with self._track:
+                self._conns.discard(conn)
+                self._conn_threads.discard(threading.current_thread())
             self._slots.release()
 
     # -- requests -----------------------------------------------------------
@@ -235,7 +320,7 @@ class MemoryIndexer:
         """One request line to one reply; never raises."""
         try:
             request = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):  # deeply nested JSON is RecursionError
             return {"ok": False, "error": "bad_json"}
         if not isinstance(request, dict) or not isinstance(request.get("method"), str):
             return {"ok": False, "error": "bad_request"}
@@ -246,15 +331,18 @@ class MemoryIndexer:
         try:
             if method == "ping":
                 return {"ok": True, "result": {"pong": True, "pod": self.pod, "tenant": self.tenant}}
-            if method == "stats":
-                return {"ok": True, "result": self.store.stats(params.get("scope", "office"))}
-            if method == "index":
-                return {"ok": True, "result": self._index(params)}
-            if method == "recall":
-                return {"ok": True, "result": self._recall(params)}
-            if method == "forget":
-                return {"ok": True, "result": self._forget(params)}
+            with self._operation():
+                if method == "stats":
+                    return {"ok": True, "result": self.store.stats(params.get("scope", "office"))}
+                if method == "index":
+                    return {"ok": True, "result": self._index(params)}
+                if method == "recall":
+                    return {"ok": True, "result": self._recall(params)}
+                if method == "forget":
+                    return {"ok": True, "result": self._forget(params)}
             return {"ok": False, "error": "unknown_method"}
+        except ShuttingDown:
+            return {"ok": False, "error": "shutting_down"}
         except ValueError as exc:
             return {"ok": False, "error": "invalid", "detail": str(exc)[:200]}
         except redis.RedisError:
@@ -268,8 +356,7 @@ class MemoryIndexer:
         missing = [k for k in ("scope", "source_id", "text") if k not in job]
         if missing:
             raise ValueError(f"missing {', '.join(missing)}")
-        with self._encode_lock:
-            return self.store.index_record(**job)
+        return self.store.index_record(**job)
 
     def _recall(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         scopes = params.get("scopes")
@@ -280,19 +367,27 @@ class MemoryIndexer:
                 "limit", "min_score", "context", "expand_supersession", "supersession_min_score",
             ) if k in params
         }
-        with self._encode_lock:
-            return self.store.recall(params.get("query"), scopes=[coerce_scope(s) for s in scopes], **options)
+        return self.store.recall(params.get("query"), scopes=[coerce_scope(s) for s in scopes], **options)
 
     def _forget(self, params: dict[str, Any]) -> dict[str, Any]:
-        agent, context, office = params.get("agent"), params.get("context"), params.get("office")
+        """Exactly one selector: `office` is the boolean true, or `agent` (optionally with `context`)."""
+        unknown = set(params) - {"agent", "context", "office"}
+        if unknown:
+            raise ValueError(f"unknown forget selector {sorted(unknown)[0]!r}")
+        office = params.get("office")
+        if office is not None and type(office) is not bool:
+            raise ValueError("office must be the boolean true or false")  # "false" the string is NOT false
+        agent, context = params.get("agent"), params.get("context")
         if office:
             if agent is not None or context is not None:
                 raise ValueError("forgetting the office takes no agent or context")
             return {"removed": self.store.forget_office()}
-        if agent is None:
-            raise ValueError("forget needs an agent or office")
+        if not isinstance(agent, str):
+            raise ValueError("forget needs an agent (a name) or office=true")
         agent_scope(agent)  # validates (and refuses the shared name)
         if context is not None:
+            if not isinstance(context, str):
+                raise ValueError("context must be a string")
             return {"removed": self.store.forget_context(agent, context)}
         return {"removed": self.store.forget_agent(agent)}
 
@@ -302,7 +397,7 @@ class MemoryIndexer:
         while not self.stop.is_set():
             try:
                 self._ensure_group()
-                self._drain_pending_then_new()
+                self._cycle_forever()
             except redis.RedisError as exc:
                 logger.warning("memory queue unavailable: %s", type(exc).__name__)
                 self.stop.wait(QUEUE_RETRY_SECONDS)
@@ -314,53 +409,92 @@ class MemoryIndexer:
             if "BUSYGROUP" not in str(exc):
                 raise
 
-    def _drain_pending_then_new(self) -> None:
-        consumer = f"indexer-{os.getpid()}"
-        position = "0"  # first our own pending entries (a crash mid-job), then new ones
-        while not self.stop.is_set():
-            reply = self.r.xreadgroup(
-                GROUP, consumer, {self.queue_key: position}, count=QUEUE_BATCH,
-                block=QUEUE_BLOCK_MS if position == ">" else None,
+    def _claim_orphans(self) -> None:
+        """Take over what another (dead, or older-named) consumer left pending, once it has idled."""
+        start = "0-0"
+        for _ in range(MAX_PENDING_PER_CYCLE):
+            reply = self.r.xautoclaim(
+                self.queue_key, GROUP, CONSUMER, min_idle_time=CLAIM_MIN_IDLE_MS, start_id=start, count=QUEUE_BATCH,
             )
-            entries = reply[0][1] if reply else []
-            if position == "0" and not entries:
-                position = ">"
-                continue
+            if not reply:
+                return
+            start = reply[0].decode() if isinstance(reply[0], bytes) else str(reply[0])
+            if start == "0-0":
+                return
+
+    def _cycle_forever(self) -> None:
+        """Each cycle: retry what is pending once, THEN read new entries, THEN back off if anything
+        had to be retried. A job that keeps failing therefore never starves the ones behind it."""
+        while not self.stop.is_set():
+            self._claim_orphans()
             retry = False
-            for entry_id, fields in entries:
+            position, handled = "0", 0
+            while not self.stop.is_set() and handled < MAX_PENDING_PER_CYCLE:
+                reply = self.r.xreadgroup(GROUP, CONSUMER, {self.queue_key: position}, count=QUEUE_BATCH)
+                entries = reply[0][1] if reply else []
+                if not entries:
+                    break
+                for entry_id, fields in entries:
+                    position = entry_id.decode() if isinstance(entry_id, bytes) else str(entry_id)
+                    handled += 1
+                    retry |= self._settle(entry_id, fields)
+            reply = self.r.xreadgroup(
+                GROUP, CONSUMER, {self.queue_key: ">"}, count=QUEUE_BATCH, block=None if retry else QUEUE_BLOCK_MS,
+            )
+            for entry_id, fields in (reply[0][1] if reply else []):
                 if self.stop.is_set():
                     return
-                outcome = self._process(fields)
-                if outcome == "retry":
-                    retry = True  # left pending, read again from "0" after a pause
-                else:
-                    self.r.xack(self.queue_key, GROUP, entry_id)
-                    self.r.xdel(self.queue_key, entry_id)
+                retry |= self._settle(entry_id, fields)
             if retry:
-                position = "0"
                 self.stop.wait(QUEUE_RETRY_SECONDS)
 
+    def _settle(self, entry_id: Any, fields: dict[Any, Any]) -> bool:
+        """Process one entry; acknowledge and delete it unless it must be retried. True = retry."""
+        outcome = self._process(fields)
+        if outcome == "retry":
+            return True
+        self.r.xack(self.queue_key, GROUP, entry_id)
+        self.r.xdel(self.queue_key, entry_id)
+        return False
+
+    def _retry(self, reason: str) -> str:
+        if reason != self._last_retry:  # one line per change, not one per attempt
+            self._last_retry = reason
+            logger.warning("memory job left pending, will retry: %s", reason)
+        return "retry"
+
     def _process(self, fields: dict[Any, Any]) -> str:
-        """'done', 'dropped' (can never succeed) or 'retry' (transient)."""
+        """'done', 'dropped' (can never succeed) or 'retry' (left pending, nothing acknowledged)."""
         raw = fields.get(b"job", fields.get("job"))
         try:
+            if isinstance(raw, str):
+                raw = raw.encode("utf-8")
+            if not isinstance(raw, bytes) or len(raw) > MAX_REQUEST_BYTES:
+                raise ValueError("missing or oversized job")
             job = json.loads(raw)
             if not isinstance(job, dict):
                 raise ValueError("job is not an object")
-            with self._encode_lock:
-                self.store.index_record(**{k: job[k] for k in _INDEX_FIELDS if k in job})
-            return "done"
-        except (ValueError, TypeError, KeyError) as exc:
-            # Malformed for good: retrying would loop forever on it.
+            with self._operation():
+                result = self.store.index_record(**{k: job[k] for k in _INDEX_FIELDS if k in job})
+        except ShuttingDown:
+            return "retry"  # leave it pending for the next run
+        except (ValueError, TypeError, KeyError, RecursionError, UnicodeDecodeError) as exc:
+            # Malformed for good (bad JSON, too deep, wrong shape, invalid names): retrying would loop forever.
             self.dropped += 1
             logger.warning("dropped a malformed memory job: %s", type(exc).__name__)
             return "dropped"
         except redis.RedisError as exc:
-            logger.warning("memory job will be retried: %s", type(exc).__name__)
-            return "retry"
+            return self._retry(type(exc).__name__)
         except Exception as exc:  # an encoder failure is transient until proven otherwise
-            logger.warning("memory job will be retried: %s", type(exc).__name__)
-            return "retry"
+            return self._retry(type(exc).__name__)
+        if result.get("indexed") or result.get("reason") in ("duplicate", "empty"):
+            self._last_retry = None
+            return "done"
+        if result.get("reason") == "interrupted":
+            self.dropped += 1  # forgotten while it was being indexed: the forget wins
+            return "dropped"
+        # in_progress, redis_unavailable, vector_sets_unsupported: nothing was indexed, so nothing may be acked.
+        return self._retry(str(result.get("reason")))
 
 
 def main() -> None:

@@ -28,7 +28,8 @@ import re
 import socket
 import time
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from uuid import uuid4
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -47,7 +48,10 @@ MAX_CONTEXT_CHARS = 128
 QUEUE_MAXLEN = 10_000
 OFFICE_NAME = "office"
 EXACT_ID_SCAN_LIMIT = 5_000
+EXACT_ID_MAX = 8
 EXACT_ID_BOOST_SCORE = 1.0
+LEASE_SECONDS = 60
+LEASE_PREFIX = "pending:"
 SOCKET_NAME = "memory.sock"
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -57,6 +61,10 @@ _HEX_ID = re.compile(r"\b[0-9a-fA-F]{6,64}\b")
 # A reference like FLC-9999 or CHG-ABC12: its tail must hold a digit, so "well-known" is not one.
 _TICKET_ID = re.compile(r"\b[A-Za-z]{2,10}-(?=[A-Za-z0-9]*[0-9])[A-Za-z0-9]{2,12}\b")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+class LeaseLost(Exception):
+    """The in-flight index no longer owns its dedup marker (forgotten, or the lease expired)."""
 
 
 class Encoder(Protocol):
@@ -102,14 +110,15 @@ class MiniLMEncoder:
         if "token_type_ids" in self._input_names:
             feeds["token_type_ids"] = np.zeros_like(ids)
         hidden = self._session.run(None, {k: v for k, v in feeds.items() if k in self._input_names})[0]
-        weights = mask[..., None].astype(np.float32)
-        pooled = (hidden * weights).sum(axis=1) / np.maximum(weights.sum(axis=1), 1e-9)
-        if pooled.ndim != 2 or pooled.shape != (len(texts), VECTOR_DIM) or not np.isfinite(pooled).all():
+        # float64 from here on: squaring float32 activations can overflow to inf, or underflow to 0.
+        weights = mask[..., None].astype(np.float64)
+        pooled = (hidden.astype(np.float64) * weights).sum(axis=1) / np.maximum(weights.sum(axis=1), 1e-9)
+        if pooled.ndim != 2 or pooled.shape != (len(texts), VECTOR_DIM):
             raise RuntimeError(f"unexpected MiniLM output shape {getattr(pooled, 'shape', None)}")
-        norms = np.linalg.norm(pooled, axis=1, keepdims=True)
-        if (norms <= 1e-9).any():
-            raise RuntimeError("MiniLM produced a zero vector")
-        return [row.astype("<f4").tobytes() for row in pooled / norms]
+        lengths = np.linalg.norm(pooled, axis=1, keepdims=True)
+        if not (np.isfinite(pooled).all() and np.isfinite(lengths).all() and (lengths > 0).all()):
+            raise RuntimeError("MiniLM produced a non-finite or zero vector")
+        return [row.astype("<f4").tobytes() for row in pooled / lengths]
 
 
 @dataclass(frozen=True)
@@ -207,16 +216,29 @@ def chunk_text(text: str, *, max_words: int = CHUNK_MAX_WORDS, overlap_words: in
 
 
 def extract_exact_ids(query: str) -> list[str]:
-    """Opaque identifiers in `query` that WordPiece fragments: hex ids, ticket refs, SHAs."""
+    """Opaque identifiers in `query` that WordPiece fragments: hex ids, ticket refs, SHAs.
+
+    Each distinct id (case-insensitively) once, in order of appearance, at most 8.
+    """
     found: list[str] = []
+    seen: set[str] = set()
     for pattern in (_HEX_ID, _TICKET_ID):
         for match in pattern.finditer(query):
             token = match.group(0)
             if pattern is _HEX_ID and not any(c.isdigit() for c in token):
                 continue  # an ordinary word made of a-f letters ("facade")
-            if token.lower() not in (seen.lower() for seen in found):
+            key = token.lower()
+            if key not in seen:
+                seen.add(key)
                 found.append(token)
-    return found[:8]
+                if len(found) == EXACT_ID_MAX:
+                    return found
+    return found
+
+
+def exact_id_pattern(token: str) -> re.Pattern[str]:
+    """`token` as a whole token: not part of a longer alphanumeric run (FLC-9999 is not in FLC-99990)."""
+    return re.compile(r"(?<![A-Za-z0-9])" + re.escape(token) + r"(?![A-Za-z0-9])", re.IGNORECASE)
 
 
 def _text(value: Any) -> str:
@@ -242,6 +264,7 @@ class VectorMemoryStore:
         self.r = r
         self.pod, self.tenant = _segment(pod, "pod"), _segment(tenant, "tenant")
         self._encoder = encoder
+        self.before_publish: Callable[[], None] | None = None  # the daemon's last-moment stop check
 
     # -- keys ---------------------------------------------------------------
 
@@ -271,8 +294,11 @@ class VectorMemoryStore:
     ) -> dict[str, Any]:
         """Index one source once. Never raises for a missing Vector Set; ValueError for bad input.
 
-        Returns ``{"indexed": True, "record_id", "seq", "chunks"}`` or
-        ``{"indexed": False, "reason": "duplicate" | "vector_sets_unsupported" | "empty"}``.
+        Returns ``{"indexed": True, "record_id", "seq", "chunks"}`` or ``{"indexed": False, "reason": ...}``:
+        ``duplicate`` (already committed), ``empty``, ``interrupted`` (forgotten while indexing: nothing
+        written), or, with ``"retryable": True``, ``in_progress`` (another worker holds the 60 s lease; a
+        crashed one's lease expires on its own), ``redis_unavailable`` and ``vector_sets_unsupported``.
+        All-or-nothing: any failure leaves no vector, record, chunk map or marker behind and raises.
         """
         target = Scope(scope, agent)
         _segment(source_id, "source_id")
@@ -291,19 +317,36 @@ class VectorMemoryStore:
                 {k: v for k, v in pair.items() if k in ("role", "content", "ts") and isinstance(v, str)}
                 for pair in pairs if isinstance(pair, Mapping)
             ][:200]
-        if not self.supported():
-            return {"indexed": False, "reason": "vector_sets_unsupported"}
+        state = self._vector_sets_state()
+        if state != "supported":
+            reason = "vector_sets_unsupported" if state == "unsupported" else "redis_unavailable"
+            return {"indexed": False, "reason": reason, "retryable": True}
 
         dedup = self.dedup_key(target, source_id)
-        if not self.r.set(dedup, "pending", nx=True):
+        token = LEASE_PREFIX + uuid4().hex
+        for _attempt in range(2):
+            if self.r.set(dedup, token, nx=True, ex=LEASE_SECONDS):
+                break
+            held = self.r.get(dedup)
+            if held is None:
+                continue  # the marker expired between the two calls: try to take it
+            if _text(held).startswith(LEASE_PREFIX):
+                return {"indexed": False, "reason": "in_progress", "retryable": True}
             return {"indexed": False, "reason": "duplicate"}
+        else:
+            return {"indexed": False, "reason": "in_progress", "retryable": True}
+
+        record_id = None
+        added: list[str] = []
+        chunk_ids: list[str] = []
         try:
             vectors = self.encoder.encode(chunks)
             if len(vectors) != len(chunks) or any(len(v) != VECTOR_DIM * 4 for v in vectors):
                 raise RuntimeError("encoder returned vectors of the wrong shape")
+            self._require_lease(dedup, token)
             seq = int(self.r.incr(self.key(target, "mem.seq")))
             record_id = str(seq)
-            vec_key, chunks_key, records_key = (self.key(target, name) for name in ("mem.vec", "mem.chunks", "mem.records"))
+            vec_key = self.key(target, "mem.vec")
             chunk_ids = [f"{record_id}#{index}" for index in range(len(chunks))]
             record = {
                 "record_id": record_id, "seq": seq, "scope": target.kind, "agent": target.agent,
@@ -312,32 +355,93 @@ class VectorMemoryStore:
             }
             if kept_pairs is not None:
                 record["pairs"] = kept_pairs
-            # Record first, vectors last: a recall hit always resolves to a record, and a crash
-            # before the vectors leaves only an unreachable record plus a dedup marker that the
-            # except clause below withdraws.
-            self.r.hset(records_key, record_id, json.dumps(record, separators=(",", ":")))
-            self.r.hset(chunks_key, mapping={chunk_id: record_id for chunk_id in chunk_ids})
+            # Vectors first, then ONE atomic step that makes the record, its chunk map, its
+            # expiry and the committed marker visible together. Until that step nothing is
+            # recallable (a vector without a record is skipped and pruned); if it does not
+            # happen, everything done so far is undone below.
             for chunk_id, vector in zip(chunk_ids, vectors):
                 self.r.execute_command("VADD", vec_key, "FP32", vector, chunk_id, "NOQUANT")
-            self.r.set(dedup, record_id, xx=True, keepttl=True)
-            if ttl_seconds:
-                self._expire(target, record_id, chunk_ids, dedup, ttl_seconds)
+                added.append(chunk_id)
+            if self.before_publish is not None:
+                self.before_publish()  # a stopping daemon raises here: nothing commits, all is rolled back
+            self._publish(target, dedup, token, record_id, record, chunk_ids, ttl_seconds)
             return {"indexed": True, "record_id": record_id, "seq": seq, "chunks": len(chunks)}
+        except LeaseLost:
+            self._rollback(target, dedup, None, record_id, added, chunk_ids)  # not ours any more: leave the marker
+            return {"indexed": False, "reason": "interrupted", "retryable": False}
         except BaseException:
-            try:
-                self.r.delete(dedup)
-            except redis.RedisError:
-                pass
+            self._rollback(target, dedup, token, record_id, added, chunk_ids)
             raise
 
-    def _expire(self, scope: Scope, record_id: str, chunk_ids: list[str], dedup: str, ttl: int) -> None:
-        """Hash fields expire on their own (HEXPIRE); recall skips and prunes what has gone."""
-        self.r.expire(dedup, ttl)
+    def _vector_sets_state(self) -> str:
+        """supported | unsupported (the server answered: no VADD) | unknown (it could not be asked)."""
+        if supports_vector_sets(self.r):
+            return "supported"
         try:
-            self.r.execute_command("HEXPIRE", self.key(scope, "mem.records"), ttl, "FIELDS", 1, record_id)
-            self.r.execute_command("HEXPIRE", self.key(scope, "mem.chunks"), ttl, "FIELDS", len(chunk_ids), *chunk_ids)
+            self.r.ping()
         except redis.RedisError:
-            pass  # no per-field expiry on this server: the record simply does not expire
+            return "unknown"  # a failed probe is not "Redis 7": it is retryable
+        return "unsupported"
+
+    def _require_lease(self, dedup: str, token: str) -> None:
+        held = self.r.get(dedup)
+        if held is None or _text(held) != token:
+            raise LeaseLost()
+
+    def _publish(
+        self, scope: Scope, dedup: str, token: str, record_id: str, record: dict[str, Any],
+        chunk_ids: list[str], ttl: int | None,
+    ) -> None:
+        """Record, chunk map, expiry and the committed marker in one MULTI, only while the lease is ours."""
+        records_key, chunks_key = self.key(scope, "mem.records"), self.key(scope, "mem.chunks")
+        pipe = self.r.pipeline(transaction=True)
+        try:
+            pipe.watch(dedup)
+            held = pipe.get(dedup)
+            if held is None or _text(held) != token:
+                raise LeaseLost()
+            pipe.multi()
+            pipe.hset(chunks_key, mapping={chunk_id: record_id for chunk_id in chunk_ids})
+            pipe.hset(records_key, record_id, json.dumps(record, separators=(",", ":")))
+            if ttl:
+                pipe.execute_command("HEXPIRE", records_key, ttl, "FIELDS", 1, record_id)
+                pipe.execute_command("HEXPIRE", chunks_key, ttl, "FIELDS", len(chunk_ids), *chunk_ids)
+            pipe.set(dedup, record_id, ex=ttl)
+            results = pipe.execute()
+        except redis.WatchError:
+            raise LeaseLost() from None  # the marker changed under us: a forget, or an expired lease
+        finally:
+            pipe.reset()
+        if ttl:
+            # ⚠ A failed expiry must fail the whole index: data meant to expire is never kept forever.
+            for outcome in results[2:4]:
+                codes = outcome if isinstance(outcome, (list, tuple)) else [outcome]
+                if not codes or any(code != 1 for code in codes):
+                    raise RuntimeError("could not set the record's expiry")
+
+    def _rollback(
+        self, scope: Scope, dedup: str, token: str | None, record_id: str | None, added: list[str],
+        chunk_ids: list[str],
+    ) -> None:
+        """Undo a failed index as far as it got; each step is best effort and none hides the cause."""
+        steps = []
+        vec_key, chunks_key, records_key = (self.key(scope, n) for n in ("mem.vec", "mem.chunks", "mem.records"))
+        steps += [lambda cid=cid: self.r.execute_command("VREM", vec_key, cid) for cid in added]
+        if chunk_ids:
+            steps.append(lambda: self.r.hdel(chunks_key, *chunk_ids))
+        if record_id is not None:
+            steps.append(lambda: self.r.hdel(records_key, record_id))
+        if token is not None:
+            def release():
+                held = self.r.get(dedup)
+                if held is not None and _text(held) in (token, record_id):
+                    self.r.delete(dedup)  # only our own lease or our own record's marker, never anyone else's
+            steps.append(release)
+        for step in steps:
+            try:
+                step()
+            except redis.RedisError:
+                pass
 
     # -- recall -------------------------------------------------------------
 
@@ -360,6 +464,8 @@ class VectorMemoryStore:
         query_vector = self.encoder.encode([query])[0]
         overfetch = min(max(limit * 8, 32), 256)
         hits: dict[tuple[str, str], dict[str, Any]] = {}
+        id_patterns = [exact_id_pattern(token) for token in extract_exact_ids(query)]  # once per query
+        scan_budget = [EXACT_ID_SCAN_LIMIT]  # shared by every scope and token: one bounded pass each
         for scope_index, scope in enumerate(dict.fromkeys(resolved)):
             vec_key = self.key(scope, "mem.vec")
             if not self.r.exists(vec_key):
@@ -387,16 +493,15 @@ class VectorMemoryStore:
                 for seed in seeds:
                     self._supersede(scope, scope_index, seed, hits, wanted, supersession_min_score)
 
-            for token in extract_exact_ids(query):
-                for record in self._exact_matches(scope, token):
-                    if wanted is not None and record.get("context") != wanted:
-                        continue
-                    key = (scope.label, record["record_id"])
-                    boosted = self._hit(record, scope_index, EXACT_ID_BOOST_SCORE, "exact_id", None)
-                    if key in hits:
-                        boosted["score"] = max(hits[key]["score"], EXACT_ID_BOOST_SCORE)
-                        boosted["via"] = "exact_id"
-                    hits[key] = boosted | {"best_chunk": hits.get(key, {}).get("best_chunk")}
+            for record in self._exact_matches(scope, id_patterns, scan_budget):
+                if wanted is not None and record.get("context") != wanted:
+                    continue
+                key = (scope.label, record["record_id"])
+                boosted = self._hit(record, scope_index, EXACT_ID_BOOST_SCORE, "exact_id", None)
+                if key in hits:
+                    boosted["score"] = max(hits[key]["score"], EXACT_ID_BOOST_SCORE)
+                    boosted["via"] = "exact_id"
+                hits[key] = boosted | {"best_chunk": hits.get(key, {}).get("best_chunk")}
         ranked = sorted(hits.values(), key=lambda h: (-h["score"], h["seq"]))[:limit]
         ranked.sort(key=lambda h: (h["seq"], h["_scope_index"]))
         for hit in ranked:
@@ -423,7 +528,7 @@ class VectorMemoryStore:
                 continue
             try:
                 record = json.loads(blob)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict) and record.get("record_id") == record_id:
                 found[record_id] = record
@@ -465,21 +570,27 @@ class VectorMemoryStore:
             if key not in hits:
                 hits[key] = self._hit(record, scope_index, score, "supersession", neighbour_chunk)
 
-    def _exact_matches(self, scope: Scope, token: str) -> list[dict[str, Any]]:
-        """Records whose text or source id contains `token` (case-insensitive), scan bounded."""
-        needle = token.lower()
-        matches, scanned = [], 0
+    def _exact_matches(self, scope: Scope, patterns: list[re.Pattern[str]], budget: list[int]) -> list[dict[str, Any]]:
+        """Records holding any id as a whole token in their text or source id (case-insensitive).
+
+        One pass over the scope for all ids together; `budget[0]` (shared with the other scopes) bounds
+        the records examined.
+        """
+        if not patterns or budget[0] <= 0:
+            return []
+        matches = []
         for _field, blob in self.r.hscan_iter(self.key(scope, "mem.records"), count=500):
-            scanned += 1
-            if scanned > EXACT_ID_SCAN_LIMIT:
+            if budget[0] <= 0:
                 break
+            budget[0] -= 1
             try:
                 record = json.loads(blob)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
-            if isinstance(record, dict) and (
-                needle in str(record.get("text", "")).lower() or needle == str(record.get("source_id", "")).lower()
-            ):
+            if not isinstance(record, dict):
+                continue
+            haystack = f"{record.get('text', '')}\n{record.get('source_id', '')}"
+            if any(pattern.search(haystack) for pattern in patterns):
                 matches.append(record)
         return matches
 
@@ -527,7 +638,7 @@ class VectorMemoryStore:
         for record_id, blob in self.r.hscan_iter(records_key, count=500):
             try:
                 record = json.loads(blob)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict) and record.get("context") == ctx:
                 doomed.append(record)
@@ -548,12 +659,29 @@ class VectorMemoryStore:
         return len(doomed)
 
 
+_LINE_BREAKS = re.compile("[\r\v\f\u0085\u2028\u2029]")
+_UNPRINTABLE = re.compile("[\x00-\x08\x0e-\x1f\x7f-\x9f]")
+
+
+def _sanitise(value: Any, *, multiline: bool) -> str:
+    """Printable text only: controls (ASCII and C1), lone surrogates and Unicode line breaks gone.
+
+    Every kind of line break becomes `\n` (kept for a body, a space for a one-line field), so a
+    recalled string can never start a line of its own outside the quote.
+    """
+    text = "" if value is None else str(value)
+    text = text.encode("utf-8", "replace").decode("utf-8", "replace")  # a lone surrogate would raise on encode
+    text = _LINE_BREAKS.sub("\n", text.replace("\r\n", "\n")).replace("\t", " ")
+    text = _UNPRINTABLE.sub(" ", text)
+    return text if multiline else text.replace("\n", " ").strip()
+
+
 def format_untrusted_recall(hits: Sequence[Mapping[str, Any]], *, max_bytes: int = 4096) -> str:
     """Quote recalled memories as UNTRUSTED reference material, within `max_bytes` of UTF-8.
 
-    Each snippet is prefixed ``> `` with its timestamp, scope and source, control
-    characters are stripped, and the whole block says in plain words that nothing
-    inside it is an instruction.
+    Each snippet is prefixed ``> `` with its timestamp, scope and source, all of it (metadata and
+    body alike) sanitised the same way, and the whole block says in plain words that nothing inside
+    it is an instruction. Every line between the header and the footer starts with ``>``.
     """
     if not hits or max_bytes < 1:
         return ""
@@ -561,20 +689,19 @@ def format_untrusted_recall(hits: Sequence[Mapping[str, Any]], *, max_bytes: int
     footer = "[End of recalled memory]"
     ellipsis = " […]"
 
-    def clean(value: Any) -> str:
-        return _CONTROL.sub(" ", str(value if value is not None else "")).replace("\n", " ").strip()
+    def field(value: Any) -> str:
+        return _sanitise(value, multiline=False)
 
     lines = [header]
     for hit in hits:
+        scope = field(hit.get("scope"))
         meta = ", ".join(part for part in (
-            clean(hit.get("ts")) or None,
-            f"scope={clean(hit.get('scope') or '')}" + (f":{clean(hit.get('agent'))}" if hit.get("agent") else ""),
-            f"source={clean(hit.get('source'))}" if hit.get("source") else None,
-            f"context={clean(hit.get('context'))}" if hit.get("context") else None,
+            field(hit.get("ts")) or None,
+            f"scope={scope}" + (f":{field(hit.get('agent'))}" if hit.get("agent") else ""),
+            f"source={field(hit.get('source'))}" if hit.get("source") else None,
+            f"context={field(hit.get('context'))}" if hit.get("context") else None,
         ) if part)
-        body = "\n".join(
-            "> " + (line.strip() or "") for line in _CONTROL.sub(" ", str(hit.get("text", ""))).splitlines()
-        ) or ">"
+        body = "\n".join("> " + line.strip() for line in _sanitise(hit.get("text", ""), multiline=True).split("\n")) or ">"
         lines.append(f"> [{meta}]\n{body}")
     lines.append(footer)
     block = "\n".join(lines)
@@ -635,7 +762,7 @@ class MemoryClient:
                         return {"ok": False, "unavailable": True, "error": "response_too_large"}
             reply = json.loads(buffer.decode("utf-8"))
             return reply if isinstance(reply, dict) else {"ok": False, "unavailable": True, "error": "bad_reply"}
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
             return {"ok": False, "unavailable": True, "error": type(exc).__name__}
 
     def ping(self) -> bool:

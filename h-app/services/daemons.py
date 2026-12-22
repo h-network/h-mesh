@@ -146,7 +146,7 @@ def memory_indexer_skip_reason(env: Mapping[str, str]) -> str | None:
         return f"the [memory] extra is not installed (missing {', '.join(missing)})"
     from lib.redis_features import resolve_memory_model_dir, supports_vector_sets
 
-    if resolve_memory_model_dir(environ=env) is None:
+    if resolve_memory_model_dir(environ=env, verify_checksums=True) is None:
         return "the MiniLM model directory is missing or invalid"
     try:
         import redis

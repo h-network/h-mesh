@@ -10,6 +10,7 @@ import socket
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -26,6 +27,11 @@ from services import daemons, memory_indexer
 from services.memory_indexer import GROUP, MemoryIndexer, SocketPathError
 from _office_redis_helper import isolated_office_redis
 from test_vector_memory import BagEncoder
+
+
+def errno_code(name):
+    import errno
+    return getattr(errno, name)
 
 
 def wait_until(predicate, timeout=8.0):
@@ -159,6 +165,78 @@ class SocketTests(IndexerCase):
         self.assertTrue(self.client.ping())
 
 
+    def test_forget_selectors_are_strict_and_a_refused_forget_removes_nothing(self):
+        self.start()
+        self.client.index(scope="agent", agent="bob", source_id="s1", text="keep me")
+        self.client.index(scope="office", source_id="o1", text="keep me too")
+        bad = [
+            dict(office="false"), dict(office="true"), dict(office=1), dict(office=0), dict(office=None, agent=None),
+            dict(office=True, agent="bob"), dict(office=True, context="main"), dict(agent="bob", office="false"),
+            dict(), dict(context="main"), dict(agent=5), dict(agent=["bob"]), dict(agent="office"), dict(agent="Bob"),
+            dict(agent="bob", context=3), dict(agent="bob", everything=True), dict(office=True, extra=1),
+        ]
+        for params in bad:
+            with self.subTest(params=params):
+                reply = self.client.call("forget", **params)
+                self.assertEqual((reply["ok"], reply["error"]), (False, "invalid"), params)
+        self.assertEqual(self.client.stats({"scope": "agent", "agent": "bob"})["records"], 1)
+        self.assertEqual(self.client.stats()["records"], 1)
+        self.assertEqual(self.client.forget(agent="bob", office=False)["result"], {"removed": 1})  # a real false is fine
+        self.assertEqual(self.client.forget(office=True)["result"], {"removed": 1})
+
+    def test_forget_waits_for_an_index_in_flight_and_an_index_waits_for_a_forget(self):
+        self.start()
+        started, release = threading.Event(), threading.Event()
+
+        class Slow(BagEncoder):
+            def encode(self, texts):
+                started.set()
+                release.wait(5)
+                return super().encode(texts)
+
+        self.indexer.store._encoder = Slow()
+        outcome = {}
+        worker = threading.Thread(target=lambda: outcome.update(
+            index=self.client.index(scope="agent", agent="bob", source_id="s1", text="slow fact")))
+        worker.start()
+        self.assertTrue(started.wait(5))
+        forgetting = threading.Thread(target=lambda: outcome.update(forget=self.client.forget(agent="bob")))
+        forgetting.start()
+        time.sleep(0.3)
+        self.assertNotIn("forget", outcome)  # queued behind the index, not interleaved with it
+        release.set()
+        worker.join(5)
+        forgetting.join(5)
+        self.assertEqual(outcome["index"]["indexed"], True)
+        self.assertEqual(outcome["forget"]["result"], {"removed": 1})  # it ran after, so it saw the record
+        self.assertEqual(self.client.stats({"scope": "agent", "agent": "bob"})["records"], 0)
+
+    def test_a_request_nested_too_deep_is_refused_and_the_daemon_survives(self):
+        self.start()
+        deep = b"[" * 100_000 + b"]" * 100_000 + b"\n"
+        self.assertLess(len(deep), MAX_REQUEST_BYTES)
+        self.assertEqual(json.loads(raw_exchange(self.sock, deep))["error"], "bad_json")
+        nested = b'{"method":"ping","params":{"x":' + b"[" * 100_000 + b"]" * 100_000 + b"}}\n"
+        self.assertEqual(json.loads(raw_exchange(self.sock, nested))["error"], "bad_json")
+        self.assertTrue(self.client.ping())
+
+    def test_peer_credentials_that_cannot_be_read_or_do_not_match_are_refused(self):
+        import struct
+        same_user = struct.pack("3i", 1, os.geteuid(), 1)
+        other = struct.pack("3i", 1, os.geteuid() + 1, 1)
+        conn = MagicMock()
+        for creds, expected in ((same_user, True), (other, False), (b"\x00\x01", False), (b"", False)):
+            conn.getsockopt.return_value = creds
+            self.assertEqual(MemoryIndexer._same_user(conn), expected, creds)
+        for failure in (OSError("no creds"), ValueError("x"), TypeError("y")):
+            conn.getsockopt.side_effect = failure
+            self.assertFalse(MemoryIndexer._same_user(conn), failure)
+        self.start()
+        with patch.object(MemoryIndexer, "_same_user", staticmethod(lambda conn: False)):
+            self.assertEqual(self.client.call("ping"), {"ok": False, "error": "forbidden"})  # refused, not served
+        self.assertEqual(self.client.call("ping")["ok"], True)
+
+
 class SocketPathTests(IndexerCase):
     def test_a_symlinked_socket_or_directory_or_foreign_file_is_refused(self):
         target = self.run_dir / "elsewhere"
@@ -211,10 +289,111 @@ class SocketPathTests(IndexerCase):
         self.indexer.shutdown()  # twice is harmless
 
 
+    def test_only_a_refused_connection_marks_a_socket_stale(self):
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(str(self.sock))
+        stale.close()
+        before = os.lstat(self.sock)
+        for failure in (TimeoutError("busy backlog"), PermissionError("no access"), OSError(errno_code("EAGAIN"), "again")):
+            probe = MagicMock()
+            probe.connect.side_effect = failure
+            with self.subTest(failure=failure), patch.object(memory_indexer.socket, "socket", return_value=probe):
+                other = MemoryIndexer(self.r, self.pod, self.tenant, self.run_dir, encoder=self.encoder)
+                with self.assertRaises(SocketPathError):
+                    other.start()
+            after = os.lstat(self.sock)
+            self.assertEqual((after.st_dev, after.st_ino), (before.st_dev, before.st_ino))  # never unlinked
+        self.start()  # a genuinely refused (dead) socket is still replaced
+        self.assertTrue(self.client.ping())
+
+    def test_a_socket_swapped_while_it_is_being_checked_is_not_removed(self):
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(str(self.sock))
+        stale.close()
+        probe, real_socket = MagicMock(), socket.socket
+
+        def refused_after_a_swap(_path):
+            os.unlink(self.sock)  # someone replaced the file between the check and the removal
+            replacement = real_socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            replacement.bind(str(self.sock))
+            self.addCleanup(replacement.close)
+            raise ConnectionRefusedError()
+
+        probe.connect.side_effect = refused_after_a_swap
+        with patch.object(memory_indexer.socket, "socket", return_value=probe), self.assertRaises(SocketPathError):
+            self.indexer.start()
+        self.assertTrue(os.path.lexists(self.sock))
+
+    def test_shutdown_removes_only_the_socket_this_instance_created(self):
+        self.start()
+        mine = os.lstat(self.sock)
+        os.unlink(self.sock)  # another instance took over the path ...
+        successor = MemoryIndexer(self.r, self.pod, self.tenant, self.run_dir, encoder=self.encoder)
+        self.addCleanup(successor.shutdown)
+        successor.start()
+        theirs = os.lstat(self.sock)
+        self.assertNotEqual((theirs.st_dev, theirs.st_ino), (mine.st_dev, mine.st_ino))
+        self.indexer.shutdown()
+        self.assertTrue(wait_until(self.client.ping))  # ... and the old one's shutdown left it alone
+        self.assertEqual(os.lstat(self.sock).st_ino, theirs.st_ino)
+
+    def test_a_refused_start_never_removes_the_socket_of_the_instance_that_holds_it(self):
+        self.start()
+        second = MemoryIndexer(self.r, self.pod, self.tenant, self.run_dir, encoder=self.encoder)
+        with self.assertRaises(SocketPathError):
+            second.start()
+        second.shutdown()
+        self.assertTrue(self.client.ping())
+
+    def test_shutdown_closes_idle_clients_joins_every_worker_and_bounds_a_stuck_operation(self):
+        self.start()
+        idle = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(idle.close)
+        idle.connect(str(self.sock))
+        self.assertTrue(wait_until(lambda: len(self.indexer._conns) == 1))
+        workers = [*self.indexer._threads, *self.indexer._conn_threads]
+        began = time.monotonic()
+        self.indexer.shutdown()
+        self.assertLess(time.monotonic() - began, 3)  # an idle client does not hold it up
+        self.assertFalse(any(t.is_alive() for t in workers))
+        idle.settimeout(2)
+        self.assertEqual(idle.recv(10), b"")  # the client was closed from our side
+        self.assertEqual((self.indexer._conns, self.indexer._conn_threads), (set(), set()))
+
+    def test_nothing_commits_after_shutdown_returns_even_when_an_operation_was_stuck(self):
+        self.start()
+        started, release = threading.Event(), threading.Event()
+
+        class Stuck(BagEncoder):
+            def encode(self, texts):
+                started.set()
+                release.wait(10)
+                return super().encode(texts)
+
+        self.indexer.store._encoder = Stuck()
+        reply = {}
+        worker = threading.Thread(target=lambda: reply.update(self.client.call("index", scope="agent", agent="bob", source_id="s1", text="late fact")))
+        worker.start()
+        self.assertTrue(started.wait(5))
+        with patch.object(memory_indexer, "SHUTDOWN_SECONDS", 0.3):
+            self.indexer.shutdown()  # gives up on the stuck operation at its deadline
+        release.set()
+        worker.join(5)
+        time.sleep(0.2)
+        scope = agent_scope("bob")
+        self.assertEqual(self.r.hlen(self.indexer.store.key(scope, "mem.records")), 0)
+        self.assertEqual(int(self.r.execute_command("VCARD", self.indexer.store.key(scope, "mem.vec"))), 0)
+        self.assertFalse(self.r.exists(self.indexer.store.dedup_key(scope, "s1")))
+        self.assertNotEqual(reply.get("result", {}).get("indexed"), True)
+        with self.assertRaises(memory_indexer.ShuttingDown):
+            with self.indexer._operation():
+                pass
+
+
 class QueueTests(IndexerCase):
     def indexed(self, scope, source_id):
         return self.r.exists(self.indexer.store.dedup_key(scope, source_id)) and \
-            self.r.get(self.indexer.store.dedup_key(scope, source_id)) != b"pending"
+            not self.r.get(self.indexer.store.dedup_key(scope, source_id)).startswith(b"pending:")
 
     def pending(self):
         info = self.r.xpending(queue_key(self.pod, self.tenant), GROUP)
@@ -265,15 +444,112 @@ class QueueTests(IndexerCase):
         self.assertTrue(wait_until(lambda: self.pending() == 0))
         self.assertEqual(self.indexer.dropped, 0)
 
-    def test_an_entry_read_but_never_acknowledged_by_a_crashed_run_is_picked_up_again(self):
+    def test_an_entry_a_dead_consumer_left_pending_is_claimed_once_it_has_idled(self):
         key = queue_key(self.pod, self.tenant)
         self.r.xgroup_create(key, GROUP, id="0", mkstream=True)
         enqueue_index_job(self.r, self.pod, self.tenant, {"scope": "agent", "agent": "bob", "source_id": "c1", "text": "crashed mid job"})
-        self.r.xreadgroup(GROUP, f"indexer-{os.getpid()}", {key: ">"}, count=10)  # read, then "crash"
+        self.r.xreadgroup(GROUP, "indexer-424242", {key: ">"}, count=10)  # an old, differently named run: read, then "crash"
         self.assertEqual(self.pending(), 1)
-        self.start()
-        self.assertTrue(wait_until(lambda: self.indexed(agent_scope("bob"), "c1")))
+        with patch.object(memory_indexer, "CLAIM_MIN_IDLE_MS", 0):
+            self.start()
+            self.assertTrue(wait_until(lambda: self.indexed(agent_scope("bob"), "c1")))
         self.assertTrue(wait_until(lambda: self.pending() == 0))
+
+    def test_a_job_another_consumer_is_still_working_on_is_not_stolen(self):
+        key = queue_key(self.pod, self.tenant)
+        self.r.xgroup_create(key, GROUP, id="0", mkstream=True)
+        enqueue_index_job(self.r, self.pod, self.tenant, {"scope": "agent", "agent": "bob", "source_id": "c1", "text": "in flight elsewhere"})
+        self.r.xreadgroup(GROUP, "indexer-424242", {key: ">"}, count=10)
+        self.start()  # CLAIM_MIN_IDLE_MS is 30 s: far longer than this test
+        time.sleep(0.6)
+        self.assertEqual(self.pending(), 1)
+        self.assertFalse(self.r.exists(self.indexer.store.dedup_key(agent_scope("bob"), "c1")))
+
+    def test_a_restart_is_the_same_consumer_so_its_own_pending_jobs_are_retried_at_once(self):
+        self.assertEqual(memory_indexer.CONSUMER, "indexer")  # no pid in the name
+        gate = {"down": True}
+
+        class Unavailable(BagEncoder):
+            def encode(self, texts):
+                if gate["down"]:
+                    raise RuntimeError("model busy")
+                return super().encode(texts)
+
+        self.indexer.store._encoder = Unavailable()
+        with patch.object(memory_indexer, "QUEUE_RETRY_SECONDS", 0.05):
+            self.start()
+            enqueue_index_job(self.r, self.pod, self.tenant, {"scope": "agent", "agent": "bob", "source_id": "p1", "text": "left pending"})
+            self.assertTrue(wait_until(lambda: self.pending() == 1))
+            self.indexer.shutdown()
+            gate["down"] = False
+            restarted = MemoryIndexer(self.r, self.pod, self.tenant, self.run_dir, encoder=BagEncoder())  # another process
+            self.addCleanup(restarted.shutdown)
+            restarted.start()
+            self.assertTrue(wait_until(lambda: self.indexed(agent_scope("bob"), "p1")))
+        self.assertTrue(wait_until(lambda: self.pending() == 0))
+        names = [c["name"] for c in self.r.xinfo_consumers(queue_key(self.pod, self.tenant), GROUP)]
+        self.assertEqual({n.decode() if isinstance(n, bytes) else n for n in names}, {"indexer"})
+
+    def test_a_result_that_indexed_nothing_leaves_the_job_pending_and_nothing_is_acknowledged(self):
+        for reason in ("vector_sets_unsupported", "redis_unavailable", "in_progress"):
+            with self.subTest(reason=reason), patch.object(
+                    self.indexer.store, "index_record", return_value={"indexed": False, "reason": reason, "retryable": True}):
+                self.assertEqual(self.indexer._process({b"job": json.dumps({"scope": "office", "source_id": "j1", "text": "hello"}).encode()}), "retry")
+        for result, outcome in (
+            ({"indexed": True, "seq": 1}, "done"), ({"indexed": False, "reason": "duplicate"}, "done"),
+            ({"indexed": False, "reason": "empty"}, "done"), ({"indexed": False, "reason": "interrupted"}, "dropped"),
+        ):
+            with self.subTest(result=result), patch.object(self.indexer.store, "index_record", return_value=result):
+                self.assertEqual(self.indexer._process({b"job": json.dumps({"scope": "office", "source_id": "j1", "text": "hello"}).encode()}), outcome)
+
+    def test_a_job_is_kept_while_vector_sets_are_unavailable_and_indexed_once_they_return(self):
+        down = {"on": True}
+        real = self.indexer.store.index_record
+
+        def index(**job):
+            if down["on"]:
+                return {"indexed": False, "reason": "vector_sets_unsupported", "retryable": True}
+            return real(**job)
+
+        with patch.object(self.indexer.store, "index_record", side_effect=index), \
+                patch.object(memory_indexer, "QUEUE_RETRY_SECONDS", 0.05):
+            self.start()
+            enqueue_index_job(self.r, self.pod, self.tenant, {"scope": "agent", "agent": "bob", "source_id": "k1", "text": "keep this job"})
+            time.sleep(0.5)
+            self.assertEqual((self.pending(), self.r.xlen(queue_key(self.pod, self.tenant))), (1, 1))  # not acked, not deleted
+            self.assertEqual(self.indexer.dropped, 0)
+            down["on"] = False
+            self.assertTrue(wait_until(lambda: self.indexed(agent_scope("bob"), "k1")))
+        self.assertTrue(wait_until(lambda: self.pending() == 0))
+
+    def test_a_job_that_keeps_being_retried_does_not_starve_newer_jobs(self):
+        real = self.indexer.store.index_record
+
+        def index(**job):
+            if job["source_id"] == "stuck":
+                return {"indexed": False, "reason": "in_progress", "retryable": True}
+            return real(**job)
+
+        with patch.object(self.indexer.store, "index_record", side_effect=index), \
+                patch.object(memory_indexer, "QUEUE_RETRY_SECONDS", 0.05):
+            enqueue_index_job(self.r, self.pod, self.tenant, {"scope": "agent", "agent": "bob", "source_id": "stuck", "text": "never done"})
+            self.start()
+            for n in range(3):
+                enqueue_index_job(self.r, self.pod, self.tenant, {"scope": "agent", "agent": "bob", "source_id": f"new{n}", "text": f"newer job {n}"})
+            self.assertTrue(wait_until(lambda: all(self.indexed(agent_scope("bob"), f"new{n}") for n in range(3))))
+            self.assertEqual(self.pending(), 1)  # only the stuck one remains, and it is still being retried
+            self.assertEqual(self.indexer.dropped, 0)
+
+    def test_oversized_and_too_deeply_nested_stream_entries_are_dropped_for_good(self):
+        key = queue_key(self.pod, self.tenant)
+        self.r.xadd(key, {"job": b"[" * 100_000 + b"]" * 100_000})
+        self.r.xadd(key, {"job": json.dumps({"scope": "office", "source_id": "big", "text": "x" * (MAX_REQUEST_BYTES + 10)})})
+        self.start()
+        enqueue_index_job(self.r, self.pod, self.tenant, {"scope": "agent", "agent": "bob", "source_id": "ok", "text": "fine job"})
+        self.assertTrue(wait_until(lambda: self.indexed(agent_scope("bob"), "ok")))
+        self.assertTrue(wait_until(lambda: self.pending() == 0 and self.r.xlen(key) == 0))
+        self.assertEqual(self.indexer.dropped, 2)
+        self.assertEqual(self.client.stats()["records"], 0)
 
     def test_the_queue_survives_a_redis_error_in_the_consumer(self):
         real = self.r.xreadgroup
@@ -319,6 +595,14 @@ class ConditionalStartTests(unittest.TestCase):
             with self.subTest(kwargs):
                 self.ready(**kwargs)
                 self.assertIn(fragment, daemons.memory_indexer_skip_reason({}))
+
+    def test_the_model_is_checked_against_its_checksums_before_the_indexer_is_enabled(self):
+        self.ready()
+        with patch("lib.redis_features.resolve_memory_model_dir", return_value=Path("/opt/model")) as resolve:
+            self.assertIsNone(daemons.memory_indexer_skip_reason({}))
+        self.assertIs(resolve.call_args.kwargs["verify_checksums"], True)
+        with patch("lib.redis_features.resolve_memory_model_dir", return_value=None):
+            self.assertIn("model directory", daemons.memory_indexer_skip_reason({}))  # a failed checksum is a skip
 
     def test_a_redis_that_cannot_be_reached_is_a_skip_not_an_error(self):
         self.ready()
