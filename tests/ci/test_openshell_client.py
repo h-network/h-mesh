@@ -384,7 +384,7 @@ class PolicyBuildTests(unittest.TestCase):
                     "binaries": [{"path": "/usr/local/bin/claude"}],
                 },
                 "no_bin": {
-                    "endpoints": [{"host": "example.com", "port": 443}],
+                    "endpoints": [{"host": "example.com", "port": 443, "protocol": ""}],
                 },
             },
         )
@@ -398,6 +398,7 @@ class PolicyBuildTests(unittest.TestCase):
         dict_bin_rule = dict_pol.network_policies["api_dict_bin"]
         self.assertEqual([b.path for b in dict_bin_rule.binaries], ["/usr/local/bin/claude"])
         self.assertEqual(list(dict_pol.network_policies["no_bin"].binaries), [])
+        self.assertEqual(dict_pol.network_policies["no_bin"].endpoints[0].protocol, "")
 
         # 3. Older SDK without NetworkBinary raises clear ValueError when binaries are requested
         fake_pb2 = SimpleNamespace(
@@ -439,7 +440,15 @@ class PolicyBuildTests(unittest.TestCase):
             {"ep_port_high": [{"host": "a", "port": 70000}]},
             {"ep_host_c1": [{"host": "api\x9b.example.com", "port": 443}]},
             {"ep_host_surrogate": [{"host": "api\ud800.example.com", "port": 443}]},
+            {"ep_host_bytes": [{"host": b"a\nb", "port": 443}]},
+            {"ep_host_clean_bytes": [{"host": b"api.example.com", "port": 443}]},
+            {"ep_host_empty": [{"host": "", "port": 443}]},
             {"ep_proto_ctrl": [{"host": "a", "protocol": "https\x07"}]},
+            {"ep_proto_ws": [{"host": "a", "protocol": "   "}]},
+            {"ep_nested_deny_c1": [{"host": "a", "deny_rules": [{"method": "GET", "path": "/a\u0085b"}]}]},
+            {"ep_nested_cred_nl": [{"host": "a", "credential_binding": {"provider": "alpha\nlog"}}]},
+            {"ep_nested_bytes": [{"host": "a", "credential_binding": {"provider": b"alpha"}}]},
+            {"ep_nested_null": [{"host": "a", "deny_rules": [{"method": None}]}]},
             {"ep_allowed_ips_str": [{"host": "a", "allowed_ips": "172.16.0.11"}]},
             {"ep_allowed_ips_null": [{"host": "a", "allowed_ips": None}]},
             {"ep_allowed_ips_empty": [{"host": "a", "allowed_ips": ["  "]}]},

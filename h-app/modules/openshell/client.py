@@ -295,9 +295,15 @@ class OpenShellClient:
             raise OpenShellUnavailable(f"create_sandbox({name!r}) failed: {exc}") from exc
 
     @staticmethod
-    def _validate_clean_text(value: object, label: str) -> str:
-        if not isinstance(value, str) or not value.strip():
+    def _validate_clean_text(value: object, label: str, *, allow_empty: bool = False) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"{label} must be a string")
+        if value == "":
+            if allow_empty:
+                return value
             raise ValueError(f"{label} must be a non-empty string")
+        if not value.strip():
+            raise ValueError(f"{label} must not be whitespace-only")
         if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in value):
             raise ValueError(f"{label} must not contain control characters")
         try:
@@ -305,6 +311,24 @@ class OpenShellClient:
         except UnicodeEncodeError as exc:
             raise ValueError(f"{label} must be valid UTF-8 text") from exc
         return value
+
+    @staticmethod
+    def _validate_nested_value(value: object, label: str, *, allow_empty_str: bool = False) -> None:
+        if value is None:
+            raise ValueError(f"{label} must not be null")
+        if isinstance(value, (bytes, bytearray)):
+            raise ValueError(f"{label} must be a UTF-8 string, not bytes")
+        if isinstance(value, str):
+            OpenShellClient._validate_clean_text(value, label, allow_empty=allow_empty_str)
+            return
+        if isinstance(value, Mapping):
+            for sub_key, sub_val in value.items():
+                clean_key = OpenShellClient._validate_clean_text(sub_key, f"{label} key")
+                OpenShellClient._validate_nested_value(sub_val, f"{label}.{clean_key}")
+            return
+        if isinstance(value, (list, tuple)):
+            for item_idx, item in enumerate(value):
+                OpenShellClient._validate_nested_value(item, f"{label}[{item_idx}]")
 
     @staticmethod
     def _validate_endpoint(rule_name: str, idx: int, endpoint: object) -> sandbox_pb2.NetworkEndpoint:
@@ -331,12 +355,10 @@ class OpenShellClient:
                     raise ValueError(f"{field_label} must be a list of IP/CIDR strings")
                 for ip_idx, ip_val in enumerate(val):
                     OpenShellClient._validate_clean_text(ip_val, f"{field_label}[{ip_idx}]")
-            elif isinstance(val, str):
-                OpenShellClient._validate_clean_text(val, field_label)
-            elif isinstance(val, (list, tuple)):
-                for item_idx, item in enumerate(val):
-                    if isinstance(item, str):
-                        OpenShellClient._validate_clean_text(item, f"{field_label}[{item_idx}]")
+            elif key == "protocol":
+                OpenShellClient._validate_nested_value(val, field_label, allow_empty_str=True)
+            else:
+                OpenShellClient._validate_nested_value(val, field_label)
         try:
             return sandbox_pb2.NetworkEndpoint(**endpoint)
         except (TypeError, ValueError) as exc:
