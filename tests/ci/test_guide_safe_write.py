@@ -225,5 +225,167 @@ class GuideSafeWriteTests(unittest.TestCase):
         self.assertNotIn("Messaging", record)
 
 
+def open_fds() -> set[str] | None:
+    try:
+        return set(os.listdir("/proc/self/fd"))
+    except OSError:
+        return None  # no /proc: the leak checks below are skipped
+
+
+class GuideSnapshotIdentityTests(unittest.TestCase):
+    """The approved guide file is held open, so a same-bytes replacement can never share its inode."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = patch.dict(os.environ, {"H_MESH_STATE_DIR": str(self.root / "state"), "HOME": str(self.root / "home")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.path = str(self.root / "CLAUDE.md")
+
+    def test_a_regular_file_is_held_open_until_the_snapshot_is_closed(self):
+        Path(self.path).write_text("guide\n")
+        snap = ops._snapshot(self.path)
+        state, data, ident = snap  # still unpacks as the 3-tuple
+        self.assertEqual((state, data), ("ok", b"guide\n"))
+        fd = snap.fd
+        self.assertIsNotNone(fd)
+        info = os.fstat(fd)
+        self.assertEqual(ident, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+        self.assertGreaterEqual(info.st_nlink, 1)
+        snap.close()
+        self.assertIsNone(snap.fd)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        snap.close()  # closing twice is harmless
+
+    def test_missing_linked_and_non_regular_paths_open_nothing(self):
+        (self.root / "real").write_text("x")
+        os.symlink(self.root / "real", self.root / "link")
+        os.symlink(self.root / "nowhere", self.root / "dangling")
+        (self.root / "dir").mkdir()
+        before = open_fds()
+        for name, state in (("missing", "absent"), ("link", "unsafe"), ("dangling", "unsafe"), ("dir", "unsafe")):
+            with self.subTest(name):
+                snap = ops._snapshot(str(self.root / name))
+                self.assertEqual((snap[0], snap[1], snap.fd), (state, None, None))
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.root / "fifo")
+            snap = ops._snapshot(str(self.root / "fifo"))  # must not block on a writer-less FIFO
+            self.assertEqual((snap[0], snap.fd), ("unsafe", None))
+        if before is not None:
+            self.assertEqual(open_fds(), before)
+
+    def test_repeated_unlink_and_identical_recreate_is_always_drift(self):
+        for cycle in range(50):
+            with self.subTest(cycle=cycle):
+                Path(self.path).write_text("same bytes\n")
+                with ops._snapshot(self.path) as snap:
+                    old_inode = snap[2][1]
+                    os.unlink(self.path)
+                    Path(self.path).write_text("same bytes\n")  # same bytes, same size, same tick
+                    self.assertNotEqual(os.lstat(self.path).st_ino, old_inode)  # the pinned inode cannot come back
+                    self.assertTrue(ops._drifted(self.path, snap))
+                os.unlink(self.path)
+
+    def test_unchanged_removed_and_swapped_files_are_told_apart(self):
+        Path(self.path).write_text("guide\n")
+        with ops._snapshot(self.path) as snap:
+            self.assertFalse(ops._drifted(self.path, snap))
+            os.unlink(self.path)
+            self.assertTrue(ops._drifted(self.path, snap))  # gone
+            os.symlink(self.root / "elsewhere", self.path)
+            self.assertTrue(ops._drifted(self.path, snap))  # a link now
+            os.unlink(self.path)
+            Path(self.path).write_text("edited\n")
+            self.assertTrue(ops._drifted(self.path, snap))  # other bytes
+
+    def test_an_unlinked_approved_file_is_drift_even_if_the_path_reads_the_same(self):
+        Path(self.path).write_text("guide\n")
+        with ops._snapshot(self.path) as snap:
+            with patch.object(ops, "_inspect", return_value=("ok", b"guide\n")), \
+                    patch.object(ops, "_ident", return_value=snap[2]):
+                self.assertFalse(ops._drifted(self.path, snap))
+                os.unlink(self.path)  # the path "looks" unchanged, the held file has no name left
+                self.assertTrue(ops._drifted(self.path, snap))
+
+    def test_a_snapshot_without_a_held_file_still_compares_by_value(self):
+        snap = ops._snapshot(self.path)  # absent
+        self.assertIsNone(snap.fd)
+        self.assertFalse(ops._drifted(self.path, snap))
+        self.assertFalse(ops._drifted(self.path, ("absent", None, None)))  # a plain tuple still works
+        Path(self.path).write_text("created\n")
+        self.assertTrue(ops._drifted(self.path, snap))
+
+    def test_the_guide_probe_runs_with_the_snapshot_open_and_every_fd_is_closed_after(self):
+        for single in (False, True):
+            with self.subTest(single=single):
+                cwd = self.root / f"project-{single}"
+                cwd.mkdir()
+                kwargs = dict(agent="bob", tenant="office", port_type="headless", managed=False)
+
+                def run(**extra):
+                    with patch.object(ops, "claude_reads_agents_md", **extra):
+                        ops.write_agent_guide(str(cwd), kwargs["agent"], "office", port_type="headless", managed=False)
+
+                run(side_effect=lambda *a: (single, "test"))
+                before = open_fds()
+                taken, held_during_probe = [], []
+                real_snapshot = ops._snapshot
+
+                def recording(path):
+                    snap = real_snapshot(path)
+                    taken.append(snap)
+                    return snap
+
+                def probe(*_):
+                    held_during_probe.extend(os.fstat(snap.fd).st_nlink for snap in taken if snap.fd is not None)
+                    return single, "test"
+
+                with patch.object(ops, "_snapshot", side_effect=recording):
+                    run(side_effect=probe)
+                self.assertEqual(len(taken), 2)
+                self.assertTrue(held_during_probe)  # an approved file was open while the probe ran
+                self.assertTrue(all(snap.fd is None for snap in taken))
+                if before is not None:
+                    self.assertEqual(open_fds(), before)
+
+    def test_no_fd_leaks_when_the_probe_raises(self):
+        cwd = self.root / "project"
+        cwd.mkdir()
+        (cwd / "AGENTS.md").write_text("mine\n")
+        before = open_fds()
+        with patch.object(ops, "claude_reads_agents_md", side_effect=RuntimeError("probe failed")):
+            try:
+                ops.write_agent_guide(str(cwd), "bob", "office", port_type="headless", managed=True)
+            except RuntimeError:
+                pass
+        if before is not None:
+            self.assertEqual(open_fds(), before)
+
+    def test_a_failure_opening_the_second_snapshot_still_closes_the_first(self):
+        cwd = self.root / "project"
+        cwd.mkdir()
+        (cwd / "AGENTS.md").write_text("mine\n")
+        opened = []
+        real_snapshot = ops._snapshot
+
+        def flaky(path):
+            if opened:
+                raise MemoryError("second snapshot")
+            snap = real_snapshot(path)
+            opened.append(snap)
+            return snap
+
+        with patch.object(ops, "_snapshot", side_effect=flaky):
+            try:
+                ops.write_agent_guide(str(cwd), "bob", "office", port_type="headless", managed=True)
+            except MemoryError:
+                pass  # whether the caller absorbs it or not, nothing may stay open
+        self.assertEqual(len(opened), 1)
+        self.assertIsNone(opened[0].fd)  # released although the second snapshot never came
+
+
 if __name__ == "__main__":
     unittest.main()

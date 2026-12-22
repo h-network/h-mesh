@@ -1399,21 +1399,95 @@ def _ident(path: str) -> tuple | None:
         info = os.lstat(path)
     except OSError:
         return None
+    return _ident_of(info)
+
+
+def _ident_of(info: os.stat_result) -> tuple:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def _snapshot(path: str) -> tuple[str, bytes | None, tuple | None]:
-    """What a replace/removal decision is based on: state, bytes and file identity."""
-    ident = _ident(path)
-    state, data = _inspect(path)
-    return state, data, ident
+class _Snapshot(tuple):
+    """`(state, bytes, identity)` of a guide file, holding the approved file open.
+
+    ⚠ A name, an inode number and an mtime are not an identity: on ext4 a file
+    unlinked and recreated with the same bytes inside one coarse timer tick gets
+    the freed inode number back, and `(dev, ino, size, mtime_ns)` is then equal.
+    While `fd` stays open the inode cannot be freed, so a replacement is always a
+    different inode. Unpacks as the 3-tuple; `close()` (or `with`) releases `fd`.
+    """
+
+    fd: int | None
+
+    def __new__(cls, state: str, data: bytes | None, ident: tuple | None, fd: int | None = None):
+        self = super().__new__(cls, (state, data, ident))
+        self.fd = fd
+        return self
+
+    def close(self) -> None:
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self) -> "_Snapshot":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+
+def _snapshot(path: str) -> _Snapshot:
+    """What a replace/removal decision is based on: state, bytes and file identity.
+
+    A regular file is opened (`O_NOFOLLOW`) once and that descriptor is kept: the
+    bytes and the identity both come from it, so they describe the same file. The
+    caller owns the result and must `close()` it. A missing, linked, non-regular
+    or unreadable path opens nothing.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return _Snapshot("absent", None, None)
+    except OSError:
+        return _Snapshot("unsafe", None, None)
+    if not stat.S_ISREG(info.st_mode):
+        return _Snapshot("unsafe", None, _ident_of(info))
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            os.close(fd)
+            return _Snapshot("unsafe", None, _ident_of(info))
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            data = handle.read()
+        return _Snapshot("ok", data, _ident_of(opened), fd)
+    except BaseException as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if isinstance(exc, OSError):
+            return _Snapshot("unsafe", None, _ident_of(info))
+        raise
 
 
 def _drifted(path: str, snap: tuple[str, bytes | None, tuple | None]) -> bool:
     """True if `path` is no longer the exact file `snap` approved."""
     state, data, ident = snap
     again_state, again_data = _inspect(path)
-    return (again_state, again_data, _ident(path)) != (state, data, ident)
+    if (again_state, again_data, _ident(path)) != (state, data, ident):
+        return True
+    fd = getattr(snap, "fd", None)
+    if fd is not None:
+        try:
+            return os.fstat(fd).st_nlink < 1  # the approved file was unlinked
+        except OSError:
+            return True
+    return False
 
 
 def _write_guide_file(path: str, content: str, *, snap: tuple[str, bytes | None, tuple | None]) -> bool:
@@ -1572,51 +1646,57 @@ def write_agent_guide(
         # CLAUDE.md beside it is ours, even if the template has changed since.
         agents_path = os.path.join(cwd, "AGENTS.md")
         claude_md = os.path.join(cwd, "CLAUDE.md")
-        agents_snap = _snapshot(agents_path)
-        claude_snap = _snapshot(claude_md)
-        previous_agents = agents_snap[1]
-        content_bytes = content.encode("utf-8")
+        agents_snap = claude_snap = None
+        try:
+            agents_snap = _snapshot(agents_path)
+            claude_snap = _snapshot(claude_md)
+            previous_agents = agents_snap[1]
+            content_bytes = content.encode("utf-8")
 
-        def ours(name: str, snap: tuple) -> bool:
-            """May this file be replaced? Absent: yes. Unsafe: never. A managed
-            workspace is h-mesh's own. A custom --cwd is the operator's project:
-            only a file whose FULL bytes were recorded as written by h-mesh for
-            THIS file name, agent and directory -- never an identical file nobody
-            recorded, and never another file's record."""
-            state, data, _ = snap
-            if state == "absent":
-                return True
-            if state != "ok" or data is None:
-                return False
-            return managed or _digest(data) in _recorded_digests(tenant, agent_name, cwd, name)
+            def ours(name: str, snap: tuple) -> bool:
+                """May this file be replaced? Absent: yes. Unsafe: never. A managed
+                workspace is h-mesh's own. A custom --cwd is the operator's project:
+                only a file whose FULL bytes were recorded as written by h-mesh for
+                THIS file name, agent and directory -- never an identical file nobody
+                recorded, and never another file's record."""
+                state, data, _ = snap
+                if state == "absent":
+                    return True
+                if state != "ok" or data is None:
+                    return False
+                return managed or _digest(data) in _recorded_digests(tenant, agent_name, cwd, name)
 
-        write_guide = ours("AGENTS.md", agents_snap)
-        if not write_guide:
-            _log("guide_kept", f"{agents_path} is not a guide h-mesh wrote for {agent_name} here; left untouched")
-        else:
-            write_guide = _guarded_write(
-                agents_path, content, agents_snap, managed=managed, tenant=tenant,
-                agent=agent_name, cwd=cwd, name="AGENTS.md",
-            )
-        if write_guide:
-            single, why = claude_reads_agents_md(cwd, profile)
-            if single:
-                if claude_snap[0] != "ok":
-                    pass
-                elif managed:
-                    _remove_generated_claude_md(cwd, [previous_agents, content_bytes])
-                elif ours("CLAUDE.md", claude_snap):
-                    _remove_recorded(claude_md, claude_snap)
-                else:
+            write_guide = ours("AGENTS.md", agents_snap)
+            if not write_guide:
+                _log("guide_kept", f"{agents_path} is not a guide h-mesh wrote for {agent_name} here; left untouched")
+            else:
+                write_guide = _guarded_write(
+                    agents_path, content, agents_snap, managed=managed, tenant=tenant,
+                    agent=agent_name, cwd=cwd, name="AGENTS.md",
+                )
+            if write_guide:
+                single, why = claude_reads_agents_md(cwd, profile)
+                if single:
+                    if claude_snap[0] != "ok":
+                        pass
+                    elif managed:
+                        _remove_generated_claude_md(cwd, [previous_agents, content_bytes])
+                    elif ours("CLAUDE.md", claude_snap):
+                        _remove_recorded(claude_md, claude_snap)
+                    else:
+                        _log("guide_kept", f"{claude_md} is not a guide h-mesh wrote for {agent_name} here; left untouched")
+                elif not ours("CLAUDE.md", claude_snap):
                     _log("guide_kept", f"{claude_md} is not a guide h-mesh wrote for {agent_name} here; left untouched")
-            elif not ours("CLAUDE.md", claude_snap):
-                _log("guide_kept", f"{claude_md} is not a guide h-mesh wrote for {agent_name} here; left untouched")
-            elif _guarded_write(
-                claude_md, content, claude_snap, managed=managed, tenant=tenant,
-                agent=agent_name, cwd=cwd, name="CLAUDE.md",
-            ):
-                # ⚠ Unchanged dual-write: the fallback cannot be relied on here.
-                _log("guide_dual_write", f"also wrote CLAUDE.md: {why}")
+                elif _guarded_write(
+                    claude_md, content, claude_snap, managed=managed, tenant=tenant,
+                    agent=agent_name, cwd=cwd, name="CLAUDE.md",
+                ):
+                    # ⚠ Unchanged dual-write: the fallback cannot be relied on here.
+                    _log("guide_dual_write", f"also wrote CLAUDE.md: {why}")
+        finally:
+            for held in (agents_snap, claude_snap):
+                if held is not None:
+                    held.close()
 
         # A headless run is non-interactive: it has no trust picker, theme
         # picker or statusline to seed. Skipping also keeps a per-message
