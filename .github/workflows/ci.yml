@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       redis:
-        image: redis:7
+        image: redis:8.2
         ports:
           - 6379:6379
         options: >-
@@ -34,7 +34,14 @@ jobs:
           # Leave port 6379 to the Redis service container used by smoke tests.
           sudo systemctl mask redis-server.service
           sudo apt-get update
+          sudo apt-get install -y lsb-release curl gpg
+          curl -fsSL https://packages.redis.io/gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
+          sudo chmod 644 /usr/share/keyrings/redis-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
+          sudo apt-get update
           sudo apt-get install -y redis-server
+          redis-server --version
+          redis-server --version | grep -Eq 'v=8\.'
       - name: Reject unreviewed legacy-name references
         run: python h-app/tools/legacy_names.py
       - name: Install h-mesh

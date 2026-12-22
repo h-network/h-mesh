@@ -1518,6 +1518,10 @@ tests/ci/test_purge.py::test_office_purge_usage_errors_remove_nothing[no-agent]
 tests/ci/test_purge.py::test_office_purge_usage_errors_remove_nothing[no-cli]
 tests/ci/test_purge.py::test_office_purge_usage_errors_remove_nothing[no-confirm]
 tests/ci/test_purge.py::test_unknown_cli_is_refused
+tests/ci/test_redis_features.py::test_real_redis_supports_vector_sets_version_8_and_vadd_vsim_vcard_roundtrip
+tests/ci/test_redis_features.py::test_resolve_memory_model_dir_precedence_symlinks_and_checksums
+tests/ci/test_redis_features.py::test_sprint4a_packaging_container_and_ci_contracts
+tests/ci/test_redis_features.py::test_supports_vector_sets_and_version_unit
 tests/ci/test_relay_reply_hint.py::test_a_header_on_a_non_relay_api_source_does_not_redirect_the_hint
 tests/ci/test_relay_reply_hint.py::test_a_non_api_source_gets_no_hint
 tests/ci/test_relay_reply_hint.py::test_helper_returns_none_instead_of_raising_on_odd_input

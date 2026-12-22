@@ -22,6 +22,7 @@ none of them should own it exclusively, it goes here.
 | `doc_store.py` | content-addressed document store behind `office doc` -- put/get/info/ls by SHA-256, hash prefix or name; tenant-scoped `docs`, `docs.meta`, `docs.names` hashes |
 | `paths.py` | filesystem paths and agent workdir resolution (`get_workdir_root`, `get_agent_workdir`, `ensure_workdir_ownership`) |
 | `profile_env.py` | account profile -> Claude/Codex config-dir and profile-scoped credential env, shared by tmux windows and the headless port |
+| `redis_features.py` | read-only Redis 8 Vector Sets feature detection (`supports_vector_sets` via `COMMAND INFO VADD`, `redis_server_version` via `INFO server`) and symlink-safe, SHA-256-verifiable local MiniLM ONNX model directory resolution (`resolve_memory_model_dir`, `DEFAULT_MEMORY_MODEL_DIR`, `MEMORY_MODEL_SHA256`) |
 | `git_identity.py` | safe fallback Git identity (`<agent>` / `116771890+h-network@users.noreply.github.com`) via lowest-precedence `GIT_CONFIG_SYSTEM` (`[user]` before `[include]`), sandbox config rendering for OpenShell, and repo-local fallback seeding for `office clone-to-all` — never clobbers `/etc/gitconfig`, `~/.gitconfig`, repo `.git/config`, or `GIT_AUTHOR_*`/`GIT_COMMITTER_*` |
 
 `add_ticket` reports a positive `RPUSH` result as a confirmed board write. An

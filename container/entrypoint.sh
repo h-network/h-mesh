@@ -106,7 +106,8 @@ trap shutdown TERM INT EXIT
 
 log "starting redis-server (loopback only, AOF persistence at $REDIS_DATA_DIR)..."
 redis-server --port 6379 --bind 127.0.0.1 --daemonize no \
-    --dir "$REDIS_DATA_DIR" --appendonly yes --save '' --logfile '' &
+    --dir "$REDIS_DATA_DIR" --appendonly yes --save '' --logfile '' \
+    --maxmemory-policy volatile-lru &
 redis_pid=$!
 
 log "waiting for redis..."
