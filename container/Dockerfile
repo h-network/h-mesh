@@ -4,17 +4,20 @@
 # the container's entrypoint (below) calls setup.sh non-interactively, the
 # same way a scripted bare-host install already can.
 #
-# Base is a plain, unmodified python:3.12-slim -- h-mesh does not depend on
-# any pre-baked base image. tmux and h-agent are not present on a bare
-# Debian/Ubuntu image by default, so this Dockerfile is what setup.sh's own
-# "system dependencies" step (redis-server, python3-venv, h-agent) would do
-# on a fresh VM, done once at build time instead of on every container
-# start: python:3.12-slim's stdlib venv module needs no separate
-# python3-venv package (that gap is Debian/Ubuntu's system Python, not
-# python.org's own image), h-agent's installer is self-contained (own
-# verified fact, not re-checked here), and tmux/redis-server/tini come from
-# apt like setup.sh would install them itself.
-FROM python:3.12-slim
+# Base is a plain, unmodified python:3.12-slim-bookworm matched with
+# redis:8.2-bookworm (same Debian Bookworm glibc/libssl ABI) so the container
+# gets Redis 8.2 (native Vector Sets) without Debian Bookworm's older Redis 7
+# apt package. tmux and h-agent are not present on a bare Debian/Ubuntu image
+# by default, so this Dockerfile is what setup.sh's own "system dependencies"
+# step (redis-server, python3-venv, h-agent) would do on a fresh VM, done once
+# at build time instead of on every container start: python:3.12-slim-bookworm's
+# stdlib venv module needs no separate python3-venv package (that gap is
+# Debian/Ubuntu's system Python, not python.org's own image), h-agent's
+# installer is self-contained (own verified fact, not re-checked here), and
+# tmux/tini come from apt while redis-server/redis-cli come from redis:8.2-bookworm.
+FROM redis:8.2-bookworm AS redis-bin
+
+FROM python:3.12-slim-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
@@ -34,8 +37,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # launch instead of being skipped.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        tmux redis-server tini curl ca-certificates git procps jq \
+        tmux tini curl ca-certificates git procps jq \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=redis-bin /usr/local/bin/redis-server /usr/local/bin/redis-cli /usr/local/bin/
+RUN redis-server --version | grep -Eq 'v=8\.' \
+    && redis-cli --version | grep -Eq '8\.' \
+    && ! ldd /usr/local/bin/redis-server /usr/local/bin/redis-cli | grep -q 'not found'
 
 # Agent CLIs (h-agent, claude, codex, agy) run unattended, as a real,
 # unprivileged user -- not root. /workdir is where get_workdir_root()
@@ -70,7 +78,7 @@ RUN chmod -R u+rwX,go+rX /app \
     && chmod 0755 /app/setup.sh \
     && python3 -m venv "$VIRTUAL_ENV" \
     && "$VIRTUAL_ENV/bin/pip" install --no-cache-dir --upgrade pip \
-    && "$VIRTUAL_ENV/bin/pip" install --no-cache-dir -e .
+    && "$VIRTUAL_ENV/bin/pip" install --no-cache-dir -e '.[memory]'
 
 # h-agent's own installer (setup.sh's step 0 runs the identical command on a
 # bare host that's missing it -- see H_AGENT_INSTALL_URL there). Baked in at
@@ -90,6 +98,24 @@ RUN chmod -R u+rwX,go+rX /app \
 # working IPv6 is unaffected -- this only removes a route that would have
 # failed anyway.
 RUN printf -- '--ipv4\n' > "$HOME/.curlrc"
+
+# Bake and SHA-256 verify the pinned all-MiniLM-L6-v2 ONNX embedding model at
+# image build time so runtime vector memory never requires outbound network
+# access or downloads unverified model weights.
+ENV H_MESH_MEMORY_MODEL_DIR=/opt/h-mesh/models/all-MiniLM-L6-v2
+RUN set -eu; \
+    base="https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41"; \
+    mkdir -p "$H_MESH_MEMORY_MODEL_DIR"; \
+    (curl -fsSL --globoff --url "$base/onnx/model.onnx" -o "$H_MESH_MEMORY_MODEL_DIR/model.onnx" \
+        || curl -fsSL --globoff --url "$base/onnx/model.onnx" -o "$H_MESH_MEMORY_MODEL_DIR/model.onnx"); \
+    (curl -fsSL --globoff --url "$base/tokenizer.json" -o "$H_MESH_MEMORY_MODEL_DIR/tokenizer.json" \
+        || curl -fsSL --globoff --url "$base/tokenizer.json" -o "$H_MESH_MEMORY_MODEL_DIR/tokenizer.json"); \
+    printf '%s  %s\n%s  %s\n' \
+        '6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452' "$H_MESH_MEMORY_MODEL_DIR/model.onnx" \
+        'be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037' "$H_MESH_MEMORY_MODEL_DIR/tokenizer.json" \
+        | sha256sum -c -; \
+    chmod 0755 "$H_MESH_MEMORY_MODEL_DIR"; \
+    chmod 0644 "$H_MESH_MEMORY_MODEL_DIR/model.onnx" "$H_MESH_MEMORY_MODEL_DIR/tokenizer.json"
 
 # Downloaded to a file and executed as a second step, not `curl | bash` --
 # a transient failure mid-stream then reads as this installer's own exit
