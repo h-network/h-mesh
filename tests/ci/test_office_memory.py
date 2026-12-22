@@ -29,6 +29,8 @@ from core.keys import prefix
 from lib.agentlifecycle.lifecycle import ProvableLifecycleRejection
 from lib.redis_features import supports_vector_sets
 from lib.vector_memory import (
+    MAX_REQUEST_BYTES,
+    MAX_TEXT_CHARS,
     MAX_TTL_SECONDS,
     OFFICE,
     SOCKET_NAME,
@@ -165,12 +167,60 @@ class OfficeMemoryUnitTests(unittest.TestCase):
                 None,
                 "AGENT_NAME",
             ),
+            (
+                ["remember", "a" * (MAX_TEXT_CHARS + 1)],
+                self.base_env,
+                None,
+                str(MAX_TEXT_CHARS),
+            ),
+            (
+                ["remember", "--stdin"],
+                self.base_env,
+                "a" * (MAX_TEXT_CHARS + 1),
+                str(MAX_TEXT_CHARS),
+            ),
+            (
+                # Under MAX_TEXT_CHARS (50,000 chars) but > 256 KiB once JSON-escaped
+                ["remember", "\U0001f600" * 30_000],
+                self.base_env,
+                None,
+                str(MAX_REQUEST_BYTES),
+            ),
         ]
         for argv, env, stdin_text, expected_err in cases:
-            with self.subTest(argv=argv, agent=env.get("AGENT_NAME")):
-                code, _out, err = _invoke_cli(argv, env=env, stdin_text=stdin_text)
-                self.assertNotEqual(code, 0)
-                self.assertIn(expected_err, err)
+            with self.subTest(argv=argv[:2], agent=env.get("AGENT_NAME"), err=expected_err):
+                with patch.object(MemoryClient, "call") as mock_call:
+                    code, _out, err = _invoke_cli(argv, env=env, stdin_text=stdin_text)
+                    self.assertNotEqual(code, 0)
+                    self.assertIn(expected_err, err)
+                    mock_call.assert_not_called()
+
+        # --stdin I/O and decode errors fail cleanly as OfficeError before IPC.
+        for exc in (OSError("bad fd"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")):
+            with self.subTest(stdin_exc=type(exc).__name__):
+                bad_stdin = MagicMock()
+                bad_stdin.read.side_effect = exc
+                err_buf = io.StringIO()
+                with (
+                    patch.dict(os.environ, self.base_env, clear=False),
+                    patch.object(sys, "stdin", bad_stdin),
+                    contextlib.redirect_stderr(err_buf),
+                    patch.object(MemoryClient, "call") as mock_call,
+                ):
+                    with self.assertRaises(SystemExit) as raised:
+                        office_cli.main(["remember", "--stdin"])
+                self.assertEqual(raised.exception.code, 1)
+                self.assertIn("cannot read memory text from stdin", err_buf.getvalue())
+                mock_call.assert_not_called()
+
+        # Double-space warning on remember argv must NOT suggest unsupported --file.
+        with patch.object(
+            MemoryClient, "call", return_value={"ok": True, "result": {"indexed": True, "record_id": "1-a", "chunks": 1}}
+        ):
+            code, _out, err = _invoke_cli(["remember", "the  setting"], env=self.base_env)
+        self.assertEqual(code, 0)
+        self.assertIn("--stdin", err)
+        self.assertNotIn("--file", err)
 
     def test_unavailable_daemon_handling(self):
         code, out, err = _invoke_cli(["recall", "deploy freeze"], env=self.base_env)
@@ -231,6 +281,83 @@ class OfficeMemoryUnitTests(unittest.TestCase):
         self.assertIn("aborted", err)
         self.assertEqual(fake_r.method_calls, [])
 
+        # Live/ambiguous daemon replies MUST NOT fall back to direct Redis writes.
+        non_absent_replies = [
+            {"ok": False, "error": "busy"},
+            {"ok": False, "error": "shutting_down"},
+            {"ok": False, "error": "redis_unavailable"},
+            {"ok": False, "unavailable": True, "error": "TimeoutError"},
+            {"ok": False, "unavailable": True, "error": "ConnectionResetError"},
+            {"ok": False, "unavailable": True, "error": "PermissionError"},
+            {"ok": False, "unavailable": True, "error": "bad_reply"},
+            {"ok": True, "result": "malformed"},
+        ]
+        for bad_reply in non_absent_replies:
+            with self.subTest(reply=bad_reply):
+                guard_r = MagicMock()
+                with (
+                    patch.object(MemoryClient, "forget", return_value=bad_reply),
+                    patch.object(office_cli, "_VectorMemoryStore") as mock_store_cls,
+                ):
+                    code, _out, err = _invoke_cli(
+                        ["forget-memory", "--yes"],
+                        env=self.base_env,
+                        redis_client=guard_r,
+                    )
+                self.assertEqual(code, 1)
+                self.assertIn("forget-memory failed", err)
+                mock_store_cls.assert_not_called()
+                self.assertEqual(guard_r.method_calls, [])
+
+        # Confirmed connect-time absent replies DO fall back cleanly to Redis.
+        for absent_reply in (
+            {"ok": False, "unavailable": True, "error": "FileNotFoundError"},
+            {"ok": False, "unavailable": True, "error": "ConnectionRefusedError"},
+            {"ok": False, "unavailable": True, "error": "NotADirectoryError"},
+            {"ok": False, "unavailable": True, "absent": True},
+            {"ok": False, "unavailable": True, "daemon_absent": True},
+        ):
+            with self.subTest(absent_reply=absent_reply):
+                mock_store = MagicMock()
+                mock_store.forget_agent.return_value = 2
+                with (
+                    patch.object(MemoryClient, "forget", return_value=absent_reply),
+                    patch.object(office_cli, "_VectorMemoryStore", return_value=mock_store),
+                ):
+                    code, out, err = _invoke_cli(
+                        ["forget-memory", "--yes", "--json"],
+                        env=self.base_env,
+                        redis_client=MagicMock(),
+                    )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["via"], "redis")
+                mock_store.forget_agent.assert_called_once_with("alice")
+
+        # --scope office lead check fails closed as OfficeError on RedisError or bad UTF-8.
+        for lead_side_effect in (
+            redis.ConnectionError("redis down"),
+            lambda _k: b"\xff\xfe",
+        ):
+            with self.subTest(lead_err=lead_side_effect):
+                lead_r = MagicMock()
+                if isinstance(lead_side_effect, Exception):
+                    lead_r.get.side_effect = lead_side_effect
+                else:
+                    lead_r.get.side_effect = lead_side_effect
+                with (
+                    patch.object(MemoryClient, "forget") as mock_forget,
+                    patch.object(office_cli, "_VectorMemoryStore") as mock_store_cls,
+                ):
+                    code, _out, err = _invoke_cli(
+                        ["forget-memory", "--scope", "office", "--yes"],
+                        env=self.base_env,
+                        redis_client=lead_r,
+                    )
+                self.assertEqual(code, 1)
+                self.assertIn("cannot verify office lead", err)
+                mock_forget.assert_not_called()
+                mock_store_cls.assert_not_called()
+
     def test_guide_and_dispatcher_include_memory_commands(self):
         guide = generate_agents_md("bob", "t", lead="pm", office_cmd="custom-office")
         for subcmd in ("recall", "remember", "memory-stats", "forget-memory"):
@@ -262,6 +389,88 @@ class OfficeMemoryUnitTests(unittest.TestCase):
                 office_r, pod="testpod", tenant="testtenant", agent="office"
             )
         self.assertEqual(office_r.method_calls, [])
+
+        # Uncertain/live-daemon failures must skip direct Redis fallback (best effort, never raise).
+        for non_absent in (
+            {"ok": False, "error": "busy"},
+            {"ok": False, "error": "shutting_down"},
+            {"ok": False, "error": "redis_unavailable"},
+            {"ok": False, "unavailable": True, "error": "TimeoutError"},
+            {"ok": False, "unavailable": True, "error": "ConnectionResetError"},
+            {"ok": False, "unavailable": True, "error": "PermissionError"},
+            {"ok": False, "unavailable": True, "error": "bad_reply"},
+            "not-a-dict",
+        ):
+            with self.subTest(wipe_reply=non_absent):
+                guard_r = MagicMock()
+                with (
+                    patch.dict(os.environ, self.base_env, clear=False),
+                    patch.object(MemoryClient, "forget", return_value=non_absent),
+                    patch.object(office_port, "VectorMemoryStore") as mock_store_cls,
+                ):
+                    office_port.wipe_agent_vector_memory(
+                        guard_r, pod="testpod", tenant="testtenant", agent="bob"
+                    )
+                mock_store_cls.assert_not_called()
+                self.assertEqual(guard_r.method_calls, [])
+
+        # Arbitrary exception from client.forget also skips direct Redis fallback and never raises.
+        guard_r = MagicMock()
+        with (
+            patch.dict(os.environ, self.base_env, clear=False),
+            patch.object(MemoryClient, "forget", side_effect=RuntimeError("boom")),
+            patch.object(office_port, "VectorMemoryStore") as mock_store_cls,
+        ):
+            office_port.wipe_agent_vector_memory(
+                guard_r, pod="testpod", tenant="testtenant", agent="bob"
+            )
+        mock_store_cls.assert_not_called()
+        self.assertEqual(guard_r.method_calls, [])
+
+        # Confirmed absent replies DO fall back directly to VectorMemoryStore.forget_agent.
+        for absent in (
+            {"ok": False, "unavailable": True, "error": "ConnectionRefusedError"},
+            {"ok": False, "unavailable": True, "error": "NotADirectoryError"},
+            {"ok": False, "unavailable": True, "absent": True},
+        ):
+            with self.subTest(wipe_absent=absent):
+                mock_store = MagicMock()
+                with (
+                    patch.dict(os.environ, self.base_env, clear=False),
+                    patch.object(MemoryClient, "forget", return_value=absent),
+                    patch.object(office_port, "VectorMemoryStore", return_value=mock_store),
+                ):
+                    office_port.wipe_agent_vector_memory(
+                        MagicMock(), pod="testpod", tenant="testtenant", agent="bob"
+                    )
+                mock_store.forget_agent.assert_called_once_with("bob")
+
+        # purge re-check fails closed on lock/Redis error and skips vector wipe with warning.
+        err_buf = io.StringIO()
+        with (
+            contextlib.redirect_stderr(err_buf),
+            patch("core.dispatch.delivery_lock", side_effect=redis.ConnectionError("lock down")),
+            patch("modules.office.port.wipe_agent_vector_memory") as mock_wipe,
+        ):
+            office_cli._wipe_retired_agent_memory_after_purge(
+                MagicMock(), pod="testpod", tenant="testtenant", agent="bob"
+            )
+        mock_wipe.assert_not_called()
+        self.assertIn("skipping private vector memory wipe", err_buf.getvalue())
+
+        # purge re-check skips vector wipe with warning if bob was re-enrolled under lock.
+        err_buf = io.StringIO()
+        with (
+            contextlib.redirect_stderr(err_buf),
+            patch("core.dispatch.delivery_lock", return_value=contextlib.nullcontext()),
+            patch.object(office_cli, "is_member", return_value=True),
+            patch("modules.office.port.wipe_agent_vector_memory") as mock_wipe,
+        ):
+            office_cli._wipe_retired_agent_memory_after_purge(
+                MagicMock(), pod="testpod", tenant="testtenant", agent="bob"
+            )
+        mock_wipe.assert_not_called()
+        self.assertIn("re-enrolled during purge", err_buf.getvalue())
 
         # StopAgent opener wipes only after stop_agent succeeds (never on rejection).
         with patch("modules.office.port.receive") as mock_receive:
@@ -596,6 +805,34 @@ class OfficeMemoryIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(code, 0, err)
         self.assertEqual(self.store.stats(agent_scope("bob"))["records"], 0)
+        self.assertEqual(self.store.stats(agent_scope("alice"))["records"], 1)
+        self.assertEqual(self.store.stats(OFFICE)["records"], 1)
+
+        # 3. Re-enrollment race: if bob is re-hired during purge_session_history,
+        # live bob's private vector memory MUST NOT be wiped!
+        self.indexer = MemoryIndexer(self.r, self.pod, self.tenant, self.run_dir, encoder=self.encoder)
+        self.addCleanup(self.indexer.shutdown)
+        self.indexer.start()
+        self.assertTrue(_wait_until(self.client.ping))
+        self._cli(["remember", "live rehired bob private memory"], agent="bob")
+        self.assertEqual(self.store.stats(agent_scope("bob"))["records"], 1)
+
+        registry = prefix(self.pod, self.tenant, resource="registry")
+
+        def _reenroll_during_purge(agent, cli_name, profile=None):
+            self.r.hset(registry, agent, "headless")
+            return 0
+
+        with patch("modules.tmux.ops.purge_session_history", side_effect=_reenroll_during_purge):
+            code, out, err = self._cli(
+                ["purge", "bob", "--cli", "claude", "--confirm", "bob"],
+                agent="alice",
+                HOME=str(tmp_home),
+                H_MESH_WORKDIR=str(tmp_work),
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("re-enrolled during purge", err)
+        self.assertEqual(self.store.stats(agent_scope("bob"))["records"], 1)
         self.assertEqual(self.store.stats(agent_scope("alice"))["records"], 1)
         self.assertEqual(self.store.stats(OFFICE)["records"], 1)
 

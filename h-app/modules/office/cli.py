@@ -63,6 +63,7 @@ from lib.tls_context import TlsConfigError, build_context, check_ca_file, resolv
 from lib.reply_correlation import is_valid_reply_id
 from lib.vector_memory import (
     MAX_REQUEST_BYTES as _MEMORY_MAX_REQUEST_BYTES,
+    MAX_TEXT_CHARS as _MEMORY_MAX_TEXT_CHARS,
     MAX_TTL_SECONDS as _MEMORY_MAX_TTL_SECONDS,
     MemoryClient as _MemoryClient,
     VectorMemoryStore as _VectorMemoryStore,
@@ -204,19 +205,25 @@ def _message(
 _SHELL_HOLE_RE = re.compile(r"(?<=[^\s.!?])[ ]{2,}(?=\S)")
 
 
-def _warn_if_shell_mangled(text: str, what: str, command: str) -> None:
+def _warn_if_shell_mangled(
+    text: str, what: str, command: str, *, supports_file: bool = True,
+) -> None:
     """Warn on stderr when argv text shows the hole a shell expansion leaves.
 
     Only for text that arrived as a command-line argument; --stdin/--file text
     is never shell-parsed and is not checked.
     """
+    alt = (
+        f"`office {command} ... --stdin` or --file"
+        if supports_file
+        else f"`office {command} ... --stdin`"
+    )
     for line in text.split("\n"):
         if _SHELL_HOLE_RE.search(line.strip()):
             print(
                 f"office: warning: {what} has a double space; if a word is missing, the shell "
                 "removed it (backticks, $(...) and $VARS inside a double-quoted argument are "
-                f"expanded before office sees them). Resend with `office {command} ... --stdin` "
-                "or --file for exact text.",
+                f"expanded before office sees them). Resend with {alt} for exact text.",
                 file=sys.stderr,
             )
             return
@@ -1008,7 +1015,7 @@ def _wait_seconds(raw: str) -> float:
 def _lifecycle_command(command: str, argv: list[str]) -> None:
     descriptions = {
         "hire": "Enrol a new agent.",
-        "letGo": "Retire an agent.",
+        "letGo": "Retire an agent and wipe its private vector memory (irreversible; best-effort).",
         "pause": "Pause an agent's CLI while preserving its state.",
         "resume": "Resume an agent's CLI and queued inbox.",
     }
@@ -2250,6 +2257,38 @@ def _delete_command(argv: list[str]) -> None:
     print(serialize_ticket(ticket))
 
 
+def _wipe_retired_agent_memory_after_purge(
+    r, *, pod: str, tenant: str, agent: str,
+) -> None:
+    """Re-verify retirement under the host delivery lock before wiping private vector memory.
+
+    Serialized against ``StartAgent`` delivery on ``host`` so an agent re-hired
+    while on-disk session history was being purged never has its new private
+    vector memory wiped. Fails closed (skips wipe with a warning, never failing
+    purge) if the lock cannot be acquired, enrollment cannot be verified, or the
+    agent has been re-enrolled.
+    """
+    from core.dispatch import delivery_lock
+    from .port import wipe_agent_vector_memory
+
+    try:
+        with delivery_lock(r, pod=pod, tenant=tenant, agent="host", acquire_timeout=5.0):
+            if is_member(r, pod=pod, tenant=tenant, agent=agent):
+                print(
+                    f"office: warning: {agent!r} was re-enrolled during purge; "
+                    "skipping private vector memory wipe",
+                    file=sys.stderr,
+                )
+                return
+            wipe_agent_vector_memory(r, pod=pod, tenant=tenant, agent=agent)
+    except Exception as exc:
+        print(
+            f"office: warning: could not verify {agent!r} remained retired for vector memory "
+            f"cleanup ({type(exc).__name__}); skipping private vector memory wipe",
+            file=sys.stderr,
+        )
+
+
 def _purge_command(argv: list[str]) -> None:
     # Imported here: only this command needs the tmux mechanics, and the other
     # commands run inside agent windows where a lighter import is the norm.
@@ -2257,7 +2296,8 @@ def _purge_command(argv: list[str]) -> None:
 
     parser = _operation_parser(
         "purge",
-        "Permanently delete a RETIRED agent's on-disk CLI session history (irreversible).",
+        "Permanently delete a RETIRED agent's on-disk CLI session history and private "
+        "vector memory (irreversible, even when 0 session files exist).",
     )
     parser.add_argument("agent", help="exact name of the retired agent")
     # ⚠ Required, not defaulted: retirement deletes the agent's launch and
@@ -2291,8 +2331,7 @@ def _purge_command(argv: list[str]) -> None:
         count = purge_session_history(args.agent, args.cli, profile=args.profile)
     except (PurgeError, OSError) as exc:
         raise OfficeError(f"purge failed: {exc}") from exc
-    from .port import wipe_agent_vector_memory
-    wipe_agent_vector_memory(r, pod=pod, tenant=tenant, agent=args.agent)
+    _wipe_retired_agent_memory_after_purge(r, pod=pod, tenant=tenant, agent=args.agent)
     unit = "history line" if args.cli == "agy" else "session"
     print(f"purged {count} {unit}{'' if count == 1 else 's'} for {args.agent} ({args.cli})")
 def _board_state_holding(r, *, pod: str, tenant: str, agent: str, ticket_id: str) -> str | None:
@@ -3642,6 +3681,22 @@ def _audit_command(argv: list[str]) -> None:
 
 
 _MEMORY_UNAVAILABLE_ERRORS = frozenset(("redis_unavailable", "shutting_down", "busy"))
+_MEMORY_DAEMON_ABSENT_ERRORS = frozenset((
+    "FileNotFoundError", "ConnectionRefusedError", "NotADirectoryError",
+))
+
+
+def _memory_daemon_absent(reply: object) -> bool:
+    """True only when socket connect proved no ``memory_indexer`` is listening."""
+    if not isinstance(reply, dict):
+        return False
+    if (
+        reply.get("absent") is True
+        or reply.get("daemon_absent") is True
+        or reply.get("connect_failed") is True
+    ):
+        return True
+    return reply.get("unavailable") is True and reply.get("error") in _MEMORY_DAEMON_ABSENT_ERRORS
 
 
 def _memory_identity() -> tuple[str, str, str]:
@@ -3788,13 +3843,16 @@ def _remember_command(argv: list[str]) -> None:
     if args.stdin and args.text is not None:
         raise OfficeError("office remember accepts either positional text or --stdin, not both")
     if args.stdin:
-        text = sys.stdin.read(_MEMORY_MAX_REQUEST_BYTES + 1)
+        try:
+            text = sys.stdin.read(_MEMORY_MAX_TEXT_CHARS + 1)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise OfficeError(f"cannot read memory text from stdin: {exc}") from exc
         if not text.strip():
             raise OfficeError("office remember --stdin received empty text")
     elif args.text is not None:
         if not args.text.strip():
             raise OfficeError("office remember text must not be empty")
-        _warn_if_shell_mangled(args.text, "the memory text", "remember")
+        _warn_if_shell_mangled(args.text, "the memory text", "remember", supports_file=False)
         text = args.text
     else:
         raise OfficeError("office remember requires text or --stdin")
@@ -3802,6 +3860,10 @@ def _remember_command(argv: list[str]) -> None:
     _memory_utf8_arg(text, "office remember text")
     if not _MEMORY_CONTROL_RE.sub(" ", text).strip():
         raise OfficeError("office remember text must not be empty")
+    if len(text) > _MEMORY_MAX_TEXT_CHARS:
+        raise OfficeError(
+            f"office remember text exceeds maximum length of {_MEMORY_MAX_TEXT_CHARS} characters"
+        )
 
     source_id = (
         _segment_arg(args.source_id, "source-id")
@@ -3827,6 +3889,14 @@ def _remember_command(argv: list[str]) -> None:
         job["context"] = context
     if args.ttl is not None:
         job["ttl_seconds"] = args.ttl
+
+    encoded_request = (
+        json.dumps({"method": "index", "params": job}, separators=(",", ":")).encode("utf-8") + b"\n"
+    )
+    if len(encoded_request) > _MEMORY_MAX_REQUEST_BYTES:
+        raise OfficeError(
+            f"office remember request exceeds maximum size of {_MEMORY_MAX_REQUEST_BYTES} bytes"
+        )
 
     reply = _memory_client(tenant).call("index", **job)
     if not reply.get("ok"):
@@ -3951,7 +4021,12 @@ def _forget_memory_command(argv: list[str]) -> None:
     source = _segment_arg(source, "AGENT_NAME")
 
     if args.scope == "office":
-        _require_lead(r, pod=pod, tenant=tenant, source=source, command="forget-memory --scope office")
+        try:
+            _require_lead(r, pod=pod, tenant=tenant, source=source, command="forget-memory --scope office")
+        except (redis.RedisError, UnicodeDecodeError) as exc:
+            raise OfficeError(
+                f"cannot verify office lead ({type(exc).__name__}); nothing was removed"
+            ) from exc
     else:
         _memory_own_scope(source)
 
@@ -3985,9 +4060,9 @@ def _forget_memory_command(argv: list[str]) -> None:
 
     via = "daemon"
     reply = _memory_client(tenant).forget(**params)
-    if reply.get("ok") and isinstance(reply.get("result"), dict):
+    if isinstance(reply, dict) and reply.get("ok") and isinstance(reply.get("result"), dict):
         removed = int(reply["result"].get("removed", 0))
-    elif _memory_is_unavailable(reply):
+    elif _memory_daemon_absent(reply):
         via = "redis"
         store = _VectorMemoryStore(r, pod, tenant)
         try:
@@ -4000,8 +4075,15 @@ def _forget_memory_command(argv: list[str]) -> None:
         except (redis.RedisError, ValueError) as exc:
             raise OfficeError(f"forget-memory failed: {exc}") from exc
     else:
-        detail = reply.get("detail") or reply.get("error") or "unknown error"
-        raise OfficeError(f"forget-memory failed: {detail}")
+        detail = (
+            reply.get("detail") or reply.get("error") or "unknown error"
+            if isinstance(reply, dict)
+            else "malformed reply"
+        )
+        raise OfficeError(
+            f"forget-memory failed: memory_indexer returned {detail} "
+            "(refusing direct Redis fallback while daemon state is uncertain)"
+        )
 
     scope_label = "office" if args.scope == "office" else f"agent:{source}"
     log_record("office", "memory_forgotten", source=source, destination=scope_label, evidence=str(removed))
@@ -4044,7 +4126,7 @@ _COMMAND_TABLE: tuple[tuple[tuple[str, ...], str, "callable"], ...] = (
     (("hire",), "enrol a new agent", lambda argv: _lifecycle_command("hire", argv)),
     (("run",), "open a non-addressable shell or command window", _run_command),
     (("run-rm",), "remove a run window (restricted to the lead)", _run_rm_command),
-    (("let-go",), "retire an agent", lambda argv: _lifecycle_command("letGo", argv)),
+    (("let-go",), "retire an agent and wipe its private vector memory", lambda argv: _lifecycle_command("letGo", argv)),
     (("pause",), "pause an agent's CLI", lambda argv: _lifecycle_command("pause", argv)),
     (("resume",), "resume an agent's CLI and inbox", lambda argv: _lifecycle_command("resume", argv)),
     (("list",), "show a task board", _list_command),
@@ -4063,7 +4145,7 @@ _COMMAND_TABLE: tuple[tuple[tuple[str, ...], str, "callable"], ...] = (
     (("hold",), "pause (hold) an active or queued task; resume with take/unhold", _hold_command),
     (("delete",), "permanently remove a task from your own board", _delete_command),
     (("add",), "add a task to another agent's board", _add_command),
-    (("purge",), "delete a retired agent's on-disk CLI session history", _purge_command),
+    (("purge",), "delete a retired agent's on-disk CLI session history and private vector memory", _purge_command),
     (("clone-to-all",), "clone a repository into agent workspaces", _clone_to_all_command),
     (("usage",), "show token usage and estimated cost", _usage_command),
     (("office-add",), "add another office to the address book (lead only)", _office_add_command),
