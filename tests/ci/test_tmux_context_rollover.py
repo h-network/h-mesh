@@ -24,6 +24,7 @@ if str(H_APP) not in sys.path:
 
 from core.envelope import build as build_envelope, encode as encode_envelope, parse as parse_envelope
 from core.keys import incarnation_key, prefix
+from lib.agentlifecycle.lifecycle import stop_agent
 from lib.board_interaction import serialize_ticket
 from lib.redis_features import supports_vector_sets
 from lib.vector_memory import SOCKET_NAME, MemoryClient
@@ -167,45 +168,56 @@ class ContextMonitorUnitTests(unittest.TestCase):
         self.assertNotIn("ignore api error", exchanges[0]["text"])
         self.assertNotIn("ignore synthetic", exchanges[0]["text"])
 
-        # Claude >200-char slug prefix handling & ambiguity rejection
+        # Claude >200-char slug prefix handling (matches slug[:200] + "*") & ambiguity rejection
         long_cwd = "/" + "/".join(["segment1234567890"] * 14)
         long_prefix = cm._CLAUDE_SLUG_RE.sub("-", long_cwd)[:200]
-        long_dir1 = tmp / ".claude" / "projects" / f"{long_prefix}-hash1"
+        long_dir1 = tmp / ".claude" / "projects" / f"{long_prefix}hash1"
         long_dir1.mkdir(parents=True)
         long_rows = [
             {"type": "user", "cwd": long_cwd, "sessionId": "longsess001", "timestamp": "2026-12-22T18:00:00Z", "message": {"content": "Long path prompt"}},
             {"type": "assistant", "cwd": long_cwd, "sessionId": "longsess001", "timestamp": "2026-12-22T18:00:01Z", "message": {"content": [{"type": "text", "text": "Long path reply"}]}},
         ]
         (long_dir1 / "longsess001.jsonl").write_text("\n".join(json.dumps(r) for r in long_rows) + "\n", encoding="utf-8")
+        # Split cwd/sessionId across two unrelated rows (never paired on the same row) -> []
+        split_file = claude_dir / "splitsess0001.jsonl"
+        split_rows = [
+            {"type": "user", "cwd": cwd, "timestamp": "2026-12-22T18:00:00Z", "message": {"content": "Only cwd here"}},
+            {"type": "assistant", "sessionId": "splitsess0001", "timestamp": "2026-12-22T18:00:01Z", "message": {"content": "Only sessionId here"}},
+        ]
+        split_file.write_text("\n".join(json.dumps(r) for r in split_rows) + "\n", encoding="utf-8")
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp / "xdg")}, clear=False):
             self.assertEqual(len(cm.extract_session_exchanges("claude", long_cwd, "longsess001", home_dir=tmp)), 1)
+            self.assertEqual(cm.extract_session_exchanges("claude", cwd, "splitsess0001", home_dir=tmp), [])
             # Adding a second matching >200-char prefix dir makes it ambiguous -> []
-            (tmp / ".claude" / "projects" / f"{long_prefix}-hash2").mkdir(parents=True)
+            (tmp / ".claude" / "projects" / f"{long_prefix}hash2").mkdir(parents=True)
             self.assertEqual(cm.extract_session_exchanges("claude", long_cwd, "longsess001", home_dir=tmp), [])
 
-        # Collision-free (same 12-char session prefix -> distinct source_id) & tail-shift-safe
+        # Collision-free (same 12-char session prefix -> distinct source_id) & tail-invariant across 8 MiB tail shift
         same_prefix_file = claude_dir / "sess1234567890cd.jsonl"
         same_prefix_rows = [{**r, "sessionId": "sess1234567890cd"} for r in claude_rows]
         same_prefix_file.write_text("\n".join(json.dumps(r) for r in same_prefix_rows) + "\n", encoding="utf-8")
-        two_turn_file = claude_dir / "tailshift0001.jsonl"
-        two_turn_rows = [
-            {"type": "user", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:00Z", "message": {"content": "Earlier turn alpha"}},
-            {"type": "assistant", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:01Z", "message": {"content": "Earlier reply alpha"}},
-            {"type": "user", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:02Z", "message": {"content": "Surviving turn beta"}},
-            {"type": "assistant", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:03Z", "message": {"content": "Surviving reply beta"}},
-            {"type": "user", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:04Z", "message": {"content": "Surviving turn beta"}},
-            {"type": "assistant", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:05Z", "message": {"content": "Surviving reply beta"}},
+        tail_file = claude_dir / "tailshift0001.jsonl"
+        tail_rows = [
+            {"type": "user", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:00Z", "message": {"content": "Identical prompt"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:01Z", "message": {"content": "Identical reply"}},
+            {"type": "user", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:02Z", "message": {"content": "Identical prompt"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:03Z", "message": {"content": "Identical reply"}},
+            {"type": "user", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:04Z", "message": {"content": "Identical prompt"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:05Z", "message": {"content": "Identical reply"}},
         ]
-        two_turn_file.write_text("\n".join(json.dumps(r) for r in two_turn_rows) + "\n", encoding="utf-8")
+        tail_bytes = ("\n".join(json.dumps(r) for r in tail_rows) + "\n").encode("utf-8")
+        tail_file.write_bytes(tail_bytes)
+        first_pair_bytes = ("\n".join(json.dumps(r) for r in tail_rows[:2]) + "\n").encode("utf-8")
+        # Tail window drops the first identical exchange while retaining the 2nd & 3rd intact.
+        tail_window = len(tail_bytes) - len(first_pair_bytes) + 10
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp / "xdg")}, clear=False):
             other_ex = cm.extract_session_exchanges("claude", cwd, "sess1234567890cd", home_dir=tmp)
             full_ex = cm.extract_session_exchanges("claude", cwd, "tailshift0001", home_dir=tmp)
-            # Rewrite without earlier turn (simulating 8 MiB tail shift)
-            two_turn_file.write_text("\n".join(json.dumps(r) for r in two_turn_rows[2:]) + "\n", encoding="utf-8")
-            shifted_ex = cm.extract_session_exchanges("claude", cwd, "tailshift0001", home_dir=tmp)
+            shifted_ex = cm.extract_session_exchanges("claude", cwd, "tailshift0001", home_dir=tmp, max_bytes=tail_window)
         self.assertNotEqual(exchanges[0]["source_id"], other_ex[0]["source_id"])
         self.assertEqual(len(full_ex), 3)
-        self.assertNotEqual(full_ex[1]["source_id"], full_ex[2]["source_id"])
+        self.assertEqual(len({e["source_id"] for e in full_ex}), 3)
+        self.assertEqual(len(shifted_ex), 2)
         self.assertEqual(full_ex[1]["source_id"], shifted_ex[0]["source_id"])
         self.assertEqual(full_ex[2]["source_id"], shifted_ex[1]["source_id"])
 
@@ -373,7 +385,11 @@ class ContextMonitorUnitTests(unittest.TestCase):
         # Strict index-confirmation guard rejects contradictory/retryable/malformed replies.
         for bad_reply in (
             {"ok": True, "result": {"indexed": True, "retryable": True}},
+            {"ok": True, "result": {"indexed": True, "retryable": "yes"}},
+            {"ok": True, "result": {"indexed": True, "retryable": 1}},
+            {"ok": True, "result": {"indexed": True, "reason": "interrupted"}},
             {"ok": True, "result": {"indexed": False, "reason": "duplicate", "retryable": True}},
+            {"ok": True, "result": {"indexed": False, "reason": "duplicate", "retryable": "1"}},
             {"ok": True, "result": {"indexed": "yes"}},
             {"ok": True, "result": {"indexed": None, "reason": "duplicate"}},
             {"ok": "yes", "result": {"indexed": True}},
@@ -390,14 +406,83 @@ class ContextMonitorUnitTests(unittest.TestCase):
                     exchanges=[{"source_id": "tx-0123456789abcdef01234567", "text": "hi", "pairs": [], "ts": "2026-12-22T18:00:00Z"}],
                 )
                 self.assertFalse(ok)
+        # Valid reply with retryable=False succeeds cleanly
+        ok_client = MagicMock()
+        ok_client.call.return_value = {"ok": True, "result": {"indexed": True, "retryable": False}}
+        ok_res, _ = cm._index_exchanges(
+            ok_client,
+            agent="alice",
+            session_id="s1",
+            cli="claude",
+            exchanges=[{"source_id": "tx-0123456789abcdef01234567", "text": "hi", "pairs": [], "ts": "2026-12-22T18:00:00Z"}],
+        )
+        self.assertTrue(ok_res)
 
-        # Ambiguous tmux panes return None from resolve_unique_agent_pane.
+        # Ambiguous tmux panes return None, exact ={session_name} is targeted, and other sessions are ignored.
         with patch(
             "modules.tmux.ops.run_tmux",
-            return_value=(0, "alice\t%1\t100\nalice\t%2\t200\nbob\t%3\t300\n", ""),
-        ):
+            return_value=(
+                0,
+                "s\talice\t%1\t100\ns\talice\t%2\t200\ns\tbob\t%3\t300\ns-extra\tbob\t%4\t400\ns-extra\tcarol\t%5\t500\n",
+                "",
+            ),
+        ) as mock_tmux:
             self.assertIsNone(cm.resolve_unique_agent_pane("s", "alice"))
             self.assertEqual(cm.resolve_unique_agent_pane("s", "bob"), ("%3", 300))
+            self.assertIsNone(cm.resolve_unique_agent_pane("s", "carol"))
+            args = mock_tmux.call_args[0]
+            self.assertEqual(args[:4], ("list-panes", "-s", "-t", "=s"))
+            self.assertIn("#{session_name}", args[5])
+
+        # ContextMonitor.tick() and poll_agent() skip missing/ambiguous panes WITHOUT probing.
+        fake_r = MagicMock()
+        fake_r.hkeys.return_value = [b"alice", b"missing"]
+        fake_r.hget.return_value = b"tmux"
+        mon_unit = cm.ContextMonitor(fake_r, pod="p", tenant="t", session_name="s")
+        with (
+            patch("modules.tmux.ops.run_tmux", return_value=(0, "s\talice\t%1\t100\ns\talice\t%2\t200\n", "")),
+            patch("modules.tmux.context_monitor.probe_session_context") as mock_probe,
+        ):
+            self.assertEqual(mon_unit.tick(), {})
+            self.assertIsNone(mon_unit.poll_agent("alice"))
+            self.assertIsNone(mon_unit.poll_agent("alice", pane_id="%1", pid=None))
+            mock_probe.assert_not_called()
+
+        # _index_exchanges honors stop_event immediately before calling memory_indexer.
+        stopped_ev = threading.Event()
+        stopped_ev.set()
+        fake_idx_client = MagicMock()
+        ok_stop, reason_stop = cm._index_exchanges(
+            fake_idx_client,
+            agent="alice",
+            session_id="s1",
+            cli="claude",
+            exchanges=[{"source_id": "tx-0123456789abcdef01234567", "text": "hi", "pairs": [], "ts": "2026-12-22T18:00:00Z"}],
+            stop_event=stopped_ev,
+        )
+        self.assertFalse(ok_stop)
+        self.assertEqual(reason_stop, "stopping")
+        fake_idx_client.call.assert_not_called()
+
+        # _read_incarnation must NOT conflate RedisError with absent incarnation (None).
+        err_r = MagicMock()
+        err_r.get.side_effect = redis.ConnectionError("redis down")
+        with self.assertRaises(redis.ConnectionError):
+            cm._read_incarnation(err_r, "p", "t", "alice")
+
+        err_r_roll = MagicMock()
+        err_r_roll.get.side_effect = [None, redis.ConnectionError("redis down")]
+        res_inc_err = cm.perform_rollover(
+            err_r_roll,
+            pod="p",
+            tenant="t",
+            agent="alice",
+            session_name="s",
+            reading={"session_id": "s1", "context_tokens": 90000, "estimated": False, "observed_at": "2026-12-22T18:00:00Z"},
+            cli="claude",
+            cwd="/tmp/alice",
+        )
+        self.assertEqual(res_inc_err, {"rolled": False, "reason": "redis_error"})
 
         # TmuxReconciler.has_fresh_session_marker fails closed (True -> resume=False) on RedisError.
         rec = TmuxReconciler("p", "t", "redis://unused", session_name="s")
@@ -405,12 +490,49 @@ class ContextMonitorUnitTests(unittest.TestCase):
         failing_r.get.side_effect = redis.ConnectionError("redis down")
         self.assertTrue(rec.has_fresh_session_marker(failing_r, "alice"))
 
-        # Corrupt board JSON in tasks.doing still produces a safe minimal handoff message.
+        # Corrupt board JSON, lone surrogates, and oversized OFFICE_TOOLS still produce bounded valid UTF-8 handoffs.
         corrupt_r = MagicMock()
         corrupt_r.lindex.return_value = b"{corrupt json"
         handoff = cm._build_handoff_message(corrupt_r, pod="p", tenant="t", agent="alice", session_id="s123456789012")
         self.assertIn("session rollover", handoff)
         self.assertIn('recall "<query>"', handoff)
+        self.assertLessEqual(len(handoff), cm.MAX_HANDOFF_CHARS)
+
+        surrogate_r = MagicMock()
+        surrogate_r.lindex.return_value = json.dumps({
+            "v": 1, "id": "abc12345", "title": "Bad \\ud800", "status": "doing",
+        }).replace("\\\\ud800", "\\ud800").encode("utf-8")
+        handoff_surr = cm._build_handoff_message(
+            surrogate_r, pod="p", tenant="t", agent="alice", session_id="s123456789012",
+            office_cmd="x" * 5000,
+        )
+        handoff_surr.encode("utf-8")  # must never raise UnicodeEncodeError
+        self.assertLessEqual(len(handoff_surr), cm.MAX_HANDOFF_CHARS)
+        self.assertNotIn("\ud800", handoff_surr)
+
+        # Watchdog._agents isolates corrupt UTF-8 sibling keys & tracks presence freshness for rollover gate.
+        iso_r = MagicMock()
+        iso_r.hkeys.return_value = [b"\xff\xfe-bad", b"alice", b"bob"]
+        iso_r.hget.side_effect = lambda _k, name: {"alice": b"tmux", "bob": b"\xff\xfe"}.get(name)
+        wd_iso = Watchdog(iso_r, pod="p", tenant="t", session_name="s")
+        self.assertEqual(wd_iso._agents(), ["alice"])
+        self.assertFalse(wd_iso.is_presence_fresh(monotonic_now=100.0))
+        wd_iso.record_presence_observed(monotonic_now=100.0)
+        self.assertTrue(wd_iso.is_presence_fresh(monotonic_now=105.0))
+        self.assertFalse(wd_iso.is_presence_fresh(monotonic_now=125.0))
+
+        res_stale = cm.perform_rollover(
+            MagicMock(),
+            pod="p",
+            tenant="t",
+            agent="alice",
+            session_name="s",
+            reading={"session_id": "s1", "context_tokens": 90000, "estimated": False, "observed_at": "2026-12-22T18:00:00Z"},
+            cli="claude",
+            cwd="/tmp/alice",
+            presence_fresh=lambda: False,
+        )
+        self.assertEqual(res_stale, {"rolled": False, "reason": "stale_presence"})
 
 
 class ContextMonitorIntegrationTests(unittest.TestCase):
@@ -531,7 +653,7 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         # 1. Grok (empty transcript) aborts cleanly without respawning
         def _grok_tmux(*args, **kwargs):
             if args and args[0] == "list-panes":
-                return 0, "grokker\t%9\t5555\n", ""
+                return 0, "s\tgrokker\t%9\t5555\n", ""
             raise AssertionError(f"unexpected tmux call: {args}")
 
         with patch("modules.tmux.ops.run_tmux", side_effect=_grok_tmux):
@@ -550,7 +672,7 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
 
         def _alice_list_only(*args, **kwargs):
             if args and args[0] == "list-panes":
-                return 0, "alice\t%7\t4321\n", ""
+                return 0, "s\talice\t%7\t4321\n", ""
             respawn_seen.append(args)
             return 0, "", ""
 
@@ -569,7 +691,7 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
 
         # 2b. Pane PID changing during indexing aborts cleanly without respawning
-        pid_seq = iter(["alice\t%7\t4321\n", "alice\t%7\t9999\n"])
+        pid_seq = iter(["office-sess\talice\t%7\t4321\n", "office-sess\talice\t%7\t9999\n"])
 
         def _changing_pid_tmux(*args, **kwargs):
             if args and args[0] == "list-panes":
@@ -590,15 +712,62 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         self.assertEqual(respawn_seen, [])
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
 
-        # 2c. Pre-respawn OSError unwinds ONLY owned markers (never leaves stale markers behind)
+        # 2c. Re-probe by PID detecting changed observed_at/session_id/step_index aborts without respawning
+        def _same_pane_tmux(*args, **kwargs):
+            if args and args[0] == "list-panes":
+                return 0, "office-sess\talice\t%7\t4321\n", ""
+            respawn_seen.append(args)
+            return 0, "", ""
+
+        with (
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
+            patch("modules.tmux.ops.run_tmux", side_effect=_same_pane_tmux),
+            patch(
+                "modules.tmux.context_monitor.probe_session_context",
+                return_value={**reading, "observed_at": "2026-12-22T18:05:10Z"},
+            ) as mock_reprobe,
+        ):
+            res_sess_changed = cm.perform_rollover(
+                self.r, pod=self.pod, tenant=self.tenant, agent="alice",
+                session_name="office-sess", reading=reading, cli="claude", cwd=cwd,
+                home_dir=self.home_dir, run_dir=self.run_dir,
+            )
+        self.assertEqual(res_sess_changed, {"rolled": False, "reason": "session_changed"})
+        self.assertEqual(mock_reprobe.call_args.kwargs.get("pid"), 4321)
+        self.assertEqual(respawn_seen, [])
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+
+        # 2d. stop_event tripped right before respawn aborts cleanly without markers or respawn
+        stop_ev = threading.Event()
+
+        def _trip_stop_on_reprobe(*args, **kwargs):
+            stop_ev.set()
+            return reading
+
+        with (
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
+            patch("modules.tmux.ops.run_tmux", side_effect=_same_pane_tmux),
+            patch("modules.tmux.context_monitor.probe_session_context", side_effect=_trip_stop_on_reprobe),
+        ):
+            res_stopping = cm.perform_rollover(
+                self.r, pod=self.pod, tenant=self.tenant, agent="alice",
+                session_name="office-sess", reading=reading, cli="claude", cwd=cwd,
+                home_dir=self.home_dir, run_dir=self.run_dir, stop_event=stop_ev,
+            )
+        self.assertEqual(res_stopping, {"rolled": False, "reason": "stopping"})
+        self.assertEqual(respawn_seen, [])
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+
+        # 2e. Pre-respawn OSError unwinds ONLY owned markers (never leaves stale markers behind)
         def _oserror_respawn(*args, **kwargs):
             if args and args[0] == "list-panes":
-                return 0, "alice\t%7\t4321\n", ""
+                return 0, "office-sess\talice\t%7\t4321\n", ""
             raise OSError("tmux binary missing")
 
         with (
             patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
             patch("modules.tmux.ops.run_tmux", side_effect=_oserror_respawn),
+            patch("modules.tmux.context_monitor.probe_session_context", return_value=reading),
         ):
             res_err = cm.perform_rollover(
                 self.r, pod=self.pod, tenant=self.tenant, agent="alice",
@@ -610,18 +779,78 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE)))
 
+        # 2f. pipe.execute() applying on Redis then raising (reply dropped) unwinds owned markers cleanly
+        class _DropReplyPipe:
+            def __init__(self, real_pipe):
+                self._real = real_pipe
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+            def execute(self, *args, **kwargs):
+                self._real.execute(*args, **kwargs)
+                raise redis.ConnectionError("reply dropped after EXEC")
+
+        class _DropReplyRedis:
+            def __init__(self, real_r):
+                self._real = real_r
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+            def pipeline(self, *args, **kwargs):
+                return _DropReplyPipe(self._real.pipeline(*args, **kwargs))
+
+        with (
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
+            patch("modules.tmux.ops.run_tmux", side_effect=_same_pane_tmux),
+            patch("modules.tmux.context_monitor.probe_session_context", return_value=reading),
+        ):
+            res_pipe_err = cm.perform_rollover(
+                _DropReplyRedis(self.r), pod=self.pod, tenant=self.tenant, agent="alice",
+                session_name="office-sess", reading=reading, cli="claude", cwd=cwd,
+                home_dir=self.home_dir, run_dir=self.run_dir,
+            )
+        self.assertEqual(res_pipe_err["rolled"], False)
+        self.assertEqual(res_pipe_err["reason"], "marker_publish_failed")
+        self.assertEqual(respawn_seen, [])
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE)))
+
+        # 2g. Server-side expected_incarnation fence in MemoryIndexer rejects stale/retired writes under lock
+        self.r.set(incarnation_key(self.pod, self.tenant, "alice"), "inc-live")
+        stale_reply = self.client.call(
+            "index",
+            scope="agent",
+            agent="alice",
+            source_id="tx-fenced000000000000000001",
+            text="Stale post-retire exchange should never land",
+            pairs=[{"role": "user", "content": "Stale post-retire exchange"}],
+            ts="2026-12-22T18:05:00Z",
+            session_id=session_id,
+            source="tmux-rollover",
+            cli="claude",
+            expected_incarnation="inc-old",
+        )
+        self.assertEqual(
+            stale_reply,
+            {"ok": True, "result": {"indexed": False, "reason": "incarnation_changed", "retryable": False}},
+        )
+        self.r.delete(incarnation_key(self.pod, self.tenant, "alice"))
+
         # 3. Full rollover with real MemoryIndexer + Redis 8.2 (targets exact pane_id %7)
         respawn_calls: list[tuple] = []
 
         def _fake_tmux(*args, **kwargs):
             if args and args[0] == "list-panes":
-                return 0, "alice\t%7\t4321\n", ""
+                return 0, "office-sess\talice\t%7\t4321\n", ""
             respawn_calls.append((args, kwargs))
             return 0, "", ""
 
         with (
             patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
             patch("modules.tmux.ops.run_tmux", side_effect=_fake_tmux),
+            patch("modules.tmux.context_monitor.probe_session_context", return_value=reading) as mock_reprobe_ok,
         ):
             res_ok = cm.perform_rollover(
                 self.r, pod=self.pod, tenant=self.tenant, agent="alice",
@@ -629,6 +858,7 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
                 home_dir=self.home_dir, run_dir=self.run_dir,
             )
         self.assertTrue(res_ok["rolled"], res_ok)
+        self.assertEqual(mock_reprobe_ok.call_args.kwargs.get("pid"), 4321)
         self.assertEqual(res_ok["exchanges"], 1)
         self.assertTrue(res_ok["handoff_sent"])
 
@@ -733,14 +963,24 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         )
         with (
             patch.dict(os.environ, {"H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
-            patch("modules.tmux.ops.run_tmux", return_value=(0, "alice\t%5\t7777\n", "")),
+            patch("modules.tmux.ops.run_tmux", return_value=(0, "test-sess\talice\t%5\t7777\n", "")),
             patch("modules.tmux.context_monitor.probe_session_context", return_value=valid_reading),
         ):
             tick_out = monitor.tick()
         self.assertEqual(tick_out, {"alice": valid_reading})
         self.assertEqual(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"), valid_reading)
+        self.assertGreater(self.r.ttl(prefix(self.pod, self.tenant, "alice", cm.CONTEXT_RESOURCE)), 0)
 
-        # 2. Stale-poll fencing: incarnation change during probe discards stale reading
+        # 1b. Atomic Lua write clears rotated fresh-session marker when enrollment+incarnation match
+        self.r.set(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE), "rolled-prev")
+        self.assertTrue(
+            cm.write_agent_context_fenced(
+                self.r, self.pod, self.tenant, "alice", valid_reading, expected_incarnation="inc-1",
+            )
+        )
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+
+        # 2. Stale-poll fencing: incarnation change during probe atomically rejects write & preserves fresh-session
         self.r.set(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE), "rolled-old")
 
         def _rotate_incarnation_mid_probe(*args, **kwargs):
@@ -749,7 +989,7 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
-            patch("modules.tmux.ops.run_tmux", return_value=(0, "alice\t%5\t7777\n", "")),
+            patch("modules.tmux.ops.run_tmux", return_value=(0, "test-sess\talice\t%5\t7777\n", "")),
             patch("modules.tmux.context_monitor.probe_session_context", side_effect=_rotate_incarnation_mid_probe),
         ):
             self.assertIsNone(monitor.poll_agent("alice", pane_id="%5", pid=7777))
@@ -760,19 +1000,30 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
             "rolled-old",
         )
 
-        # 3. StopAgent retirement clears context, tmux.fresh-session, and tmux.rolled-session
+        # 3. StopAgent retirement atomically deletes context, tmux.fresh-session, and tmux.rolled-session
+        # inside stop_agent's Lua script EVEN IF kill_window raises on an already-missing pane!
         self.r.set(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE), "rolled-old")
-        self.r.hset(registry, "alice", "headless")  # avoid needing real tmux kill_window
         stop_frame = build_envelope(
             kind="StopAgent", source="pm", destination="host",
             payload={"agent": "alice"}, pod=self.pod, tenant=self.tenant,
         )
-        self.r.rpush(prefix(self.pod, self.tenant, agent="host", resource="ingress"), encode_envelope(stop_frame))
-        with patch.dict(os.environ, {"H_MESH_RUN_DIR": str(self.run_dir)}, clear=False):
-            office_port.deliver_office(self.r, pod=self.pod, tenant=self.tenant, agent="host")
+        with self.assertRaises(Exception):
+            stop_agent(
+                self.r,
+                pod=self.pod,
+                tenant=self.tenant,
+                envelope=stop_frame,
+                kill_window=lambda _target: (_ for _ in ()).throw(RuntimeError("pane already gone")),
+            )
         self.assertIsNone(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"))
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE)))
+        self.assertFalse(
+            cm.write_agent_context_fenced(
+                self.r, self.pod, self.tenant, "alice", valid_reading, expected_incarnation=None,
+            )
+        )
+        self.assertIsNone(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"))
 
 
 if __name__ == "__main__":

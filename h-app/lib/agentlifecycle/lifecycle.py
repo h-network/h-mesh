@@ -300,6 +300,15 @@ end
 if KEYS[24] then
     redis.call('DEL', KEYS[24])
 end
+if KEYS[25] then
+    redis.call('DEL', KEYS[25])
+end
+if KEYS[26] then
+    redis.call('DEL', KEYS[26])
+end
+if KEYS[27] then
+    redis.call('DEL', KEYS[27])
+end
 return {#processing, #ingress, #opening, #retired_inbox}
 """
 
@@ -871,7 +880,7 @@ def stop_agent(
         committed, "registry row removed and owned lead cleared", "registry/lead removal",
         lambda: r.eval(
             _REMOVE_MEMBERSHIP_AND_OWN_LEAD_LUA,
-            24,
+            27,
             registry_key,
             prefix(pod, tenant, resource="lead"),
             receive_processing_key(pod, tenant, agent),
@@ -896,6 +905,9 @@ def stop_agent(
             prefix(pod, tenant, agent=agent, resource="model"),
             prefix(pod, tenant, agent=agent, resource="effort"),
             prefix(pod, tenant, agent=agent, resource="cwd"),
+            prefix(pod, tenant, agent=agent, resource="context"),
+            prefix(pod, tenant, agent=agent, resource="tmux.fresh-session"),
+            prefix(pod, tenant, agent=agent, resource="tmux.rolled-session"),
             agent,
         ),
     )

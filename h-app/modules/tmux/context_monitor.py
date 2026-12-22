@@ -25,7 +25,7 @@ import re
 import stat
 import subprocess
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -82,6 +82,76 @@ _HANDOFF_NOTES_LIMIT = 3
 _CLEAR_IF_MATCH_LUA = (
     "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
 )
+
+# Atomic fenced context write + TTL + conditional fresh-session clear.
+# Prevents a stale background poll from resurrecting context or clearing a
+# rehired agent's fresh-session marker across a concurrent StopAgent retirement.
+# KEYS[1] = registry hash
+# KEYS[2] = incarnation key
+# KEYS[3] = context key
+# KEYS[4] = tmux.fresh-session key
+# ARGV[1] = agent name
+# ARGV[2] = expected_incarnation_present ("1" or "0")
+# ARGV[3] = expected_incarnation ("" when absent)
+# ARGV[4] = payload_json (serialized reading with updated_at)
+# ARGV[5] = ttl_seconds
+# ARGV[6] = session_id
+# ARGV[7] = observed_at
+# ARGV[8] = step_index_str ("" when absent, else integer string)
+# ARGV[9] = context_tokens_str
+# ARGV[10] = estimated_str ("1" or "0")
+# Returns: 0 = fenced/rejected, 1 = written, 2 = deduplicated (TTL refreshed)
+_WRITE_CONTEXT_FENCED_LUA = """
+local pt = redis.call('HGET', KEYS[1], ARGV[1])
+if not pt or pt ~= 'tmux' then
+    return 0
+end
+local cur_inc = redis.call('GET', KEYS[2])
+if ARGV[2] == '1' then
+    if not cur_inc or cur_inc ~= ARGV[3] then
+        return 0
+    end
+else
+    if cur_inc then
+        return 0
+    end
+end
+local ttl = tonumber(ARGV[5])
+local existing_raw = redis.call('GET', KEYS[3])
+local outcome = 1
+if existing_raw then
+    local ok, ex = pcall(cjson.decode, existing_raw)
+    if ok and type(ex) == 'table' then
+        local step_match = false
+        if ARGV[8] == '' then
+            step_match = (ex['step_index'] == nil or ex['step_index'] == cjson.null)
+        else
+            step_match = (type(ex['step_index']) == 'number' and ex['step_index'] == tonumber(ARGV[8]))
+        end
+        local ex_est = (type(ex['estimated']) == 'boolean') and (ex['estimated'] and '1' or '0') or ''
+        if (
+            type(ex['session_id']) == 'string' and ex['session_id'] == ARGV[6]
+            and type(ex['observed_at']) == 'string' and ex['observed_at'] == ARGV[7]
+            and step_match
+            and type(ex['context_tokens']) == 'number' and ex['context_tokens'] == tonumber(ARGV[9])
+            and ex_est == ARGV[10]
+        ) then
+            redis.call('EXPIRE', KEYS[3], ttl)
+            outcome = 2
+        end
+    end
+end
+if outcome == 1 then
+    redis.call('SET', KEYS[3], ARGV[4], 'EX', ttl)
+end
+local rolled = redis.call('GET', KEYS[4])
+if rolled and rolled ~= '' and rolled ~= ARGV[6] then
+    redis.call('DEL', KEYS[4])
+end
+return outcome
+"""
+
+_UNSET: Any = object()
 
 
 def _text(value: Any) -> str | None:
@@ -368,6 +438,51 @@ def write_agent_context(
     return True
 
 
+def write_agent_context_fenced(
+    r,
+    pod: str,
+    tenant: str,
+    agent: str,
+    reading: Mapping[str, Any],
+    *,
+    expected_incarnation: str | None,
+    ttl_seconds: int = CONTEXT_TTL_SECONDS,
+) -> bool:
+    """Atomically verify enrollment/tmux/incarnation, persist context with TTL, and clear rotated fresh-session.
+
+    Executes all checks and mutations in ONE Redis Lua script so concurrent
+    ``StopAgent`` retirement cannot be overwritten by a stale background poll.
+    Returns ``True`` when accepted (written or deduplicated), ``False`` when
+    fenced out or invalid. Propagates ``redis.RedisError`` so callers fail closed.
+    """
+    valid = _validate_context_payload(reading)
+    if valid is None:
+        return False
+    record = {**valid, "updated_at": now_iso()}
+    payload_json = json.dumps(record, separators=(",", ":"))
+    step_str = "" if "step_index" not in valid else str(valid["step_index"])
+    est_str = "1" if valid["estimated"] else "0"
+    res = r.eval(
+        _WRITE_CONTEXT_FENCED_LUA,
+        4,
+        prefix(pod, tenant, resource="registry"),
+        incarnation_key(pod, tenant, agent),
+        prefix(pod, tenant, agent, CONTEXT_RESOURCE),
+        prefix(pod, tenant, agent, FRESH_SESSION_RESOURCE),
+        agent,
+        "1" if expected_incarnation is not None else "0",
+        "" if expected_incarnation is None else expected_incarnation,
+        payload_json,
+        str(int(ttl_seconds)),
+        valid["session_id"],
+        valid["observed_at"],
+        step_str,
+        str(valid["context_tokens"]),
+        est_str,
+    )
+    return bool(res)
+
+
 def clear_fresh_session_if_rotated(
     r,
     pod: str,
@@ -500,8 +615,8 @@ def _read_fd_head_and_tail(
     *,
     head_bytes: int = MAX_HEADER_BYTES,
     max_bytes: int = DEFAULT_MAX_TRANSCRIPT_BYTES,
-) -> tuple[bytes, bytes] | None:
-    """From one opened regular ``fd``, read bounded first line (from offset 0) and bounded tail."""
+) -> tuple[bytes, bytes, int] | None:
+    """From one opened regular ``fd``, read bounded first line, bounded tail, and tail's file byte offset."""
     if max_bytes < 1 or head_bytes < 1:
         return None
     try:
@@ -513,19 +628,20 @@ def _read_fd_head_and_tail(
             full = _read_exact_bound(fd, max_bytes)
             nl = full.find(b"\n")
             first_line = full if nl == -1 else full[:nl]
-            return first_line, full
+            return first_line, full, 0
         head_buf = _read_exact_bound(fd, head_bytes)
         nl = head_buf.find(b"\n")
         first_line = head_buf if nl == -1 else head_buf[:nl]
-        os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
+        seek_start = st.st_size - max_bytes
+        os.lseek(fd, seek_start, os.SEEK_SET)
         tail = _read_exact_bound(fd, max_bytes)
     except OSError:
         return None
 
     tail_nl = tail.find(b"\n")
     if tail_nl == -1:
-        return first_line, b""
-    return first_line, tail[tail_nl + 1 :]
+        return first_line, b"", seek_start
+    return first_line, tail[tail_nl + 1 :], seek_start + tail_nl + 1
 
 
 def _read_regular_via_dirfd_bounded(
@@ -533,7 +649,7 @@ def _read_regular_via_dirfd_bounded(
     rel_parts: Sequence[str],
     *,
     max_bytes: int,
-) -> tuple[bytes, bytes] | None:
+) -> tuple[bytes, bytes, int] | None:
     fd = _open_regular_via_dirfd(root, rel_parts)
     if fd is None:
         return None
@@ -546,8 +662,11 @@ def _read_regular_via_dirfd_bounded(
             pass
 
 
-def _iter_jsonl(data: bytes):
-    for raw_line in data.splitlines():
+def _iter_jsonl_with_offsets(data: bytes, base_offset: int = 0):
+    pos = 0
+    for raw_line in data.splitlines(keepends=True):
+        line_offset = base_offset + pos
+        pos += len(raw_line)
         line = raw_line.strip()
         if not line:
             continue
@@ -556,7 +675,7 @@ def _iter_jsonl(data: bytes):
         except (UnicodeDecodeError, ValueError, RecursionError):
             continue
         if isinstance(parsed, dict):
-            yield parsed
+            yield line_offset, parsed
 
 
 def _resolve_claude_project_dir_rel(projects_root: Path, norm_cwd: str) -> str | None:
@@ -569,10 +688,10 @@ def _resolve_claude_project_dir_rel(projects_root: Path, norm_cwd: str) -> str |
         return None
     try:
         entries = sorted(os.listdir(dir_fd))
-        prefix_dash = slug[:200] + "-"
+        prefix_200 = slug[:200]
         matches: list[str] = []
         for entry in entries:
-            if entry == slug or entry.startswith(prefix_dash):
+            if entry.startswith(prefix_200):
                 try:
                     st = os.lstat(entry, dir_fd=dir_fd)
                 except OSError:
@@ -593,22 +712,26 @@ def _extract_claude_turns(
     *,
     expected_cwd: str,
     expected_session_id: str,
-) -> list[tuple[str, str, str | None]]:
-    turns: list[tuple[str, str, str | None]] = []
-    saw_cwd_match = False
-    saw_session_match = False
-    for record in _iter_jsonl(data):
+    base_offset: int = 0,
+) -> list[tuple[str, str, str | None, int]]:
+    turns: list[tuple[str, str, str | None, int]] = []
+    saw_paired_identity = False
+    for line_offset, record in _iter_jsonl_with_offsets(data, base_offset=base_offset):
         rec_cwd = record.get("cwd")
+        row_cwd_ok = False
         if isinstance(rec_cwd, str) and rec_cwd:
             norm_rec_cwd = _normalize_abs_cwd(rec_cwd)
             if norm_rec_cwd != expected_cwd:
                 return []
-            saw_cwd_match = True
+            row_cwd_ok = True
         rec_sid = record.get("sessionId")
+        row_sid_ok = False
         if isinstance(rec_sid, str) and rec_sid:
             if rec_sid != expected_session_id:
                 return []
-            saw_session_match = True
+            row_sid_ok = True
+        if row_cwd_ok and row_sid_ok:
+            saw_paired_identity = True
         if record.get("isSidechain") is True or record.get("isApiErrorMessage") is True or record.get("isSynthetic") is True:
             continue
         rec_type = record.get("type")
@@ -636,8 +759,8 @@ def _extract_claude_turns(
         if not parts:
             continue
         ts = record.get("timestamp") if isinstance(record.get("timestamp"), str) else None
-        turns.append((rec_type, "\n".join(parts), ts))
-    if not (saw_cwd_match and saw_session_match):
+        turns.append((rec_type, "\n".join(parts), ts, line_offset))
+    if not saw_paired_identity:
         return []
     return turns
 
@@ -677,10 +800,10 @@ def _validate_codex_session_meta(
     return meta_cwd == expected_cwd
 
 
-def _extract_codex_turns(data: bytes) -> list[tuple[str, str, str | None]]:
-    turns: list[tuple[str, str, str | None]] = []
+def _extract_codex_turns(data: bytes, *, base_offset: int = 0) -> list[tuple[str, str, str | None, int]]:
+    turns: list[tuple[str, str, str | None, int]] = []
     saw_real_user = False
-    for record in _iter_jsonl(data):
+    for line_offset, record in _iter_jsonl_with_offsets(data, base_offset=base_offset):
         rec_type = record.get("type")
         payload = record.get("payload")
         if not isinstance(payload, dict):
@@ -710,7 +833,7 @@ def _extract_codex_turns(data: bytes) -> list[tuple[str, str, str | None]]:
         if role == "user":
             saw_real_user = True
         ts = record.get("timestamp") if isinstance(record.get("timestamp"), str) else None
-        turns.append((role, text, ts))
+        turns.append((role, text, ts, line_offset))
     return turns
 
 
@@ -793,9 +916,9 @@ def _extract_agy_timestamp(record: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _extract_agy_turns(data: bytes) -> list[tuple[str, str, str | None]]:
-    turns: list[tuple[str, str, str | None]] = []
-    for record in _iter_jsonl(data):
+def _extract_agy_turns(data: bytes, *, base_offset: int = 0) -> list[tuple[str, str, str | None, int]]:
+    turns: list[tuple[str, str, str | None, int]] = []
+    for line_offset, record in _iter_jsonl_with_offsets(data, base_offset=base_offset):
         kind = str(record.get("type") or record.get("stepType") or record.get("step_type") or "")
         role = record.get("role")
         ts = _extract_agy_timestamp(record)
@@ -807,7 +930,7 @@ def _extract_agy_turns(data: bytes) -> list[tuple[str, str, str | None]]:
             source_obj = record.get("userInput") if isinstance(record.get("userInput"), dict) else record
             text = _extract_agy_text(source_obj)
             if text:
-                turns.append(("user", text, ts))
+                turns.append(("user", text, ts, line_offset))
         elif (
             kind in ("PLANNER_RESPONSE", "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "assistant")
             or role == "assistant"
@@ -816,46 +939,55 @@ def _extract_agy_turns(data: bytes) -> list[tuple[str, str, str | None]]:
             source_obj = record.get("plannerResponse") if isinstance(record.get("plannerResponse"), dict) else record
             text = _extract_agy_text(source_obj)
             if text:
-                turns.append(("assistant", text, ts))
+                turns.append(("assistant", text, ts, line_offset))
     return turns
 
 
-def _exchange_source_id(session_id: str, user_text: str, assistant_text: str, occurrence: int) -> str:
-    """Collision-free, tail-shift-safe `source_id` derived from full session_id + content + occurrence."""
-    payload = json.dumps([session_id, user_text, assistant_text, occurrence], separators=(",", ":")).encode("utf-8")
+def _exchange_source_id(
+    session_id: str,
+    full_user_text: str,
+    full_assistant_text: str,
+    byte_offsets: Sequence[int],
+) -> str:
+    """Tail-invariant, collision-free `source_id` derived from full session_id + absolute file byte offsets + full text."""
+    payload = json.dumps(
+        [session_id, list(byte_offsets), full_user_text, full_assistant_text],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8", errors="surrogatepass")
     return f"tx-{hashlib.sha256(payload).hexdigest()[:24]}"
 
 
-def _pair_turns(session_id: str, turns: list[tuple[str, str, str | None]]) -> list[dict[str, Any]]:
-    """Group chronological (role, text, ts) turns into bounded indexable exchange dicts."""
+def _pair_turns(session_id: str, turns: list[tuple[str, str, str | None, int]]) -> list[dict[str, Any]]:
+    """Group chronological (role, text, ts, file_offset) turns into bounded indexable exchange dicts."""
     if not turns:
         return []
-    grouped: list[tuple[list[tuple[str, str | None]], list[tuple[str, str | None]]]] = []
-    cur_user: list[tuple[str, str | None]] = []
-    cur_asst: list[tuple[str, str | None]] = []
+    grouped: list[tuple[list[tuple[str, str | None, int]], list[tuple[str, str | None, int]]]] = []
+    cur_user: list[tuple[str, str | None, int]] = []
+    cur_asst: list[tuple[str, str | None, int]] = []
 
-    for role, text, ts in turns:
+    for role, text, ts, line_offset in turns:
         if role == "user":
             if cur_asst:
                 grouped.append((cur_user, cur_asst))
                 cur_user, cur_asst = [], []
-            cur_user.append((text, ts))
+            cur_user.append((text, ts, line_offset))
         else:
-            cur_asst.append((text, ts))
+            cur_asst.append((text, ts, line_offset))
     if cur_user or cur_asst:
         grouped.append((cur_user, cur_asst))
 
     exchanges: list[dict[str, Any]] = []
-    seen_content: dict[tuple[str, str], int] = {}
     # Leave headroom below MAX_TEXT_CHARS and MAX_REQUEST_BYTES for JSON metadata + pairs.
     max_side_chars = min(MAX_TEXT_CHARS // 3, 20_000)
     for u_parts, a_parts in grouped:
-        u_text = "\n\n".join(t for t, _ in u_parts).strip()[:max_side_chars]
-        a_text = "\n\n".join(t for t, _ in a_parts).strip()[:max_side_chars]
-        if not u_text and not a_text:
+        full_u = "\n\n".join(t for t, _, _ in u_parts).strip()
+        full_a = "\n\n".join(t for t, _, _ in a_parts).strip()
+        if not full_u and not full_a:
             continue
-        occ = seen_content.get((u_text, a_text), 0)
-        seen_content[(u_text, a_text)] = occ + 1
+        offsets = [off for _, _, off in u_parts] + [off for _, _, off in a_parts]
+        u_text = full_u[:max_side_chars]
+        a_text = full_a[:max_side_chars]
         pairs: list[dict[str, str]] = []
         if u_text:
             entry = {"role": "user", "content": u_text}
@@ -878,7 +1010,7 @@ def _pair_turns(session_id: str, turns: list[tuple[str, str, str | None]]) -> li
             or now_iso()
         )
         exchanges.append({
-            "source_id": _exchange_source_id(session_id, u_text, a_text, occ),
+            "source_id": _exchange_source_id(session_id, full_u, full_a, offsets),
             "text": combined,
             "pairs": pairs,
             "ts": ts,
@@ -920,10 +1052,12 @@ def extract_session_exchanges(
         )
         if loaded is None:
             return []
-        _head, tail = loaded
+        _head, tail, tail_offset = loaded
         if not tail:
             return []
-        turns = _extract_claude_turns(tail, expected_cwd=norm_cwd, expected_session_id=session_id)
+        turns = _extract_claude_turns(
+            tail, expected_cwd=norm_cwd, expected_session_id=session_id, base_offset=tail_offset,
+        )
         return _pair_turns(session_id, turns)
 
     if cli == "codex":
@@ -934,12 +1068,12 @@ def extract_session_exchanges(
         loaded = _read_regular_via_dirfd_bounded(sessions_dir, rel, max_bytes=max_bytes)
         if loaded is None:
             return []
-        first_line, tail = loaded
+        first_line, tail, tail_offset = loaded
         if not _validate_codex_session_meta(first_line, expected_cwd=norm_cwd, expected_session_id=session_id):
             return []
         if not tail:
             return []
-        turns = _extract_codex_turns(tail)
+        turns = _extract_codex_turns(tail, base_offset=tail_offset)
         return _pair_turns(session_id, turns)
 
     if cli == "agy":
@@ -950,10 +1084,10 @@ def extract_session_exchanges(
         )
         if loaded is None:
             return []
-        _head, tail = loaded
+        _head, tail, tail_offset = loaded
         if not tail:
             return []
-        turns = _extract_agy_turns(tail)
+        turns = _extract_agy_turns(tail, base_offset=tail_offset)
         return _pair_turns(session_id, turns)
 
     return []
@@ -1007,8 +1141,17 @@ def _build_handoff_message(
     session_id: str,
     office_cmd: str | None = None,
 ) -> str:
-    """Build bounded rollover handoff text; never raises on corrupt board JSON or Redis error."""
-    cmd = office_cmd or os.environ.get("OFFICE_TOOLS", "h-mesh-office")
+    """Build bounded, valid-UTF-8 rollover handoff text; never raises on corrupt board JSON or Redis error."""
+    raw_cmd = office_cmd if office_cmd is not None else os.environ.get("OFFICE_TOOLS", "h-mesh-office")
+    if (
+        not isinstance(raw_cmd, str)
+        or not raw_cmd.strip()
+        or _has_control(raw_cmd)
+        or not _valid_utf8(raw_cmd)
+    ):
+        cmd = "h-mesh-office"
+    else:
+        cmd = raw_cmd.strip()[:128]
     header = f"[session rollover] Started a fresh session after archiving session {session_id[:12]} to long-term memory."
     footer = f'Prior session context is searchable via: {cmd} recall "<query>"'
     lines = [header]
@@ -1029,24 +1172,39 @@ def _build_handoff_message(
                             note_text = str(note.get("text", "")).strip()[:400]
                             if note_text:
                                 lines.append(f"- {note_text}")
+        candidate = "\n".join(lines + [footer])
+        candidate.encode("utf-8")
     except Exception:
         lines = [header]
-    lines.append(footer)
-    text = "\n".join(lines)
+    text = "\n".join(lines + [footer])
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = "\n".join([header, footer])
     if len(text) > MAX_HANDOFF_CHARS:
-        room = MAX_HANDOFF_CHARS - len(footer) - 5
-        text = text[: max(0, room)].rstrip() + "...\n" + footer
+        suffix = "...\n" + footer
+        if len(suffix) >= MAX_HANDOFF_CHARS:
+            text = text[:MAX_HANDOFF_CHARS]
+        else:
+            room = MAX_HANDOFF_CHARS - len(suffix)
+            text = text[:room].rstrip() + suffix
     return text
 
 
 def _list_unique_window_panes(
     session_name: str, *, socket: str | None = None,
 ) -> dict[str, tuple[str, int] | None]:
-    """Map exact `window_name` -> ``(pane_id, pane_pid)`` when unique and valid, else ``None``."""
+    """Map exact `window_name` -> ``(pane_id, pane_pid)`` when unique and valid, else ``None``.
+
+    Targets ``={session_name}`` to disable tmux session-name prefix matching and
+    verifies ``#{session_name} == session_name`` on every returned row.
+    """
+    if not isinstance(session_name, str) or not session_name:
+        return {}
     try:
         rc, output, _ = tmux_ops.run_tmux(
-            "list-panes", "-s", "-t", session_name,
-            "-F", "#{window_name}\t#{pane_id}\t#{pane_pid}",
+            "list-panes", "-s", "-t", f"={session_name}",
+            "-F", "#{session_name}\t#{window_name}\t#{pane_id}\t#{pane_pid}",
             socket=socket,
         )
     except Exception:
@@ -1056,10 +1214,10 @@ def _list_unique_window_panes(
     panes: dict[str, tuple[str, int] | None] = {}
     for line in output.splitlines():
         parts = line.split("\t")
-        if len(parts) != 3:
+        if len(parts) != 4:
             continue
-        name, pane_id, raw_pid = parts
-        if not name:
+        sess, name, pane_id, raw_pid = parts
+        if sess != session_name or not name:
             continue
         if name in panes:
             # Duplicate window or multi-pane window: ambiguous target.
@@ -1091,8 +1249,25 @@ def _index_exchanges(
     session_id: str,
     cli: str,
     exchanges: list[dict[str, Any]],
+    stop_event: threading.Event | None = None,
+    r: Any = None,
+    pod: str | None = None,
+    tenant: str | None = None,
+    expected_incarnation: Any = _UNSET,
 ) -> tuple[bool, str]:
     for exchange in exchanges:
+        if stop_event is not None and stop_event.is_set():
+            return False, "stopping"
+        if r is not None and pod is not None and tenant is not None and expected_incarnation is not _UNSET:
+            try:
+                if (
+                    not is_member(r, pod=pod, tenant=tenant, agent=agent)
+                    or port_type(r, pod=pod, tenant=tenant, agent=agent) not in TUI_PORT_TYPES
+                    or _read_incarnation(r, pod, tenant, agent) != expected_incarnation
+                ):
+                    return False, "incarnation_changed"
+            except Exception:
+                return False, "redis_error"
         job: dict[str, Any] = {
             "scope": "agent",
             "agent": agent,
@@ -1104,6 +1279,8 @@ def _index_exchanges(
             "source": "tmux-rollover",
             "cli": cli,
         }
+        if expected_incarnation is not _UNSET:
+            job["expected_incarnation"] = expected_incarnation
         # Guard against wire-size overrun if JSON escaping inflates a single exchange.
         wire = json.dumps({"method": "index", "params": job}, separators=(",", ":")).encode("utf-8") + b"\n"
         if len(wire) > MAX_REQUEST_BYTES:
@@ -1122,14 +1299,18 @@ def _index_exchanges(
         result = reply.get("result")
         if not isinstance(result, dict):
             return False, "malformed_result"
-        if result.get("retryable") is True:
+        retryable = result.get("retryable")
+        if retryable is not None and retryable is not False:
             return False, str(result.get("reason") or "retryable")
         indexed = result.get("indexed")
+        reason = result.get("reason")
         if indexed is True:
+            if reason is not None and reason != "":
+                return False, str(reason)
             continue
-        if indexed is False and result.get("reason") == "duplicate":
+        if indexed is False and reason == "duplicate":
             continue
-        return False, str(result.get("reason") or "index_failed")
+        return False, str(reason or "index_failed")
     return True, "ok"
 
 
@@ -1145,10 +1326,8 @@ def _agent_model_for_rollover(agent: str, provider: dict | None) -> str | None:
 
 
 def _read_incarnation(r, pod: str, tenant: str, agent: str) -> str | None:
-    try:
-        return _text(r.get(incarnation_key(pod, tenant, agent)))
-    except Exception:
-        return None
+    """Read the agent's current incarnation token without conflating Redis errors with absence."""
+    return _text(r.get(incarnation_key(pod, tenant, agent)))
 
 
 def _unwind_owned_markers(r, fresh_key: str, rolled_key: str, session_id: str) -> None:
@@ -1186,15 +1365,23 @@ def perform_rollover(
     soft_idle_seconds: float = DEFAULT_SOFT_IDLE_SECONDS,
     now: datetime | None = None,
     ingress_max: int | None = None,
-    expected_incarnation: str | None = None,
+    expected_incarnation: Any = _UNSET,
+    stop_event: threading.Event | None = None,
+    probe_timeout: float = 5.0,
+    presence_fresh: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Archive the completed transcript into vector memory, respawn fresh, and admit handoff.
 
-    Aborts cleanly without respawning if the session was already rolled over,
-    the agent's pane is missing/ambiguous, no transcript exchanges can be
-    extracted, `memory_indexer` fails/is unavailable, or any precondition changes
-    while indexing.
+    Aborts cleanly without respawning if shutdown is requested, presence
+    observers are stale, the session was already rolled over, the agent's pane
+    is missing/ambiguous, no transcript exchanges can be extracted,
+    `memory_indexer` fails/is unavailable, or any precondition or live session
+    reading changes while indexing.
     """
+    if stop_event is not None and stop_event.is_set():
+        return {"rolled": False, "reason": "stopping"}
+    if presence_fresh is not None and not presence_fresh():
+        return {"rolled": False, "reason": "stale_presence"}
     valid = _validate_context_payload(reading)
     if valid is None:
         return {"rolled": False, "reason": "invalid_reading"}
@@ -1209,10 +1396,13 @@ def perform_rollover(
     if _text(r.get(rolled_key)) == session_id:
         return {"rolled": False, "reason": "already_rolled"}
 
-    if expected_incarnation is None:
-        expected_incarnation = _read_incarnation(r, pod, tenant, agent)
+    if expected_incarnation is _UNSET:
+        try:
+            expected_incarnation = _read_incarnation(r, pod, tenant, agent)
+        except Exception:
+            return {"rolled": False, "reason": "redis_error"}
 
-    if pane_id is not None and pane_pid is not None:
+    if pane_id is not None or pane_pid is not None:
         if not isinstance(pane_id, str) or not _PANE_ID_RE.fullmatch(pane_id) or type(pane_pid) is not int or pane_pid <= 0:
             return {"rolled": False, "reason": "pane_unavailable"}
         expected_pane = (pane_id, pane_pid)
@@ -1234,26 +1424,53 @@ def perform_rollover(
         )
         return {"rolled": False, "reason": "empty_transcript"}
 
+    if stop_event is not None and stop_event.is_set():
+        return {"rolled": False, "reason": "stopping"}
+
     client = memory_client or MemoryClient.from_run_dir(run_dir or default_run_dir(tenant))
     indexed_ok, detail = _index_exchanges(
-        client, agent=agent, session_id=session_id, cli=cli, exchanges=exchanges,
+        client,
+        agent=agent,
+        session_id=session_id,
+        cli=cli,
+        exchanges=exchanges,
+        stop_event=stop_event,
+        r=r,
+        pod=pod,
+        tenant=tenant,
+        expected_incarnation=expected_incarnation,
     )
     if not indexed_ok:
+        if detail == "stopping":
+            return {"rolled": False, "reason": "stopping"}
+        if detail == "incarnation_changed":
+            return {"rolled": False, "reason": "incarnation_changed"}
         log_record(
             "tmux", "warning", destination=agent,
             reason=f"rollover aborted for session {session_id[:12]}: indexing failed ({detail})",
         )
         return {"rolled": False, "reason": "index_failed", "detail": detail}
 
+    if stop_event is not None and stop_event.is_set():
+        return {"rolled": False, "reason": "stopping"}
+
     queue_limit = ingress_max if (isinstance(ingress_max, int) and ingress_max > 0) else _parse_ingress_max()
 
     with delivery_lock(r, pod=pod, tenant=tenant, agent=agent, acquire_timeout=5.0):
         # Re-verify every safety precondition under the agent's delivery lock before respawning.
+        if stop_event is not None and stop_event.is_set():
+            return {"rolled": False, "reason": "stopping"}
+        if presence_fresh is not None and not presence_fresh():
+            return {"rolled": False, "reason": "stale_presence"}
         if not is_member(r, pod=pod, tenant=tenant, agent=agent):
             return {"rolled": False, "reason": "not_enrolled"}
         if port_type(r, pod=pod, tenant=tenant, agent=agent) not in TUI_PORT_TYPES:
             return {"rolled": False, "reason": "port_changed"}
-        if _read_incarnation(r, pod, tenant, agent) != expected_incarnation:
+        try:
+            current_incarnation = _read_incarnation(r, pod, tenant, agent)
+        except Exception:
+            return {"rolled": False, "reason": "redis_error"}
+        if current_incarnation != expected_incarnation:
             return {"rolled": False, "reason": "incarnation_changed"}
         current_cli = _text(r.get(prefix(pod, tenant, agent, "launch")))
         current_profile = _text(r.get(prefix(pod, tenant, agent, "profile"))) or None
@@ -1293,6 +1510,28 @@ def perform_rollover(
             )
             return {"rolled": False, "reason": "pane_changed"}
 
+        # Re-probe the same pane PID under lock to confirm no new turn or session switch occurred while indexing.
+        reprobed = probe_session_context(
+            cli,
+            norm_cwd,
+            account=None if cli == "agy" else profile,
+            pid=expected_pane[1],
+            timeout=probe_timeout,
+        )
+        if reprobed is None or (
+            reprobed["session_id"] != valid["session_id"]
+            or reprobed["observed_at"] != valid["observed_at"]
+            or reprobed.get("step_index") != valid.get("step_index")
+        ):
+            log_record(
+                "tmux", "warning", destination=agent,
+                reason=f"rollover aborted for session {session_id[:12]}: session changed during indexing",
+            )
+            return {"rolled": False, "reason": "session_changed"}
+
+        if stop_event is not None and stop_event.is_set():
+            return {"rolled": False, "reason": "stopping"}
+
         # Build respawn command & bounded handoff text BEFORE publishing any Redis markers.
         try:
             cmd = (
@@ -1321,10 +1560,19 @@ def perform_rollover(
         )
 
         # Publish both markers atomically in a single Redis transaction.
-        pipe = r.pipeline(transaction=True)
-        pipe.set(fresh_key, session_id, ex=FRESH_SESSION_TTL_SECONDS)
-        pipe.set(rolled_key, session_id, ex=ROLLED_SESSION_TTL_SECONDS)
-        pipe.execute()
+        # Unwind owned markers if EXEC applied on Redis before its reply dropped.
+        try:
+            pipe = r.pipeline(transaction=True)
+            pipe.set(fresh_key, session_id, ex=FRESH_SESSION_TTL_SECONDS)
+            pipe.set(rolled_key, session_id, ex=ROLLED_SESSION_TTL_SECONDS)
+            pipe.execute()
+        except Exception as exc:
+            _unwind_owned_markers(r, fresh_key, rolled_key, session_id)
+            log_record(
+                "tmux", "warning", destination=agent,
+                reason=f"rollover marker publish failed for session {session_id[:12]}: {type(exc).__name__}",
+            )
+            return {"rolled": False, "reason": "marker_publish_failed", "detail": type(exc).__name__}
 
         target_pane_id = expected_pane[0]
         try:
@@ -1418,6 +1666,7 @@ class ContextMonitor:
         memory_client: MemoryClient | None = None,
         stop_event: threading.Event | None = None,
         ingress_max: int | None = None,
+        presence_fresh: Callable[[], bool] | None = None,
     ):
         self.r = r
         self.pod = pod
@@ -1433,6 +1682,7 @@ class ContextMonitor:
         self.memory_client = memory_client
         self.stop_event = stop_event
         self.ingress_max = ingress_max
+        self.presence_fresh = presence_fresh
 
     def _rollover_tokens(self) -> int | None:
         if self._explicit_rollover_tokens is not None:
@@ -1478,7 +1728,7 @@ class ContextMonitor:
                 pt = raw_pt.decode("utf-8") if isinstance(raw_pt, bytes) else str(raw_pt)
                 if pt in TUI_PORT_TYPES:
                     agents.append(name)
-            except Exception:
+            except (UnicodeDecodeError, KeyError, ValueError, TypeError):
                 continue
         return sorted(set(agents))
 
@@ -1490,6 +1740,22 @@ class ContextMonitor:
         pid: int | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
+        if self.stop_event is not None and self.stop_event.is_set():
+            return None
+        if pane_id is None and pid is None:
+            resolved = resolve_unique_agent_pane(self.session_name, agent, socket=self.socket)
+            if resolved is None:
+                return None
+            pane_id, pid = resolved
+        elif (
+            not isinstance(pane_id, str)
+            or not _PANE_ID_RE.fullmatch(pane_id)
+            or type(pid) is not int
+            or pid <= 0
+        ):
+            return None
+        expected_pane = (pane_id, pid)
+
         cli = _text(self.r.get(prefix(self.pod, self.tenant, agent, "launch")))
         if cli not in SUPPORTED_CLIS:
             return None
@@ -1497,7 +1763,6 @@ class ContextMonitor:
         cwd = get_agent_workdir(agent)
         account = None if cli == "agy" else profile
         incarnation_before = _read_incarnation(self.r, self.pod, self.tenant, agent)
-        expected_pane = (pane_id, pid) if (pane_id is not None and pid is not None) else None
 
         reading = probe_session_context(
             cli, cwd, account=account, pid=pid, timeout=self.probe_timeout,
@@ -1505,25 +1770,29 @@ class ContextMonitor:
         if reading is None:
             return None
 
-        # Fence stale background polls: verify enrollment, port_type, incarnation, and pane before writing.
-        if not is_member(self.r, pod=self.pod, tenant=self.tenant, agent=agent):
+        # Fence stale background polls: confirm pane identity, then atomically verify
+        # enrollment + tmux port_type + incarnation and write context + clear fresh-session.
+        if resolve_unique_agent_pane(self.session_name, agent, socket=self.socket) != expected_pane:
             return None
-        if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=agent) not in TUI_PORT_TYPES:
-            return None
-        if _read_incarnation(self.r, self.pod, self.tenant, agent) != incarnation_before:
-            return None
-        if expected_pane is not None:
-            if resolve_unique_agent_pane(self.session_name, agent, socket=self.socket) != expected_pane:
-                return None
 
-        write_agent_context(self.r, self.pod, self.tenant, agent, reading)
-        clear_fresh_session_if_rotated(self.r, self.pod, self.tenant, agent, reading["session_id"])
+        if not write_agent_context_fenced(
+            self.r,
+            self.pod,
+            self.tenant,
+            agent,
+            reading,
+            expected_incarnation=incarnation_before,
+        ):
+            return None
 
         if self.stop_event is not None and self.stop_event.is_set():
             return reading
 
         cap = self._rollover_tokens()
         if cap is None:
+            return reading
+
+        if self.presence_fresh is not None and not self.presence_fresh():
             return reading
 
         soft_idle = self._soft_idle_seconds()
@@ -1587,11 +1856,14 @@ class ContextMonitor:
             now=now,
             ingress_max=self.ingress_max,
             expected_incarnation=incarnation_before,
+            stop_event=self.stop_event,
+            probe_timeout=self.probe_timeout,
+            presence_fresh=self.presence_fresh,
         )
         return reading
 
     def tick(self, *, now: datetime | None = None) -> dict[str, dict[str, Any]]:
-        """Poll every enrolled TUI agent once; per-agent failures are isolated."""
+        """Poll every enrolled TUI agent with a unique pane; per-agent failures are isolated."""
         results: dict[str, dict[str, Any]] = {}
         tui_agents = self._tui_agents_isolated()
         if not tui_agents:
@@ -1601,7 +1873,9 @@ class ContextMonitor:
             if self.stop_event is not None and self.stop_event.is_set():
                 break
             pane = panes.get(agent)
-            pane_id, pane_pid = pane if pane is not None else (None, None)
+            if pane is None:
+                continue
+            pane_id, pane_pid = pane
             try:
                 reading = self.poll_agent(agent, pane_id=pane_id, pid=pane_pid, now=now)
                 if reading is not None:

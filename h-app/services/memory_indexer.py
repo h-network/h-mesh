@@ -33,6 +33,7 @@ from typing import Any
 
 import redis
 
+from core.keys import incarnation_key, prefix
 from lib.profile_env import has_symlink_component
 from lib.vector_memory import (
     MAX_REQUEST_BYTES,
@@ -431,7 +432,33 @@ class MemoryIndexer:
 
     def _index(self, params: dict[str, Any]) -> dict[str, Any]:
         job = dict(params)
+        has_incarnation_fence = "expected_incarnation" in job
+        expected_incarnation = job.pop("expected_incarnation", None)
+        if has_incarnation_fence:
+            if job.get("scope") != "agent" or not isinstance(job.get("agent"), str):
+                raise ValueError("expected_incarnation requires scope='agent'")
+            if expected_incarnation is not None and (
+                not isinstance(expected_incarnation, str) or not expected_incarnation
+            ):
+                raise ValueError("expected_incarnation must be a non-empty string or null")
         self.store.check_index_job(job)  # the RAW request: an unknown or misspelled field is refused, not dropped
+        if has_incarnation_fence:
+            agent = job["agent"]
+            registry_key = prefix(self.pod, self.tenant, resource="registry")
+            if not self.r.hexists(registry_key, agent):
+                return {"indexed": False, "reason": "incarnation_changed", "retryable": False}
+            raw_inc = self.r.get(incarnation_key(self.pod, self.tenant, agent))
+            if raw_inc is None:
+                current_inc: str | None = None
+            elif isinstance(raw_inc, bytes):
+                try:
+                    current_inc = raw_inc.decode("utf-8")
+                except UnicodeDecodeError:
+                    return {"indexed": False, "reason": "incarnation_changed", "retryable": False}
+            else:
+                current_inc = str(raw_inc)
+            if current_inc != expected_incarnation:
+                return {"indexed": False, "reason": "incarnation_changed", "retryable": False}
         # (a ValueError above is the caller's; one from indexing itself is ours)
         try:
             return self.store.index_record(**job)
