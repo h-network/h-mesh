@@ -637,6 +637,7 @@ class ActivityTailer:
         else:
             parser = lambda record: _agy_events(record, agent)
 
+        expected_claude_cwd = os.path.normpath(get_agent_workdir(agent)) if flavor == "claude" else None
         current_model = ""
         if flavor == "codex":
             if offset > 0:
@@ -658,6 +659,13 @@ class ActivityTailer:
                 if not isinstance(record, dict):
                     committed_offset = session.tell()
                     continue
+
+                if flavor == "claude":
+                    rec_cwd = record.get("cwd")
+                    if isinstance(rec_cwd, str) and rec_cwd:
+                        if not os.path.isabs(rec_cwd) or os.path.normpath(rec_cwd) != expected_claude_cwd:
+                            committed_offset = session.tell()
+                            continue
 
                 if flavor == "codex":
                     rtype = record.get("type")

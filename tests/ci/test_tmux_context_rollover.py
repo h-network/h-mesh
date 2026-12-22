@@ -435,23 +435,65 @@ class ContextMonitorUnitTests(unittest.TestCase):
             self.assertEqual(args[:4], ("list-panes", "-s", "-t", "=s:"))
             self.assertIn("#{session_name}", args[5])
 
-        # ActivityTailer uses the same upstream Claude slug ([^A-Za-z0-9] -> -) for paths like /work/team_x.
+        # ActivityTailer uses the same upstream Claude slug ([^A-Za-z0-9] -> -) for paths like /work/team_x,
+        # and guards against slug collisions (/work/team_x/alice vs /work/team-x/alice) on explicit record cwd!
         tmp_act = Path(tempfile.mkdtemp(prefix="cm-act-", dir="/tmp"))
         self.addCleanup(shutil.rmtree, tmp_act, True)
         act_claude_dir = tmp_act / ".claude" / "projects" / "-work-team-x-alice"
         act_claude_dir.mkdir(parents=True)
         act_transcript = act_claude_dir / "sess-act-1.jsonl"
-        act_transcript.write_text('{"type":"user"}\n', encoding="utf-8")
+        act_records = [
+            {
+                "type": "assistant",
+                "cwd": "/work/team_x/alice",
+                "timestamp": "2026-12-22T18:00:01Z",
+                "message": {
+                    "id": "msg-match",
+                    "model": "claude-sonnet-4-5",
+                    "content": [{"type": "text", "text": "matched workspace"}],
+                    "usage": {"input_tokens": 100, "output_tokens": 20},
+                },
+            },
+            {
+                "type": "assistant",
+                "cwd": "/work/team-x/alice",
+                "timestamp": "2026-12-22T18:00:02Z",
+                "message": {
+                    "id": "msg-conflict",
+                    "model": "claude-sonnet-4-5",
+                    "content": [{"type": "text", "text": "conflicting same-slug workspace"}],
+                    "usage": {"input_tokens": 999, "output_tokens": 88},
+                },
+            },
+            {
+                "type": "user",
+                "timestamp": "2026-12-22T18:00:03Z",
+                "message": {"content": "no cwd field still supported"},
+            },
+        ]
+        act_transcript.write_text("".join(json.dumps(rec) + "\n" for rec in act_records), encoding="utf-8")
         act_r = MagicMock()
         act_r.get.side_effect = lambda k: b"claude" if k.endswith(":launch") else None
         tailer = ActivityTailer(act_r, pod="p", tenant="t", home_root=tmp_act)
+        emitted_activity: list[tuple[str, str, str, str | None]] = []
+        emitted_usage: list[tuple[str, str, dict]] = []
+        tailer._append = lambda agent, ts, kind, tool: emitted_activity.append((agent, ts, kind, tool))
+        tailer._emit_usage = lambda agent, ts, usage: emitted_usage.append((agent, ts, usage))
         with patch.dict(
             os.environ,
             {"H_MESH_WORKDIR": "/work/team_x", "XDG_CONFIG_HOME": str(tmp_act / "xdg")},
             clear=False,
         ):
             found_candidates = tailer._candidates("alice")
+            tailer._tail("alice", act_transcript, "claude")
         self.assertEqual(found_candidates, [(act_transcript, "claude")])
+        self.assertEqual([ts for _, ts, _, _ in emitted_activity], ["2026-12-22T18:00:01Z", "2026-12-22T18:00:03Z"])
+        self.assertEqual(len(emitted_usage), 1)
+        self.assertEqual(emitted_usage[0][1], "2026-12-22T18:00:01Z")
+        self.assertEqual(emitted_usage[0][2]["input"], 100)
+        # Offset advanced through the entire file (including the skipped conflicting-cwd line)
+        saved_state = json.loads(act_r.set.call_args[0][1])
+        self.assertEqual(saved_state["offsets"][str(act_transcript)], act_transcript.stat().st_size)
 
         # ContextMonitor.tick() and poll_agent() skip missing/ambiguous panes WITHOUT probing.
         fake_r = MagicMock()
@@ -1087,11 +1129,12 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         )
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
 
-        # 1c. Canonical dedup: stored snapshot with malformed extra key (reason: []) is overwritten & repaired immediately
+        # 1c. Canonical dedup: stored snapshots with malformed extra key (reason: []) or float
+        # numbers (context_tokens=15000.0, step_index=1.0) are overwritten & repaired immediately!
         corrupt_with_matching_fields = {**valid_reading, "updated_at": "2026-12-22T18:10:00Z", "reason": []}
         self.r.set(
             prefix(self.pod, self.tenant, "alice", cm.CONTEXT_RESOURCE),
-            json.dumps(corrupt_with_matching_fields),
+            json.dumps(corrupt_with_matching_fields, separators=(",", ":")),
         )
         self.assertIsNone(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"))
         self.assertTrue(
@@ -1100,6 +1143,41 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
             )
         )
         self.assertEqual(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"), valid_reading)
+
+        # Float context_tokens=15000.0 must be overwritten (not merely EXPIRE'd by Lua numeric equality)
+        float_tokens_record = {**valid_reading, "context_tokens": 15000.0, "updated_at": "2026-12-22T18:10:00Z"}
+        self.r.set(
+            prefix(self.pod, self.tenant, "alice", cm.CONTEXT_RESOURCE),
+            json.dumps(float_tokens_record, separators=(",", ":")),
+        )
+        self.assertIsNone(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"))
+        self.assertTrue(
+            cm.write_agent_context_fenced(
+                self.r, self.pod, self.tenant, "alice", valid_reading, expected_incarnation="inc-1",
+            )
+        )
+        self.assertEqual(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"), valid_reading)
+
+        # Float step_index=1.0 must be overwritten cleanly too
+        step_reading = {**valid_reading, "step_index": 1}
+        float_step_record = {**step_reading, "step_index": 1.0, "updated_at": "2026-12-22T18:10:00Z"}
+        self.r.set(
+            prefix(self.pod, self.tenant, "alice", cm.CONTEXT_RESOURCE),
+            json.dumps(float_step_record, separators=(",", ":")),
+        )
+        self.assertIsNone(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"))
+        self.assertTrue(
+            cm.write_agent_context_fenced(
+                self.r, self.pod, self.tenant, "alice", step_reading, expected_incarnation="inc-1",
+            )
+        )
+        self.assertEqual(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"), step_reading)
+        # Restore valid_reading for subsequent assertion
+        self.assertTrue(
+            cm.write_agent_context_fenced(
+                self.r, self.pod, self.tenant, "alice", valid_reading, expected_incarnation="inc-1",
+            )
+        )
 
         # 2. Stale-poll fencing: incarnation change during probe atomically rejects write & preserves fresh-session
         self.r.set(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE), "rolled-old")

@@ -168,13 +168,10 @@ return 'ok'
 # ARGV[1] = agent name
 # ARGV[2] = expected_incarnation_present ("1" or "0")
 # ARGV[3] = expected_incarnation ("" when absent)
-# ARGV[4] = payload_json (serialized reading with updated_at)
+# ARGV[4] = payload_json (canonical JSON ending in ,"updated_at":"<iso>"})
 # ARGV[5] = ttl_seconds
 # ARGV[6] = session_id
-# ARGV[7] = observed_at
-# ARGV[8] = step_index_str ("" when absent, else integer string)
-# ARGV[9] = context_tokens_str
-# ARGV[10] = estimated_str ("1" or "0")
+# ARGV[7] = canonical_prefix (exact byte prefix of payload_json up to and including ,"updated_at":")
 # Returns: 0 = fenced/rejected, 1 = written, 2 = deduplicated (TTL refreshed)
 _WRITE_CONTEXT_FENCED_LUA = """
 local pt = redis.call('HGET', KEYS[1], ARGV[1])
@@ -194,42 +191,12 @@ end
 local ttl = tonumber(ARGV[5])
 local existing_raw = redis.call('GET', KEYS[3])
 local outcome = 1
-if existing_raw then
-    local ok, ex = pcall(cjson.decode, existing_raw)
-    if ok and type(ex) == 'table' then
-        local canonical = true
-        for k, _ in pairs(ex) do
-            if (
-                k ~= 'session_id'
-                and k ~= 'observed_at'
-                and k ~= 'context_tokens'
-                and k ~= 'estimated'
-                and k ~= 'updated_at'
-                and not (k == 'step_index' and ARGV[8] ~= '')
-            ) then
-                canonical = false
-                break
-            end
-        end
-        local step_match = false
-        if ARGV[8] == '' then
-            step_match = (ex['step_index'] == nil)
-        else
-            step_match = (type(ex['step_index']) == 'number' and ex['step_index'] == tonumber(ARGV[8]))
-        end
-        local ex_est = (type(ex['estimated']) == 'boolean') and (ex['estimated'] and '1' or '0') or ''
-        if (
-            canonical
-            and type(ex['updated_at']) == 'string'
-            and type(ex['session_id']) == 'string' and ex['session_id'] == ARGV[6]
-            and type(ex['observed_at']) == 'string' and ex['observed_at'] == ARGV[7]
-            and step_match
-            and type(ex['context_tokens']) == 'number' and ex['context_tokens'] == tonumber(ARGV[9])
-            and ex_est == ARGV[10]
-        ) then
-            redis.call('EXPIRE', KEYS[3], ttl)
-            outcome = 2
-        end
+local canonical_prefix = ARGV[7]
+if existing_raw and string.sub(existing_raw, 1, #canonical_prefix) == canonical_prefix then
+    local rest = string.sub(existing_raw, #canonical_prefix + 1)
+    if string.match(rest, '^[0-9T:%-%.%+Z]+"}$') ~= nil then
+        redis.call('EXPIRE', KEYS[3], ttl)
+        outcome = 2
     end
 end
 if outcome == 1 then
@@ -549,10 +516,9 @@ def write_agent_context_fenced(
     valid = _validate_context_payload(reading)
     if valid is None:
         return False
-    record = {**valid, "updated_at": now_iso()}
-    payload_json = json.dumps(record, separators=(",", ":"))
-    step_str = "" if "step_index" not in valid else str(valid["step_index"])
-    est_str = "1" if valid["estimated"] else "0"
+    canonical_body = json.dumps(valid, separators=(",", ":"))
+    canonical_prefix = canonical_body[:-1] + ',"updated_at":"'
+    payload_json = f'{canonical_prefix}{now_iso()}"' + "}"
     res = r.eval(
         _WRITE_CONTEXT_FENCED_LUA,
         4,
@@ -566,10 +532,7 @@ def write_agent_context_fenced(
         payload_json,
         str(int(ttl_seconds)),
         valid["session_id"],
-        valid["observed_at"],
-        step_str,
-        str(valid["context_tokens"]),
-        est_str,
+        canonical_prefix,
     )
     return bool(res)
 
@@ -988,17 +951,6 @@ def _find_codex_rollout_rel(sessions_dir: Path, session_id: str) -> tuple[str, .
     if len(matches) != 1:
         return None
     return matches[0]
-
-
-def resolve_claude_project_dir(projects_root: Path, cwd: str) -> Path | None:
-    """Resolve Claude's project dir for `cwd` using upstream `[^A-Za-z0-9]` -> `-` & >200-char prefix rules."""
-    norm_cwd = _normalize_abs_cwd(cwd)
-    if norm_cwd is None:
-        return None
-    rel = _resolve_claude_project_dir_rel(projects_root, norm_cwd)
-    if rel is None:
-        return None
-    return projects_root / rel
 
 
 def _extract_agy_text(obj: Any) -> str:
