@@ -713,16 +713,134 @@ class AtomicIndexingTests(VectorSetCase):
 
     def test_a_job_that_could_never_be_indexed_is_recognised_without_touching_redis(self):
         base = dict(scope="agent", agent="bob", source_id="s1", text="hello")
-        self.store.check_index_job(**base)
+        self.store.check_index_job(base)
         for change in (
             dict(scope="nowhere"), dict(agent=None), dict(source_id="a.b"), dict(text=5), dict(context="a.b"),
             dict(ttl_seconds=0), dict(ttl_seconds=True), dict(pairs="no"), dict(ts=5), dict(cli=["x"]), dict(extra=1),
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                self.store.check_index_job(**{**base, **change})
+                self.store.check_index_job({**base, **change})
         with self.assertRaises(ValueError):
-            self.store.check_index_job(scope="office", text="x")  # no source_id
+            self.store.check_index_job({"scope": "office", "text": "x"})  # no source_id
         self.assertEqual(self.r.keys(prefix(self.pod, self.tenant) + ":*"), [])
+
+
+    def test_a_ttl_outside_the_supported_range_is_refused_before_anything_is_written(self):
+        top = vector_memory.MAX_TTL_SECONDS
+        self.assertEqual(top, 315_360_000)
+        for ttl in (top + 1, 100_000_000_000, 0, -5, True, 1.5, "60"):
+            with self.subTest(ttl=ttl):
+                with self.assertRaises(ValueError):
+                    self.add("s1", "hello world", ttl_seconds=ttl)
+                with self.assertRaises(ValueError):
+                    self.store.check_index_job(dict(scope="office", source_id="s1", text="x", ttl_seconds=ttl))
+        self.assertEqual(self.r.keys(prefix(self.pod, self.tenant) + ":*"), [])
+        done = self.add("edge", "hello world", ttl_seconds=top)  # the largest accepted value really commits
+        self.assertEqual(done["indexed"], True)
+        records = self.store.key(agent_scope("bob"), "mem.records")
+        self.assertGreater(self.r.execute_command("HTTL", records, "FIELDS", 1, done["record_id"])[0], 0)
+
+    def test_a_command_redis_refuses_inside_exec_is_rolled_back_whole_with_no_stuck_marker(self):
+        scope = agent_scope("bob")
+        for resource in ("mem.chunks", "mem.records"):
+            with self.subTest(resource=resource):
+                wrong = self.store.key(scope, resource)
+                self.r.set(wrong, "not a hash")  # WRONGTYPE for the HSET inside the batch
+                for ttl in (None, 60):
+                    with self.assertRaises(redis.ResponseError):
+                        self.add("s1", " ".join(f"w{i}" for i in range(200)), ttl_seconds=ttl)
+                    self.assertEqual(self.vcard(scope), 0)  # every vector withdrawn
+                    self.assertEqual(self.r.get(wrong), b"not a hash")  # the foreign key is untouched
+                    other = "mem.records" if resource == "mem.chunks" else "mem.chunks"
+                    self.assertEqual(self.r.hlen(self.store.key(scope, other)), 0)  # the half that DID apply is undone
+                    self.assertFalse(self.r.exists(self.store.dedup_key(scope, "s1")))  # no committed marker blocks a retry
+                self.r.delete(wrong)
+                self.assertEqual(self.add("s1", "hello again")["indexed"], True)  # and the retry succeeds
+                self.store.forget_agent("bob")
+
+    def test_a_lost_exec_reply_is_a_success_when_ttls_and_chunk_maps_are_all_in_place(self):
+        def committed_then_dropped(original, *a, **k):
+            original(*a, **k)
+            raise redis.ConnectionError("reply lost")
+        with self.failing_pipeline(execute=committed_then_dropped):
+            done = self.add("whole", " ".join(f"w{i}" for i in range(200)), ttl_seconds=60)  # two chunks
+        scope = agent_scope("bob")
+        self.assertEqual((done["indexed"], done["chunks"]), (True, 2))
+        self.assertEqual(self.vcard(scope), 2)
+        rid = done["record_id"]
+        self.assertGreater(self.r.execute_command("HTTL", self.store.key(scope, "mem.records"), "FIELDS", 1, rid)[0], 0)
+        self.assertEqual(self.add("whole", "again")["reason"], "duplicate")
+
+    def test_the_commit_that_lost_its_reply_but_is_missing_a_promise_is_undone_and_the_error_surfaces(self):
+        scope = agent_scope("bob")
+        records, chunks = self.store.key(scope, "mem.records"), self.store.key(scope, "mem.chunks")
+        text = " ".join(f"w{i}" for i in range(200))
+
+        def damaged(kind):
+            def run(original, *a, **k):
+                original(*a, **k)
+                rid = self.r.hkeys(records)[0].decode()
+                if kind == "chunk mapping":
+                    self.r.hdel(chunks, f"{rid}#1")
+                elif kind == "record expiry":
+                    self.r.execute_command("HPERSIST", records, "FIELDS", 1, rid)
+                elif kind == "chunk expiry":
+                    self.r.execute_command("HPERSIST", chunks, "FIELDS", 1, f"{rid}#0")
+                elif kind == "record":
+                    self.r.hdel(records, rid)
+                raise redis.ConnectionError("reply lost")
+            return run
+
+        for kind in ("chunk mapping", "record expiry", "chunk expiry", "record"):
+            with self.subTest(kind):
+                with self.failing_pipeline(execute=damaged(kind)), self.assertRaises(redis.ConnectionError):
+                    self.add("s1", text, ttl_seconds=60)
+                self.nothing_left()  # no committed marker, no vector, no half record
+                self.assertEqual(self.add("s1", text, ttl_seconds=60)["indexed"], True)  # retry works
+                self.store.forget_agent("bob")
+
+    def test_a_vector_staged_for_an_in_flight_index_is_not_pruned_by_a_concurrent_recall(self):
+        scope = agent_scope("bob")
+        seen = {}
+
+        def recall_between_vadd_and_exec():
+            seen["hits"] = self.store.recall("staged fact alpha", scopes=[scope], min_score=0.0)
+            seen["vectors"] = self.vcard(scope)
+
+        self.store.before_publish = recall_between_vadd_and_exec
+        done = self.add("s1", "staged fact alpha")
+        self.store.before_publish = None
+        self.assertEqual(done["indexed"], True)
+        self.assertEqual(seen, {"hits": [], "vectors": 1})  # nothing recallable yet, and nothing pruned
+        self.assertEqual(self.vcard(scope), 1)
+        self.assertEqual([h["source_id"] for h in self.store.recall("staged fact alpha", scopes=[scope], min_score=0.0)], ["s1"])
+        self.assertEqual(self.r.keys(prefix(self.pod, self.tenant, "bob") + ":mem.staging.*"), [])  # released afterwards
+        # a failed index releases its staging too, and an orphan with NO staging is still pruned
+        def stop():
+            raise RuntimeError("stop")
+        self.store.before_publish = stop
+        with self.assertRaises(RuntimeError):
+            self.add("s2", "never committed beta")
+        self.store.before_publish = None
+        self.assertEqual(self.r.keys(prefix(self.pod, self.tenant, "bob") + ":mem.staging.*"), [])
+        self.r.execute_command("VADD", self.store.key(scope, "mem.vec"), "FP32", self.encoder.encode(["orphan gamma"])[0], "999-deadbeef#0", "NOQUANT")
+        self.assertEqual(self.vcard(scope), 2)
+        self.store.recall("orphan gamma", scopes=[scope], min_score=0.0)
+        self.assertEqual(self.vcard(scope), 1)  # expired-record cleanup still runs
+
+    def test_text_that_cannot_be_encoded_is_refused_as_malformed(self):
+        for change in (
+            dict(text="a \ud800 b"), dict(text="ok", pairs=[{"role": "user", "content": "x\udfff"}]),
+            dict(text="ok", ts="\ud800"), dict(text="ok", source="\ud800"), dict(text="ok", context="a\ud800"),
+        ):
+            with self.subTest(change=change):
+                job = dict(scope="agent", agent="bob", source_id="s1", **{"text": "ok", **change})
+                with self.assertRaises(ValueError):
+                    self.store.check_index_job(job)
+                with self.assertRaises(ValueError):
+                    self.store.index_record(**job)
+        self.assertEqual(self.r.keys(prefix(self.pod, self.tenant) + ":*"), [])
+        self.assertEqual(self.add("emoji", "fine \U0001F600 text")["indexed"], True)  # a real astral character is fine
 
 
 class ExactIdRecallTests(VectorSetCase):

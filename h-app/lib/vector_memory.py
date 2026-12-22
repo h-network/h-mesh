@@ -55,6 +55,8 @@ EXACT_ID_MAX = 8
 EXACT_ID_BOOST_SCORE = 1.0
 LEASE_SECONDS = 60
 LEASE_PREFIX = "pending:"
+MAX_TTL_SECONDS = 315_360_000  # ten years: far below where HEXPIRE's millisecond timestamps overflow
+STAGING_SECONDS = 120  # a staged vector is guarded from pruning for at most this long
 _INDEX_ARGS = frozenset((
     "scope", "agent", "source_id", "text", "pairs", "ts", "session_id", "context", "source", "cli", "ttl_seconds",
 ))
@@ -217,12 +219,20 @@ def _segment(value: Any, what: str) -> str:
         raise ValueError(f"invalid {what}: must be a lowercase name of letters, digits and hyphens") from None
 
 
+def _utf8(value: str, what: str) -> None:
+    """Refuse text that cannot be encoded as UTF-8 (a lone surrogate): no tokenizer can ever take it."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{what} is not valid Unicode text (lone surrogate)") from None
+
+
 def _context(value: Any) -> str | None:
     if value is None:
         return None
     if (
         not isinstance(value, str) or not value or len(value) > MAX_CONTEXT_CHARS
-        or "." in value or _CONTROL.search(value) or any(unicodedata.category(c) == "Cc" for c in value)
+        or "." in value or _CONTROL.search(value) or any(unicodedata.category(c) in ("Cc", "Cs") for c in value)
     ):
         raise ValueError("invalid context: a short single-line name without '.' or control characters")
     return value
@@ -308,6 +318,9 @@ class VectorMemoryStore:
         agent = OFFICE_NAME if scope.kind == "office" else scope.agent
         return prefix(self.pod, self.tenant, agent, resource)
 
+    def staging_key(self, scope: Scope, record_id: str) -> str:
+        return self.key(scope, f"mem.staging.{record_id}")
+
     def dedup_key(self, scope: Scope, source_id: str) -> str:
         return self.key(scope, f"mem.dedup.{_segment(source_id, 'source_id')}")
 
@@ -322,11 +335,14 @@ class VectorMemoryStore:
 
     # -- indexing -----------------------------------------------------------
 
-    def check_index_job(self, **job: Any) -> None:
-        """Raise ValueError if `job` could never be indexed (bad names, types, sizes); touches nothing."""
-        unknown = set(job) - _INDEX_ARGS
+    def check_index_job(self, job: Mapping[str, Any]) -> None:
+        """Raise ValueError if the RAW `job` could never be indexed (unknown or missing fields, bad
+        names, types, sizes, unencodable text); touches nothing."""
+        if not isinstance(job, Mapping):
+            raise ValueError("job must be an object")
+        unknown = [name for name in job if name not in _INDEX_ARGS]
         if unknown:
-            raise ValueError(f"unknown index field {sorted(unknown)[0]!r}")
+            raise ValueError(f"unknown index field {str(unknown[0])[:40]!r}")
         missing = [name for name in ("scope", "source_id", "text") if name not in job]
         if missing:
             raise ValueError(f"missing {', '.join(missing)}")
@@ -343,12 +359,15 @@ class VectorMemoryStore:
         ctx = _context(context)
         if not isinstance(text, str):
             raise ValueError("text must be a string")
+        _utf8(text, "text")
         for name, value in (("ts", ts), ("session_id", session_id), ("source", source), ("cli", cli)):
-            if value is not None and not isinstance(value, str):
-                raise ValueError(f"{name} must be a string")
+            if value is not None:
+                if not isinstance(value, str):
+                    raise ValueError(f"{name} must be a string")
+                _utf8(value, name)
         clean = _CONTROL.sub(" ", text)[:MAX_TEXT_CHARS]
-        if ttl_seconds is not None and (not isinstance(ttl_seconds, int) or isinstance(ttl_seconds, bool) or ttl_seconds < 1):
-            raise ValueError("ttl_seconds must be a positive integer")
+        if ttl_seconds is not None and (not isinstance(ttl_seconds, int) or isinstance(ttl_seconds, bool) or not 1 <= ttl_seconds <= MAX_TTL_SECONDS):
+            raise ValueError(f"ttl_seconds must be an integer from 1 to {MAX_TTL_SECONDS}")
         kept_pairs = None
         if pairs is not None:
             if not isinstance(pairs, (list, tuple)):
@@ -357,6 +376,9 @@ class VectorMemoryStore:
                 {k: v for k, v in pair.items() if k in ("role", "content", "ts") and isinstance(v, str)}
                 for pair in pairs if isinstance(pair, Mapping)
             ][:200]
+            for pair in kept_pairs:
+                for value in pair.values():
+                    _utf8(value, "pairs")
         return target, ctx, clean, chunk_text(clean), kept_pairs
 
     def index_record(
@@ -406,6 +428,7 @@ class VectorMemoryStore:
             return {"indexed": False, "reason": "in_progress", "retryable": True}
 
         record_id = None
+        staged = None
         chunk_ids: list[str] = []
         publishing = False
         try:
@@ -430,6 +453,10 @@ class VectorMemoryStore:
             # and the committed marker visible together. Until that step nothing is recallable (a
             # vector without a record is skipped and pruned). Every chunk id is already known to the
             # rollback BEFORE its VADD is sent, so a VADD that ran but lost its reply is still undone.
+            # A concurrent recall that finds a vector with no record yet would prune it as "expired":
+            # while this key exists `_prune` leaves the record's vectors alone.
+            staged = self.staging_key(target, record_id)
+            self.r.set(staged, "1", ex=STAGING_SECONDS)
             for chunk_id, vector in zip(chunk_ids, vectors):
                 self.r.execute_command("VADD", vec_key, "FP32", vector, chunk_id, "NOQUANT")
             publishing = True
@@ -441,8 +468,11 @@ class VectorMemoryStore:
         except LeaseLost:
             self._rollback(target, dedup, [], record_id, chunk_ids)  # the marker is not ours any more
             return {"indexed": False, "reason": "lease_lost", "retryable": True}
-        except ExpiryFailed:
-            self._rollback(target, dedup, [token, record_id], record_id, chunk_ids)  # committed, but must not live forever
+        except (ExpiryFailed, redis.ResponseError):
+            # Redis ANSWERED with an error: a refusal is never a commit. MULTI/EXEC runs on past a failed
+            # command, so part of the batch may have been applied (a marker, a record, a chunk map): undo it
+            # all, our marker whether it still reads as the lease or already as the committed record id.
+            self._rollback(target, dedup, [token, record_id], record_id, chunk_ids)
             raise
         except BaseException as exc:
             if not publishing:
@@ -451,7 +481,7 @@ class VectorMemoryStore:
             # The commit may or may not have happened (a lost EXEC reply, a dropped connection, a
             # conflicting WATCH): look before undoing anything.
             try:
-                outcome = self._commit_state(target, dedup, token, epoch_key, epoch, record_id)
+                outcome = self._commit_state(target, dedup, token, epoch_key, epoch, record_id, chunk_ids, ttl_seconds)
             except redis.RedisError:
                 raise exc from None  # cannot tell: leave everything as it is
             if outcome == "committed":
@@ -459,10 +489,19 @@ class VectorMemoryStore:
             if outcome == "forgotten":
                 self._rollback(target, dedup, [token], record_id, chunk_ids)
                 return {"indexed": False, "reason": "interrupted", "retryable": False}
+            if outcome == "partial":  # the marker says committed but something it promised is missing
+                self._rollback(target, dedup, [token, record_id], record_id, chunk_ids)
+                raise
             self._rollback(target, dedup, [token] if outcome == "ours" else [], record_id, chunk_ids)
             if isinstance(exc, redis.WatchError):
                 return {"indexed": False, "reason": "lease_lost", "retryable": True}
             raise
+        finally:
+            if staged is not None:
+                try:
+                    self.r.delete(staged)
+                except redis.RedisError:
+                    pass  # it expires by itself
 
     def _epoch(self, epoch_key: str) -> int:
         value = self.r.get(epoch_key)
@@ -487,15 +526,34 @@ class VectorMemoryStore:
 
     def _commit_state(
         self, scope: Scope, dedup: str, token: str, epoch_key: str, epoch: int, record_id: str,
+        chunk_ids: list[str], ttl: int | None,
     ) -> str:
-        """committed | forgotten | ours (lease intact, nothing committed) | gone (lease lost): asks Redis."""
+        """committed | partial | forgotten | ours (lease intact, nothing committed) | gone (lease lost).
+
+        Asked after an uncertain failure (a lost reply, a dropped connection). `committed` demands EVERY
+        post-condition of the batch: our marker, the record, each chunk mapping and, if a ttl was
+        asked for, a positive remaining expiry on the marker, the record and every chunk field.
+        A marker that says committed with any of these missing is `partial`.
+        """
         if self._epoch(epoch_key) != epoch:
             return "forgotten"
         held = self.r.get(dedup)
         held = None if held is None else _text(held)
-        if held == record_id and self.r.hexists(self.key(scope, "mem.records"), record_id):
-            return "committed"
-        return "ours" if held == token else "gone"
+        if held != record_id:
+            return "ours" if held == token else "gone"
+        records_key, chunks_key = self.key(scope, "mem.records"), self.key(scope, "mem.chunks")
+        if not self.r.hexists(records_key, record_id):
+            return "partial"
+        mapped = self.r.hmget(chunks_key, chunk_ids)
+        if any(value is None or _text(value) != record_id for value in mapped):
+            return "partial"
+        if ttl:
+            lifetimes = [int(self.r.ttl(dedup))]
+            lifetimes += [int(v) for v in self.r.execute_command("HTTL", records_key, "FIELDS", 1, record_id)]
+            lifetimes += [int(v) for v in self.r.execute_command("HTTL", chunks_key, "FIELDS", len(chunk_ids), *chunk_ids)]
+            if any(left <= 0 for left in lifetimes):  # -1: no expiry, -2: gone
+                return "partial"
+        return "committed"
 
     def _publish(
         self, scope: Scope, dedup: str, token: str, epoch_key: str, epoch: int, record_id: str,
@@ -524,12 +582,15 @@ class VectorMemoryStore:
             pipe.set(dedup, record_id, ex=ttl)
             if self.before_publish is not None:
                 self.before_publish()  # LAST check before EXEC: a stopping daemon commits nothing
-            results = pipe.execute()
+            results = pipe.execute(raise_on_error=False)  # EXEC applies the rest of the batch past a failed command
         finally:
             try:
                 pipe.reset()
             except redis.RedisError:
                 pass
+        for outcome in results:
+            if isinstance(outcome, redis.ResponseError):
+                raise outcome  # the caller undoes whatever part of the batch was applied
         if ttl:
             # ⚠ A failed expiry must fail the whole index: data meant to expire is never kept forever.
             for outcome in results[2:4]:
@@ -663,6 +724,8 @@ class VectorMemoryStore:
 
     def _prune(self, scope: Scope, chunk_id: str) -> None:
         try:
+            if self.r.exists(self.staging_key(scope, chunk_id.split("#", 1)[0])):
+                return  # an index of this record is between its VADD and its commit: not expired, not forgotten
             self.r.execute_command("VREM", self.key(scope, "mem.vec"), chunk_id)
             self.r.hdel(self.key(scope, "mem.chunks"), chunk_id)
         except redis.RedisError:

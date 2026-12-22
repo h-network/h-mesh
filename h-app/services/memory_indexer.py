@@ -56,9 +56,6 @@ MAX_CONNECTIONS = 16
 QUEUE_BATCH = 10
 QUEUE_BLOCK_MS = 1000
 QUEUE_RETRY_SECONDS = 2.0
-_INDEX_FIELDS = (
-    "scope", "agent", "source_id", "text", "pairs", "ts", "session_id", "context", "source", "cli", "ttl_seconds",
-)
 
 
 def _pin(path: str | os.PathLike[str]) -> int | None:
@@ -432,11 +429,9 @@ class MemoryIndexer:
             return {"ok": False, "error": "internal"}
 
     def _index(self, params: dict[str, Any]) -> dict[str, Any]:
-        job = {k: params[k] for k in _INDEX_FIELDS if k in params}
-        missing = [k for k in ("scope", "source_id", "text") if k not in job]
-        if missing:
-            raise ValueError(f"missing {', '.join(missing)}")
-        self.store.check_index_job(**job)  # a ValueError is the caller's; one from indexing itself is ours
+        job = dict(params)
+        self.store.check_index_job(job)  # the RAW request: an unknown or misspelled field is refused, not dropped
+        # (a ValueError above is the caller's; one from indexing itself is ours)
         try:
             return self.store.index_record(**job)
         except ValueError as exc:
@@ -568,8 +563,7 @@ class MemoryIndexer:
             job = json.loads(raw)
             if not isinstance(job, dict):
                 raise ValueError("job is not an object")
-            job = {k: job[k] for k in _INDEX_FIELDS if k in job}
-            self.store.check_index_job(**job)
+            self.store.check_index_job(job)  # the RAW entry: an unknown or misspelled field is malformed
         except (ValueError, TypeError, KeyError, RecursionError, UnicodeDecodeError) as exc:
             self.dropped += 1
             logger.warning("dropped a malformed memory job: %s", type(exc).__name__)

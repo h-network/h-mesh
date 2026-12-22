@@ -456,8 +456,8 @@ class SocketPathTests(IndexerCase):
 
 class QueueTests(IndexerCase):
     def indexed(self, scope, source_id):
-        return self.r.exists(self.indexer.store.dedup_key(scope, source_id)) and \
-            not self.r.get(self.indexer.store.dedup_key(scope, source_id)).startswith(b"pending:")
+        marker = self.r.get(self.indexer.store.dedup_key(scope, source_id))  # one read: it can expire between two
+        return marker is not None and not marker.startswith(b"pending:")
 
     def pending(self):
         info = self.r.xpending(queue_key(self.pod, self.tenant), GROUP)
@@ -665,6 +665,30 @@ class QueueTests(IndexerCase):
             with self.subTest(fields=fields), patch.object(self.indexer.store, "index_record", side_effect=AssertionError("must not be reached")):
                 self.assertEqual(self.indexer._process(fields), "dropped")
         self.assertEqual(self.indexer.dropped, 8)
+
+    def test_an_unknown_or_misspelled_field_and_unencodable_text_are_refused_not_silently_accepted(self):
+        self.start()
+        base = dict(scope="agent", agent="bob", source_id="s1", text="hello world")
+        for change in (
+            dict(ttl_second=60), dict(contxt="main"), dict(extra=1), dict(text="a \ud800 b"),
+            dict(pairs=[{"role": "user", "content": "x\udfff"}]), dict(ttl_seconds=315_360_001),
+        ):
+            with self.subTest(change=change):
+                reply = self.client.call("index", **{**base, **change})
+                self.assertEqual((reply["ok"], reply["error"]), (False, "invalid"), change)
+        self.assertEqual(self.client.stats({"scope": "agent", "agent": "bob"})["records"], 0)
+        self.assertEqual(self.client.index(**base)["indexed"], True)  # the same job without the typo is fine
+
+    def test_a_queue_entry_with_an_unknown_field_or_unencodable_text_is_dropped_for_good(self):
+        for job in (
+            {"scope": "office", "source_id": "x", "text": "t", "ttl_second": 60},
+            {"scope": "office", "source_id": "x", "text": "a \ud800 b"},
+            {"scope": "office", "source_id": "x", "text": "ok", "pairs": [{"role": "user", "content": "\udfff"}]},
+            {"scope": "office", "source_id": "x", "text": "ok", "ttl_seconds": 10 ** 11},
+        ):
+            with self.subTest(job=job), patch.object(self.indexer.store, "index_record", side_effect=AssertionError("must not be reached")):
+                self.assertEqual(self.indexer._process({b"job": json.dumps(job).encode()}), "dropped")
+        self.assertEqual(self.indexer.dropped, 4)
 
     def test_the_pending_cursor_rotates_so_a_full_slice_of_failing_jobs_cannot_starve_the_next(self):
         key = queue_key(self.pod, self.tenant)
