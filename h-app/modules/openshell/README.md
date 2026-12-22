@@ -85,7 +85,7 @@ local provider endpoint) whenever setting a custom policy, for example:
   "network_allow": {
     "inference": {
       "endpoints": [
-        {"host": "api.anthropic.com", "port": 443, "protocol": "https"}
+        {"host": "api.anthropic.com", "port": 443}
       ],
       "binaries": ["/**"]
     }
@@ -93,14 +93,18 @@ local provider endpoint) whenever setting a custom policy, for example:
 }
 ```
 
-Each entry in `network_allow` accepts either the legacy list of endpoint dicts
-or a rule object `{"endpoints": [...], "binaries": [...]}` (where each binary
-entry is a path string like `"/usr/bin/curl"` or `"/**"`, or `{"path": "..."}`).
-On **OpenShell v0.1.12+**, Landlock/netfilter rejects outbound connections with
+Omit `protocol` on port-443 HTTPS endpoints for L4 TLS passthrough (OpenShell
+v0.1.12 rejects `protocol: "https"` as unknown; use `protocol: "rest"` only
+when L7 HTTP/REST inspection is intended). Each entry in `network_allow`
+accepts either the legacy list of endpoint dicts or a rule object
+`{"endpoints": [...], "binaries": [...]}` (where each binary entry is a path
+string like `"/usr/bin/curl"` or `"/**"`, or `{"path": "..."}`). On
+**OpenShell v0.1.12+**, Landlock/netfilter rejects outbound connections with
 `EACCES` unless `binaries` is populated on the matching `NetworkPolicyRule`.
-For a plaintext **local HTTP provider** on v0.1.12, specify a hostname together
-with `protocol: "rest"`, `tls: "NETWORK_TLS_MODE_SKIP"`, `allowed_ips`, and
-`binaries`:
+For a plaintext **local HTTP provider** on v0.1.12 (with the OpenShell `0.1.x`
+SDK, which exposes the `NETWORK_TLS_MODE_SKIP` enum value on `NetworkEndpoint.tls`),
+specify a hostname together with `protocol: "rest"`,
+`tls: "NETWORK_TLS_MODE_SKIP"`, `allowed_ips`, and `binaries`:
 
 ```json
 {

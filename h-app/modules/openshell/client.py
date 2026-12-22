@@ -295,10 +295,58 @@ class OpenShellClient:
             raise OpenShellUnavailable(f"create_sandbox({name!r}) failed: {exc}") from exc
 
     @staticmethod
-    def _parse_network_rule(rule_name: object, rule_spec: object) -> sandbox_pb2.NetworkPolicyRule:
-        if not isinstance(rule_name, str) or not rule_name.strip():
-            raise ValueError(f"create_sandbox: network_allow rule name must be a non-empty string: {rule_name!r}")
+    def _validate_clean_text(value: object, label: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{label} must be a non-empty string")
+        if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in value):
+            raise ValueError(f"{label} must not contain control characters")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"{label} must be valid UTF-8 text") from exc
+        return value
 
+    @staticmethod
+    def _validate_endpoint(rule_name: str, idx: int, endpoint: object) -> sandbox_pb2.NetworkEndpoint:
+        prefix_label = f"create_sandbox: network_allow[{rule_name!r}].endpoints[{idx}]"
+        if not isinstance(endpoint, Mapping):
+            raise ValueError(f"{prefix_label} must be a dict")
+        for key, val in endpoint.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError(f"{prefix_label} keys must be non-empty strings")
+            field_label = f"{prefix_label}.{key}"
+            if val is None:
+                raise ValueError(f"{field_label} must not be null")
+            if key == "port":
+                if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= 65535):
+                    raise ValueError(f"{field_label} must be an integer between 1 and 65535")
+            elif key == "ports":
+                if not isinstance(val, (list, tuple)):
+                    raise ValueError(f"{field_label} must be a list of integers between 1 and 65535")
+                for p_idx, port_val in enumerate(val):
+                    if isinstance(port_val, bool) or not isinstance(port_val, int) or not (1 <= port_val <= 65535):
+                        raise ValueError(f"{field_label}[{p_idx}] must be an integer between 1 and 65535")
+            elif key == "allowed_ips":
+                if not isinstance(val, (list, tuple)):
+                    raise ValueError(f"{field_label} must be a list of IP/CIDR strings")
+                for ip_idx, ip_val in enumerate(val):
+                    OpenShellClient._validate_clean_text(ip_val, f"{field_label}[{ip_idx}]")
+            elif isinstance(val, str):
+                OpenShellClient._validate_clean_text(val, field_label)
+            elif isinstance(val, (list, tuple)):
+                for item_idx, item in enumerate(val):
+                    if isinstance(item, str):
+                        OpenShellClient._validate_clean_text(item, f"{field_label}[{item_idx}]")
+        try:
+            return sandbox_pb2.NetworkEndpoint(**endpoint)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"create_sandbox: invalid network_allow[{rule_name!r}].endpoints[{idx}]: {exc}") from exc
+
+    @staticmethod
+    def _parse_network_rule(rule_name: object, rule_spec: object) -> sandbox_pb2.NetworkPolicyRule:
+        rule_name = OpenShellClient._validate_clean_text(rule_name, "create_sandbox: network_allow rule name")
+
+        has_binaries_key = False
         raw_binaries: object = None
         if isinstance(rule_spec, Mapping):
             unknown = set(rule_spec.keys()) - {"endpoints", "binaries"}
@@ -312,8 +360,10 @@ class OpenShellClient:
                     f"create_sandbox: network_allow[{rule_name!r}] dict must include 'endpoints'"
                 )
             raw_endpoints = rule_spec["endpoints"]
-            raw_binaries = rule_spec.get("binaries")
-        elif isinstance(rule_spec, Sequence) and not isinstance(rule_spec, (str, bytes, bytearray)):
+            if "binaries" in rule_spec:
+                has_binaries_key = True
+                raw_binaries = rule_spec["binaries"]
+        elif isinstance(rule_spec, (list, tuple)):
             raw_endpoints = rule_spec
         else:
             raise ValueError(
@@ -321,49 +371,36 @@ class OpenShellClient:
                 "or a dict with 'endpoints' and optional 'binaries'"
             )
 
-        if not isinstance(raw_endpoints, Sequence) or isinstance(raw_endpoints, (str, bytes, bytearray)):
+        if not isinstance(raw_endpoints, (list, tuple)):
             raise ValueError(
                 f"create_sandbox: network_allow[{rule_name!r}] 'endpoints' must be a list of endpoint dicts"
             )
-        endpoints: list[sandbox_pb2.NetworkEndpoint] = []
-        for idx, endpoint in enumerate(raw_endpoints):
-            if not isinstance(endpoint, Mapping):
-                raise ValueError(
-                    f"create_sandbox: network_allow[{rule_name!r}].endpoints[{idx}] must be a dict"
-                )
-            try:
-                endpoints.append(sandbox_pb2.NetworkEndpoint(**endpoint))
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"create_sandbox: invalid network_allow[{rule_name!r}].endpoints[{idx}]: {exc}"
-                ) from exc
+        endpoints = [
+            OpenShellClient._validate_endpoint(rule_name, idx, endpoint)
+            for idx, endpoint in enumerate(raw_endpoints)
+        ]
 
         rule_kwargs: dict[str, object] = {"name": rule_name, "endpoints": endpoints}
-        if raw_binaries is not None:
-            if not isinstance(raw_binaries, Sequence) or isinstance(raw_binaries, (str, bytes, bytearray)):
+        if has_binaries_key:
+            if not isinstance(raw_binaries, (list, tuple)):
                 raise ValueError(
                     f"create_sandbox: network_allow[{rule_name!r}] 'binaries' must be a list of paths or dicts"
                 )
             binary_paths: list[str] = []
             for idx, entry in enumerate(raw_binaries):
+                bin_label = f"create_sandbox: network_allow[{rule_name!r}].binaries[{idx}]"
                 if isinstance(entry, str):
-                    path = entry
+                    path = OpenShellClient._validate_clean_text(entry, f"{bin_label} path")
                 elif isinstance(entry, Mapping):
                     unknown_bin = set(entry.keys()) - {"path"}
-                    if unknown_bin or "path" not in entry or not isinstance(entry["path"], str):
+                    if unknown_bin or "path" not in entry:
                         raise ValueError(
-                            f"create_sandbox: network_allow[{rule_name!r}].binaries[{idx}] "
-                            "must be a path string or {'path': '<binary-path>'}"
+                            f"{bin_label} must be a path string or {{'path': '<binary-path>'}}"
                         )
-                    path = entry["path"]
+                    path = OpenShellClient._validate_clean_text(entry["path"], f"{bin_label}.path")
                 else:
                     raise ValueError(
-                        f"create_sandbox: network_allow[{rule_name!r}].binaries[{idx}] "
-                        "must be a path string or {'path': '<binary-path>'}"
-                    )
-                if not path.strip() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
-                    raise ValueError(
-                        f"create_sandbox: network_allow[{rule_name!r}].binaries[{idx}] path must be non-empty printable text"
+                        f"{bin_label} must be a path string or {{'path': '<binary-path>'}}"
                     )
                 binary_paths.append(path)
 
