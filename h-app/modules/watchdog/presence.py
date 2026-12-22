@@ -4,12 +4,18 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from core.keys import prefix
+from lib.presence_events import publish_presence_transition
 
 
 def _text(value) -> str | None:
     if value is None:
         return None
-    return value.decode() if isinstance(value, bytes) else str(value)
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return str(value)
 
 
 def _timestamp(value) -> datetime | None:
@@ -107,11 +113,23 @@ class PresenceSampler:
             key = prefix(self.pod, self.tenant, agent, "presence")
             existing_raw = self.r.hgetall(key)
             existing = {_text(field): _text(value) for field, value in existing_raw.items()}
-            if existing.get("state") == state and existing.get("since"):
+            previous_state = existing.get("state") or None
+            if previous_state == state and existing.get("since"):
                 since = existing["since"]
             else:
                 since = _format(entered)
             self.r.hset(
                 key,
                 mapping={"state": state, "since": since, "last_activity": last_text},
+            )
+            publish_presence_transition(
+                self.r,
+                pod=self.pod,
+                tenant=self.tenant,
+                agent=agent,
+                state=state,
+                previous_state=previous_state,
+                since=since,
+                last_activity=last_text,
+                ts=_format(now),
             )

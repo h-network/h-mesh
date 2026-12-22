@@ -672,8 +672,9 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual(events[2]["tool"], "Bash")
         self.assertEqual(events[-1]["usage"], {"input_tokens": 3, "output_tokens": 2})
         office = self.office_events()
-        self.assertEqual([e["event"] for e in office], ["run"] * 6)
-        self.assertEqual([e["type"] for e in office], [e["type"] for e in events])
+        self.assertEqual([e["event"] for e in office], ["presence", *(["run"] * 6), "presence"])
+        self.assertEqual((office[0]["state"], office[-1]["state"]), ("working", "idle"))
+        self.assertEqual([e["type"] for e in office[1:-1]], [e["type"] for e in events])
 
     def test_a_failed_run_publishes_run_failed_and_still_dead_letters(self):
         fake_h_agent.configure(self.bin, exit=1, terminal="failed")
@@ -839,7 +840,14 @@ class HeadlessPortTests(unittest.TestCase):
 
     def assert_failed_run(self, expected_terminal, *, code=None):
         self.assertEqual([e["type"] for e in self.terminals()], [expected_terminal])
-        self.assertEqual([e["type"] for e in self.office_events() if e["type"] in ("run.completed", "run.failed", "run.cancelled")], [expected_terminal])
+        self.assertEqual(
+            [
+                e["type"]
+                for e in self.office_events()
+                if e.get("event") != "presence" and e["type"] in ("run.completed", "run.failed", "run.cancelled")
+            ],
+            [expected_terminal],
+        )
         self.assertEqual(self.memory().read_turns("ctx-a"), [])
         self.assert_only_failure_notice()
         self.assertEqual(self.dead(), 1)

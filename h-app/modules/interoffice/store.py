@@ -197,6 +197,28 @@ class Store:
     def reset_cursor(self, office: Office) -> None:
         self.r.hdel(self.cursor_key, office.name)
 
+    def reset_stale_cursor(self, office: Office, stale: str) -> bool:
+        """Drop `stale` as the committed cursor, but only while it is still the committed one.
+
+        The peer said (410 Gone) its mailbox no longer reaches back to it. A
+        cursor that advanced meanwhile, or a cooperation that changed, is left
+        alone. The seen-ledger is untouched, so entries the peer still retains
+        and this office already admitted are recognised when they replay.
+        """
+        with self.r.pipeline() as pipe:
+            while True:
+                try:
+                    pipe.watch(self.offices_key, self.tokens_key, self.cursor_key)
+                    if not self.current(office, pipe=pipe) or text(pipe.hget(self.cursor_key, office.name)) != stale:
+                        pipe.unwatch()
+                        return False
+                    pipe.multi()
+                    pipe.hdel(self.cursor_key, office.name)
+                    pipe.execute()
+                    return True
+                except WatchError:
+                    continue
+
     def checkpoint(self, office: Office, cursor: str) -> bool:
         """Never let an old worker restore a cursor after credentials rotate."""
         order = cursor_order(cursor)

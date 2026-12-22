@@ -25,7 +25,7 @@ ACCOUNT_CLIS = ("claude", "codex", "grok", "agy")
 OPERATOR_OFFICE_GRANTS = (
     "overview", "agents_read", "agents_admin", "providers",
     "board_read", "board_write", "documents", "usage",
-    "alerts", "messages_feed", "broadcast", "offices", "coops",
+    "alerts", "messages_feed", "events_stream", "deliveries", "broadcast", "offices", "coops",
     "terminal_watch",
 )
 OPERATOR_TARGET_GRANTS = {

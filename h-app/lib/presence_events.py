@@ -1,0 +1,68 @@
+"""Best-effort publisher for low-volume presence transitions onto the office events stream."""
+
+from __future__ import annotations
+
+import json
+
+from core.keys import prefix
+
+PRESENCE_EVENTS_MAXLEN = 1000
+EVENTS_RESOURCE = "events"
+
+
+def decode_presence_state(raw: object) -> str | None:
+    """Decode a stored presence state value cleanly; invalid UTF-8 or empty -> None."""
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    else:
+        text = str(raw)
+    return text or None
+
+
+def publish_presence_transition(
+    r,
+    *,
+    pod: str,
+    tenant: str,
+    agent: str,
+    state: str,
+    previous_state: str | None,
+    since: str,
+    last_activity: str,
+    ts: str,
+) -> bool:
+    """Emit one ``event: presence`` record onto the office ``events`` stream on state change.
+
+    Strictly transition-only: steady-state heartbeats (``state == previous_state``)
+    do not write to Redis and return ``False``.
+
+    Advisory / best-effort: any exception during stream publication is caught so
+    watchdog polling and headless/openshell delivery are never disrupted.
+    """
+    prev = decode_presence_state(previous_state)
+    if not isinstance(state, str) or not state or state == prev:
+        return False
+    payload = {
+        "event": "presence",
+        "agent": agent,
+        "state": state,
+        "previous_state": prev,
+        "since": since,
+        "last_activity": last_activity,
+        "ts": ts,
+    }
+    try:
+        r.xadd(
+            prefix(pod, tenant, resource=EVENTS_RESOURCE),
+            {"data": json.dumps(payload, separators=(",", ":"))},
+            maxlen=PRESENCE_EVENTS_MAXLEN,
+            approximate=True,
+        )
+        return True
+    except Exception:
+        return False
