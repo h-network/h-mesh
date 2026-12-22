@@ -368,39 +368,63 @@ def resolve_claude_profile_env(
 
     - Default account (``None``, ``""``, ``"default"``): omits ``AGENT_ACCOUNT``
       and config-dir overrides, returning ``CLAUDE_CODE_OAUTH_TOKEN`` only when
-      ``CLAUDE_OAUTH_TOKEN_DEFAULT`` is non-empty.
+      ``cli in (None, "claude")`` and ``CLAUDE_OAUTH_TOKEN_DEFAULT`` is non-empty.
+    - ``cli == "agy"``: always returns ``{}`` (native default only).
     - Named private account (``cli`` in ``claude|codex|grok``, validated
       :func:`private_account_dir` exists, ``not has_local_provider``, and no
-      explicit ``CLAUDE_OAUTH_TOKEN_<PROFILE>`` override): returns
+      explicit ``CLAUDE_OAUTH_TOKEN_<PROFILE>`` override for ``claude``): returns
       ``{"AGENT_ACCOUNT": profile}`` ONLY so ``h-agent`` uses its native private
       account directory and ``.h-agent-token``.
-    - Otherwise (legacy ``~/.<cli>-<profile>``, ``cli`` omitted/``agy``,
-      ``has_local_provider=True``, or explicit ``CLAUDE_OAUTH_TOKEN_<PROFILE>``):
-      omits ``AGENT_ACCOUNT`` and returns resolved config-dir overrides
-      (``CLAUDE_CONFIG_DIR``, ``CODEX_HOME``, and ``GROK_HOME`` when
-      ``cli == "grok"``) plus optional ``CLAUDE_CODE_OAUTH_TOKEN``.
+    - Otherwise (legacy ``~/.<cli>-<profile>``, ``has_local_provider=True``, or
+      explicit ``CLAUDE_OAUTH_TOKEN_<PROFILE>``): omits ``AGENT_ACCOUNT`` and
+      scopes config-dir overrides strictly to ``cli`` (``CLAUDE_CONFIG_DIR`` +
+      optional ``CLAUDE_CODE_OAUTH_TOKEN`` for ``claude``; ``CODEX_HOME`` only
+      for ``codex``; ``GROK_HOME`` only for ``grok``; or backward-compatible
+      ``CLAUDE_CONFIG_DIR`` + ``CODEX_HOME`` + optional token when ``cli is None``).
     """
+    if cli == "agy":
+        return {}
+
     env_src = os.environ if environ is None else environ
     token_suffix = "DEFAULT" if is_default_profile(profile) else profile.upper().replace("-", "_")
     token = env_src.get(f"CLAUDE_OAUTH_TOKEN_{token_suffix}")
 
     if is_default_profile(profile):
-        return {"CLAUDE_CODE_OAUTH_TOKEN": token} if token else {}
+        if cli in (None, "claude") and token:
+            return {"CLAUDE_CODE_OAUTH_TOKEN": token}
+        return {}
+
+    claude_token_override = bool(token) if cli in (None, "claude") else False
 
     if (
         cli in _SUPPORTED_CLIS
         and not has_local_provider
-        and not token
+        and not claude_token_override
         and private_account_dir(cli, profile, home_dir=home_dir, environ=environ) is not None
     ):
         return {"AGENT_ACCOUNT": profile}
 
-    env: dict[str, str] = {
-        "CLAUDE_CONFIG_DIR": str(cli_config_dir("claude", profile, home_dir=home_dir, environ=environ)),
-        "CODEX_HOME": str(cli_config_dir("codex", profile, home_dir=home_dir, environ=environ)),
-    }
+    if cli == "claude":
+        env: dict[str, str] = {
+            "CLAUDE_CONFIG_DIR": str(cli_config_dir("claude", profile, home_dir=home_dir, environ=environ)),
+        }
+        if token:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+        return env
+    if cli == "codex":
+        return {
+            "CODEX_HOME": str(cli_config_dir("codex", profile, home_dir=home_dir, environ=environ)),
+        }
     if cli == "grok":
-        env["GROK_HOME"] = str(cli_config_dir("grok", profile, home_dir=home_dir, environ=environ))
-    if token:
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-    return env
+        return {
+            "GROK_HOME": str(cli_config_dir("grok", profile, home_dir=home_dir, environ=environ)),
+        }
+    if cli is None:
+        env = {
+            "CLAUDE_CONFIG_DIR": str(cli_config_dir("claude", profile, home_dir=home_dir, environ=environ)),
+            "CODEX_HOME": str(cli_config_dir("codex", profile, home_dir=home_dir, environ=environ)),
+        }
+        if token:
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+        return env
+    return {}

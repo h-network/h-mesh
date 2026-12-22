@@ -551,7 +551,7 @@ class HeadlessPortTests(unittest.TestCase):
         (call,) = self.calls()
         self.assertEqual(call["env"]["AGENT_NAME"], "bob")
         self.assertEqual(call["env"]["CLAUDE_CONFIG_DIR"], f"{profile_home}/.claude-work")
-        self.assertEqual(call["env"]["CODEX_HOME"], f"{profile_home}/.codex-work")
+        self.assertNotIn("CODEX_HOME", call["env"])
         self.assertEqual(call["env"]["CLAUDE_CODE_OAUTH_TOKEN"], "tok-work")
         self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(self.workdir))
         self.assertTrue(self.workdir.is_dir())

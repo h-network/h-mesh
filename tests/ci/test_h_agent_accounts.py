@@ -192,12 +192,16 @@ def test_resolve_claude_profile_env_conflict_free_matrix(tmp_path):
     priv_grok = _make_private(home / ".config", "grok", "work")
     clean_env = {"HOME": str(home)}
 
-    # 1. Default profile omits AGENT_ACCOUNT & config dirs; emits token only when DEFAULT token set
+    # 1. Default profile omits AGENT_ACCOUNT & config dirs; emits token only for claude / cli=None
     for prof in (None, "", "default"):
         assert resolve_claude_profile_env(prof, home_dir=str(home), cli="claude", environ=clean_env) == {}
         assert resolve_claude_profile_env(
             prof, home_dir=str(home), cli="claude", environ={**clean_env, "CLAUDE_OAUTH_TOKEN_DEFAULT": "tok-def"}
         ) == {"CLAUDE_CODE_OAUTH_TOKEN": "tok-def"}
+        for non_claude in ("codex", "grok", "agy"):
+            assert resolve_claude_profile_env(
+                prof, home_dir=str(home), cli=non_claude, environ={**clean_env, "CLAUDE_OAUTH_TOKEN_DEFAULT": "tok-def"}
+            ) == {}
 
     # 2. Named private account without local provider & without explicit OAuth token -> AGENT_ACCOUNT ONLY
     for cli in ("claude", "codex", "grok"):
@@ -206,21 +210,37 @@ def test_resolve_claude_profile_env_conflict_free_matrix(tmp_path):
         for conflicting in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "CLAUDE_CODE_OAUTH_TOKEN"):
             assert conflicting not in res
 
-    # 3. Named private account WITH local provider -> omits AGENT_ACCOUNT, sets resolved private dir(s)
+    # agy always returns {} (native default only, even for a named profile)
+    assert resolve_claude_profile_env("work", home_dir=str(home), cli="agy", environ=clean_env) == {}
+    assert resolve_claude_profile_env(
+        "work", home_dir=str(home), cli="agy", environ={**clean_env, "CLAUDE_OAUTH_TOKEN_WORK": "sk-explicit-work"}
+    ) == {}
+
+    # 3. Named private account WITH local provider -> omits AGENT_ACCOUNT, emits ONLY the hired CLI's dir
     res_prov = resolve_claude_profile_env(
         "work", home_dir=str(home), cli="claude", has_local_provider=True, environ=clean_env
     )
-    assert "AGENT_ACCOUNT" not in res_prov
-    assert res_prov["CLAUDE_CONFIG_DIR"] == str(priv_claude)
-    assert res_prov["CODEX_HOME"] == str(priv_codex)
+    assert res_prov == {"CLAUDE_CONFIG_DIR": str(priv_claude)}
+
+    res_codex_prov = resolve_claude_profile_env(
+        "work",
+        home_dir=str(home),
+        cli="codex",
+        has_local_provider=True,
+        environ={**clean_env, "CLAUDE_OAUTH_TOKEN_WORK": "sk-explicit-work"},
+    )
+    assert res_codex_prov == {"CODEX_HOME": str(priv_codex)}
 
     res_grok_prov = resolve_claude_profile_env(
-        "work", home_dir=str(home), cli="grok", has_local_provider=True, environ=clean_env
+        "work",
+        home_dir=str(home),
+        cli="grok",
+        has_local_provider=True,
+        environ={**clean_env, "CLAUDE_OAUTH_TOKEN_WORK": "sk-explicit-work"},
     )
-    assert "AGENT_ACCOUNT" not in res_grok_prov
-    assert res_grok_prov["GROK_HOME"] == str(priv_grok)
+    assert res_grok_prov == {"GROK_HOME": str(priv_grok)}
 
-    # 4. Named private account WITH explicit CLAUDE_OAUTH_TOKEN_WORK -> omits AGENT_ACCOUNT
+    # 4. Named private account WITH explicit CLAUDE_OAUTH_TOKEN_WORK -> omits AGENT_ACCOUNT for claude ONLY
     res_tok = resolve_claude_profile_env(
         "work",
         home_dir=str(home),
@@ -228,20 +248,39 @@ def test_resolve_claude_profile_env_conflict_free_matrix(tmp_path):
         has_local_provider=False,
         environ={**clean_env, "CLAUDE_OAUTH_TOKEN_WORK": "sk-explicit-work"},
     )
-    assert "AGENT_ACCOUNT" not in res_tok
-    assert res_tok["CLAUDE_CONFIG_DIR"] == str(priv_claude)
-    assert res_tok["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-explicit-work"
-
-    # 5. Legacy named profile (no private dir) -> omits AGENT_ACCOUNT, points to ~/.<cli>-<profile>
-    res_legacy = resolve_claude_profile_env(
-        "legacy", home_dir=str(home), cli="claude", has_local_provider=False, environ=clean_env
-    )
-    assert res_legacy == {
-        "CLAUDE_CONFIG_DIR": str(home / ".claude-legacy"),
-        "CODEX_HOME": str(home / ".codex-legacy"),
+    assert res_tok == {
+        "CLAUDE_CONFIG_DIR": str(priv_claude),
+        "CLAUDE_CODE_OAUTH_TOKEN": "sk-explicit-work",
     }
+    # Claude token override must NOT suppress codex/grok private AGENT_ACCOUNT or inject CLAUDE_CODE_OAUTH_TOKEN
+    assert resolve_claude_profile_env(
+        "work",
+        home_dir=str(home),
+        cli="codex",
+        has_local_provider=False,
+        environ={**clean_env, "CLAUDE_OAUTH_TOKEN_WORK": "sk-explicit-work"},
+    ) == {"AGENT_ACCOUNT": "work"}
 
-    # 6. Backward-compatible call with cli=None omits AGENT_ACCOUNT
+    # 5. Legacy named profile (no private dir) -> scoped strictly to the hired CLI
+    assert resolve_claude_profile_env(
+        "legacy", home_dir=str(home), cli="claude", has_local_provider=False, environ=clean_env
+    ) == {"CLAUDE_CONFIG_DIR": str(home / ".claude-legacy")}
+    assert resolve_claude_profile_env(
+        "legacy",
+        home_dir=str(home),
+        cli="codex",
+        has_local_provider=False,
+        environ={**clean_env, "CLAUDE_OAUTH_TOKEN_LEGACY": "sk-legacy"},
+    ) == {"CODEX_HOME": str(home / ".codex-legacy")}
+    assert resolve_claude_profile_env(
+        "legacy",
+        home_dir=str(home),
+        cli="grok",
+        has_local_provider=False,
+        environ={**clean_env, "CLAUDE_OAUTH_TOKEN_LEGACY": "sk-legacy"},
+    ) == {"GROK_HOME": str(home / ".grok-legacy")}
+
+    # 6. Backward-compatible call with cli=None preserves CLAUDE_CONFIG_DIR + CODEX_HOME
     res_compat = resolve_claude_profile_env("legacy", home_dir=str(home), environ=clean_env)
     assert res_compat == {
         "CLAUDE_CONFIG_DIR": str(home / ".claude-legacy"),
@@ -656,3 +695,61 @@ def test_bootstrap_login_sh_prefers_h_agent_account_login_with_legacy_fallback(t
 
     r_too_long = run_login(["claude", "a" * 256], "modern")
     assert r_too_long.returncode == 2
+
+
+def test_write_agent_guide_and_seed_profile_dirs_scoped_to_hired_cli(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    xdg = home / ".config"
+
+    # Seed private defaults for both claude and codex so seeding would create legacy dirs
+    # if cross-CLI seeding ran!
+    priv_claude_def = _make_private(xdg, "claude", "default")
+    (priv_claude_def / "settings.json").write_text('{"theme":"dark"}\n', encoding="utf-8")
+    (priv_claude_def / ".claude.json").write_text('{"hasCompletedOnboarding":true}\n', encoding="utf-8")
+    priv_codex_def = _make_private(xdg, "codex", "default")
+    (priv_codex_def / "config.toml").write_text('approval_policy = "never"\n', encoding="utf-8")
+
+    # Named private accounts exist only for their own CLIs (claude/work and codex/ops)
+    priv_claude_work = _make_private(xdg, "claude", "work")
+    priv_codex_ops = _make_private(xdg, "codex", "ops")
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("H_MESH_STATE_DIR", str(tmp_path / "state"))
+
+    # 1. Hiring claude with profile="work" must NOT create ~/.codex-work or pollute codex accounts
+    carol_cwd = tmp_path / "carol"
+    carol_cwd.mkdir()
+    tmux_ops.write_agent_guide(str(carol_cwd), "carol", cli="claude", profile="work")
+
+    assert (priv_claude_work / ".claude.json").is_file()
+    assert (priv_claude_work / "scripts" / "statusline.py").is_file()
+    assert not (home / ".codex-work").exists()
+    assert not (home / ".gemini").exists()
+    assert list_cli_accounts("codex", home_dir=home, environ={"HOME": str(home)}) == ["default", "ops"]
+    assert list_cli_accounts("claude", home_dir=home, environ={"HOME": str(home)}) == ["default", "work"]
+
+    # 2. Hiring codex with profile="ops" must NOT create ~/.claude-ops or pollute claude accounts
+    dave_cwd = tmp_path / "dave"
+    dave_cwd.mkdir()
+    tmux_ops.write_agent_guide(str(dave_cwd), "dave", cli="codex", profile="ops")
+
+    assert (priv_codex_ops / "config.toml").is_file()
+    assert not (home / ".claude-ops").exists()
+    assert list_cli_accounts("claude", home_dir=home, environ={"HOME": str(home)}) == ["default", "work"]
+    assert list_cli_accounts("codex", home_dir=home, environ={"HOME": str(home)}) == ["default", "ops"]
+
+    # 3. Hiring grok or agy with a profile creates neither ~/.claude-* nor ~/.codex-*
+    for other_cli in ("grok", "agy"):
+        other_cwd = tmp_path / f"agent-{other_cli}"
+        other_cwd.mkdir()
+        assert tmux_ops._seed_profile_dirs("extraprof", cli=other_cli) == set()
+        tmux_ops.write_agent_guide(str(other_cwd), f"agent-{other_cli}", cli=other_cli, profile="extraprof")
+        assert not (home / ".claude-extraprof").exists()
+        assert not (home / ".codex-extraprof").exists()
+
+    # 4. Backward compatibility: _seed_profile_dirs("compat") with cli=None still seeds both
+    assert tmux_ops._seed_profile_dirs("compat") == set()
+    assert (home / ".claude-compat" / "settings.json").is_file()
+    assert (home / ".codex-compat" / "config.toml").is_file()

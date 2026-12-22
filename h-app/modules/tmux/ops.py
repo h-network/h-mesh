@@ -1065,11 +1065,17 @@ def _seed_profile_from_private_default(cli: str, priv_src: Path, dst_dir: Path) 
         return False
 
 
-def _seed_profile_dirs(profile: str | None) -> set[str]:
+def _seed_profile_dirs(profile: str | None, *, cli: str | None = None) -> set[str]:
     """Populate a profiled CLI's config dir from the image's defaults.
 
     ⚠ **Unprofiled agents need nothing** — they read `~/.claude` (or h-agent's
     private default dir) directly, which the image already ships populated.
+
+    When ``cli`` is ``"claude"`` or ``"codex"``, only that CLI's config dir is
+    seeded (preventing cross-CLI legacy directories like ``~/.codex-work`` from
+    being created during a Claude hire). When ``cli`` is ``"agy"`` or ``"grok"``
+    (or another non-seeded CLI), seeding is skipped cleanly. When ``cli is None``,
+    both ``("claude", "codex")`` are seeded for backward compatibility.
 
     Destination directories and symlinks are validated BEFORE any write or
     ``seedProfile`` invocation. When ``h-agent``'s private default dir is active
@@ -1085,6 +1091,13 @@ def _seed_profile_dirs(profile: str | None) -> set[str]:
     Never raises: a missing `seedProfile` means an older base, and an agent that
     starts against an unseeded dir is a visible failure, not a silent one.
     """
+    if cli is None:
+        target_clis: tuple[str, ...] = ("claude", "codex")
+    elif cli in ("claude", "codex"):
+        target_clis = (cli,)
+    else:
+        return set()
+
     if is_default_profile(profile):
         return set()
     if not _SAFE_PROFILE_RE.fullmatch(profile) or ".." in profile:
@@ -1092,40 +1105,40 @@ def _seed_profile_dirs(profile: str | None) -> set[str]:
             log_record("tmux", "error", reason=f"refusing unsafe profile name: {profile!r}")
         except Exception:
             pass
-        return {"claude", "codex"}
+        return set(target_clis)
     failed: set[str] = set()
     seed_profile_missing = False
-    for cli in ("claude", "codex"):
-        dst_dir = cli_config_dir(cli, profile)
-        if not _validate_profile_dst_dir(cli, dst_dir):
+    for target_cli in target_clis:
+        dst_dir = cli_config_dir(target_cli, profile)
+        if not _validate_profile_dst_dir(target_cli, dst_dir):
             try:
                 log_record(
                     "tmux", "error",
-                    reason=f"refusing unsafe profile destination for {cli} {profile}: {dst_dir}",
+                    reason=f"refusing unsafe profile destination for {target_cli} {profile}: {dst_dir}",
                 )
             except Exception:
                 pass
-            failed.add(cli)
+            failed.add(target_cli)
             continue
-        priv_src = private_default_dir(cli)
+        priv_src = private_default_dir(target_cli)
         if priv_src is not None:
-            if not _seed_profile_from_private_default(cli, priv_src, dst_dir):
-                failed.add(cli)
+            if not _seed_profile_from_private_default(target_cli, priv_src, dst_dir):
+                failed.add(target_cli)
             continue
-        if private_account_dir(cli, profile) is not None:
+        if private_account_dir(target_cli, profile) is not None:
             continue
         if seed_profile_missing:
             continue
         try:
             result = subprocess.run(
-                ["seedProfile", cli, profile],
+                ["seedProfile", target_cli, profile],
                 capture_output=True, text=True, timeout=30,
             )
             if result.returncode != 0:
                 try:
                     log_record(
                         "tmux", "error",
-                        reason=f"seedProfile {cli} {profile} exited {result.returncode}: "
+                        reason=f"seedProfile {target_cli} {profile} exited {result.returncode}: "
                                f"{(result.stderr or '').strip()[:200]}",
                     )
                 except Exception:
@@ -1142,7 +1155,7 @@ def _seed_profile_dirs(profile: str | None) -> set[str]:
         except Exception as exc:
             try:
                 log_record("tmux", "error",
-                           reason=f"seedProfile {cli} {profile} failed: {exc}")
+                           reason=f"seedProfile {target_cli} {profile} failed: {exc}")
             except Exception:
                 pass
     return failed
@@ -1598,13 +1611,14 @@ def write_agent_guide(
             # below CREATE `<dir>/.claude.json`, so running them first leaves a file
             # carrying trust and no `hasCompletedOnboarding` — which seedProfile then
             # declines to touch, and the picker returns. Seed first, always.
-            failed_seeds = _seed_profile_dirs(profile)
+            failed_seeds = _seed_profile_dirs(profile, cli=cli)
 
-            if "claude" not in failed_seeds:
+            if cli in (None, "claude") and "claude" not in failed_seeds:
                 ensure_claude_project_trusted(cwd, profile=profile)
-            if "codex" not in failed_seeds:
+            if cli in (None, "codex") and "codex" not in failed_seeds:
                 ensure_codex_project_trusted(cwd, profile=profile)
-            ensure_agy_project_trusted(cwd)
+            if cli in (None, "agy"):
+                ensure_agy_project_trusted(cwd)
 
             # ⚠ claude only. setup.sh/h-mesh upgrade cover the default account's
             # ~/.claude up front, but a profiled account's ~/.claude-<profile>
