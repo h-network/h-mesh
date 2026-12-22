@@ -1333,6 +1333,47 @@ run_status_all() {
     return 0
 }
 
+run_login() {
+    local cli="$1" acct="$2"
+    shift 2
+    local probe_rc=0 probe_err=""
+    probe_err="$(docker compose "${COMPOSE_ARGS[@]}" exec -T h-mesh sh -c 'h-agent account login --help >/dev/null 2>&1 && exit 0 || exit 42' </dev/null 2>&1)" || probe_rc=$?
+    if [ "$probe_rc" -eq 0 ]; then
+        exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh h-agent account login "$cli" "$acct" "$@"
+    elif [ "$probe_rc" -ne 42 ]; then
+        [ -n "$probe_err" ] && printf '%s\n' "$probe_err" >&2
+        exit "$probe_rc"
+    fi
+
+    # Legacy fallback for older h-agent builds predating `h-agent account login`.
+    local has_device_auth=0 arg
+    case "$cli" in
+        codex)
+            for arg in "$@"; do
+                [ "$arg" = "--device-auth" ] && has_device_auth=1
+            done
+            if [ "$has_device_auth" -eq 0 ]; then
+                set -- --device-auth "$@"
+            fi
+            if [ "$acct" != "default" ]; then
+                exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh sh -c 'acct="$1"; shift; exec env CODEX_HOME="$HOME/.codex-$acct" codex login "$@"' -- "$acct" "$@"
+            fi
+            exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh codex login "$@" ;;
+        claude)
+            if [ "$acct" != "default" ]; then
+                exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh sh -c 'acct="$1"; shift; exec env CLAUDE_CONFIG_DIR="$HOME/.claude-$acct" claude login "$@"' -- "$acct" "$@"
+            fi
+            exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh claude login "$@" ;;
+        grok)
+            if [ "$acct" != "default" ]; then
+                exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh sh -c 'acct="$1"; shift; exec env GROK_HOME="$HOME/.grok-$acct" grok login "$@"' -- "$acct" "$@"
+            fi
+            exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh grok login "$@" ;;
+        agy)
+            exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh agy auth login "$@" ;;
+    esac
+}
+
 if [ $# -eq 0 ]; then
     run_status_all interactive || true
     echo
@@ -1347,7 +1388,7 @@ if [ $# -eq 0 ]; then
         ACCOUNT="${_acct_in:-default}"
         validate_account "$CLI" "$ACCOUNT" || exit $?
     fi
-    exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh h-agent account login "$CLI" "$ACCOUNT"
+    run_login "$CLI" "$ACCOUNT"
 fi
 
 case "$1" in
@@ -1387,7 +1428,7 @@ else
 fi
 validate_account "$CLI" "$ACCOUNT" || exit $?
 
-exec docker compose "${COMPOSE_ARGS[@]}" exec h-mesh h-agent account login "$CLI" "$ACCOUNT" "$@"
+run_login "$CLI" "$ACCOUNT" "$@"
 LOGIN_BODY
 } > "$LOGIN_SCRIPT"
 chmod 0755 "$LOGIN_SCRIPT"

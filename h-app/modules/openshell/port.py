@@ -67,6 +67,7 @@ from lib.h_agent_contract import (
     parse_json_result,
     safe_error,
 )
+from lib.profile_env import resolve_claude_profile_env
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.reply_correlation import record_delivered
 from lib.run_control import cancel_key
@@ -395,10 +396,17 @@ def _build_exec_env(
         env["AGENT_SKIP_PERMISSIONS"] = "1" if skip_permissions else "0"
     if claude_tools is not None:
         env["AGENT_CLAUDE_TOOLS"] = claude_tools
-    if cli == "claude" and provider_env is None:
-        token = os.environ.get(f"CLAUDE_OAUTH_TOKEN_{_profile_env_suffix(profile)}")
-        if token:
-            env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    cred_env_name = _CREDENTIAL_ENV_VARS.get(cli)
+    has_staged_cred = bool(
+        cred_env_name and os.environ.get(f"{cred_env_name}_{_profile_env_suffix(profile)}")
+    )
+    profile_env = resolve_claude_profile_env(
+        profile, cli=cli, has_local_provider=bool(provider_env),
+    )
+    if "AGENT_ACCOUNT" in profile_env and not has_staged_cred:
+        env["AGENT_ACCOUNT"] = profile_env["AGENT_ACCOUNT"]
+    elif cli == "claude" and provider_env is None and "CLAUDE_CODE_OAUTH_TOKEN" in profile_env:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = profile_env["CLAUDE_CODE_OAUTH_TOKEN"]
     return env
 
 

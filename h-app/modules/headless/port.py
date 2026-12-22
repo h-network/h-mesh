@@ -115,6 +115,7 @@ def _agent_provider(r, pod: str, tenant: str, agent: str) -> dict | None:
 def _build_env(
     r, pod: str, tenant: str, agent: str, profile: str | None, provider: dict | None,
     venv_bin: str | None = None,
+    cli: str | None = None,
 ) -> dict[str, str]:
     """Subprocess environment; this process's own ``os.environ`` is never touched.
 
@@ -132,7 +133,17 @@ def _build_env(
     env["POD"] = pod
     env["TENANT"] = tenant
     env["AGENT_NAME"] = agent
-    env.update(resolve_claude_profile_env(profile))
+    env.pop("AGENT_ACCOUNT", None)
+    profile_env = resolve_claude_profile_env(
+        profile, cli=cli, has_local_provider=bool(provider), environ=os.environ,
+    )
+    if "AGENT_ACCOUNT" in profile_env:
+        for conflict_var in (
+            "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME",
+            "CLAUDE_CODE_OAUTH_TOKEN", "AGENT_PROVIDER_URL",
+        ):
+            env.pop(conflict_var, None)
+    env.update(profile_env)
     if provider:
         env["AGENT_PROVIDER_URL"] = provider["url"]
         if provider.get("token"):
@@ -674,7 +685,7 @@ def _run_headless_turn(
     else:
         stdin = prompt
 
-    env = _build_env(r, pod, tenant, agent, profile, provider)
+    env = _build_env(r, pod, tenant, agent, profile, provider, cli=cli)
     cwd, custom_cwd = cwd_info if cwd_info is not None else _agent_cwd(r, pod, tenant, agent)
     _seed_guide(r, pod, tenant, agent, cwd, custom_cwd, profile, cli)
 

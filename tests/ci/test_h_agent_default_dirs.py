@@ -940,7 +940,7 @@ def test_container_dockerfile_and_compose_support_h_agent_private_default(tmp_pa
     assert "ARG H_AGENT_VERSION=main" in dockerfile
     assert re.search(r"^ARG H_AGENT_INSTALLER_URL=$", dockerfile, re.M)
     assert 'curl -fsSL --globoff --url "$url" -o /tmp/h-agent-install.sh' in dockerfile
-    assert 'H_AGENT_VERSION="$H_AGENT_VERSION" bash /tmp/h-agent-install.sh' in dockerfile
+    assert 'H_AGENT_VERSION="$H_AGENT_VERSION" H_AGENT_INSTALL_UI=0 bash /tmp/h-agent-install.sh' in dockerfile
     assert "/home/ubuntu/.config/h-agent" in dockerfile
     assert "chmod 0700 /home/ubuntu/.config/h-agent" in dockerfile
     # Must NOT pre-create accounts/<cli>/default (so old h-agent/main builds fall back to ~/.claude)
