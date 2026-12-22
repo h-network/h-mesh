@@ -66,6 +66,7 @@ jobs:
           import modules.session.app
           import modules.tmux.port
           import services.api
+          import services.memory_indexer
           import services.openshell_reconciler
           import services.session
           import services.tmux_reconciler
@@ -81,6 +82,7 @@ jobs:
               "h-mesh-tmux-port",
               "h-mesh-tmux-reconciler",
               "h-mesh-watchdog",
+              "h-mesh-memory-indexer",
               "h-mesh-office",
               "h-mesh-clone-to-all",
           }

@@ -17,7 +17,8 @@ exactly one of three buckets, and it's worth checking a new one against
 these before assuming it's covered:
   - a background daemon that belongs here (DAEMON_MODULES or
     OPTIONAL_DAEMON_MODULES) -- switch, tmux_reconciler, watchdog, api,
-    telegram_bot, telegram_headless, telegram_hui, session, openshell_reconciler.
+    telegram_bot, telegram_headless, telegram_hui, session, openshell_reconciler,
+    memory_indexer (only when its [memory]/Redis 8 prerequisites hold).
   - a short-lived, per-message process the reconciler spawns on demand, not
     a persistent daemon at all -- modules.tmux.port and
     modules.openshell.port (see modules/office/port.py's own
@@ -44,6 +45,7 @@ to catch a third instance before a user does.
 
 import argparse
 import json
+import logging
 import os
 import re
 import select
@@ -95,6 +97,7 @@ OPTIONAL_DAEMON_MODULES = {
     "telegram_hui": "services.telegram_hui",
     "session": "services.session",
     "openshell_reconciler": "services.openshell_reconciler",
+    "memory_indexer": "services.memory_indexer",
 }
 
 # The full universe of daemons this install could ever have running, past or
@@ -120,6 +123,51 @@ def _normalize_telegram_mode(raw: object) -> str:
     if mode in ("headless", "hui", "off"):
         return mode
     raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic', 'headless', 'hui', or 'off'")
+
+
+_MEMORY_PYTHON_MODULES = ("numpy", "onnxruntime", "tokenizers")
+_memory_skip_noted: set[str] = set()
+
+
+def memory_indexer_skip_reason(env: Mapping[str, str]) -> str | None:
+    """Why the shared memory indexer must not start here, or None if it can.
+
+    All of these must hold: not switched off (``H_MESH_MEMORY_ENABLED=0``), the ``[memory]``
+    Python extra importable, the MiniLM model directory valid, and the office Redis offering
+    Vector Sets (Redis 8). Cheap checks first; the Redis probe is last and read-only.
+    A missing prerequisite is never an error: the office runs exactly as before without memory.
+    """
+    if str(env.get("H_MESH_MEMORY_ENABLED", "")).strip() == "0":
+        return "disabled by H_MESH_MEMORY_ENABLED=0"
+    import importlib.util
+
+    missing = [name for name in _MEMORY_PYTHON_MODULES if importlib.util.find_spec(name) is None]
+    if missing:
+        return f"the [memory] extra is not installed (missing {', '.join(missing)})"
+    from lib.redis_features import resolve_memory_model_dir, supports_vector_sets
+
+    if resolve_memory_model_dir(environ=env) is None:
+        return "the MiniLM model directory is missing or invalid"
+    try:
+        import redis
+
+        client = redis.Redis.from_url(
+            env.get("REDIS_URL") or "redis://127.0.0.1:6379/0", socket_connect_timeout=2, socket_timeout=2,
+        )
+        try:
+            vector_sets = supports_vector_sets(client)
+        finally:
+            client.close()
+    except Exception:
+        return "Redis could not be reached to check for Vector Sets"
+    return None if vector_sets else "the Redis server has no Vector Sets (needs Redis 8)"
+
+
+def _note_memory_indexer_skipped(reason: str) -> None:
+    """One info line per reason per process, not one per call."""
+    if reason not in _memory_skip_noted:
+        _memory_skip_noted.add(reason)
+        logging.getLogger("daemons").info("memory indexer not started: %s", reason)
 
 
 def enabled_daemon_modules(env: dict) -> dict[str, str]:
@@ -159,6 +207,11 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
             modules["session"] = OPTIONAL_DAEMON_MODULES["session"]
     if (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip():
         modules["openshell_reconciler"] = OPTIONAL_DAEMON_MODULES["openshell_reconciler"]
+    reason = memory_indexer_skip_reason(env)
+    if reason is None:
+        modules["memory_indexer"] = OPTIONAL_DAEMON_MODULES["memory_indexer"]
+    else:
+        _note_memory_indexer_skipped(reason)
     return modules
 
 STOP_TIMEOUT_SECONDS = 10

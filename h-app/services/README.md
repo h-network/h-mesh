@@ -70,6 +70,7 @@ itself at import from the same variable.
 | `web_console.py` | `clients.web.server.WebConsoleServer` HTTP/WS proxy server |
 | `interoffice_relay.py` | Always-on idle supervisor for recorded offices' reply SSE streams; see `modules/interoffice/README.md`. |
 | `session.py` | `modules.session.app` WebSocket daemon (tmux control-mode session door) |
+| `memory_indexer.py` | The office's ONE shared vector-memory indexer (`h-mesh-memory-indexer`): holds a single encoder (about one model's RAM for the whole office), serves newline-delimited JSON on `$H_MESH_RUN_DIR/memory.sock` (mode `0600`, atomic bind, symlink-refusing, same-uid peers only, requests capped at 256 KiB; methods `ping`, `stats`, `index`, `recall`, `forget`) and drains the `office` `mem.queue` stream through a consumer group (jobs that can never succeed are logged and dropped, transient failures stay pending and retry). `h-mesh start` starts it only when `H_MESH_MEMORY_ENABLED` is not `0`, the `[memory]` extra and a valid model directory are present and Redis has Vector Sets (`daemons.memory_indexer_skip_reason`); otherwise it logs one info line and the office runs exactly as before. SIGTERM/SIGINT remove the socket and join the workers. See `lib/vector_memory.py` |
 | `watchdog.py` | `modules.watchdog.service` delivery and presence watchdog daemon |
 
 ## `TELEGRAM_MODE=hui` (`telegram_hui` & one-link pairing)
