@@ -3681,22 +3681,24 @@ def _audit_command(argv: list[str]) -> None:
 
 
 _MEMORY_UNAVAILABLE_ERRORS = frozenset(("redis_unavailable", "shutting_down", "busy"))
-_MEMORY_DAEMON_ABSENT_ERRORS = frozenset((
-    "FileNotFoundError", "ConnectionRefusedError", "NotADirectoryError",
-))
 
 
 def _memory_daemon_absent(reply: object) -> bool:
-    """True only when socket connect proved no ``memory_indexer`` is listening."""
-    if not isinstance(reply, dict):
-        return False
-    if (
-        reply.get("absent") is True
-        or reply.get("daemon_absent") is True
-        or reply.get("connect_failed") is True
-    ):
-        return True
-    return reply.get("unavailable") is True and reply.get("error") in _MEMORY_DAEMON_ABSENT_ERRORS
+    """True only when ``MemoryClient`` proved connect-time absence (``absent: True``)."""
+    return isinstance(reply, dict) and reply.get("absent") is True
+
+
+def _memory_forget_removed(reply: object) -> int | None:
+    """Return validated non-negative ``removed`` count from a successful forget reply, else None."""
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        return None
+    result = reply.get("result")
+    if not isinstance(result, dict):
+        return None
+    removed = result.get("removed")
+    if type(removed) is not int or removed < 0:
+        return None
+    return removed
 
 
 def _memory_identity() -> tuple[str, str, str]:
@@ -4060,8 +4062,9 @@ def _forget_memory_command(argv: list[str]) -> None:
 
     via = "daemon"
     reply = _memory_client(tenant).forget(**params)
-    if isinstance(reply, dict) and reply.get("ok") and isinstance(reply.get("result"), dict):
-        removed = int(reply["result"].get("removed", 0))
+    removed = _memory_forget_removed(reply)
+    if removed is not None:
+        pass
     elif _memory_daemon_absent(reply):
         via = "redis"
         store = _VectorMemoryStore(r, pod, tenant)
@@ -4076,7 +4079,7 @@ def _forget_memory_command(argv: list[str]) -> None:
             raise OfficeError(f"forget-memory failed: {exc}") from exc
     else:
         detail = (
-            reply.get("detail") or reply.get("error") or "unknown error"
+            reply.get("detail") or reply.get("error") or "malformed reply"
             if isinstance(reply, dict)
             else "malformed reply"
         )

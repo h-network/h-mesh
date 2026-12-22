@@ -60,22 +60,22 @@ def _kick(agent: str, port_type_name: str = "tmux") -> None:
     subprocess.Popen([sys.executable, "-m", f"modules.{port_type_name}.port", agent], **kwargs)
 
 
-_DAEMON_ABSENT_ERRORS = frozenset((
-    "FileNotFoundError", "ConnectionRefusedError", "NotADirectoryError",
-))
-
-
 def _memory_daemon_absent(reply: object) -> bool:
-    """True only when socket connect proved no ``memory_indexer`` is listening."""
-    if not isinstance(reply, dict):
-        return False
-    if (
-        reply.get("absent") is True
-        or reply.get("daemon_absent") is True
-        or reply.get("connect_failed") is True
-    ):
-        return True
-    return reply.get("unavailable") is True and reply.get("error") in _DAEMON_ABSENT_ERRORS
+    """True only when ``MemoryClient`` proved connect-time absence (``absent: True``)."""
+    return isinstance(reply, dict) and reply.get("absent") is True
+
+
+def _memory_forget_removed(reply: object) -> int | None:
+    """Return validated non-negative ``removed`` count from a successful forget reply, else None."""
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        return None
+    result = reply.get("result")
+    if not isinstance(result, dict):
+        return None
+    removed = result.get("removed")
+    if type(removed) is not int or removed < 0:
+        return None
+    return removed
 
 
 def wipe_agent_vector_memory(r, *, pod: str, tenant: str, agent: str) -> None:
@@ -83,11 +83,11 @@ def wipe_agent_vector_memory(r, *, pod: str, tenant: str, agent: str) -> None:
 
     Tries the running ``memory_indexer`` daemon first (so deletion serialises
     against any in-flight index) and falls back directly to
-    :class:`VectorMemoryStore.forget_agent` over Redis ONLY when connecting to
-    the daemon socket proves no daemon is listening (missing socket or
-    connection refused). Never races a live/busy/timed-out daemon, never
-    touches shared ``office`` memory, and never raises so retire and purge keep
-    working on Redis 7 or when ``memory_indexer`` is stopped.
+    :class:`VectorMemoryStore.forget_agent` over Redis ONLY when
+    :class:`MemoryClient` proved connect-time absence (``absent: True``).
+    Never races a live/busy/timed-out daemon, never touches shared ``office``
+    memory, and never raises so retire and purge keep working on Redis 7 or
+    when ``memory_indexer`` is stopped.
     """
     try:
         agent_scope(agent)  # validates segment and refuses "office"
@@ -104,11 +104,11 @@ def wipe_agent_vector_memory(r, *, pod: str, tenant: str, agent: str) -> None:
         except Exception:
             pass
         return
-    if isinstance(reply, dict) and reply.get("ok"):
+    if _memory_forget_removed(reply) is not None:
         return
     if not _memory_daemon_absent(reply):
         detail = (
-            reply.get("detail") or reply.get("error") or "unknown error"
+            reply.get("detail") or reply.get("error") or "malformed reply"
             if isinstance(reply, dict)
             else "malformed reply"
         )

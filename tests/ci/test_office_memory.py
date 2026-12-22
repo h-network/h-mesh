@@ -281,7 +281,7 @@ class OfficeMemoryUnitTests(unittest.TestCase):
         self.assertIn("aborted", err)
         self.assertEqual(fake_r.method_calls, [])
 
-        # Live/ambiguous daemon replies MUST NOT fall back to direct Redis writes.
+        # Live/ambiguous/spoofed/malformed daemon replies MUST NOT fall back to direct Redis writes.
         non_absent_replies = [
             {"ok": False, "error": "busy"},
             {"ok": False, "error": "shutting_down"},
@@ -290,7 +290,18 @@ class OfficeMemoryUnitTests(unittest.TestCase):
             {"ok": False, "unavailable": True, "error": "ConnectionResetError"},
             {"ok": False, "unavailable": True, "error": "PermissionError"},
             {"ok": False, "unavailable": True, "error": "bad_reply"},
+            {"ok": False, "unavailable": True, "error": "FileNotFoundError"},
+            {"ok": False, "unavailable": True, "error": "ConnectionRefusedError"},
+            {"ok": False, "unavailable": True, "error": "NotADirectoryError"},
+            {"ok": False, "unavailable": True, "daemon_absent": True},
+            {"ok": False, "unavailable": True, "connect_failed": True},
+            {"ok": False, "unavailable": True, "error": []},
             {"ok": True, "result": "malformed"},
+            {"ok": True, "result": {}},
+            {"ok": True, "result": {"removed": None}},
+            {"ok": True, "result": {"removed": True}},
+            {"ok": True, "result": {"removed": -1}},
+            {"ok": "yes", "result": {"removed": 0}},
         ]
         for bad_reply in non_absent_replies:
             with self.subTest(reply=bad_reply):
@@ -309,29 +320,25 @@ class OfficeMemoryUnitTests(unittest.TestCase):
                 mock_store_cls.assert_not_called()
                 self.assertEqual(guard_r.method_calls, [])
 
-        # Confirmed connect-time absent replies DO fall back cleanly to Redis.
-        for absent_reply in (
-            {"ok": False, "unavailable": True, "error": "FileNotFoundError"},
-            {"ok": False, "unavailable": True, "error": "ConnectionRefusedError"},
-            {"ok": False, "unavailable": True, "error": "NotADirectoryError"},
-            {"ok": False, "unavailable": True, "absent": True},
-            {"ok": False, "unavailable": True, "daemon_absent": True},
+        # ONLY MemoryClient's connect-time absent=True flag falls back cleanly to Redis.
+        mock_store = MagicMock()
+        mock_store.forget_agent.return_value = 2
+        with (
+            patch.object(
+                MemoryClient,
+                "forget",
+                return_value={"ok": False, "unavailable": True, "absent": True, "error": "ConnectionRefusedError"},
+            ),
+            patch.object(office_cli, "_VectorMemoryStore", return_value=mock_store),
         ):
-            with self.subTest(absent_reply=absent_reply):
-                mock_store = MagicMock()
-                mock_store.forget_agent.return_value = 2
-                with (
-                    patch.object(MemoryClient, "forget", return_value=absent_reply),
-                    patch.object(office_cli, "_VectorMemoryStore", return_value=mock_store),
-                ):
-                    code, out, err = _invoke_cli(
-                        ["forget-memory", "--yes", "--json"],
-                        env=self.base_env,
-                        redis_client=MagicMock(),
-                    )
-                self.assertEqual(code, 0, err)
-                self.assertEqual(json.loads(out)["via"], "redis")
-                mock_store.forget_agent.assert_called_once_with("alice")
+            code, out, err = _invoke_cli(
+                ["forget-memory", "--yes", "--json"],
+                env=self.base_env,
+                redis_client=MagicMock(),
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["via"], "redis")
+        mock_store.forget_agent.assert_called_once_with("alice")
 
         # --scope office lead check fails closed as OfficeError on RedisError or bad UTF-8.
         for lead_side_effect in (
@@ -390,7 +397,7 @@ class OfficeMemoryUnitTests(unittest.TestCase):
             )
         self.assertEqual(office_r.method_calls, [])
 
-        # Uncertain/live-daemon failures must skip direct Redis fallback (best effort, never raise).
+        # Uncertain/live-daemon/spoofed/malformed replies skip direct Redis fallback (best effort, never raise).
         for non_absent in (
             {"ok": False, "error": "busy"},
             {"ok": False, "error": "shutting_down"},
@@ -399,6 +406,17 @@ class OfficeMemoryUnitTests(unittest.TestCase):
             {"ok": False, "unavailable": True, "error": "ConnectionResetError"},
             {"ok": False, "unavailable": True, "error": "PermissionError"},
             {"ok": False, "unavailable": True, "error": "bad_reply"},
+            {"ok": False, "unavailable": True, "error": "FileNotFoundError"},
+            {"ok": False, "unavailable": True, "error": "ConnectionRefusedError"},
+            {"ok": False, "unavailable": True, "error": "NotADirectoryError"},
+            {"ok": False, "unavailable": True, "daemon_absent": True},
+            {"ok": False, "unavailable": True, "connect_failed": True},
+            {"ok": False, "unavailable": True, "error": []},
+            {"ok": True, "result": {}},
+            {"ok": True, "result": {"removed": None}},
+            {"ok": True, "result": {"removed": True}},
+            {"ok": True, "result": {"removed": -1}},
+            {"ok": "yes", "result": {"removed": 0}},
             "not-a-dict",
         ):
             with self.subTest(wipe_reply=non_absent):
@@ -427,23 +445,21 @@ class OfficeMemoryUnitTests(unittest.TestCase):
         mock_store_cls.assert_not_called()
         self.assertEqual(guard_r.method_calls, [])
 
-        # Confirmed absent replies DO fall back directly to VectorMemoryStore.forget_agent.
-        for absent in (
-            {"ok": False, "unavailable": True, "error": "ConnectionRefusedError"},
-            {"ok": False, "unavailable": True, "error": "NotADirectoryError"},
-            {"ok": False, "unavailable": True, "absent": True},
+        # ONLY MemoryClient's connect-time absent=True flag falls back directly to VectorMemoryStore.forget_agent.
+        mock_store = MagicMock()
+        with (
+            patch.dict(os.environ, self.base_env, clear=False),
+            patch.object(
+                MemoryClient,
+                "forget",
+                return_value={"ok": False, "unavailable": True, "absent": True, "error": "ConnectionRefusedError"},
+            ),
+            patch.object(office_port, "VectorMemoryStore", return_value=mock_store),
         ):
-            with self.subTest(wipe_absent=absent):
-                mock_store = MagicMock()
-                with (
-                    patch.dict(os.environ, self.base_env, clear=False),
-                    patch.object(MemoryClient, "forget", return_value=absent),
-                    patch.object(office_port, "VectorMemoryStore", return_value=mock_store),
-                ):
-                    office_port.wipe_agent_vector_memory(
-                        MagicMock(), pod="testpod", tenant="testtenant", agent="bob"
-                    )
-                mock_store.forget_agent.assert_called_once_with("bob")
+            office_port.wipe_agent_vector_memory(
+                MagicMock(), pod="testpod", tenant="testtenant", agent="bob"
+            )
+        mock_store.forget_agent.assert_called_once_with("bob")
 
         # purge re-check fails closed on lock/Redis error and skips vector wipe with warning.
         err_buf = io.StringIO()
