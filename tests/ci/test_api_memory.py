@@ -452,6 +452,89 @@ class AmbiguousDaemonFailureTests(MemoryApiCase):
             status, body = self.call(app, "GET", path)
             self.assertEqual((status, body["available"], body["hits"], body["untrusted_block"]), (200, False, [], ""), path)
 
+    def answer_with(self, reply):
+        self.tearDown_fake()
+        self.fake_daemon(lambda conn: conn.sendall(json.dumps(reply).encode() + b"\n"))
+        return self.app()
+
+    def no_fallback(self):
+        stack = [patch.object(VectorMemoryStore, name, side_effect=AssertionError("no direct fallback"))
+                 for name in ("forget_agent", "forget_context", "forget_office")]
+        for item in stack:
+            item.start()
+            self.addCleanup(item.stop)
+        return stack
+
+    def test_a_responder_cannot_claim_to_be_absent_to_trigger_the_fallback(self):
+        spoof = {"ok": False, "error": "busy", "absent": True}
+        self.fake_daemon(lambda conn: conn.sendall(json.dumps(spoof).encode() + b"\n"))
+        self.assertNotIn("absent", MemoryClient(self.sock).call("ping"))  # stripped from every wire reply
+        self.assertEqual(MemoryClient(self.sock).call("ping")["error"], "busy")
+        self.seed()
+        app = self.app()
+        stack = self.no_fallback()
+        for path in ("/agents/bob/memory", "/agents/bob/memory?context=main", "/memory"):
+            self.assertEqual(self.call(app, "DELETE", path)[0], 503, path)
+        for item in stack:
+            item.stop()
+        self.assertEqual((self.records(agent_scope("bob")), self.records(OFFICE)), (1, 1))
+
+    def test_a_delete_needs_a_well_formed_confirmation_or_it_is_a_503_without_a_fallback(self):
+        self.seed()
+        stack = self.no_fallback()
+        for reply in (
+            {"ok": True, "result": {}}, {"ok": True}, {"ok": True, "result": None}, {"ok": True, "result": []},
+            {"ok": True, "result": {"removed": None}}, {"ok": True, "result": {"removed": "1"}},
+            {"ok": True, "result": {"removed": True}}, {"ok": True, "result": {"removed": -1}},
+            {"ok": True, "result": {"removed": 1.0}}, {"ok": 1, "result": {"removed": 1}}, {"ok": "yes", "result": {"removed": 1}},
+        ):
+            with self.subTest(reply=reply):
+                app = self.answer_with(reply)
+                for path in ("/agents/bob/memory", "/memory"):
+                    self.assertEqual(self.call(app, "DELETE", path)[0], 503, (reply, path))
+        for item in stack:
+            item.stop()
+        self.assertEqual((self.records(agent_scope("bob")), self.records(OFFICE)), (1, 1))
+        for removed, deleted in ((0, False), (3, True)):  # a proper answer is taken at its word
+            app = self.answer_with({"ok": True, "result": {"removed": removed}})
+            self.assertEqual(self.call(app, "DELETE", "/memory")[1], {"scope": "office", "deleted": deleted})
+
+    def test_a_write_needs_a_well_formed_answer_or_it_is_a_503_never_a_201(self):
+        for reply in (
+            {"ok": True, "result": {}}, {"ok": True}, {"ok": True, "result": None}, {"ok": True, "result": []},
+            {"ok": True, "result": {"indexed": None}}, {"ok": True, "result": {"indexed": "true"}},
+            {"ok": True, "result": {"indexed": 1}}, {"ok": True, "result": {"record_id": "1-ab"}},
+            {"ok": 1, "result": {"indexed": True, "record_id": "1-ab"}},
+        ):
+            with self.subTest(reply=reply):
+                app = self.answer_with(reply)
+                self.assertEqual(self.call(app, "POST", "/memory", body={"text": "keep me"})[0], 503, reply)
+        app = self.answer_with({"ok": True, "result": {"indexed": True, "record_id": "7-abc"}})
+        self.assertEqual(self.call(app, "POST", "/memory", body={"text": "x", "source_id": "ok-1"})[1],
+                         {"scope": "office", "source_id": "ok-1", "indexed": True, "record_id": "7-abc"})
+        app = self.answer_with({"ok": True, "result": {"indexed": False, "reason": "duplicate"}})
+        self.assertEqual(self.call(app, "POST", "/memory", body={"text": "x", "source_id": "ok-1"})[1],
+                         {"scope": "office", "source_id": "ok-1", "indexed": False, "reason": "duplicate"})
+
+    def test_a_malformed_hit_list_is_not_available_never_a_500(self):
+        for hits in (
+            [{}], [{"record_id": "1-a"}], [None], ["x"], [1], [{"record_id": 5, "seq": "x", "text": "t", "score": 1.0, "via": "semantic"}],
+            [{"record_id": "1-a", "seq": 1, "text": "t", "score": "high", "via": "semantic"}],
+            [{"record_id": "1-a", "seq": 1, "text": "t", "score": 0.9, "via": "semantic", "scope": "elsewhere"}],
+            [{"record_id": "1-a", "seq": 1, "text": "t", "score": 0.9, "via": "semantic"}, {}],
+        ):
+            with self.subTest(hits=str(hits)[:70]):
+                app = self.answer_with({"ok": True, "result": hits})
+                for path in ("/memory/search?q=x", "/agents/bob/memory/search?q=x"):
+                    status, body = self.call(app, "GET", path)
+                    self.assertEqual((status, body["available"], body["hits"], body["untrusted_block"]), (200, False, [], ""), (hits, path))
+        good = {"record_id": "1-a", "seq": 1, "text": "a fact", "score": 0.9, "via": "semantic", "scope": "office", "best_chunk": "x"}
+        app = self.answer_with({"ok": True, "result": [good]})
+        body = self.call(app, "GET", "/memory/search?q=x")[1]
+        self.assertEqual((body["available"], [h["record_id"] for h in body["hits"]]), (True, ["1-a"]))
+        self.assertIn("> a fact", body["untrusted_block"])
+        self.assertEqual(self.call(self.answer_with({"ok": True, "result": []}), "GET", "/memory/search?q=x")[1]["hits"], [])
+
     def test_an_unreadable_socket_is_ambiguous_and_never_falls_back(self):
         self.seed()
         app = self.app()

@@ -991,7 +991,10 @@ class MemoryClient:
                     if len(buffer) > MAX_RESPONSE_BYTES:
                         return {"ok": False, "unavailable": True, "error": "response_too_large"}
             reply = json.loads(buffer.decode("utf-8"))
-            return reply if isinstance(reply, dict) else {"ok": False, "unavailable": True, "error": "bad_reply"}
+            if not isinstance(reply, dict):
+                return {"ok": False, "unavailable": True, "error": "bad_reply"}
+            reply.pop("absent", None)  # ours alone: a daemon that ANSWERED can never claim to be absent
+            return reply
         except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
             return {"ok": False, "unavailable": True, "error": type(exc).__name__}
 

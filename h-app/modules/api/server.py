@@ -21,6 +21,7 @@ from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from core.channels import DeadLetter, send
@@ -1450,10 +1451,11 @@ def create_app(
     def get_capabilities(request: Request) -> dict[str, Any]:
         """The office limits, the caller's grants and its role; the operator also gets the host's account names.
 
-        No Redis read but the enrolment check. The account names are a read-only directory listing of
-        the host (names only), and `memory.available` one short ping of the memory indexer's socket
-        (never an error): both for the operator token alone, a cooperation token never sees them and
-        never causes the probe.
+        No Redis read but the enrolment check. For the operator token alone it also lists the host's
+        account names (a read-only directory listing, names only) and probes the memory indexer for
+        `memory.available`: one short ping of its socket, which in turn pings Redis (never an error;
+        a stopped indexer or a Redis outage reads `false`). A cooperation token never sees either and
+        causes neither the listing nor the probe.
         """
         coop, participant, kinds = _caller(request)
         return capabilities.capabilities_response(
@@ -2700,9 +2702,14 @@ def create_app(
             params["context"] = ctx
         reply = memory.call("recall", **params)
         result = reply.get("result")
-        if reply.get("ok") and isinstance(result, list):
-            hits = [hit for hit in result if isinstance(hit, dict)]
-            return {"available": True, "hits": hits, "untrusted_block": format_untrusted_recall(hits)}
+        if reply.get("ok") is True and isinstance(result, list):
+            try:
+                hits = [schemas.MemoryHit.model_validate(hit).model_dump() for hit in result]
+            except ValidationError:
+                hits = None  # a malformed hit means an answer we cannot vouch for
+            if hits is not None:
+                return {"available": True, "hits": hits, "untrusted_block": format_untrusted_recall(hits)}
+            return {"available": False, "hits": [], "untrusted_block": ""}
         if reply.get("error") == "invalid":
             raise _memory_bad("the memory indexer refused the query")
         # No daemon, or it cannot reach Redis right now: a clean "not available", never a 500.
@@ -2715,9 +2722,13 @@ def create_app(
             params["context"] = context
         reply = memory.call("forget", **params)
         result = reply.get("result")
-        if reply.get("ok") and isinstance(result, dict):
-            return int(result.get("removed", 0)) > 0
-        if reply.get("absent"):
+        if reply.get("ok") is True:
+            # A well-formed answer, or nothing: `{"ok": true, "result": {}}` or `{"removed": null}` is not
+            # a confirmed deletion, and is never a licence to delete behind the daemon's back either.
+            if isinstance(result, dict) and type(result.get("removed")) is int and result["removed"] >= 0:
+                return result["removed"] > 0
+            raise HTTPException(status_code=503, detail="memory indexer gave an unusable answer")
+        if reply.get("absent") is True:
             # Confirmed: nothing listens, so the request was never sent and no daemon delete can be in
             # flight. Only then is it safe to remove the keys directly. A timeout, a reset, a bad reply, a
             # busy or stopping daemon are all ambiguous (it may be mid-delete): 503, never a fallback.
@@ -2807,9 +2818,11 @@ def create_app(
             raise _memory_bad("the record is not acceptable to the memory indexer") from None
         reply = memory.call("index", **job)
         result = reply.get("result")
-        if reply.get("ok") and isinstance(result, dict) and not result.get("retryable"):
-            answer: dict[str, Any] = {"scope": "office", "source_id": source_id, "indexed": bool(result.get("indexed"))}
-            if result.get("indexed"):
+        if reply.get("ok") is True and isinstance(result, dict) and type(result.get("indexed")) is bool:
+            if result.get("retryable"):
+                raise HTTPException(status_code=503, detail="memory indexer unavailable")  # safe to retry
+            answer: dict[str, Any] = {"scope": "office", "source_id": source_id, "indexed": result["indexed"]}
+            if result["indexed"]:
                 answer["record_id"] = result.get("record_id")
             else:
                 answer["reason"] = result.get("reason")
