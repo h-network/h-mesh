@@ -828,6 +828,65 @@ class AtomicIndexingTests(VectorSetCase):
         self.store.recall("orphan gamma", scopes=[scope], min_score=0.0)
         self.assertEqual(self.vcard(scope), 1)  # expired-record cleanup still runs
 
+    def test_a_recall_paused_between_reading_a_missing_record_and_pruning_cannot_remove_the_committed_vector(self):
+        scope = agent_scope("bob")
+        at_exec, go, published = threading.Event(), threading.Event(), threading.Event()
+        outcome = {}
+
+        def pause_before_exec():
+            at_exec.set()
+            go.wait(5)
+
+        def publisher():
+            outcome["index"] = self.add("s1", "paused fact alpha")
+            published.set()  # committed, and its staging key is gone
+
+        self.store.before_publish = pause_before_exec
+        worker = threading.Thread(target=publisher)
+        worker.start()
+        self.assertTrue(at_exec.wait(5))
+        real_records = self.store._records
+
+        def read_then_let_the_publisher_finish(scope_, record_ids):
+            found = real_records(scope_, record_ids)  # sees the record as missing: its index is staged
+            self.assertEqual(found, {})
+            go.set()
+            self.assertTrue(published.wait(5))  # the publisher commits and drops its staging key meanwhile
+            return found
+
+        with patch.object(self.store, "_records", side_effect=read_then_let_the_publisher_finish):
+            self.store.recall("paused fact alpha", scopes=[scope], min_score=0.0)  # resumes into _prune
+        worker.join(5)
+        self.store.before_publish = None
+        self.assertEqual(outcome["index"]["indexed"], True)
+        self.assertEqual(self.r.keys(prefix(self.pod, self.tenant, "bob") + ":mem.staging.*"), [])
+        self.assertEqual(self.vcard(scope), 1)  # the freshly committed vector survived the stale prune
+        self.assertEqual(self.r.hlen(self.store.key(scope, "mem.chunks")), 1)
+        self.assertEqual([h["source_id"] for h in self.store.recall("paused fact alpha", scopes=[scope], min_score=0.0)], ["s1"])
+
+    def test_wrongtype_together_with_a_lost_exec_reply_is_undone_and_never_leaves_a_committed_marker(self):
+        scope = agent_scope("bob")
+
+        def applied_but_reply_lost(original, *a, **k):
+            original(*a, **{**k, "raise_on_error": False})  # EXEC ran: the HSET on the wrong-typed key failed inside it
+            raise redis.ConnectionError("reply lost")
+
+        for resource in ("mem.chunks", "mem.records"):
+            for ttl in (None, 60):
+                with self.subTest(resource=resource, ttl=ttl):
+                    wrong = self.store.key(scope, resource)
+                    self.r.set(wrong, "not a hash")
+                    with self.failing_pipeline(execute=applied_but_reply_lost), self.assertRaises(redis.ConnectionError):
+                        self.add("s1", " ".join(f"w{i}" for i in range(200)), ttl_seconds=ttl)
+                    self.assertEqual(self.vcard(scope), 0)
+                    self.assertEqual(self.r.get(wrong), b"not a hash")
+                    other = "mem.records" if resource == "mem.chunks" else "mem.chunks"
+                    self.assertEqual(self.r.hlen(self.store.key(scope, other)), 0)
+                    self.assertFalse(self.r.exists(self.store.dedup_key(scope, "s1")))  # nothing blocks the retry
+                    self.r.delete(wrong)
+                    self.assertEqual(self.add("s1", "hello again", ttl_seconds=ttl)["indexed"], True)
+                    self.store.forget_agent("bob")
+
     def test_text_that_cannot_be_encoded_is_refused_as_malformed(self):
         for change in (
             dict(text="a \ud800 b"), dict(text="ok", pairs=[{"role": "user", "content": "x\udfff"}]),

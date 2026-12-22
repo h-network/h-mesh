@@ -60,6 +60,15 @@ STAGING_SECONDS = 120  # a staged vector is guarded from pruning for at most thi
 _INDEX_ARGS = frozenset((
     "scope", "agent", "source_id", "text", "pairs", "ts", "session_id", "context", "source", "cli", "ttl_seconds",
 ))
+# Prune one chunk (KEYS: vec, chunks, records, staging; ARGV: chunk id, record id) only while its record is
+# neither staged nor present.
+_PRUNE_SCRIPT = (
+    "if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end "
+    "if redis.call('HEXISTS', KEYS[3], ARGV[2]) == 1 then return 0 end "
+    "redis.call('VREM', KEYS[1], ARGV[1]) "
+    "redis.call('HDEL', KEYS[2], ARGV[1]) "
+    "return 1"
+)
 # Delete KEYS[1] only if it holds one of ARGV (our lease token, or our own record's id).
 _RELEASE_SCRIPT = (
     "local v = redis.call('GET', KEYS[1]) "
@@ -482,8 +491,10 @@ class VectorMemoryStore:
             # conflicting WATCH): look before undoing anything.
             try:
                 outcome = self._commit_state(target, dedup, token, epoch_key, epoch, record_id, chunk_ids, ttl_seconds)
+            except redis.ResponseError:
+                outcome = "partial"  # Redis ANSWERED with an error (WRONGTYPE ...): the batch cannot be whole
             except redis.RedisError:
-                raise exc from None  # cannot tell: leave everything as it is
+                raise exc from None  # cannot reach it (a transport error): cannot tell, leave everything as it is
             if outcome == "committed":
                 return {"indexed": True, "record_id": record_id, "seq": seq, "chunks": len(chunks)}
             if outcome == "forgotten":
@@ -723,11 +734,18 @@ class VectorMemoryStore:
         return found
 
     def _prune(self, scope: Scope, chunk_id: str) -> None:
+        """Remove a vector whose record is gone, unless its index is in flight or has just committed.
+
+        One script, so nothing can interleave between the checks and the removal: a record that is being
+        staged (`mem.staging.<id>` present) or that exists by now (the publisher finished after we read
+        the record as missing) is left alone.
+        """
+        record_id = chunk_id.split("#", 1)[0]
         try:
-            if self.r.exists(self.staging_key(scope, chunk_id.split("#", 1)[0])):
-                return  # an index of this record is between its VADD and its commit: not expired, not forgotten
-            self.r.execute_command("VREM", self.key(scope, "mem.vec"), chunk_id)
-            self.r.hdel(self.key(scope, "mem.chunks"), chunk_id)
+            self.r.eval(
+                _PRUNE_SCRIPT, 4, self.key(scope, "mem.vec"), self.key(scope, "mem.chunks"),
+                self.key(scope, "mem.records"), self.staging_key(scope, record_id), chunk_id, record_id,
+            )
         except redis.RedisError:
             pass
 
