@@ -841,6 +841,7 @@ def test_seed_profile_dirs_mixed_layout_symlink_guard_and_competing_create(tmp_p
     hire_cwd.mkdir()
     with patch("modules.tmux.ops.os.link", side_effect=OSError(errno.EPERM, "link unsupported")):
         tmux_ops.write_agent_guide(str(hire_cwd), "bob", cli="claude", profile="linkfail")
+        tmux_ops.write_agent_guide(str(hire_cwd), "bob", cli="codex", profile="linkfail")
 
     assert not (home / ".claude-linkfail" / "settings.json").exists()
     assert not (home / ".claude-linkfail" / ".claude.json").exists()
@@ -850,6 +851,7 @@ def test_seed_profile_dirs_mixed_layout_symlink_guard_and_competing_create(tmp_p
     assert not any(p.name.endswith(".tmp") for p in (home / ".codex-linkfail").iterdir())
 
     tmux_ops.write_agent_guide(str(hire_cwd), "bob", cli="claude", profile="linkfail")
+    tmux_ops.write_agent_guide(str(hire_cwd), "bob", cli="codex", profile="linkfail")
     recovered_settings = json.loads((home / ".claude-linkfail" / "settings.json").read_text(encoding="utf-8"))
     assert recovered_settings["theme"] == "dark"
     assert "statusLine" in recovered_settings
