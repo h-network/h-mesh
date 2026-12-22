@@ -257,7 +257,12 @@ class OfficeWorker:
                 if status == 410 and cursor and backfill_cursor is None:
                     # Only a request that carried `?after=` can be answered 410. The cursor is
                     # forgotten, so the next request cannot be, and the normal backoff still applies.
-                    self._replay_gap(cursor)
+                    # A Redis failure while forgetting it is a connection failure like any other:
+                    # it must not escape this handler (and kill the worker), and the cursor stays.
+                    try:
+                        self._replay_gap(cursor)
+                    except Exception as reset_exc:
+                        self._connection_failure(reset_exc)
                 else:
                     self._failure("http-error", str(status))
             except Exception as exc:

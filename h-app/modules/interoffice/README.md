@@ -159,8 +159,9 @@ exchanging new messages. The other office's surviving ledger still protects its
 known stream IDs. None of these cases guesses that an unknown message was
 previously delivered.
 
-Logs report only local aliases, closed event categories, HTTP status and local
-admission IDs. They do not contain bearer tokens, remote response bodies,
+Logs report only local aliases, closed event categories, HTTP status, local
+admission IDs and, for a `replay-gap` reset, the validated stale cursor position
+(a Redis stream ID the relay itself stored). They do not contain bearer tokens, remote response bodies,
 message text or endpoint URLs. `interoffice_relay.log`, `.pid` and
 `.pid.identity` use the shared daemon lifecycle, including pidfd-safe stop.
 
