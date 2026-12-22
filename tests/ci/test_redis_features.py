@@ -22,6 +22,7 @@ import lib.redis_features as redis_features
 from lib.redis_features import (
     DEFAULT_MEMORY_MODEL_DIR,
     MEMORY_MODEL_SHA256,
+    _command_supported,
     redis_server_version,
     resolve_memory_model_dir,
     supports_vector_sets,
@@ -33,8 +34,10 @@ def test_real_redis_supports_vector_sets_version_8_and_vadd_vsim_vcard_roundtrip
 
     with isolated_office_redis(tenant_prefix="vecfeat") as office:
         assert supports_vector_sets(office.r) is True
+        # Exercise real Redis + real redis-py parsing for an absent command ([None])
+        assert _command_supported(office.r, "H_MESH_NONEXISTENT_CMD_XYZ") is False
         version = redis_server_version(office.r)
-        assert isinstance(version, str) and version.startswith("8."), f"expected Redis 8.x, got {version!r}"
+        assert isinstance(version, str) and version.startswith("8.2."), f"expected Redis 8.2.x, got {version!r}"
 
         vec_key = office.key("vec-smoke")
         added_a = office.r.execute_command("VADD", vec_key, "VALUES", 3, 1.0, 0.0, 0.0, "elem_a")
@@ -71,7 +74,7 @@ def test_supports_vector_sets_and_version_unit():
     # Present (bytes, str, RESP3 dict) -> True and strictly read-only COMMAND INFO VADD
     c_bytes = _FakeRedis(cmd_res=[[b"vadd", -5, [b"write"], 1, 1, 1]])
     assert supports_vector_sets(c_bytes) is True
-    assert c_bytes.commands == [("COMMAND", "INFO", "VADD")]
+    assert c_bytes.commands == [("COMMAND INFO", "VADD")]
 
     assert supports_vector_sets(_FakeRedis(cmd_res=[["VADD", -5, ["write"], 1, 1, 1]])) is True
     assert supports_vector_sets(_FakeRedis(cmd_res={"vadd": ["vadd", -5]})) is True
@@ -82,6 +85,46 @@ def test_supports_vector_sets_and_version_unit():
         assert supports_vector_sets(_FakeRedis(cmd_res=absent)) is False
     assert supports_vector_sets(_FakeRedis(cmd_exc=redis.ResponseError("NOPERM"))) is False
     assert supports_vector_sets(_FakeRedis(cmd_exc=redis.ConnectionError("down"))) is False
+
+    # Real redis-py client + mocked connection (both RESP2 and RESP3):
+    # verify [None] (Redis 7 missing VADD) does NOT crash redis-py's COMMAND callback
+    # and sends the exact 3-token RESP frame `COMMAND INFO VADD`.
+    for proto in (2, 3):
+        sent_frames: list[bytes] = []
+
+        class _MockConn(redis.Connection):
+            def __init__(self, response, **kw):
+                super().__init__(**kw)
+                self._resp = response
+                self._connected = True
+
+            def connect(self):
+                self._connected = True
+
+            def send_command(self, *args, **kw):
+                sent_frames.extend(self.pack_command(*args))
+
+            def read_response(self, **kw):
+                return self._resp
+
+        class _MockPool(redis.ConnectionPool):
+            def __init__(self, response):
+                self._response = response
+                self.connection_kwargs = {"protocol": proto}
+                self._conn = _MockConn(response, protocol=proto)
+
+            def get_connection(self, *args, **kw):
+                return self._conn
+
+            def release(self, connection):
+                pass
+
+        r_absent = redis.Redis(connection_pool=_MockPool([None]), protocol=proto)
+        assert supports_vector_sets(r_absent) is False
+        assert sent_frames[-1] == b"*3\r\n$7\r\nCOMMAND\r\n$4\r\nINFO\r\n$4\r\nVADD\r\n"
+
+        r_present = redis.Redis(connection_pool=_MockPool([[b"vadd", -5, [b"write"], 1, 1, 1]]), protocol=proto)
+        assert supports_vector_sets(r_present) is True
 
     # redis_server_version
     assert redis_server_version(_FakeRedis(info_res={"redis_version": "8.2.0"})) == "8.2.0"
@@ -114,9 +157,13 @@ def test_resolve_memory_model_dir_precedence_symlinks_and_checksums(tmp_path, mo
     assert resolve_memory_model_dir(missing, environ={"H_MESH_MEMORY_MODEL_DIR": str(env_dir)}) is None
     assert resolve_memory_model_dir(None, environ={"H_MESH_MEMORY_MODEL_DIR": str(missing)}) is None
 
-    # Control characters rejected
+    # Control characters, lone surrogates, and non-string env values fail closed (never fall back to default)
     assert resolve_memory_model_dir(f"{explicit_dir}\n", environ={}) is None
     assert resolve_memory_model_dir(None, environ={"H_MESH_MEMORY_MODEL_DIR": f"{env_dir}\x00"}) is None
+    assert resolve_memory_model_dir(f"{explicit_dir}/\ud800", environ={}) is None
+    assert resolve_memory_model_dir(None, environ={"H_MESH_MEMORY_MODEL_DIR": f"{env_dir}/\ud800"}) is None
+    for bad_env_val in (123, b"/tmp/bytes-path", ["/tmp/list-path"], None):
+        assert resolve_memory_model_dir(None, environ={"H_MESH_MEMORY_MODEL_DIR": bad_env_val}) is None
 
     # 3. Missing required file -> None
     incomplete = tmp_path / "incomplete"
@@ -208,13 +255,13 @@ def test_sprint4a_packaging_container_and_ci_contracts():
     entrypoint = (REPO_ROOT / "container" / "entrypoint.sh").read_text(encoding="utf-8")
     assert "--maxmemory-policy volatile-lru" in entrypoint
 
-    # 4. .github/workflows/ci.yml: Redis 8.2 service + packages.redis.io Redis 8 for isolated tests
+    # 4. .github/workflows/ci.yml: Redis 8.2-bookworm service + docker-extracted Redis 8.2 for isolated tests
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "image: redis:8.2" in ci_yml
+    assert "image: redis:8.2-bookworm" in ci_yml
     assert "image: redis:7" not in ci_yml
-    assert "packages.redis.io" in ci_yml
-    assert "sudo systemctl mask redis-server.service" in ci_yml
-    assert "redis-server --version | grep -Eq 'v=8\\.'" in ci_yml
+    assert "docker create redis:8.2-bookworm" in ci_yml
+    assert "redis-server --version | grep -Eq 'v=8\\.2\\.'" in ci_yml
+    assert "! ldd /usr/local/bin/redis-server /usr/local/bin/redis-cli | grep -q 'not found'" in ci_yml
     assert "pip install --editable '.[test]'" in ci_yml
 
     # 5. Docs updated
@@ -227,3 +274,7 @@ def test_sprint4a_packaging_container_and_ci_contracts():
 
     lib_readme = (REPO_ROOT / "h-app" / "lib" / "README.md").read_text(encoding="utf-8")
     assert "`redis_features.py`" in lib_readme
+
+    ci_md = (REPO_ROOT / "docs" / "ci.md").read_text(encoding="utf-8")
+    assert "redis:8.2-bookworm" in ci_md
+    assert "redis:7" not in ci_md

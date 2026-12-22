@@ -38,21 +38,24 @@ def _as_str(value: object) -> str | None:
     return None
 
 
-def supports_vector_sets(client) -> bool:
-    """Return True iff the connected Redis server advertises the native ``VADD`` command.
+def _command_supported(client, command_name: str) -> bool:
+    """Return True iff the connected Redis server advertises ``command_name``.
 
-    Uses the read-only ``COMMAND INFO VADD`` probe. Returns ``False`` on Redis 7
-    (where ``VADD`` is absent), on ACL denial, or on any ``redis.RedisError``.
+    Uses ``execute_command("COMMAND INFO", command_name)`` so ``redis-py`` sends
+    the exact 3-token ``COMMAND INFO <name>`` frame while bypassing ``redis-py``'s
+    ``COMMAND`` callback (which raises ``TypeError`` on ``[None]`` in 6.x when a
+    command is absent, e.g. ``VADD`` on Redis 7).
     """
+    target = command_name.lower()
     try:
-        res = client.execute_command("COMMAND", "INFO", "VADD")
-    except redis.RedisError:
+        res = client.execute_command("COMMAND INFO", command_name)
+    except (redis.RedisError, TypeError):
         return False
 
     if isinstance(res, dict):
         for key, val in res.items():
             name = _as_str(key)
-            if name is not None and name.lower() == "vadd" and val is not None:
+            if name is not None and name.lower() == target and val is not None:
                 return True
         return False
 
@@ -62,15 +65,24 @@ def supports_vector_sets(client) -> bool:
             return False
         if isinstance(first, (list, tuple)) and len(first) > 0:
             cmd_name = _as_str(first[0])
-            return cmd_name is not None and cmd_name.lower() == "vadd"
+            return cmd_name is not None and cmd_name.lower() == target
         if isinstance(first, dict):
             cmd_name = _as_str(first.get("name") or first.get(b"name"))
-            return cmd_name is not None and cmd_name.lower() == "vadd"
+            return cmd_name is not None and cmd_name.lower() == target
         if isinstance(first, (bytes, str)):
             cmd_name = _as_str(first)
-            return cmd_name is not None and cmd_name.lower() == "vadd"
+            return cmd_name is not None and cmd_name.lower() == target
 
     return False
+
+
+def supports_vector_sets(client) -> bool:
+    """Return True iff the connected Redis server advertises the native ``VADD`` command.
+
+    Uses the read-only ``COMMAND INFO VADD`` probe. Returns ``False`` on Redis 7
+    (where ``VADD`` is absent), on ACL denial, or on any ``redis.RedisError``.
+    """
+    return _command_supported(client, "VADD")
 
 
 def redis_server_version(client) -> str | None:
@@ -98,8 +110,10 @@ def _has_control_chars(raw: str) -> bool:
 def _validate_model_file(path: Path, expected_sha256: str, *, verify_checksum: bool) -> bool:
     """Verify ``path`` is a readable, non-symlink regular file (and optionally SHA-256).
 
-    Opens with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK`` and inspects/reads the open
-    file descriptor directly so symlinks, FIFOs, and TOCTOU swaps are refused.
+    Opens with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK`` and inspects/hashes the
+    open file descriptor directly so symlinks and FIFOs are refused and the
+    checksum validates the exact opened regular file (note: callers receive a
+    ``Path``, so this does not prevent concurrent post-return path swaps).
     """
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
@@ -122,7 +136,7 @@ def _validate_model_file(path: Path, expected_sha256: str, *, verify_checksum: b
             if not hmac.compare_digest(digest.hexdigest(), expected_sha256):
                 return False
         return True
-    except OSError:
+    except (OSError, UnicodeEncodeError):
         return False
     finally:
         if fd is not None:
@@ -163,9 +177,11 @@ def resolve_memory_model_dir(
         if fspath:
             raw_candidate = fspath
 
-    if raw_candidate is None:
-        env_val = env_src.get("H_MESH_MEMORY_MODEL_DIR")
-        if isinstance(env_val, str) and env_val:
+    if raw_candidate is None and "H_MESH_MEMORY_MODEL_DIR" in env_src:
+        env_val = env_src["H_MESH_MEMORY_MODEL_DIR"]
+        if not isinstance(env_val, str):
+            return None
+        if env_val:
             raw_candidate = env_val
 
     if raw_candidate is not None:
@@ -175,11 +191,11 @@ def resolve_memory_model_dir(
     else:
         candidate = DEFAULT_MEMORY_MODEL_DIR
 
-    if has_symlink_component(candidate):
-        return None
     try:
+        if has_symlink_component(candidate):
+            return None
         dir_stat = os.lstat(candidate)
-    except OSError:
+    except (OSError, UnicodeEncodeError):
         return None
     if not stat.S_ISDIR(dir_stat.st_mode):
         return None

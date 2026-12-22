@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       redis:
-        image: redis:8.2
+        image: redis:8.2-bookworm
         ports:
           - 6379:6379
         options: >-
@@ -31,17 +31,18 @@ jobs:
           python-version: "3.12"
       - name: Install Redis for isolated test instances
         run: |
-          # Leave port 6379 to the Redis service container used by smoke tests.
-          sudo systemctl mask redis-server.service
-          sudo apt-get update
-          sudo apt-get install -y lsb-release curl gpg
-          curl -fsSL https://packages.redis.io/gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg
-          sudo chmod 644 /usr/share/keyrings/redis-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/redis.list
-          sudo apt-get update
-          sudo apt-get install -y redis-server
+          # Extract Redis 8.2 binaries from the same official image used by services.redis
+          # (no system daemon started; port 6379 stays owned by the service container).
+          cid="$(docker create redis:8.2-bookworm)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "$cid:/usr/local/bin/redis-server" /tmp/redis-server
+          docker cp "$cid:/usr/local/bin/redis-cli" /tmp/redis-cli
+          sudo install -m 0755 /tmp/redis-server /usr/local/bin/redis-server
+          sudo install -m 0755 /tmp/redis-cli /usr/local/bin/redis-cli
+          rm -f /tmp/redis-server /tmp/redis-cli
           redis-server --version
-          redis-server --version | grep -Eq 'v=8\.'
+          redis-server --version | grep -Eq 'v=8\.2\.'
+          ! ldd /usr/local/bin/redis-server /usr/local/bin/redis-cli | grep -q 'not found'
       - name: Reject unreviewed legacy-name references
         run: python h-app/tools/legacy_names.py
       - name: Install h-mesh
