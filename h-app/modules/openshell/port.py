@@ -111,7 +111,8 @@ _CREDENTIAL_ENV_VARS = {
     "agy": "AGY_AUTH_JSON",
     "grok": "GROK_AUTH_JSON",
 }
-_STAGED_CONFIG_HOME_ENV = {
+_SANDBOX_CONFIG_HOME_ENV = {
+    "claude": ("CLAUDE_CONFIG_DIR", "/sandbox/.claude"),
     "codex": ("CODEX_HOME", "/sandbox/.codex"),
     "grok": ("GROK_HOME", "/sandbox/.grok"),
 }
@@ -410,7 +411,7 @@ def _build_exec_env(
     if has_staged_cred:
         # Explicitly direct upstream h-agent to the staged sandbox config home
         # so it reads the staged auth.json instead of its private default dir.
-        staged_home = _STAGED_CONFIG_HOME_ENV.get(cli)
+        staged_home = _SANDBOX_CONFIG_HOME_ENV.get(cli)
         if staged_home is not None:
             env[staged_home[0]] = staged_home[1]
         return env
@@ -421,6 +422,13 @@ def _build_exec_env(
         for conflict_var in agent_account_conflict_vars(cli):
             env.pop(conflict_var, None)
         env["AGENT_ACCOUNT"] = profile_env["AGENT_ACCOUNT"]
+    elif provider_env:
+        # OpenShell Landlock sandboxes forbid walking/creating `/`: setting the
+        # sandbox-local config home makes upstream h-agent skip
+        # `h_agent_account.py prepare <cli> default` for local-provider runs.
+        sandbox_home = _SANDBOX_CONFIG_HOME_ENV.get(cli)
+        if sandbox_home is not None:
+            env[sandbox_home[0]] = sandbox_home[1]
     elif cli == "claude" and provider_env is None and "CLAUDE_CODE_OAUTH_TOKEN" in profile_env:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = profile_env["CLAUDE_CODE_OAUTH_TOKEN"]
     return env

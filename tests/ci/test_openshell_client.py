@@ -338,5 +338,247 @@ class ExecStreamTests(unittest.TestCase):
         ExecStream(Gone()).cancel()
 
 
+class PolicyBuildTests(unittest.TestCase):
+    def test_network_allow_supports_legacy_list_and_dict_with_binaries(self):
+        # 1. Legacy list form: backward-compatible, builds endpoints with empty binaries
+        legacy_pol = OpenShellClient._build_policy(
+            filesystem_read_only=(),
+            filesystem_read_write=(),
+            include_workdir=None,
+            run_as_user="sandbox",
+            run_as_group=None,
+            network_allow={
+                "inference": [{"host": "api.anthropic.com", "port": 443, "protocol": "https"}]
+            },
+        )
+        self.assertIsNotNone(legacy_pol)
+        rule = legacy_pol.network_policies["inference"]
+        self.assertEqual(rule.name, "inference")
+        self.assertEqual(len(rule.endpoints), 1)
+        self.assertEqual(rule.endpoints[0].host, "api.anthropic.com")
+        self.assertEqual(rule.endpoints[0].port, 443)
+        self.assertEqual(list(rule.binaries), [])
+
+        # 2. Dict form with string binaries + OpenShell v0.1.12 local HTTP endpoint pattern
+        dict_pol = OpenShellClient._build_policy(
+            filesystem_read_only=(),
+            filesystem_read_write=(),
+            include_workdir=None,
+            run_as_user=None,
+            run_as_group=None,
+            network_allow={
+                "local_llm": {
+                    "endpoints": [
+                        {
+                            "host": "local-llm",
+                            "port": 8000,
+                            "protocol": "rest",
+                            "tls": "NETWORK_TLS_MODE_SKIP",
+                            "allowed_ips": ["172.16.0.11"],
+                        }
+                    ],
+                    "binaries": ["/usr/bin/curl", "/**"],
+                },
+                "api_dict_bin": {
+                    "endpoints": [{"host": "api.anthropic.com", "port": 443}],
+                    "binaries": [{"path": "/usr/local/bin/claude"}],
+                },
+                "no_bin": {
+                    "endpoints": [{"host": "example.com", "port": 443, "protocol": ""}],
+                },
+            },
+        )
+        self.assertIsNotNone(dict_pol)
+        local_rule = dict_pol.network_policies["local_llm"]
+        self.assertEqual(local_rule.endpoints[0].host, "local-llm")
+        self.assertEqual(local_rule.endpoints[0].protocol, "rest")
+        self.assertEqual(list(local_rule.endpoints[0].allowed_ips), ["172.16.0.11"])
+        self.assertEqual([b.path for b in local_rule.binaries], ["/usr/bin/curl", "/**"])
+
+        dict_bin_rule = dict_pol.network_policies["api_dict_bin"]
+        self.assertEqual([b.path for b in dict_bin_rule.binaries], ["/usr/local/bin/claude"])
+        self.assertEqual(list(dict_pol.network_policies["no_bin"].binaries), [])
+        self.assertEqual(dict_pol.network_policies["no_bin"].endpoints[0].protocol, "")
+
+        # 3. Older SDK without NetworkBinary raises clear ValueError when binaries are requested
+        fake_pb2 = SimpleNamespace(
+            FilesystemPolicy=client_module.sandbox_pb2.FilesystemPolicy,
+            ProcessPolicy=client_module.sandbox_pb2.ProcessPolicy,
+            NetworkEndpoint=client_module.sandbox_pb2.NetworkEndpoint,
+            NetworkPolicyRule=SimpleNamespace(DESCRIPTOR=SimpleNamespace(fields_by_name={"name": None, "endpoints": None})),
+            SandboxPolicy=client_module.sandbox_pb2.SandboxPolicy,
+        )
+        with patch.object(client_module, "sandbox_pb2", fake_pb2):
+            with self.assertRaisesRegex(ValueError, "NetworkPolicyRule.binaries"):
+                OpenShellClient._build_policy(
+                    filesystem_read_only=(),
+                    filesystem_read_write=(),
+                    include_workdir=None,
+                    run_as_user=None,
+                    run_as_group=None,
+                    network_allow={"r": {"endpoints": [{"host": "a"}], "binaries": ["/**"]}},
+                )
+
+    def test_network_allow_rejects_malformed_rules_with_value_error(self):
+        bad_cases = [
+            "not-a-mapping",
+            "",
+            [],
+            {"": [{"host": "a"}]},
+            {"rule\x85name": [{"host": "a"}]},
+            {"rule\ud800name": [{"host": "a"}]},
+            {"bad_scalar": 42},
+            {"missing_ep": {"binaries": ["/**"]}},
+            {"unknown_key": {"endpoints": [{"host": "a"}], "extra": 1}},
+            {"ep_is_str": {"endpoints": "api.anthropic.com"}},
+            {"ep_not_dict": ["api.anthropic.com"]},
+            {"ep_bad_field": [{"no_such_proto_field": 123}]},
+            {"ep_bad_type": [{"port": "not-an-int"}]},
+            {"ep_port_null": [{"host": "a", "port": None}]},
+            {"ep_port_bool": [{"host": "a", "port": True}]},
+            {"ep_port_zero": [{"host": "a", "port": 0}]},
+            {"ep_port_high": [{"host": "a", "port": 70000}]},
+            {"ep_host_c1": [{"host": "api\x9b.example.com", "port": 443}]},
+            {"ep_host_surrogate": [{"host": "api\ud800.example.com", "port": 443}]},
+            {"ep_host_bytes": [{"host": b"a\nb", "port": 443}]},
+            {"ep_host_clean_bytes": [{"host": b"api.example.com", "port": 443}]},
+            {"ep_host_empty": [{"host": "", "port": 443}]},
+            {"ep_proto_ctrl": [{"host": "a", "protocol": "https\x07"}]},
+            {"ep_proto_ws": [{"host": "a", "protocol": "   "}]},
+            {"ep_nested_deny_c1": [{"host": "a", "deny_rules": [{"method": "GET", "path": "/a\u0085b"}]}]},
+            {"ep_nested_cred_nl": [{"host": "a", "credential_binding": {"provider": "alpha\nlog"}}]},
+            {"ep_nested_bytes": [{"host": "a", "credential_binding": {"provider": b"alpha"}}]},
+            {"ep_nested_null": [{"host": "a", "deny_rules": [{"method": None}]}]},
+            {"ep_allowed_ips_str": [{"host": "a", "allowed_ips": "172.16.0.11"}]},
+            {"ep_allowed_ips_null": [{"host": "a", "allowed_ips": None}]},
+            {"ep_allowed_ips_empty": [{"host": "a", "allowed_ips": ["  "]}]},
+            {"ep_allowed_ips_c1": [{"host": "a", "allowed_ips": ["172.16.0.11\x80"]}]},
+            {"bin_null": {"endpoints": [{"host": "a"}], "binaries": None}},
+            {"bin_is_str": {"endpoints": [{"host": "a"}], "binaries": "/**"}},
+            {"bin_empty": {"endpoints": [{"host": "a"}], "binaries": ["   "]}},
+            {"bin_ctrl": {"endpoints": [{"host": "a"}], "binaries": ["/usr/bin/curl\n"]}},
+            {"bin_c1": {"endpoints": [{"host": "a"}], "binaries": ["/usr/bin/curl\x90"]}},
+            {"bin_surrogate": {"endpoints": [{"host": "a"}], "binaries": ["/usr/bin/\ud800"]}},
+            {"bin_bad_dict": {"endpoints": [{"host": "a"}], "binaries": [{"path": "/**", "extra": 1}]}},
+            {"bin_null_path": {"endpoints": [{"host": "a"}], "binaries": [{"path": None}]}},
+            {"bin_not_str": {"endpoints": [{"host": "a"}], "binaries": [123]}},
+        ]
+        for bad_network in bad_cases:
+            with self.subTest(network_allow=bad_network):
+                with self.assertRaises(ValueError):
+                    OpenShellClient._build_policy(
+                        filesystem_read_only=(),
+                        filesystem_read_write=(),
+                        include_workdir=None,
+                        run_as_user=None,
+                        run_as_group=None,
+                        network_allow=bad_network,
+                    )
+
+    def test_local_provider_exec_env_sets_sandbox_config_home_and_preserves_precedence(self):
+        import os
+        import tempfile
+        from modules.openshell.port import _build_exec_env
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            xdg = home / ".config" / "h-agent" / "accounts"
+            for cli in ("claude", "codex", "grok"):
+                d = xdg / cli / "work"
+                d.mkdir(parents=True, exist_ok=True)
+                for p in (home / ".config", home / ".config" / "h-agent", xdg, xdg / cli, d):
+                    p.chmod(0o700)
+
+            env_patch = {
+                "HOME": str(home),
+                "CLAUDE_OAUTH_TOKEN_WORK": "sk-must-not-leak-under-local-provider",
+                "CODEX_AUTH_JSON_WORK": "",
+                "GROK_AUTH_JSON_WORK": "",
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                os.environ.pop("XDG_CONFIG_HOME", None)
+                # 1. Local provider: sandbox-local config home for claude/codex/grok (never host paths)
+                provider_env = {"AGENT_PROVIDER_URL": "http://local-llm:8000", "AGENT_PROVIDER_MODEL": "m"}
+                for cli, (var_name, expected_dir) in (
+                    ("claude", ("CLAUDE_CONFIG_DIR", "/sandbox/.claude")),
+                    ("codex", ("CODEX_HOME", "/sandbox/.codex")),
+                    ("grok", ("GROK_HOME", "/sandbox/.grok")),
+                ):
+                    for prof in (None, "default", "work"):
+                        env = _build_exec_env(
+                            agent="bob",
+                            cli=cli,
+                            profile=prof,
+                            provider_env=provider_env,
+                            skip_permissions=None,
+                            claude_tools=None,
+                        )
+                        self.assertEqual(env[var_name], expected_dir)
+                        self.assertNotIn("AGENT_ACCOUNT", env)
+                        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+                        for val in env.values():
+                            self.assertNotIn(str(home), val)
+
+                # agy under local provider: no config home override, no AGENT_ACCOUNT
+                agy_env = _build_exec_env(
+                    agent="bob",
+                    cli="agy",
+                    profile="work",
+                    provider_env=provider_env,
+                    skip_permissions=None,
+                    claude_tools=None,
+                )
+                self.assertNotIn("AGENT_ACCOUNT", agy_env)
+                self.assertNotIn("CLAUDE_CONFIG_DIR", agy_env)
+                self.assertNotIn("CODEX_HOME", agy_env)
+                self.assertNotIn("GROK_HOME", agy_env)
+
+                # 2. Precedence preserved when provider_env is None:
+                #    - unstaged named private account -> AGENT_ACCOUNT=work (no config home)
+                env_aa = _build_exec_env(
+                    agent="bob",
+                    cli="codex",
+                    profile="work",
+                    provider_env=None,
+                    skip_permissions=None,
+                    claude_tools=None,
+                )
+                self.assertEqual(env_aa, {"AGENT_NAME": "bob", "AGENT_ACCOUNT": "work"})
+
+                #    - explicit CLAUDE_OAUTH_TOKEN_WORK -> token only (no AGENT_ACCOUNT / CLAUDE_CONFIG_DIR)
+                env_tok = _build_exec_env(
+                    agent="bob",
+                    cli="claude",
+                    profile="work",
+                    provider_env=None,
+                    skip_permissions=None,
+                    claude_tools=None,
+                )
+                self.assertEqual(
+                    env_tok,
+                    {"AGENT_NAME": "bob", "CLAUDE_CODE_OAUTH_TOKEN": "sk-must-not-leak-under-local-provider"},
+                )
+
+            # 3. Staged CODEX_AUTH_JSON_WORK -> CODEX_HOME=/sandbox/.codex, no AGENT_ACCOUNT
+            with patch.dict(os.environ, {**env_patch, "CODEX_AUTH_JSON_WORK": '{"t":"1"}'}, clear=False):
+                env_staged = _build_exec_env(
+                    agent="bob",
+                    cli="codex",
+                    profile="work",
+                    provider_env=None,
+                    skip_permissions=None,
+                    claude_tools=None,
+                )
+                self.assertEqual(env_staged, {"AGENT_NAME": "bob", "CODEX_HOME": "/sandbox/.codex"})
+
+        # 4. README documents binaries, local HTTP v0.1.12 pattern, and Landlock sandbox config homes
+        readme = (H_APP / "modules" / "openshell" / "README.md").read_text(encoding="utf-8")
+        self.assertIn('"binaries"', readme)
+        self.assertIn("NETWORK_TLS_MODE_SKIP", readme)
+        self.assertIn("allowed_ips", readme)
+        self.assertIn("CLAUDE_CONFIG_DIR=/sandbox/.claude", readme)
+        self.assertIn("Landlock", readme)
+
+
 if __name__ == "__main__":
     unittest.main()
