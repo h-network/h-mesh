@@ -21,6 +21,7 @@ from lib.paths import (
 )
 from lib.profile_env import (
     agent_account_conflict_vars,
+    claude_oauth_token_vars_to_scrub,
     claude_state_path,
     cli_config_dir,
     effective_xdg_config_home,
@@ -29,6 +30,7 @@ from lib.profile_env import (
     private_account_dir,
     private_default_dir,
     resolve_claude_profile_env,
+    unrelated_cli_env_vars,
 )
 from services.claude_statusline import install_statusline
 
@@ -546,6 +548,11 @@ def window_env(
         env_vars.append(f"XDG_CONFIG_HOME={effective_xdg_config_home()}")
     else:
         env_vars[1:1] = ["-u", "AGENT_ACCOUNT"]
+        for unrelated_var in unrelated_cli_env_vars(cli):
+            if unrelated_var not in profile_env:
+                env_vars[1:1] = ["-u", unrelated_var]
+    for tok_var in claude_oauth_token_vars_to_scrub(cli, profile):
+        env_vars[1:1] = ["-u", tok_var]
     env_vars.extend(f"{key}={value}" for key, value in profile_env.items())
 
     try:

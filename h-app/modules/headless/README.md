@@ -29,11 +29,17 @@ drained through `core.channels.receive`. Hire with `office hire --headless`.
   handed over as `AGENT_PROVIDER_*`; the local model wins. A named provider
   that resolves to nothing (or whose `providers.json` is unreadable)
   dead-letters before spawning (it never silently falls back to the vendor).
-- The child environment is this process's environment plus `AGENT_NAME`, the
-  profile's `CLAUDE_CONFIG_DIR`/`CODEX_HOME`/token (`lib/profile_env.py`),
-  `AGENT_PROVIDER_*`, and `AGENT_SKIP_PERMISSIONS` / `AGENT_CLAUDE_TOOLS` only
-  when configured (`""` for tools is a real value, not "unset"). This
-  process's own `os.environ` is never modified.
+- The child environment is this process's environment (scrubbing stray
+  `AGENT_ACCOUNT`, unrelated CLIs' config-dir/token env vars,
+  `CLAUDE_OAUTH_TOKEN_*` for non-Claude CLIs, and per-CLI conflict vars when
+  `AGENT_ACCOUNT` is active) plus `AGENT_NAME`, the hired CLI's scoped account
+  override from `lib/profile_env.py` (`AGENT_ACCOUNT` + validated
+  `XDG_CONFIG_HOME` for named private accounts without conflicts; otherwise the
+  CLI's own `CLAUDE_CONFIG_DIR` + optional `CLAUDE_CODE_OAUTH_TOKEN` for
+  `claude`, `CODEX_HOME` for `codex`, `GROK_HOME` for `grok`, or none for
+  `agy`), `AGENT_PROVIDER_*`, and `AGENT_SKIP_PERMISSIONS` /
+  `AGENT_CLAUDE_TOOLS` only when configured (`""` for tools is a real value,
+  not "unset"). This process's own `os.environ` is never modified.
 
 ## Memory
 

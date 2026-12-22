@@ -62,6 +62,15 @@ _AGENT_ACCOUNT_CONFLICT_VARS: dict[str, tuple[str, ...]] = {
 }
 
 
+_UNRELATED_CLI_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "claude": ("CODEX_HOME", "GROK_HOME"),
+    "codex": ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "GROK_HOME"),
+    "grok": ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME"),
+    "agy": ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME", "GROK_HOME"),
+}
+_SAFE_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 def is_default_profile(profile: str | None) -> bool:
     """Return True when ``profile`` selects the default account (None, '', or 'default')."""
     return not profile or profile == "default"
@@ -146,6 +155,44 @@ def agent_account_conflict_vars(cli: str | None) -> tuple[str, ...]:
             if var not in seen:
                 seen.append(var)
     return tuple(seen)
+
+
+def unrelated_cli_env_vars(cli: str | None) -> tuple[str, ...]:
+    """Return other CLIs' config-dir and token env vars to scrub when launching ``cli``.
+
+    Returns ``()`` when ``cli is None`` (or unrecognized) to preserve backward
+    compatibility for CLI-agnostic callers.
+    """
+    if cli in _UNRELATED_CLI_ENV_VARS:
+        return _UNRELATED_CLI_ENV_VARS[cli]
+    return ()
+
+
+def claude_oauth_token_vars_to_scrub(
+    cli: str | None,
+    profile: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return ``CLAUDE_OAUTH_TOKEN_*`` daemon input vars to scrub for non-Claude CLIs.
+
+    For ``cli`` in ``("codex", "grok", "agy")``: always includes
+    ``CLAUDE_OAUTH_TOKEN_DEFAULT``, plus ``CLAUDE_OAUTH_TOKEN_<PROFILE>`` when
+    a named profile yields a valid env identifier, plus any ``CLAUDE_OAUTH_TOKEN_*``
+    keys currently present in ``environ``. Returns ``()`` for ``claude`` and ``None``.
+    """
+    if cli not in ("codex", "grok", "agy"):
+        return ()
+    env_src = os.environ if environ is None else environ
+    result: list[str] = ["CLAUDE_OAUTH_TOKEN_DEFAULT"]
+    if not is_default_profile(profile) and is_valid_account_name(profile):
+        cand = f"CLAUDE_OAUTH_TOKEN_{profile.upper().replace('-', '_')}"
+        if _SAFE_ENV_VAR_RE.fullmatch(cand) and cand not in result:
+            result.append(cand)
+    for key in sorted(env_src):
+        if key.startswith("CLAUDE_OAUTH_TOKEN_") and _SAFE_ENV_VAR_RE.fullmatch(key) and key not in result:
+            result.append(key)
+    return tuple(result)
 
 
 def _validate_private_cli_root(xdg_base: Path, cli: str) -> Path | None:

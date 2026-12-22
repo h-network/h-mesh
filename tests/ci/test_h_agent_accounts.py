@@ -4,6 +4,7 @@ Dockerfile H_AGENT_INSTALL_UI=0."""
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -440,6 +441,88 @@ def test_window_env_headless_and_openshell_wire_agent_account_and_scrub_ambient(
     hl_def = headless_port._build_env(_MiniRedis(), "p", "t", "bob", None, None, cli="claude")
     assert "AGENT_ACCOUNT" not in hl_def
 
+    # 2b. Outside AGENT_ACCOUNT mode (default and legacy profiles): unrelated CLIs' ambient
+    # config dirs and CLAUDE_CODE_OAUTH_TOKEN are scrubbed in headless._build_env AND
+    # unconditionally `-u`-unset in tmux.window_env (even when absent from reconciler os.environ).
+    unrelated_matrix = {
+        "claude": ("CODEX_HOME", "GROK_HOME"),
+        "codex": ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "GROK_HOME"),
+        "grok": ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME"),
+        "agy": ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME", "GROK_HOME"),
+    }
+    for prof in (None, "default", "legacy"):
+        # Clean reconciler os.environ -> window_env STILL emits unconditional `-u` pairs
+        for var in (
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CODEX_HOME",
+            "GROK_HOME",
+            "AGENT_ACCOUNT",
+            "CLAUDE_OAUTH_TOKEN_DEFAULT",
+            "CLAUDE_OAUTH_TOKEN_LEGACY",
+            "CLAUDE_OAUTH_TOKEN_WORK",
+            "CLAUDE_OAUTH_TOKEN_OTHER",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        for cli, expected_scrubs in unrelated_matrix.items():
+            argv_uncond = tmux_ops.window_env("bob", cli=cli, profile=prof, tenant="t", cwd=str(tmp_path / "w"))
+            pairs = _u_pairs(argv_uncond)
+            assert ["-u", "AGENT_ACCOUNT"] in pairs
+            for var in expected_scrubs:
+                assert ["-u", var] in pairs, f"missing unconditional -u {var} for {cli}/{prof}"
+            if cli in ("codex", "grok", "agy"):
+                assert ["-u", "CLAUDE_OAUTH_TOKEN_DEFAULT"] in pairs
+                if prof == "legacy":
+                    assert ["-u", "CLAUDE_OAUTH_TOKEN_LEGACY"] in pairs
+
+        # Poisoned ambient os.environ -> headless strips unrelated vars and tmux emits `-u`
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/ambient/claude")
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-claude-tok")
+        monkeypatch.setenv("CODEX_HOME", "/ambient/codex")
+        monkeypatch.setenv("GROK_HOME", "/ambient/grok")
+        monkeypatch.setenv("AGENT_ACCOUNT", "ambient-acct")
+        monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_DEFAULT", "tok-def-secret")
+        monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_LEGACY", "tok-leg-secret")
+        monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_OTHER", "tok-other-secret")
+        for cli, expected_scrubs in unrelated_matrix.items():
+            hl_env = headless_port._build_env(_MiniRedis(), "p", "t", "bob", prof, None, cli=cli)
+            assert "AGENT_ACCOUNT" not in hl_env
+            for var in expected_scrubs:
+                assert var not in hl_env, f"headless leaked {var} into {cli}/{prof}"
+            argv_poison = tmux_ops.window_env("bob", cli=cli, profile=prof, tenant="t", cwd=str(tmp_path / "w"))
+            pairs = _u_pairs(argv_poison)
+            for var in expected_scrubs:
+                assert ["-u", var] in pairs, f"tmux missing -u {var} for {cli}/{prof}"
+                assert not any(a.startswith(f"{var}=") for a in argv_poison)
+            if cli in ("codex", "grok", "agy"):
+                for tok_var in (
+                    "CLAUDE_OAUTH_TOKEN_DEFAULT",
+                    "CLAUDE_OAUTH_TOKEN_LEGACY",
+                    "CLAUDE_OAUTH_TOKEN_OTHER",
+                ):
+                    assert tok_var not in hl_env, f"headless leaked {tok_var} into {cli}/{prof}"
+                    assert ["-u", tok_var] in pairs, f"tmux missing -u {tok_var} for {cli}/{prof}"
+        if prof == "legacy":
+            # Same-CLI config dir is still emitted (not unset) for legacy profiles
+            assert headless_port._build_env(_MiniRedis(), "p", "t", "bob", "legacy", None, cli="claude")["CLAUDE_CONFIG_DIR"] == str(home / ".claude-legacy")
+            assert headless_port._build_env(_MiniRedis(), "p", "t", "bob", "legacy", None, cli="codex")["CODEX_HOME"] == str(home / ".codex-legacy")
+            assert headless_port._build_env(_MiniRedis(), "p", "t", "bob", "legacy", None, cli="grok")["GROK_HOME"] == str(home / ".grok-legacy")
+
+    # Non-Claude CLIs in AGENT_ACCOUNT mode ALSO scrub CLAUDE_OAUTH_TOKEN_* daemon inputs
+    monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_DEFAULT", "tok-def-secret")
+    monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_WORK", "tok-work-secret")
+    for non_claude in ("codex", "grok"):
+        hl_aa = headless_port._build_env(_MiniRedis(), "p", "t", "bob", "work", None, cli=non_claude)
+        assert hl_aa["AGENT_ACCOUNT"] == "work"
+        assert "CLAUDE_OAUTH_TOKEN_DEFAULT" not in hl_aa
+        assert "CLAUDE_OAUTH_TOKEN_WORK" not in hl_aa
+        argv_aa = tmux_ops.window_env("bob", cli=non_claude, profile="work", tenant="t", cwd=str(tmp_path / "w"))
+        pairs_aa = _u_pairs(argv_aa)
+        assert ["-u", "CLAUDE_OAUTH_TOKEN_DEFAULT"] in pairs_aa
+        assert ["-u", "CLAUDE_OAUTH_TOKEN_WORK"] in pairs_aa
+    for tok_var in ("CLAUDE_OAUTH_TOKEN_DEFAULT", "CLAUDE_OAUTH_TOKEN_LEGACY", "CLAUDE_OAUTH_TOKEN_WORK", "CLAUDE_OAUTH_TOKEN_OTHER"):
+        monkeypatch.delenv(tok_var, raising=False)
+
     # 3. openshell _build_exec_env & actual _exec_headless:
     # Named unstaged private account -> AGENT_ACCOUNT=work, no host config paths
     os_priv = openshell_port._build_exec_env(
@@ -730,24 +813,35 @@ def test_write_agent_guide_and_seed_profile_dirs_scoped_to_hired_cli(tmp_path, m
     assert list_cli_accounts("codex", home_dir=home, environ={"HOME": str(home)}) == ["default", "ops"]
     assert list_cli_accounts("claude", home_dir=home, environ={"HOME": str(home)}) == ["default", "work"]
 
-    # 2. Hiring codex with profile="ops" must NOT create ~/.claude-ops or pollute claude accounts
+    # 2. Hiring codex with profile="ops" must NOT create ~/.claude-ops or Agy trust or pollute claude accounts
     dave_cwd = tmp_path / "dave"
     dave_cwd.mkdir()
     tmux_ops.write_agent_guide(str(dave_cwd), "dave", cli="codex", profile="ops")
 
     assert (priv_codex_ops / "config.toml").is_file()
     assert not (home / ".claude-ops").exists()
+    assert not (home / ".gemini").exists()
     assert list_cli_accounts("claude", home_dir=home, environ={"HOME": str(home)}) == ["default", "work"]
     assert list_cli_accounts("codex", home_dir=home, environ={"HOME": str(home)}) == ["default", "ops"]
 
-    # 3. Hiring grok or agy with a profile creates neither ~/.claude-* nor ~/.codex-*
-    for other_cli in ("grok", "agy"):
-        other_cwd = tmp_path / f"agent-{other_cli}"
-        other_cwd.mkdir()
-        assert tmux_ops._seed_profile_dirs("extraprof", cli=other_cli) == set()
-        tmux_ops.write_agent_guide(str(other_cwd), f"agent-{other_cli}", cli=other_cli, profile="extraprof")
-        assert not (home / ".claude-extraprof").exists()
-        assert not (home / ".codex-extraprof").exists()
+    # 3. Hiring grok creates neither ~/.claude-*, ~/.codex-*, nor Agy trust;
+    #    hiring agy positively trusts its own cwd without creating ~/.claude-* or ~/.codex-*
+    grok_cwd = tmp_path / "agent-grok"
+    grok_cwd.mkdir()
+    assert tmux_ops._seed_profile_dirs("extraprof", cli="grok") == set()
+    tmux_ops.write_agent_guide(str(grok_cwd), "agent-grok", cli="grok", profile="extraprof")
+    assert not (home / ".claude-extraprof").exists()
+    assert not (home / ".codex-extraprof").exists()
+    assert not (home / ".gemini").exists()
+
+    agy_cwd = tmp_path / "agent-agy"
+    agy_cwd.mkdir()
+    assert tmux_ops._seed_profile_dirs("extraprof", cli="agy") == set()
+    tmux_ops.write_agent_guide(str(agy_cwd), "agent-agy", cli="agy", profile="extraprof")
+    assert not (home / ".claude-extraprof").exists()
+    assert not (home / ".codex-extraprof").exists()
+    agy_settings = json.loads((home / ".gemini" / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"))
+    assert agy_settings["trustedWorkspaces"] == [str(agy_cwd)]
 
     # 4. Backward compatibility: _seed_profile_dirs("compat") with cli=None still seeds both
     assert tmux_ops._seed_profile_dirs("compat") == set()

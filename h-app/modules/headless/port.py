@@ -58,8 +58,10 @@ from lib.paths import build_pane_path, ensure_workdir_ownership, get_agent_workd
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.profile_env import (
     agent_account_conflict_vars,
+    claude_oauth_token_vars_to_scrub,
     effective_xdg_config_home,
     resolve_claude_profile_env,
+    unrelated_cli_env_vars,
 )
 from lib.reply_correlation import record_delivered
 from lib.run_control import cancel_key
@@ -145,6 +147,12 @@ def _build_env(
         for conflict_var in agent_account_conflict_vars(cli):
             env.pop(conflict_var, None)
         env["XDG_CONFIG_HOME"] = str(effective_xdg_config_home(environ=os.environ))
+    else:
+        for unrelated_var in unrelated_cli_env_vars(cli):
+            if unrelated_var not in profile_env:
+                env.pop(unrelated_var, None)
+    for tok_var in claude_oauth_token_vars_to_scrub(cli, profile, environ=os.environ):
+        env.pop(tok_var, None)
     env.update(profile_env)
     if provider:
         env["AGENT_PROVIDER_URL"] = provider["url"]
