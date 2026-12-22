@@ -2,7 +2,9 @@
 
 import io
 import json
+import logging
 import threading
+import urllib.error
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -15,7 +17,7 @@ from modules.api.port import MAILBOX_MAXLEN
 from modules.interoffice import store as storage
 from modules.interoffice.relay import OfficeWorker
 from modules.interoffice.store import RelayStateError, Store
-from test_interoffice_relay import add_office, egress, frame, message, sse_server, store
+from test_interoffice_relay import TOKEN, add_office, egress, frame, message, sse_server, store, wait_until
 
 
 def receive(store, office, data=None):
@@ -369,3 +371,165 @@ def test_legacy_backfill_refuses_history_larger_than_its_count_bound(store, monk
     assert sizes(store, office) == (2, 2)
     assert not store.r.exists(store.ready_key(office))
     assert not egress(store)
+
+
+def settled_office(store, sse_server, *cursors):
+    """A cooperation that already admitted `cursors`, its ledger complete, ready to resume after the last."""
+    office = add_office(store, sse_server.url)
+    for cursor in cursors:
+        receive(store, office, message(cursor))
+    assert store.finish_backfill(office, cursors[-1])
+    assert store.backfill_cursor(office) is None
+    return office
+
+
+def run_worker(store, office, until, timeout=5):
+    worker = OfficeWorker(store, office, mapping_wait=0)
+    worker.thread.start()
+    try:
+        wait_until(until, timeout)
+    finally:
+        worker.stop.set()
+        worker.thread.join(timeout=6)
+    assert not worker.thread.is_alive()
+
+
+def test_410_on_a_stale_cursor_resets_it_and_reconnects_without_after(store, sse_server, caplog):
+    office = settled_office(store, sse_server, '10-0')
+    sse_server.statuses = [410, 200]
+    sse_server.responses = [b'', frame(message('900-0'))]
+    with caplog.at_level(logging.INFO):
+        run_worker(store, office, lambda: store.cursor(office) == '900-0')
+    assert [path for path, _ in sse_server.requests[:2]] == [
+        '/agents/visitor/messages/stream?after=10-0',
+        '/agents/visitor/messages/stream',
+    ]
+    assert len(egress(store)) == 2
+    assert store.cursor(office) == '900-0'
+    assert "event=replay-gap action=cursor-reset stale_cursor=10-0" in caplog.text
+    assert "status=410" not in caplog.text
+    assert TOKEN not in caplog.text
+
+
+def test_entries_replayed_after_a_410_reset_are_not_delivered_twice(store, sse_server):
+    office = settled_office(store, sse_server, '10-0', '20-0')
+    assert len(egress(store)) == 2
+    sse_server.statuses = [410, 200]
+    sse_server.responses = [b'', frame(message('10-0')) + frame(message('20-0')) + frame(message('30-0'))]
+    run_worker(store, office, lambda: store.cursor(office) == '30-0')
+    assert len(egress(store)) == 3
+    assert sizes(store, office) == (3, 3)
+
+
+class GoneOpener:
+    """An opener whose every request is answered 410 Gone; it records each URL asked for."""
+
+    def __init__(self):
+        self.urls = []
+
+    def open(self, req, timeout=None):
+        self.urls.append(req.full_url)
+        raise urllib.error.HTTPError(req.full_url, 410, "Gone", {}, io.BytesIO(TOKEN.encode()))
+
+
+def run_against_gone(store, office, waits, monkeypatch, caplog):
+    import modules.interoffice.relay as relay
+
+    class Stop:
+        def __init__(self):
+            self.delays = []
+
+        def is_set(self):
+            return len(self.delays) >= waits
+
+        def wait(self, delay):
+            self.delays.append(delay)
+            return self.is_set()
+
+    stop, opener = Stop(), GoneOpener()
+    worker = OfficeWorker(store, office, stop=stop)
+    worker.opener = opener
+    monkeypatch.setattr(relay.random, "uniform", lambda *_: 0)
+    with caplog.at_level(logging.INFO):
+        worker.run()
+    return stop.delays, [url.split("/messages/stream")[1] for url in opener.urls]
+
+
+def test_a_410_that_repeats_without_a_cursor_is_an_ordinary_backed_off_http_error(store, sse_server, caplog, monkeypatch):
+    office = settled_office(store, sse_server, '10-0')
+    delays, queries = run_against_gone(store, office, 3, monkeypatch, caplog)
+    assert queries == ['?after=10-0', '', '']  # reset once; afterwards no cursor can be sent
+    assert delays == [1, 2, 4]  # waits after the reset and after each cursorless 410: no tight loop
+    assert store.cursor(office) is None
+    assert caplog.text.count('cursor-reset') == 1
+    assert caplog.text.count('event=http-error status=410') == 1  # logged once, not per retry
+    assert TOKEN not in caplog.text
+
+
+def test_a_410_during_legacy_backfill_keeps_the_checkpoint(store, sse_server, caplog, monkeypatch):
+    office = add_office(store, sse_server.url)
+    store.checkpoint(office, '20-0')
+    assert store.backfill_cursor(office) == '20-0'  # a pre-ledger cursor: no ready flag
+    delays, queries = run_against_gone(store, office, 2, monkeypatch, caplog)
+    assert queries == ['', '']  # a legacy backfill connection starts at the oldest entry, no ?after=
+    assert delays == [1, 2]
+    assert store.cursor(office) == '20-0'
+    assert store.backfill_cursor(office) == '20-0'
+    assert 'cursor-reset' not in caplog.text
+    assert 'event=http-error status=410' in caplog.text
+
+
+def test_reset_stale_cursor_only_drops_the_cursor_it_was_given(store):
+    office = add_office(store)
+    store.checkpoint(office, '20-0')
+    assert store.reset_stale_cursor(office, '10-0') is False
+    assert store.cursor(office) == '20-0'
+    assert store.reset_stale_cursor(office, '20-0') is True
+    assert store.cursor(office) is None
+    assert store.reset_stale_cursor(office, '20-0') is False
+
+
+def test_reset_stale_cursor_leaves_a_changed_cooperation_alone(store):
+    office = add_office(store)
+    store.checkpoint(office, '20-0')
+    add_office(store, token=office.token[:-1] + 'c')
+    assert store.reset_stale_cursor(office, '20-0') is False
+    assert store.cursor(office) == '20-0'
+
+
+def test_a_failed_reset_backs_off_keeps_the_cursor_and_retries_it_without_leaking(store, sse_server, caplog, monkeypatch):
+    office = settled_office(store, sse_server, '10-0')
+    sse_server.statuses = [410, 410, 200]
+    sse_server.responses = [b'', b'', frame(message('900-0'))]
+    real_reset = store.reset_stale_cursor
+    attempts = []
+
+    def flaky_reset(target, stale):
+        attempts.append((stale, store.cursor(office), "cursor-reset" in caplog.text, len(sse_server.requests)))
+        if len(attempts) == 1:
+            raise redis.ConnectionError("connection to " + TOKEN + " lost")
+        return real_reset(target, stale)
+
+    monkeypatch.setattr(store, "reset_stale_cursor", flaky_reset)
+    worker = OfficeWorker(store, office, mapping_wait=0)
+    with caplog.at_level(logging.INFO):
+        worker.thread.start()
+        try:
+            wait_until(lambda: len(attempts) >= 2, 10)
+            assert worker.thread.is_alive()
+            wait_until(lambda: store.cursor(office) == '900-0', 10)
+        finally:
+            worker.stop.set()
+            worker.thread.join(timeout=6)
+    assert not worker.thread.is_alive()
+    assert [path for path, _ in sse_server.requests[:3]] == [
+        '/agents/visitor/messages/stream?after=10-0',
+        '/agents/visitor/messages/stream?after=10-0',  # the same cursor again: a failed reset forgets nothing
+        '/agents/visitor/messages/stream',
+    ]
+    assert attempts[0] == ('10-0', '10-0', False, 1)
+    assert attempts[1] == ('10-0', '10-0', False, 2)  # no false "cursor-reset" after the failed attempt
+    assert caplog.text.count('event=replay-gap action=cursor-reset') == 1
+    assert 'event=disconnected' in caplog.text
+    assert TOKEN not in caplog.text and 'Traceback' not in caplog.text
+    assert len(egress(store)) == 2

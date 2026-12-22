@@ -107,6 +107,22 @@ class OfficeWorker:
         else:
             self._failure("disconnected", "connection-or-stream")
 
+    def _replay_gap(self, stale: str) -> None:
+        """The peer answered 410 Gone to `?after=<stale>`: its mailbox was trimmed past it.
+
+        Retrying that cursor can never succeed, so forget it and reconnect
+        without `?after=`: the peer then streams what it still retains, and the
+        seen-ledger drops every entry this office already admitted. Replies in
+        the trimmed gap are unrecoverable and are said so, never silently.
+        Only the cursor (a stream position, not a credential) is logged.
+        """
+        if self.store.reset_stale_cursor(self.office, stale):
+            logger.warning(
+                "relay office=%s event=replay-gap action=cursor-reset stale_cursor=%s",
+                self.office.name, stale,
+            )
+        self.failure_state = None
+
     def _admit(self, message: dict, cursor: str) -> bool:
         """Return only after admission, or a deliberate unsupported-kind rejection."""
         if message.get("kind") != "Message":
@@ -209,6 +225,7 @@ class OfficeWorker:
         backoff = 1.0
         while not self.stop.is_set():
             self.progress = False
+            cursor = backfill_cursor = None
             try:
                 if not self.store.current(self.office):
                     return
@@ -235,8 +252,19 @@ class OfficeWorker:
                         return
             except urllib.error.HTTPError as exc:
                 # Only status is logged. Exception text/URL/headers/body are secret-bearing.
-                self._failure("http-error", str(exc.code))
+                status = exc.code
                 exc.close()
+                if status == 410 and cursor and backfill_cursor is None:
+                    # Only a request that carried `?after=` can be answered 410. The cursor is
+                    # forgotten, so the next request cannot be, and the normal backoff still applies.
+                    # A Redis failure while forgetting it is a connection failure like any other:
+                    # it must not escape this handler (and kill the worker), and the cursor stays.
+                    try:
+                        self._replay_gap(cursor)
+                    except Exception as reset_exc:
+                        self._connection_failure(reset_exc)
+                else:
+                    self._failure("http-error", str(status))
             except Exception as exc:
                 self._connection_failure(exc)
             if self.progress:
