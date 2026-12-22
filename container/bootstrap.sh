@@ -356,6 +356,7 @@ normalize_telegram_mode() {
     case "$raw" in
         ""|classic) printf '%s' "classic" ;;
         headless)   printf '%s' "headless" ;;
+        hui)        printf '%s' "hui" ;;
         off)        printf '%s' "off" ;;
         *)          return 1 ;;
     esac
@@ -367,7 +368,13 @@ validate_telegram_chat_id() {
         echo "error: invalid TELEGRAM_CHAT_ID (must be single-line)" >&2
         return 1
     fi
-    if [ "$mode" = "headless" ]; then
+    if [ "$mode" = "hui" ]; then
+        local _hui_chat_re='^ *[1-9][0-9]{0,19}( *, *[1-9][0-9]{0,19})* *$'
+        if ! [[ "$chat_id" =~ $_hui_chat_re ]]; then
+            echo "error: invalid TELEGRAM_CHAT_ID for hui mode (expected positive private base-10 integer or comma-separated positive integers)" >&2
+            return 1
+        fi
+    elif [ "$mode" = "headless" ]; then
         if ! [[ "$chat_id" =~ ^[[:blank:]]*-?[0-9]{1,20}([[:blank:]]*,[[:blank:]]*-?[0-9]{1,20})*[[:blank:]]*$ ]]; then
             echo "error: invalid TELEGRAM_CHAT_ID for headless mode (expected single-line base-10 integer or comma-separated integers)" >&2
             return 1
@@ -386,7 +393,7 @@ validate_telegram_chat_id() {
 if [ "$INTERACTIVE" -eq 0 ]; then
     _ni_tg_mode_raw="${ENV_TG_MODE:-$EXISTING_TG_MODE}"
     if ! _ni_tg_mode="$(normalize_telegram_mode "$_ni_tg_mode_raw")"; then
-        echo "error: invalid TELEGRAM_MODE '$_ni_tg_mode_raw' (must be 'classic', 'headless', or 'off')" >&2
+        echo "error: invalid TELEGRAM_MODE '$_ni_tg_mode_raw' (must be 'classic', 'headless', 'hui', or 'off')" >&2
         exit 2
     fi
     _ni_tg_tok="${ENV_TG_TOKEN:-$EXISTING_TG_TOKEN}"
@@ -896,7 +903,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
     read -rp "Run the Telegram bot? [y/N]: " WANT_TELEGRAM
     if check_bool "$WANT_TELEGRAM" "n"; then
         if ! _tg_mode_cur="$(normalize_telegram_mode "$_cur_tg_mode_raw")"; then
-            echo "error: invalid TELEGRAM_MODE '$_cur_tg_mode_raw' (must be 'classic', 'headless', or 'off')" >&2
+            echo "error: invalid TELEGRAM_MODE '$_cur_tg_mode_raw' (must be 'classic', 'headless', 'hui', or 'off')" >&2
             exit 2
         fi
         if [ -n "$_cur_tg_token" ]; then
@@ -908,15 +915,25 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         IFS= read -rp "  Telegram Chat ID (required)${_cur_tg_chat:+ [$_cur_tg_chat]}: " IN_TG_CHAT
         TELEGRAM_CHAT_ID="${IN_TG_CHAT:-$_cur_tg_chat}"
         if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-            if [ "$_tg_mode_cur" = "headless" ]; then
-                read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [Y/n]: " WANT_TG_HEADLESS
-                if check_bool "$WANT_TG_HEADLESS" "y"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE="classic"; fi
-            else
-                read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [y/N]: " WANT_TG_HEADLESS
-                if check_bool "$WANT_TG_HEADLESS" "n"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE="classic"; fi
+            if [ "$_tg_mode_cur" = "hui" ]; then
+                read -rp "  Keep h-ui Telegram mode (private chats, isolated launcher)? [Y/n]: " WANT_TG_HUI
+                if check_bool "$WANT_TG_HUI" "y"; then
+                    TELEGRAM_MODE="hui"
+                else
+                    _tg_mode_cur=""
+                fi
             fi
-            if [ "$TELEGRAM_MODE" = "headless" ]; then
-                validate_telegram_chat_id "$TELEGRAM_CHAT_ID" "headless" || exit 2
+            if [ "$_tg_mode_cur" != "hui" ]; then
+                if [ "$_tg_mode_cur" = "headless" ]; then
+                    read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [Y/n]: " WANT_TG_HEADLESS
+                    if check_bool "$WANT_TG_HEADLESS" "y"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE="classic"; fi
+                else
+                    read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [y/N]: " WANT_TG_HEADLESS
+                    if check_bool "$WANT_TG_HEADLESS" "n"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE="classic"; fi
+                fi
+            fi
+            if [ "$TELEGRAM_MODE" = "headless" ] || [ "$TELEGRAM_MODE" = "hui" ]; then
+                validate_telegram_chat_id "$TELEGRAM_CHAT_ID" "$TELEGRAM_MODE" || exit 2
                 TELEGRAM_VOICE=""
             else
                 if [[ "$TELEGRAM_CHAT_ID" == *,* ]]; then
@@ -953,7 +970,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         # Blank Enter preserves existing rerun settings; validate them fail-closed
         # before continuing or invoking Compose.
         if ! _kept_tg_mode="$(normalize_telegram_mode "$_cur_tg_mode_raw")"; then
-            echo "error: invalid TELEGRAM_MODE '$_cur_tg_mode_raw' (must be 'classic', 'headless', or 'off')" >&2
+            echo "error: invalid TELEGRAM_MODE '$_cur_tg_mode_raw' (must be 'classic', 'headless', 'hui', or 'off')" >&2
             exit 2
         fi
         if [ "$_kept_tg_mode" != "off" ] && [ -n "$_cur_tg_token" ] && [ -n "$_cur_tg_chat" ]; then
@@ -963,7 +980,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
 else
     _ni_tg_mode_raw="${ENV_TG_MODE:-$EXISTING_TG_MODE}"
     _ni_tg_mode="$(normalize_telegram_mode "$_ni_tg_mode_raw")" || {
-        echo "error: invalid TELEGRAM_MODE '$_ni_tg_mode_raw' (must be 'classic', 'headless', or 'off')" >&2
+        echo "error: invalid TELEGRAM_MODE '$_ni_tg_mode_raw' (must be 'classic', 'headless', 'hui', or 'off')" >&2
         exit 2
     }
     _ni_tg_tok="${ENV_TG_TOKEN:-$EXISTING_TG_TOKEN}"
@@ -976,11 +993,11 @@ else
     elif [ -n "$_ni_tg_tok" ] && [ -n "$_ni_tg_chat" ]; then
         validate_telegram_chat_id "$_ni_tg_chat" "$_ni_tg_mode" || exit 2
         if [ -n "$ENV_TG_TOKEN" ] || [ -n "$ENV_TG_CHAT" ] || [ -n "$ENV_TG_MODE" ] || [ -n "$ENV_TG_VOICE" ] \
-            || { [ "$_ni_tg_mode" = "headless" ] && [ -n "$EXISTING_TG_VOICE" ]; }; then
+            || { { [ "$_ni_tg_mode" = "headless" ] || [ "$_ni_tg_mode" = "hui" ]; } && [ -n "$EXISTING_TG_VOICE" ]; }; then
             TELEGRAM_BOT_TOKEN="$_ni_tg_tok"
             TELEGRAM_CHAT_ID="$_ni_tg_chat"
             TELEGRAM_MODE="$_ni_tg_mode"
-            if [ "$TELEGRAM_MODE" = "headless" ]; then
+            if [ "$TELEGRAM_MODE" = "headless" ] || [ "$TELEGRAM_MODE" = "hui" ]; then
                 TELEGRAM_VOICE=""
             else
                 TELEGRAM_VOICE="$_ni_tg_voice"
@@ -1064,11 +1081,11 @@ if [ "$DISABLE_TELEGRAM" -eq 1 ]; then
 elif [ "$WANT_TELEGRAM_PERSIST" -eq 1 ]; then
     upsert_env_line TELEGRAM_BOT_TOKEN "$TELEGRAM_BOT_TOKEN" || exit 1
     upsert_env_line TELEGRAM_CHAT_ID "$TELEGRAM_CHAT_ID" || exit 1
-    if [ "$TELEGRAM_MODE" = "headless" ]; then
-        upsert_env_line TELEGRAM_MODE "headless" || exit 1
+    if [ "$TELEGRAM_MODE" = "headless" ] || [ "$TELEGRAM_MODE" = "hui" ]; then
+        upsert_env_line TELEGRAM_MODE "$TELEGRAM_MODE" || exit 1
         remove_env_line TELEGRAM_VOICE
     else
-        # Explicit TELEGRAM_MODE=classic overrides any stale TELEGRAM_MODE=headless
+        # Explicit TELEGRAM_MODE=classic overrides any stale TELEGRAM_MODE=headless|hui
         # left in the persisted tenant state volume across container restarts.
         upsert_env_line TELEGRAM_MODE "classic" || exit 1
         if [ -n "$TELEGRAM_VOICE" ]; then
@@ -1145,6 +1162,8 @@ SUMMARY_API_TOKEN="$(env_file_get API_TOKEN)"
 if [ "$SUMMARY_TG_MODE" != "off" ] && [ -n "$SUMMARY_TG_TOKEN" ] && [ -n "$SUMMARY_TG_CHAT" ]; then
     if [ "$SUMMARY_TG_MODE" = "headless" ]; then
         echo "  Telegram:     enabled (headless mode), chat id $SUMMARY_TG_CHAT"
+    elif [ "$SUMMARY_TG_MODE" = "hui" ]; then
+        echo "  Telegram:     enabled (hui mode), chat id $SUMMARY_TG_CHAT"
     else
         echo "  Telegram:     enabled, chat id $SUMMARY_TG_CHAT"
     fi

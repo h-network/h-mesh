@@ -696,7 +696,11 @@ LOCAL_TOKEN="$(ENV_TENANT_GET "${PROVIDER_KEY_PREFIX}_TOKEN" "local")"
 LOCAL_KIND="$(ENV_TENANT_GET "${PROVIDER_KEY_PREFIX}_KIND" vllm)"
 
 TELEGRAM_BOT_TOKEN="$(ENV_TENANT_GET TELEGRAM_BOT_TOKEN "")"
-TELEGRAM_CHAT_ID="$(ENV_TENANT_GET TELEGRAM_CHAT_ID "")"
+# Preserve raw ambient TELEGRAM_CHAT_ID without command substitution so trailing
+# newlines are not stripped before finalize_telegram validates single-line input.
+if [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+    TELEGRAM_CHAT_ID="$(TENANT_ENV_GET TELEGRAM_CHAT_ID "")"
+fi
 TELEGRAM_VOICE="$(ENV_TENANT_GET TELEGRAM_VOICE "")"
 TELEGRAM_MODE="$(ENV_TENANT_GET TELEGRAM_MODE "")"
 RESOLVED_API_TOKEN="$(ENV_TENANT_GET API_TOKEN "")"
@@ -709,6 +713,7 @@ normalize_telegram_mode() {
     case "$raw" in
         ""|classic) printf '%s' "" ;;
         headless)   printf '%s' "headless" ;;
+        hui)        printf '%s' "hui" ;;
         off)        printf '%s' "off" ;;
         *)          return 1 ;;
     esac
@@ -722,7 +727,7 @@ normalize_telegram_mode() {
 finalize_telegram() {
     local norm_mode=""
     if ! norm_mode="$(normalize_telegram_mode "$TELEGRAM_MODE")"; then
-        echo "error: invalid TELEGRAM_MODE '$TELEGRAM_MODE' (must be 'classic', 'headless', or 'off')" >&2
+        echo "error: invalid TELEGRAM_MODE '$TELEGRAM_MODE' (must be 'classic', 'headless', 'hui', or 'off')" >&2
         exit 2
     fi
     TELEGRAM_MODE="$norm_mode"
@@ -736,7 +741,14 @@ finalize_telegram() {
             echo "error: invalid TELEGRAM_CHAT_ID (must be single-line)" >&2
             exit 2
         fi
-        if [ "$TELEGRAM_MODE" = "headless" ]; then
+        if [ "$TELEGRAM_MODE" = "hui" ]; then
+            local _hui_chat_re='^ *[1-9][0-9]{0,19}( *, *[1-9][0-9]{0,19})* *$'
+            if ! [[ "$TELEGRAM_CHAT_ID" =~ $_hui_chat_re ]]; then
+                echo "error: invalid TELEGRAM_CHAT_ID for hui mode (expected positive private base-10 integer or comma-separated positive integers)" >&2
+                exit 2
+            fi
+            TELEGRAM_VOICE=""
+        elif [ "$TELEGRAM_MODE" = "headless" ]; then
             if ! [[ "$TELEGRAM_CHAT_ID" =~ ^[[:blank:]]*-?[0-9]{1,20}([[:blank:]]*,[[:blank:]]*-?[0-9]{1,20})*[[:blank:]]*$ ]]; then
                 echo "error: invalid TELEGRAM_CHAT_ID for headless mode (expected single-line base-10 integer or comma-separated integers)" >&2
                 exit 2
@@ -974,19 +986,29 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         fi
         TELEGRAM_BOT_TOKEN="${IN_TG_TOKEN:-$TELEGRAM_BOT_TOKEN}"
 
-        read -rp "  Telegram Chat ID (required)${TELEGRAM_CHAT_ID:+ [$TELEGRAM_CHAT_ID]}: " IN_TG_CHAT
+        IFS= read -rp "  Telegram Chat ID (required)${TELEGRAM_CHAT_ID:+ [$TELEGRAM_CHAT_ID]}: " IN_TG_CHAT
         TELEGRAM_CHAT_ID="${IN_TG_CHAT:-$TELEGRAM_CHAT_ID}"
 
         if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
             _tg_mode_cur="$(normalize_telegram_mode "$TELEGRAM_MODE" 2>/dev/null || printf '')"
-            if [ "$_tg_mode_cur" = "headless" ]; then
-                read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [Y/n]: " WANT_TG_HEADLESS
-                if check_bool "$WANT_TG_HEADLESS" "y"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE=""; fi
-            else
-                read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [y/N]: " WANT_TG_HEADLESS
-                if check_bool "$WANT_TG_HEADLESS" "n"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE=""; fi
+            if [ "$_tg_mode_cur" = "hui" ]; then
+                read -rp "  Keep h-ui Telegram mode (private chats, isolated launcher)? [Y/n]: " WANT_TG_HUI
+                if check_bool "$WANT_TG_HUI" "y"; then
+                    TELEGRAM_MODE="hui"
+                else
+                    _tg_mode_cur=""
+                fi
             fi
-            if [ "$TELEGRAM_MODE" = "headless" ]; then
+            if [ "$_tg_mode_cur" != "hui" ]; then
+                if [ "$_tg_mode_cur" = "headless" ]; then
+                    read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [Y/n]: " WANT_TG_HEADLESS
+                    if check_bool "$WANT_TG_HEADLESS" "y"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE=""; fi
+                else
+                    read -rp "  Use headless Telegram mode (AG-UI streaming for headless/openshell agents)? [y/N]: " WANT_TG_HEADLESS
+                    if check_bool "$WANT_TG_HEADLESS" "n"; then TELEGRAM_MODE="headless"; else TELEGRAM_MODE=""; fi
+                fi
+            fi
+            if [ "$TELEGRAM_MODE" = "headless" ] || [ "$TELEGRAM_MODE" = "hui" ]; then
                 TELEGRAM_VOICE=0
             else
                 if [[ "$TELEGRAM_CHAT_ID" == *,* ]]; then
@@ -1230,6 +1252,7 @@ fi
 [ -n "$TELEGRAM_BOT_TOKEN" ] && persist_line TELEGRAM_BOT_TOKEN "$TELEGRAM_BOT_TOKEN"
 [ -n "$TELEGRAM_CHAT_ID" ] && persist_line TELEGRAM_CHAT_ID "$TELEGRAM_CHAT_ID"
 [ "$TELEGRAM_MODE" = "headless" ] && persist_line TELEGRAM_MODE "headless"
+[ "$TELEGRAM_MODE" = "hui" ] && persist_line TELEGRAM_MODE "hui"
 [ "$TELEGRAM_VOICE" = "1" ] && persist_line TELEGRAM_VOICE "1"
 persist_line API_TOKEN "$RESOLVED_API_TOKEN"
 # The API door's bind/port are carried across the whole-config rewrite (and set
@@ -1284,8 +1307,10 @@ export DEFAULT_MODEL AGENT_MODELS
 # Export/unset Telegram settings before starting daemons so an ambient
 # TELEGRAM_* variable cannot silently override the wizard's choice.
 if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
-    if [ "$TELEGRAM_MODE" = "headless" ]; then
-        export TELEGRAM_MODE="headless"
+    export TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID
+    unset TELEGRAM_ALLOWED_CHAT_IDS
+    if [ "$TELEGRAM_MODE" = "headless" ] || [ "$TELEGRAM_MODE" = "hui" ]; then
+        export TELEGRAM_MODE
     else
         unset TELEGRAM_MODE
     fi
@@ -1309,6 +1334,8 @@ echo
 if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
     if [ "${TELEGRAM_MODE:-}" = "headless" ]; then
         echo "  Telegram bot: enabled (headless mode), chat id ${TELEGRAM_CHAT_ID}"
+    elif [ "${TELEGRAM_MODE:-}" = "hui" ]; then
+        echo "  Telegram bot: enabled (hui mode), chat id ${TELEGRAM_CHAT_ID}"
     else
         voice_note=""
         [ "${TELEGRAM_VOICE:-}" = "1" ] && voice_note=" (voice replies enabled)"

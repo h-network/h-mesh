@@ -900,6 +900,7 @@ class WatchdogTests(_IsolatedWatchdogCase):
         out = _capture(lambda: watchdog.poll(now=NOW))
 
         alert = json.loads(r.streams[prefix(POD, TENANT, resource="alerts")][0][1]["alert"])
+        self.assertRegex(alert.pop("alert_id"), r"^[0-9a-f]{32}$")
         self.assertEqual(alert, {
             "v": 1,
             "ts": "2026-08-09T14:00:00.000Z",
@@ -912,7 +913,7 @@ class WatchdogTests(_IsolatedWatchdogCase):
             "no_output_s": 420,
             "unchecked": [],
         })
-        self.assertEqual(json.loads(out), alert)
+        self.assertEqual({k: v for k, v in json.loads(out).items() if k != "alert_id"}, alert)
         self.assertEqual(captures, [])
 
         watchdog.poll(now=NOW)
@@ -1019,6 +1020,7 @@ class WatchdogTests(_IsolatedWatchdogCase):
         self.assertTrue(all(call[0] == "list-windows" for call in calls))
         alerts = r.streams[prefix(POD, TENANT, resource="alerts")]
         alert = json.loads(alerts[0][1]["alert"])
+        self.assertRegex(alert.pop("alert_id"), r"^[0-9a-f]{32}$")
         self.assertEqual(alert, {
             "v": 1,
             "ts": "2026-08-09T14:00:00.000Z",
@@ -1033,6 +1035,28 @@ class WatchdogTests(_IsolatedWatchdogCase):
 
         watchdog.poll(now=NOW)
         self.assertEqual(len(r.streams[prefix(POD, TENANT, resource="alerts")]), 1)
+
+    def test_one_alert_id_is_shared_by_the_alerts_stream_the_event_stream_and_the_log(self):
+        r = RealTestRedis()
+        r.hashes[_key("sme-2", "blocked")] = {"since": "2026-08-09T13:53:00Z", "stream_id": "delivery-1"}
+        self._set(service, "run_tmux", lambda *args, socket=None: (0, "architect\t1786284000\nsme-2\t1786284000", ""))
+        out = _capture(lambda: _watchdog(r).poll(now=NOW))
+
+        stored = json.loads(r.streams[prefix(POD, TENANT, resource="alerts")][0][1]["alert"])
+        event = json.loads(r.streams[prefix(POD, TENANT, resource="events")][0][1]["data"])
+        self.assertRegex(stored["alert_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(event["alert_id"], stored["alert_id"])
+        self.assertEqual(event["event"], "alert")
+        self.assertEqual(json.loads(out)["alert_id"], stored["alert_id"])
+
+    def test_two_alerts_never_share_an_alert_id(self):
+        r = RealTestRedis()
+        watchdog = _watchdog(r)
+        for kind in ("blocked", "stalled"):
+            watchdog._alert({"v": 1, "ts": "2026-08-09T14:00:00.000Z", "kind": kind, "agent": "sme-2", "alert_id": "caller-chosen"})
+        ids = [json.loads(entry[1]["alert"])["alert_id"] for entry in r.streams[prefix(POD, TENANT, resource="alerts")]]
+        self.assertEqual(len(set(ids)), 2)
+        self.assertNotIn("caller-chosen", ids)
 
     def test_stall_alert_includes_blocked_verdict(self):
         r = RealTestRedis()
