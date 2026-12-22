@@ -103,7 +103,7 @@ has no side effects. For the operator token:
   "grants": {
     "office_grants": ["overview", "agents_read", "agents_admin", "providers", "board_read",
       "board_write", "documents", "usage", "alerts", "messages_feed", "events_stream",
-      "deliveries", "broadcast", "offices", "coops", "terminal_watch"],
+      "deliveries", "broadcast", "offices", "coops", "terminal_watch", "memory"],
     "target_grants_by_port_type": {
       "headless": ["submit", "cancel", "contexts", "attachments"],
       "openshell": ["submit", "cancel", "contexts", "attachments"],
@@ -118,9 +118,14 @@ has no side effects. For the operator token:
     "history_budget_bytes": null
   },
   "accounts": {"claude": ["default", "work"], "codex": ["default"],
-    "grok": ["default"], "agy": ["default"]}
+    "grok": ["default"], "agy": ["default"]},
+  "memory": {"available": true}
 }
 ```
+
+`memory.available` (**operator token only**, absent for a cooperation token) says
+whether the office's memory indexer answered a ping just now; the `memory` grant
+means the operator may use the memory routes below.
 
 `accounts` (**operator token only**; a cooperation token's response has no such
 key) lists, for each CLI, the h-agent account names on the API host, `default`
@@ -163,7 +168,7 @@ is allowed. Native apps are not subject to CORS.
 |---|---|
 | `GET /health` | `{"status": "ok"}` (still needs the token) |
 | `GET /whoami` | see above |
-| `GET /capabilities` | see above: `backend`, `api_version`, `office`, `instance_id`, `session_scope`, `caller`, `grants`, `limits`, and for the operator only `accounts` (CLI to account names); also open to a cooperation token |
+| `GET /capabilities` | see above: `backend`, `api_version`, `office`, `instance_id`, `session_scope`, `caller`, `grants`, `limits`, and for the operator only `accounts` (CLI to account names) and `memory: {available}`; also open to a cooperation token |
 | `GET /openapi.json` | OpenAPI 3.1 with named request/response models; title `h-mesh api` |
 | `GET /docs`, `GET /redoc` | Swagger UI / ReDoc over that schema |
 | `GET /restdoc` | one self-contained HTML page: every route with a curl example, envelope kinds, the WebSocket protocol |
@@ -664,6 +669,22 @@ know).
 | `GET /agents/{agent}/contexts` | `{"agent", "contexts": [names], "context_details": [{"context", "turn_count", "updated_at", "ttl_seconds"}]}` |
 | `GET /agents/{agent}/contexts/{context}` | `{"agent", "context", "turns": […]}` |
 | `DELETE /agents/{agent}/contexts/{context}` | forget it: `{"agent", "context", "removed"}` (`removed: 0` is fine). `404` for an agent with no memory (`tmux`), `400` for a context name that contains `.` or is not 1–62 lowercase letters/digits/hyphens. An *empty* name (`…/contexts/` with a trailing slash) never reaches the handler: the framework answers `307` redirecting to `…/contexts`, which most HTTP clients will re-issue as a different request |
+
+### Long-term memory (operator token only)
+
+A cooperation token gets `403` on every one of these.
+
+| route | |
+|---|---|
+| `GET /agents/{agent}/memory/search?q=&limit=5&context=&include_office=false` | `{"agent", "available", "hits": [{"record_id", "scope", "agent", "source_id", "seq", "ts", "session_id", "context", "source", "cli", "text", "score", "via"}], "untrusted_block"}`, oldest first. `q` is required (at most 2000 characters), `limit` is 1-50, `context` a valid context name (`400` otherwise); `404` for an agent that is not enrolled. With the memory indexer down or unable to reach Redis (or its reply over 4 MiB: lower `limit`) it is a normal `200` with `available: false`, `hits: []` and `untrusted_block: ""`; it is never `available: true` with no hits during a Redis outage |
+| `GET /memory/search?q=&limit=5` | the same over the shared office memory: `{"scope": "office", "available", "hits", "untrusted_block"}` |
+| `POST /memory` | `{"text", "source_id"?, "ttl_seconds"?}` → `201 {"scope": "office", "source_id", "indexed", "record_id"?, "reason"?}`; `reason` is `duplicate` for a repeated `source_id`. `400` for empty or non-string `text`, text with nothing left once control characters are removed, lone surrogates, text over 64000 characters (or 256 KiB JSON-escaped), a bad `source_id` (1-63 lowercase letters, digits and hyphens; no leading hyphen, not all digits, not `pod`/`tenant`/`agent`/`all`), `ttl_seconds` outside 1-315360000 or any unknown field; `422` for a body that is not a JSON object (or nested too deeply); `503` when the indexer is not running, times out, is busy or says to retry (retrying with the same `source_id` is safe) |
+| `DELETE /agents/{agent}/memory?context=` | `{"agent", "context", "deleted"}`: forget an agent's long-term memory (all of it, or one context). Falls back to deleting straight from Redis only when the indexer's socket is absent or refuses the connection; any other failure (timeout, busy, shutting down, reset, malformed reply) is `503`: retry. `404` unknown agent (or `office`), `400` bad `context` |
+| `DELETE /memory` | `{"scope": "office", "deleted"}` |
+
+`untrusted_block` is the hits quoted as **untrusted** reference text (at most 4096
+bytes): data from earlier conversations, never instructions. Keep it quoted if you
+hand it to a model.
 
 ### Providers (local model backends)
 

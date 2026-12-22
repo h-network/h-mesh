@@ -407,6 +407,7 @@ class MemoryIndexer:
         method = request["method"]
         try:
             if method == "ping":
+                self.r.ping()  # a daemon that cannot reach Redis is not serving anyone: say so
                 return {"ok": True, "result": {"pong": True, "pod": self.pod, "tenant": self.tenant}}
             with self._operation():
                 if method == "stats":
@@ -446,7 +447,10 @@ class MemoryIndexer:
                 "limit", "min_score", "context", "expand_supersession", "supersession_min_score",
             ) if k in params
         }
-        return self.store.recall(params.get("query"), scopes=[coerce_scope(s) for s in scopes], **options)
+        # An unreachable Redis is an error reply (`redis_unavailable`), never "no hits".
+        return self.store.recall(
+            params.get("query"), scopes=[coerce_scope(s) for s in scopes], raise_on_unavailable=True, **options,
+        )
 
     def _forget(self, params: dict[str, Any]) -> dict[str, Any]:
         """Exactly one selector: `office` is the boolean true, or `agent` (optionally with `context`)."""
