@@ -95,6 +95,13 @@ class CapabilitiesResponse(BaseModel):
     caller: CapabilitiesCaller
     grants: CapabilityGrants
     limits: CapabilityLimits
+    accounts: dict[str, list[str]] | None = Field(
+        default=None,
+        description=(
+            "operator only (absent for a cooperation token): each CLI (`claude`, `codex`, `grok`, `agy`) to the "
+            "h-agent account names found on this host, `default` first. Names only"
+        ),
+    )
 
 
 # --- agents ---------------------------------------------------------------

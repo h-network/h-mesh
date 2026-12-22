@@ -619,7 +619,9 @@ def test_failed_fallback_strips_inherited_managed_git_config_in_tmux_and_headles
         hl_env_b = headless_build_env(r, POD, TENANT, "worker", None, None)
 
     assert f"GIT_CONFIG_SYSTEM={custom_base}" in tmux_env_argv_b
-    assert "-u" not in tmux_env_argv_b
+    assert ["-u", "GIT_CONFIG_SYSTEM"] not in [
+        tmux_env_argv_b[i : i + 2] for i in range(len(tmux_env_argv_b) - 1)
+    ]
     assert hl_env_b["GIT_CONFIG_SYSTEM"] == str(custom_base)
 
     # Real git commit with restored headless env uses Org Base, never AGENT_GIT_EMAIL.

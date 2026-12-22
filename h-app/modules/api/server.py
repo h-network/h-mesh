@@ -35,6 +35,7 @@ from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, is_me
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib import provider_config
+from lib.profile_env import list_cli_accounts
 from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
 from core.receipts import trace as trace_delivery
 from modules.office.usage_report import collect_usage, finite_number, load_record as _json_record, parse_timestamp
@@ -214,6 +215,22 @@ def _is_loopback(bind: str) -> bool:
 
 def _decode(value: Any) -> Any:
     return value.decode() if isinstance(value, bytes) else value
+
+
+def _discover_accounts(clis: Any) -> dict[str, list[str]]:
+    """Account names h-agent can use on this host, per CLI. Names only: no path, token or login state.
+
+    A read-only listing of two directory trees (`lib.profile_env.list_cli_accounts`). Anything
+    unexpected, a home that cannot be resolved included, answers just `["default"]` for that CLI
+    rather than failing the route.
+    """
+    found: dict[str, list[str]] = {}
+    for cli in clis:
+        try:
+            found[cli] = list_cli_accounts(cli)
+        except Exception:
+            found[cli] = ["default"]
+    return found
 
 
 def _clean_text(value: Any) -> str | None:
@@ -419,11 +436,11 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -d \'{"tool":"Bash","args":"ls","exit":0}\' http://localhost:8080/agents/sme-2/audit',
         },
         "/capabilities": {
-            "desc": "What this office and this token can do, with no side effects: `{backend: \"mesh\", api_version, office, instance_id, session_scope: \"target\", caller: {role, participant, kinds}, grants: {office_grants, target_grants_by_port_type}, limits}`. `limits` carries the real byte caps (prompt, envelope, attachment, document) and the memory-history bounds for the office-wide token; a cooperation token gets only `envelope_bytes` and nulls, and only `submit` grants (and only if its kinds include `Message`). A cooperation token whose participant is no longer enrolled gets 401 with a top-level `reason` of `participant_not_enrolled`. Also reachable with a cooperation token.",
+            "desc": "What this office and this token can do, with no side effects: `{backend: \"mesh\", api_version, office, instance_id, session_scope: \"target\", caller: {role, participant, kinds}, grants: {office_grants, target_grants_by_port_type}, limits}`, plus `accounts` for the operator only: each CLI (claude, codex, grok, agy) to the h-agent account names on this host, `default` first, names only (absent for a cooperation token). `limits` carries the real byte caps (prompt, envelope, attachment, document) and the memory-history bounds for the office-wide token; a cooperation token gets only `envelope_bytes` and nulls, and only `submit` grants (and only if its kinds include `Message`). A cooperation token whose participant is no longer enrolled gets 401 with a top-level `reason` of `participant_not_enrolled`. Also reachable with a cooperation token.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/capabilities',
         },
         "/agents": {
-            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort and capabilities (the delivery paths and what a target supports; null for non-colleague participants) -- never a provider URL or token). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
+            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort and capabilities (the delivery paths and what a target supports, `tuning.accounts` being the host's account names for the agent's CLI; null for non-colleague participants) -- never a provider URL or token). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents',
         },
         "/providers": {
@@ -1310,14 +1327,19 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
             )
         return coop, participant, kinds
 
-    @app.get(CAPABILITIES_PATH, response_model=schemas.CapabilitiesResponse)
+    @app.get(CAPABILITIES_PATH, response_model=schemas.CapabilitiesResponse, response_model_exclude_unset=True)
     def get_capabilities(request: Request) -> dict[str, Any]:
-        """Static office limits, the caller's grants and its role. Pure config: no Redis read but the enrolment check."""
+        """The office limits, the caller's grants and its role; the operator also gets the host's account names.
+
+        No Redis read but the enrolment check. The account names are a read-only directory listing of
+        the host (names only), done for the operator token alone: a cooperation token never sees them.
+        """
         coop, participant, kinds = _caller(request)
         return capabilities.capabilities_response(
             pod=settings.pod, tenant=settings.tenant, coop=coop, participant=participant, kinds=kinds,
             prompt_bytes=AGUI_MAX_PROMPT_BYTES, envelope_bytes=DEFAULT_ENVELOPE_MAX_BYTES,
             attachment_bytes=ATTACHMENT_MAX_BYTES, document_bytes=ATTACHMENT_MAX_BYTES,
+            accounts=_discover_accounts(capabilities.ACCOUNT_CLIS) if coop is None else None,
         )
 
     @app.get(WHOAMI_PATH, response_model=schemas.WhoamiResponse)
@@ -1389,10 +1411,18 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
 
     @app.get("/agents", response_model=schemas.AgentsResponse)
     def agents() -> dict[str, Any]:
+        def accounts_of(cli: str | None) -> list[str] | None:
+            if cli not in capabilities.ACCOUNT_CLIS:
+                return None
+            if cli not in accounts:
+                accounts.update(_discover_accounts((cli,)))
+            return accounts[cli]
+
         registry_key = prefix(settings.pod, settings.tenant, resource="registry")
         # One unreadable registry entry is left out; it never fails the roster.
         names = sorted({name for name in map(_clean_text, client.hkeys(registry_key)) if name})
         provider_models = _provider_models()
+        accounts: dict[str, list[str]] = {}  # per CLI, read once for the whole roster
         details = []
         for name in names:
             kind = _clean_text(client.hget(registry_key, name))
@@ -1413,7 +1443,13 @@ def create_app(*, settings: ApiSettings | None = None, redis_client: Any = None)
                 "delivery_unverified": _delivery_unverified(name),
                 "model": model,
                 "effort": _agent_setting(name, "effort") if colleague else None,
-                "capabilities": capabilities.target_capabilities(kind, cli, model) if colleague else None,
+                "capabilities": (
+                    capabilities.target_capabilities(
+                        kind, cli, model,
+                        accounts=accounts_of(cli),
+                    )
+                    if colleague else None
+                ),
             })
         return {"agents": names, "agent_details": details}
 

@@ -55,7 +55,7 @@ When you leave OAuth tokens blank during bootstrap or want to authenticate `clau
 ./offices/<pod>/<tenant>/login.sh claude work        # direct login (named account; agy is fixed to 'default')
 ```
 
-`login.sh` contains no secrets and wraps `docker compose ... exec h-mesh h-agent account login|status` against the exact Compose project, overlays, and `.env` file for that office.
+`login.sh` contains no secrets and prefers `docker compose ... exec h-mesh h-agent account login|status` against the exact Compose project, overlays, and `.env` file for that office (which automatically passes `--device-auth` for Codex inside containers and manages `h-agent`'s private default and named accounts under `$HOME/.config/h-agent/accounts/<cli>/<account>`). On older `h-agent` images predating `h-agent account login`, `login.sh` falls back cleanly to direct vendor CLI login inside the container (defaulting Codex to `--device-auth` and setting `CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`GROK_HOME` for named accounts).
 
 ## Configuration, secrets, and providers
 
@@ -100,10 +100,10 @@ The app-level refusal of plaintext on non-loopback binds remains in force. On ba
 
 Four named volumes per office carry state that must survive a container recreate:
 - Redis's AOF file, persisted tenant config, and daemon logs/pidfiles (`$HOME/.h-mesh`)
-- `h-agent` private default account configs, logins (`login.sh`), and session history (`$HOME/.config/h-agent`, volume `h-mesh-h-agent-config`; note that an existing non-empty volume takes precedence over the image's mountpoint and can mask newer image seed files on upgrade)
+- `h-agent` private default and named account configs, logins (`login.sh`), and session history (`$HOME/.config/h-agent`, volume `h-mesh-h-agent-config`; note that an existing non-empty volume takes precedence over the image's mountpoint and can mask newer image seed files on upgrade)
 - Legacy Claude local state, including `--continue`/`--resume` session history (`$HOME/.claude`)
 - Legacy Codex local state and session history (`$HOME/.codex`)
 
-`docker compose down` keeps all four; `down -v` drops them. `docker compose logs -f` shows the same daemon logs `$H_MESH_RUN_DIR` would on a bare host, tailed by the entrypoint. `h-agent`, its CLIs, `jq`, and `h-mesh`'s own package are installed at image build time so a running container never needs outbound network just to boot. To build against a specific `h-agent` branch or tag, pass `--build-arg H_AGENT_VERSION=<ref>` (defaults to `main`, deriving the installer URL unless `H_AGENT_INSTALLER_URL` is explicitly overridden).
+`docker compose down` keeps all four; `down -v` drops them. `docker compose logs -f` shows the same daemon logs `$H_MESH_RUN_DIR` would on a bare host, tailed by the entrypoint. `h-agent`, its CLIs, `jq`, and `h-mesh`'s own package are installed at image build time (with `H_AGENT_INSTALL_UI=0` so the image stays lean and does not pull `h-agent`'s standalone `h-ui` copy) so a running container never needs outbound network just to boot. To build against a specific `h-agent` branch or tag, pass `--build-arg H_AGENT_VERSION=<ref>` (defaults to `main`, deriving the installer URL unless `H_AGENT_INSTALLER_URL` is explicitly overridden).
 
 `clients/web` (the legacy browser console) is not part of this image -- it has its own separate container path; see [`h-app/clients/web/README.md`](../h-app/clients/web/README.md).

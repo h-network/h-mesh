@@ -7,6 +7,7 @@ import stat
 import tempfile
 import shutil
 import subprocess
+import sys
 import time
 import tomllib
 from pathlib import Path
@@ -20,12 +21,17 @@ from lib.paths import (
     build_pane_path, ensure_workdir_ownership, get_agent_workdir, get_workdir_root, resolve_venv_bin,
 )
 from lib.profile_env import (
+    agent_account_conflict_vars,
+    claude_oauth_token_vars_to_scrub,
     claude_state_path,
     cli_config_dir,
+    effective_xdg_config_home,
     has_symlink_component,
     is_default_profile,
+    private_account_dir,
     private_default_dir,
     resolve_claude_profile_env,
+    unrelated_cli_env_vars,
 )
 from services.claude_statusline import install_statusline
 
@@ -360,10 +366,7 @@ def ensure_claude_project_trusted(cwd: str, profile: str | None = None) -> None:
     """
     try:
         config_path = claude_state_path(profile)
-        is_private = (
-            is_default_profile(profile)
-            and config_path.parent.parts[-4:] == ("h-agent", "accounts", "claude", "default")
-        )
+        is_private = private_account_dir("claude", profile) == config_path.parent
         if (
             config_path.is_symlink()
             or config_path.parent.is_symlink()
@@ -409,10 +412,7 @@ def ensure_codex_project_trusted(cwd: str, profile: str | None = None) -> None:
     try:
         codex_dir = cli_config_dir("codex", profile)
         config_path = codex_dir / "config.toml"
-        is_private = (
-            is_default_profile(profile)
-            and codex_dir.parts[-4:] == ("h-agent", "accounts", "codex", "default")
-        )
+        is_private = private_account_dir("codex", profile) == codex_dir
         if (
             codex_dir.is_symlink()
             or config_path.is_symlink()
@@ -493,6 +493,7 @@ def window_env(
     *,
     tenant: str = "default",
     cwd: str | None = None,
+    cli: str | None = None,
     profile: str | None = None,
     provider: dict | None = None,
     skip_permissions: bool | None = None,
@@ -536,7 +537,23 @@ def window_env(
     # lib/profile_env.py for the shared resolution logic (also used by the
     # headless port, which needs the same mapping for its own one-off
     # `h-agent run` calls).
-    profile_env = resolve_claude_profile_env(profile)
+    profile_env = resolve_claude_profile_env(
+        profile, cli=cli, has_local_provider=bool(provider),
+    )
+    if "AGENT_ACCOUNT" in profile_env:
+        # Unconditionally scrub every per-CLI conflict var: an already-running
+        # tmux server/session may carry stale credentials or config dirs even
+        # when the reconciler's own os.environ does not.
+        for conflict_var in agent_account_conflict_vars(cli):
+            env_vars[1:1] = ["-u", conflict_var]
+        env_vars.append(f"XDG_CONFIG_HOME={effective_xdg_config_home()}")
+    else:
+        env_vars[1:1] = ["-u", "AGENT_ACCOUNT"]
+        for unrelated_var in unrelated_cli_env_vars(cli):
+            if unrelated_var not in profile_env:
+                env_vars[1:1] = ["-u", unrelated_var]
+    for tok_var in claude_oauth_token_vars_to_scrub(cli, profile):
+        env_vars[1:1] = ["-u", tok_var]
     env_vars.extend(f"{key}={value}" for key, value in profile_env.items())
 
     try:
@@ -602,6 +619,21 @@ def window_env(
             env_vars.append(f"AGENT_PROVIDER_MODEL={model}")
             if provider.get("small_model"):
                 env_vars.append(f"AGENT_PROVIDER_SMALL_MODEL={provider['small_model']}")
+    if cli in ("codex", "grok", "agy"):
+        # Execution-boundary prefix scrub: an already-running tmux server/session
+        # can retain arbitrary `CLAUDE_OAUTH_TOKEN_*` variables (e.g.
+        # `CLAUDE_OAUTH_TOKEN_OTHER`) absent from the reconciler's own
+        # `os.environ`. Strip every matching prefix in the new child immediately
+        # before `os.execvp` replaces the process with the target command.
+        env_vars.extend([
+            sys.executable,
+            "-c",
+            (
+                "import os, sys; "
+                "[os.environ.pop(k, None) for k in list(os.environ) if k.startswith('CLAUDE_OAUTH_TOKEN_')]; "
+                "sys.exit(127) if len(sys.argv) < 2 else os.execvp(sys.argv[1], sys.argv[1:])"
+            ),
+        ])
     return env_vars
 
 
@@ -1056,11 +1088,17 @@ def _seed_profile_from_private_default(cli: str, priv_src: Path, dst_dir: Path) 
         return False
 
 
-def _seed_profile_dirs(profile: str | None) -> set[str]:
+def _seed_profile_dirs(profile: str | None, *, cli: str | None = None) -> set[str]:
     """Populate a profiled CLI's config dir from the image's defaults.
 
     ⚠ **Unprofiled agents need nothing** — they read `~/.claude` (or h-agent's
     private default dir) directly, which the image already ships populated.
+
+    When ``cli`` is ``"claude"`` or ``"codex"``, only that CLI's config dir is
+    seeded (preventing cross-CLI legacy directories like ``~/.codex-work`` from
+    being created during a Claude hire). When ``cli`` is ``"agy"`` or ``"grok"``
+    (or another non-seeded CLI), seeding is skipped cleanly. When ``cli is None``,
+    both ``("claude", "codex")`` are seeded for backward compatibility.
 
     Destination directories and symlinks are validated BEFORE any write or
     ``seedProfile`` invocation. When ``h-agent``'s private default dir is active
@@ -1076,6 +1114,13 @@ def _seed_profile_dirs(profile: str | None) -> set[str]:
     Never raises: a missing `seedProfile` means an older base, and an agent that
     starts against an unseeded dir is a visible failure, not a silent one.
     """
+    if cli is None:
+        target_clis: tuple[str, ...] = ("claude", "codex")
+    elif cli in ("claude", "codex"):
+        target_clis = (cli,)
+    else:
+        return set()
+
     if is_default_profile(profile):
         return set()
     if not _SAFE_PROFILE_RE.fullmatch(profile) or ".." in profile:
@@ -1083,38 +1128,40 @@ def _seed_profile_dirs(profile: str | None) -> set[str]:
             log_record("tmux", "error", reason=f"refusing unsafe profile name: {profile!r}")
         except Exception:
             pass
-        return {"claude", "codex"}
+        return set(target_clis)
     failed: set[str] = set()
     seed_profile_missing = False
-    for cli in ("claude", "codex"):
-        dst_dir = cli_config_dir(cli, profile)
-        if not _validate_profile_dst_dir(cli, dst_dir):
+    for target_cli in target_clis:
+        dst_dir = cli_config_dir(target_cli, profile)
+        if not _validate_profile_dst_dir(target_cli, dst_dir):
             try:
                 log_record(
                     "tmux", "error",
-                    reason=f"refusing unsafe profile destination for {cli} {profile}: {dst_dir}",
+                    reason=f"refusing unsafe profile destination for {target_cli} {profile}: {dst_dir}",
                 )
             except Exception:
                 pass
-            failed.add(cli)
+            failed.add(target_cli)
             continue
-        priv_src = private_default_dir(cli)
+        priv_src = private_default_dir(target_cli)
         if priv_src is not None:
-            if not _seed_profile_from_private_default(cli, priv_src, dst_dir):
-                failed.add(cli)
+            if not _seed_profile_from_private_default(target_cli, priv_src, dst_dir):
+                failed.add(target_cli)
+            continue
+        if private_account_dir(target_cli, profile) is not None:
             continue
         if seed_profile_missing:
             continue
         try:
             result = subprocess.run(
-                ["seedProfile", cli, profile],
+                ["seedProfile", target_cli, profile],
                 capture_output=True, text=True, timeout=30,
             )
             if result.returncode != 0:
                 try:
                     log_record(
                         "tmux", "error",
-                        reason=f"seedProfile {cli} {profile} exited {result.returncode}: "
+                        reason=f"seedProfile {target_cli} {profile} exited {result.returncode}: "
                                f"{(result.stderr or '').strip()[:200]}",
                     )
                 except Exception:
@@ -1131,7 +1178,7 @@ def _seed_profile_dirs(profile: str | None) -> set[str]:
         except Exception as exc:
             try:
                 log_record("tmux", "error",
-                           reason=f"seedProfile {cli} {profile} failed: {exc}")
+                           reason=f"seedProfile {target_cli} {profile} failed: {exc}")
             except Exception:
                 pass
     return failed
@@ -1587,13 +1634,14 @@ def write_agent_guide(
             # below CREATE `<dir>/.claude.json`, so running them first leaves a file
             # carrying trust and no `hasCompletedOnboarding` — which seedProfile then
             # declines to touch, and the picker returns. Seed first, always.
-            failed_seeds = _seed_profile_dirs(profile)
+            failed_seeds = _seed_profile_dirs(profile, cli=cli)
 
-            if "claude" not in failed_seeds:
+            if cli in (None, "claude") and "claude" not in failed_seeds:
                 ensure_claude_project_trusted(cwd, profile=profile)
-            if "codex" not in failed_seeds:
+            if cli in (None, "codex") and "codex" not in failed_seeds:
                 ensure_codex_project_trusted(cwd, profile=profile)
-            ensure_agy_project_trusted(cwd)
+            if cli in (None, "agy"):
+                ensure_agy_project_trusted(cwd)
 
             # ⚠ claude only. setup.sh/h-mesh upgrade cover the default account's
             # ~/.claude up front, but a profiled account's ~/.claude-<profile>
@@ -1667,7 +1715,7 @@ def create_window(
         return 0, "", ""
 
     if not command:
-        command = window_env(agent_name, tenant=tenant, cwd=cwd, profile=profile, log_file=log_file) + ["bash", "-il"]
+        command = window_env(agent_name, tenant=tenant, cwd=cwd, cli=cli, profile=profile, log_file=log_file) + ["bash", "-il"]
 
     args = ["new-window", "-t", f"{session_name}:", "-n", agent_name]
     if cwd:
