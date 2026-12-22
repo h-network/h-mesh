@@ -2,6 +2,7 @@
 
 import json
 import os
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -189,6 +190,9 @@ class Watchdog:
         self.home_root = Path(home_root) if home_root is not None else Path.home()
         self._reported_blocks: set[tuple[str, str, str]] = set()
         self.context_monitor = context_monitor
+        self._context_lock = threading.Lock()
+        self._context_thread: threading.Thread | None = None
+        self._context_stop = threading.Event()
 
     def poll_context(self, *, now: datetime | None = None) -> dict:
         """Best-effort interactive tmux context monitor + opt-in rollover pass."""
@@ -202,12 +206,38 @@ class Watchdog:
                     session_name=self.session_name,
                     socket=self.socket,
                     home_dir=self.home_root if self._explicit_home_root else None,
+                    stop_event=self._context_stop,
+                    ingress_max=self.ingress_max,
                 )
                 self.context_monitor = monitor
             return monitor.tick(now=now)
         except Exception as exc:
             self._error("context_monitor", exc)
             return {}
+
+    def trigger_context_poll(self) -> bool:
+        """Start at most one non-blocking background context pass; skip if previous pass still runs."""
+        if self._context_stop.is_set():
+            return False
+        with self._context_lock:
+            if self._context_thread is not None and self._context_thread.is_alive():
+                return False
+            thread = threading.Thread(
+                target=self.poll_context,
+                name="watchdog-context-monitor",
+                daemon=True,
+            )
+            self._context_thread = thread
+            thread.start()
+            return True
+
+    def stop_context_monitor(self, timeout: float = 5.0) -> None:
+        """Signal any in-flight context monitor pass to stop and wait up to `timeout` seconds."""
+        self._context_stop.set()
+        with self._context_lock:
+            thread = self._context_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
 
     def _agents(self) -> list[str]:
         return sorted(
@@ -1316,34 +1346,39 @@ def main() -> None:
 
     next_poll = 0.0
     next_credentials = 0.0
-    poll_context = getattr(watchdog, "poll_context", None)
-    while True:
-        if time.monotonic() >= next_observe:
-            try:
-                run_observers(watchdog, observers, watchdog._agents())
-            except Exception as exc:
-                watchdog._error("observers", exc)
-            next_observe = time.monotonic() + observe_seconds
-        if callable(poll_context) and time.monotonic() >= next_context:
-            try:
-                poll_context()
-            except Exception as exc:
-                watchdog._error("context_monitor", exc)
-            next_context = time.monotonic() + context_poll_seconds
-        # ⚠ Gated separately from the observers. The loop now wakes every
-        # observe_seconds (2s) to sample activity, and poll() is the expensive
-        # one — it shells out to tmux and reads presence and a ticket per agent.
-        # Ungated it would run 15x more often than WATCHDOG_INTERVAL asks for.
-        if alerting and time.monotonic() >= next_poll:
-            try:
-                watchdog.poll()
-            except Exception as exc:
-                watchdog._error("observations", exc)
-            next_poll = time.monotonic() + interval
-        if alerting and time.monotonic() >= next_credentials:
-            try:
-                watchdog.check_credentials()
-                next_credentials = time.monotonic() + 3600
-            except Exception as exc:
-                watchdog._error("credentials", exc)
-        time.sleep(min(interval, observe_seconds, context_poll_seconds))
+    trigger_context = getattr(watchdog, "trigger_context_poll", None)
+    stop_context = getattr(watchdog, "stop_context_monitor", None)
+    try:
+        while True:
+            if time.monotonic() >= next_observe:
+                try:
+                    run_observers(watchdog, observers, watchdog._agents())
+                except Exception as exc:
+                    watchdog._error("observers", exc)
+                next_observe = time.monotonic() + observe_seconds
+            if callable(trigger_context) and time.monotonic() >= next_context:
+                try:
+                    trigger_context()
+                except Exception as exc:
+                    watchdog._error("context_monitor", exc)
+                next_context = time.monotonic() + context_poll_seconds
+            # ⚠ Gated separately from the observers. The loop now wakes every
+            # observe_seconds (2s) to sample activity, and poll() is the expensive
+            # one — it shells out to tmux and reads presence and a ticket per agent.
+            # Ungated it would run 15x more often than WATCHDOG_INTERVAL asks for.
+            if alerting and time.monotonic() >= next_poll:
+                try:
+                    watchdog.poll()
+                except Exception as exc:
+                    watchdog._error("observations", exc)
+                next_poll = time.monotonic() + interval
+            if alerting and time.monotonic() >= next_credentials:
+                try:
+                    watchdog.check_credentials()
+                    next_credentials = time.monotonic() + 3600
+                except Exception as exc:
+                    watchdog._error("credentials", exc)
+            time.sleep(min(interval, observe_seconds, context_poll_seconds))
+    finally:
+        if callable(stop_context):
+            stop_context()

@@ -338,17 +338,26 @@ provider `/compact` or modifying Claude's `statusLine` / CLI config:
   `context_tokens`, boolean `estimated`, `observed_at`, optional non-negative int
   `step_index`). Non-zero exits (e.g. older `h-agent`), timeouts, malformed JSON,
   or `reason` in `{not_found, ambiguous, unavailable}` degrade cleanly to `None`.
-- **Redis snapshot:** latest valid reading is stored under
+- **Redis snapshot & stale-poll fencing:** latest valid reading is stored under
   `prefix(pod, tenant, agent, "context")` (24 h TTL), deduplicating unchanged
   `(session_id, observed_at, step_index)` polls and exposed on `GET /agents` and
-  `GET /agents/{agent}` via `read_agent_context`.
-- **Symlink-safe transcript extractor (`extract_session_exchanges`):** opens
-  Claude (`<claude-config>/projects/<cwd-slug>/<session_id>.jsonl`), Codex
-  (`<codex-config>/sessions/**/rollout-*-<session_id>.jsonl`, skipping initial
-  `# AGENTS.md` bootstrap prompts), and `agy`
-  (`~/.gemini/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript.jsonl`)
-  with `O_NOFOLLOW | O_NONBLOCK`, `S_ISREG` verification, and an 8 MiB bound.
-  `grok` returns `[]` cleanly.
+  `GET /agents/{agent}` via `read_agent_context`. `ContextMonitor` fences writes
+  against retirement/rehire/pane swaps (verifying enrollment, `incarnation`, and
+  unique `pane_id`/`pane_pid` before writing), and `StopAgent` clears `context`,
+  `tmux.fresh-session`, and `tmux.rolled-session` on retirement.
+- **Directory-fd symlink-pinned transcript extractor (`extract_session_exchanges`):**
+  walks every directory component with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`
+  before opening the leaf with `O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, and an
+  8 MiB bound (rejecting non-absolute `cwd` and unsafe `profile` values):
+  - Claude: `<claude-config>/projects/<slug>/<session_id>.jsonl` (`[^A-Za-z0-9]`
+    replaced with `-`, >200-char prefix handling, verifying `cwd` & `sessionId`).
+  - Codex: `<codex-config>/sessions/**/rollout-*-<session_id>.jsonl` (rejecting
+    ambiguous matches, verifying bounded first-line `session_meta` `cwd`, `id`,
+    and `source == "cli"` on the same opened fd before tail-seeking, and
+    skipping initial `# AGENTS.md` bootstrap prompts).
+  - `agy`: `~/.gemini/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript.jsonl`
+    (reading `created_at` timestamps).
+  - `grok`: returns `[]` cleanly.
 - **Opt-in two-stage rollover (`TMUX_ROLLOVER_TOKENS`):** disabled by default
   (monitoring only unless set to an integer `>= 1000`). Never triggers while
   `paused`, non-`idle` (`working`/`unknown`), or while ingress messages are
@@ -358,14 +367,21 @@ provider `/compact` or modifying Claude's `statusLine` / CLI config:
     `>= TMUX_ROLLOVER_SOFT_IDLE_SECONDS` (default `120`).
   - **Hard watermark (`cap`):** eligible as soon as `idle` and ingress empty.
 - **Safe rollover sequence:** deduplicates by `session_id`
-  (`tmux.rolled-session`, 24 h TTL), aborts without respawning if no exchanges
-  can be extracted (e.g. `grok`) or if synchronous indexing via
-  `MemoryClient.call("index", ...)` fails/is unavailable, sets
-  `prefix(pod, tenant, agent, "tmux.fresh-session")` (1 h TTL) under the agent's
-  `delivery_lock`, respawns the pane with `tmux respawn-pane -k` (`resume=False`),
-  and queues a compact structured handoff message listing any open `doing` ticket
-  + up to 3 recent notes + a `recall` hint.
-- **`tmux/reconciler.py` integration:** while `tmux.fresh-session` is set,
-  missing-window launches pass `resume=False` (ignoring prior session history).
-  Once `context_monitor` observes a new `session_id` different from the
-  rolled-over one, it atomically deletes `tmux.fresh-session`.
+  (`tmux.rolled-session`, 24 h TTL), resolves one unambiguous `#{pane_id}` and
+  positive `#{pane_pid}` for the agent (aborting if missing or ambiguous),
+  aborts without respawning if no exchanges can be extracted (e.g. `grok`) or if
+  synchronous indexing via `MemoryClient.call("index", ...)` does not strictly
+  confirm non-retryable `indexed: true` / `duplicate` (`source_id` is a
+  collision-free SHA-256 hash over full `session_id`, content, and occurrence),
+  re-verifies under the agent's `delivery_lock` that enrollment/port_type/
+  incarnation/CLI/profile/cwd/pane_id/pane_pid/idle/empty-ingress/eligibility
+  are all unchanged, builds the command and bounded handoff message BEFORE
+  atomically publishing `tmux.fresh-session` (1 h TTL) and `tmux.rolled-session`
+  (unwinding only owned markers on pre-respawn error), respawns the exact pane
+  via `tmux respawn-pane -k -t <pane_id>` (`resume=False`), and admits the
+  handoff message under the same `delivery_lock` using configured `INGRESS_MAX`.
+- **`tmux/reconciler.py` integration:** while `tmux.fresh-session` is set (or
+  fails closed on a Redis error reading it), missing-window launches pass
+  `resume=False` (ignoring prior session history). Once `context_monitor`
+  observes a new `session_id` different from the rolled-over one, it atomically
+  deletes `tmux.fresh-session`.

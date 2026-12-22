@@ -138,10 +138,23 @@ class TmuxReconciler:
         return val.decode() if isinstance(val, bytes) else (str(val) if val is not None else None)
 
     def has_fresh_session_marker(self, r: redis.Redis, agent: str) -> bool:
-        """True while a rollover ``tmux.fresh-session`` marker requests a fresh start."""
+        """True while a rollover ``tmux.fresh-session`` marker requests a fresh start.
+
+        Fails closed (returns True -> forces ``resume=False``) on Redis errors so
+        an unreadable marker never silently falls back to ``--continue``.
+        """
         try:
             key = prefix(self.pod, self.tenant, agent=agent, resource=FRESH_SESSION_RESOURCE)
             return bool(r.get(key))
+        except redis.RedisError as exc:
+            try:
+                log_record(
+                    "tmux_reconciler", "warning", destination=agent,
+                    reason=f"could not read tmux.fresh-session marker ({type(exc).__name__}); forcing resume=False",
+                )
+            except Exception:
+                pass
+            return True
         except Exception:
             return False
 

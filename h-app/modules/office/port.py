@@ -16,6 +16,7 @@ from lib.agentlifecycle.lifecycle import (
     ProvableLifecycleRejection, pause_agent, resume_agent, start_agent, stop_agent,
 )
 from lib.vector_memory import MemoryClient, VectorMemoryStore, agent_scope
+from modules.tmux.context_monitor import clear_agent_context_state
 from modules.tmux.ops import kill_window, run_tmux
 from services.memory_indexer import default_run_dir
 
@@ -198,6 +199,7 @@ def deliver_office(
         payload = envelope.get("payload") if isinstance(envelope, dict) else None
         target = payload.get("agent") if isinstance(payload, dict) else None
         if isinstance(target, str):
+            clear_agent_context_state(r, pod=pod, tenant=tenant, agent=target)
             wipe_agent_vector_memory(r, pod=pod, tenant=tenant, agent=target)
 
     openers = {

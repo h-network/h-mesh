@@ -4,13 +4,15 @@ This module provides:
 1. Read-only `h-agent session info` probing (`probe_session_context`) with strict
    output validation and zero mutation of CLI configs or Claude's `statusLine`.
 2. Redis context snapshot storage (`write_agent_context`, `read_agent_context`)
-   under `prefix(pod, tenant, agent, "context")` with poll deduplication.
-3. Symlink-safe, bounded transcript extraction (`extract_session_exchanges`) for
-   Claude, Codex, and `agy` (`grok` returns `[]`).
+   under `prefix(pod, tenant, agent, "context")` with poll deduplication and
+   incarnation/pane fencing.
+3. Directory-fd symlink-pinned, bounded transcript extraction
+   (`extract_session_exchanges`) for Claude, Codex, and `agy` (`grok` returns `[]`).
 4. Opt-in two-stage session rollover (`evaluate_rollover`, `perform_rollover`)
    gated by `TMUX_ROLLOVER_TOKENS`: archives exchanges into Redis 8 vector
-   memory via `memory_indexer`, marks `tmux.fresh-session`, respawns the pane
-   with `resume=False`, and sends a compact structured handoff message.
+   memory via `memory_indexer`, atomically marks `tmux.fresh-session` /
+   `tmux.rolled-session`, respawns the exact pane with `resume=False`, and
+   admits a compact structured handoff message under the same `delivery_lock`.
 """
 
 from __future__ import annotations
@@ -22,7 +24,8 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Mapping
+import threading
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,11 +34,11 @@ import redis
 
 from core.dispatch import delivery_lock
 from core.envelope import build as build_envelope, encode as encode_envelope
-from core.keys import prefix
+from core.keys import incarnation_key, prefix, validate_segment
 from core.logging import log_record
 from core.queues import admit_ingress
-from core.registry import TUI_PORT_TYPES, is_member, members, port_type
-from lib.board_interaction import BoardError, normalize_ticket
+from core.registry import TUI_PORT_TYPES, is_member, port_type
+from lib.board_interaction import normalize_ticket
 from lib.paths import get_agent_workdir
 from lib.profile_env import cli_config_dir, has_symlink_component
 from lib.provider_config import ProviderConfigError, resolve_provider
@@ -60,17 +63,22 @@ ROLLED_SESSION_TTL_SECONDS = 86_400
 
 DEFAULT_POLL_SECONDS = 30.0
 DEFAULT_SOFT_IDLE_SECONDS = 120.0
+DEFAULT_INGRESS_MAX = 300
 MIN_ROLLOVER_TOKENS = 1000
 DEFAULT_MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
+MAX_HEADER_BYTES = 64 * 1024
 MAX_PROBE_STDOUT_BYTES = 256 * 1024
 MAX_SESSION_ID_CHARS = 128
+MAX_HANDOFF_CHARS = 4096
 
 _REJECTED_PROBE_REASONS = frozenset(("not_found", "ambiguous", "unavailable"))
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_SOURCE_SLUG_RE = re.compile(r"[^a-z0-9-]+")
+_SAFE_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+_CLAUDE_SLUG_RE = re.compile(r"[^A-Za-z0-9]")
+_PANE_ID_RE = re.compile(r"^%[0-9]+$")
 _HANDOFF_NOTES_LIMIT = 3
 
-# Atomic compare-and-delete for tmux.fresh-session when a new session_id is observed.
+# Atomic compare-and-delete so we only ever unwind or clear our own marker value.
 _CLEAR_IF_MATCH_LUA = (
     "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0"
 )
@@ -102,6 +110,26 @@ def _is_safe_session_id(session_id: Any) -> bool:
         and bool(_SAFE_SESSION_ID_RE.fullmatch(session_id))
         and ".." not in session_id
     )
+
+
+def _is_safe_profile(profile: Any) -> bool:
+    if profile is None:
+        return True
+    return (
+        isinstance(profile, str)
+        and bool(_SAFE_PROFILE_RE.fullmatch(profile))
+        and ".." not in profile
+    )
+
+
+def _normalize_abs_cwd(cwd: Any) -> str | None:
+    if not isinstance(cwd, str) or not cwd or _has_control(cwd) or not _valid_utf8(cwd):
+        return None
+    if not os.path.isabs(cwd):
+        return None
+    if ".." in Path(cwd).parts:
+        return None
+    return os.path.normpath(cwd)
 
 
 def _parse_timestamp(value: Any) -> datetime | None:
@@ -158,6 +186,17 @@ def parse_poll_seconds(raw: str | None) -> float:
     return value
 
 
+def _parse_ingress_max(raw: str | None = None) -> int:
+    val = raw if raw is not None else os.environ.get("INGRESS_MAX")
+    if val is None or not val.strip():
+        return DEFAULT_INGRESS_MAX
+    try:
+        parsed = int(val.strip())
+    except ValueError:
+        return DEFAULT_INGRESS_MAX
+    return parsed if parsed > 0 else DEFAULT_INGRESS_MAX
+
+
 # ---------------------------------------------------------------------------
 # 1. Read-only `h-agent session info` probe & validation
 # ---------------------------------------------------------------------------
@@ -167,8 +206,10 @@ def _validate_context_payload(data: Any) -> dict[str, Any] | None:
     """Strictly validate one `h-agent session info` or stored context dict."""
     if not isinstance(data, Mapping):
         return None
-    if data.get("reason") in _REJECTED_PROBE_REASONS:
-        return None
+    reason = data.get("reason")
+    if reason is not None:
+        if not isinstance(reason, str) or reason in _REJECTED_PROBE_REASONS:
+            return None
 
     session_id = data.get("session_id")
     if (
@@ -225,20 +266,15 @@ def probe_session_context(
     """Run read-only ``h-agent session info`` and return validated context telemetry or None."""
     if cli not in SUPPORTED_CLIS:
         return None
-    if not isinstance(cwd, str) or not cwd or _has_control(cwd) or not _valid_utf8(cwd):
+    norm_cwd = _normalize_abs_cwd(cwd)
+    if norm_cwd is None:
         return None
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         return None
 
-    argv = ["h-agent", "session", "info", cli, "--cwd", cwd]
+    argv = ["h-agent", "session", "info", cli, "--cwd", norm_cwd]
     if account is not None:
-        if (
-            not isinstance(account, str)
-            or not account
-            or account.startswith("-")
-            or _has_control(account)
-            or not _valid_utf8(account)
-        ):
+        if not _is_safe_profile(account):
             return None
         argv.extend(["--account", account])
     if pid is not None:
@@ -274,7 +310,7 @@ def probe_session_context(
 
 
 # ---------------------------------------------------------------------------
-# 2. Redis context snapshot persistence & fresh-session marker helpers
+# 2. Redis context snapshot persistence & lifecycle cleanup helpers
 # ---------------------------------------------------------------------------
 
 
@@ -356,70 +392,158 @@ def clear_fresh_session_if_rotated(
         return False
 
 
-# ---------------------------------------------------------------------------
-# 3. Symlink-safe bounded transcript extraction
-# ---------------------------------------------------------------------------
+def clear_agent_context_state(r, *, pod: str, tenant: str, agent: str) -> None:
+    """Best-effort cleanup of ``context``, ``tmux.fresh-session``, and ``tmux.rolled-session`` on retire.
 
-
-def _read_regular_file_bounded(
-    path: Path,
-    *,
-    max_bytes: int,
-    root: Path | None = None,
-) -> bytes | None:
-    """Open ``path`` without following symlinks or blocking on FIFOs and read at most ``max_bytes``.
-
-    When a regular file exceeds ``max_bytes``, reads the trailing ``max_bytes``
-    and trims any leading partial line so the most recent JSONL entries stay intact.
+    Never raises so agent retirement never fails on Redis hiccups or mock clients.
     """
-    if max_bytes < 1:
+    try:
+        keys = (
+            prefix(pod, tenant, agent, CONTEXT_RESOURCE),
+            prefix(pod, tenant, agent, FRESH_SESSION_RESOURCE),
+            prefix(pod, tenant, agent, ROLLED_SESSION_RESOURCE),
+        )
+        r.delete(*keys)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 3. Directory-fd symlink-pinned, bounded transcript extraction
+# ---------------------------------------------------------------------------
+
+
+def _open_dir_chain(path: Path) -> int | None:
+    """Open an absolute directory by walking every component with ``O_DIRECTORY | O_NOFOLLOW``."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not path.is_absolute():
+        return None
+    parts = path.parts
+    if not parts or parts[0] != os.sep or ".." in parts:
         return None
     try:
-        if has_symlink_component(path):
+        fd = os.open(os.sep, dir_flags)
+    except OSError:
+        return None
+    for part in parts[1:]:
+        if not part or part == ".":
+            continue
+        try:
+            next_fd = os.open(part, dir_flags, dir_fd=fd)
+        except OSError:
+            os.close(fd)
             return None
-        if root is not None:
-            if has_symlink_component(root):
-                return None
-            path.resolve().relative_to(root.resolve())
-    except (OSError, ValueError):
+        os.close(fd)
+        fd = next_fd
+    return fd
+
+
+def _open_regular_via_dirfd(root: Path, rel_parts: Sequence[str]) -> int | None:
+    """Open ``root / rel_parts`` with every directory component pinned via ``O_DIRECTORY | O_NOFOLLOW``."""
+    if not rel_parts:
+        return None
+    for part in rel_parts:
+        if not part or part in (".", "..") or os.sep in part or "/" in part or "\\" in part:
+            return None
+    try:
+        if has_symlink_component(root):
+            return None
+    except OSError:
         return None
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    dir_fd = _open_dir_chain(root)
+    if dir_fd is None:
+        return None
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, flags)
+        for part in rel_parts[:-1]:
+            next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_fd = os.open(rel_parts[-1], file_flags, dir_fd=dir_fd)
     except OSError:
+        os.close(dir_fd)
+        return None
+    os.close(dir_fd)
+
+    try:
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(file_fd)
+            return None
+    except OSError:
+        os.close(file_fd)
+        return None
+    return file_fd
+
+
+def _read_exact_bound(fd: int, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = max_bytes
+    while remaining > 0:
+        chunk = os.read(fd, min(65536, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_fd_head_and_tail(
+    fd: int,
+    *,
+    head_bytes: int = MAX_HEADER_BYTES,
+    max_bytes: int = DEFAULT_MAX_TRANSCRIPT_BYTES,
+) -> tuple[bytes, bytes] | None:
+    """From one opened regular ``fd``, read bounded first line (from offset 0) and bounded tail."""
+    if max_bytes < 1 or head_bytes < 1:
         return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None
-        truncated = False
-        if st.st_size > max_bytes:
-            os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
-            truncated = True
-        chunks: list[bytes] = []
-        remaining = max_bytes
-        while remaining > 0:
-            chunk = os.read(fd, min(65536, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
+        os.lseek(fd, 0, os.SEEK_SET)
+        if st.st_size <= max_bytes:
+            full = _read_exact_bound(fd, max_bytes)
+            nl = full.find(b"\n")
+            first_line = full if nl == -1 else full[:nl]
+            return first_line, full
+        head_buf = _read_exact_bound(fd, head_bytes)
+        nl = head_buf.find(b"\n")
+        first_line = head_buf if nl == -1 else head_buf[:nl]
+        os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
+        tail = _read_exact_bound(fd, max_bytes)
     except OSError:
         return None
+
+    tail_nl = tail.find(b"\n")
+    if tail_nl == -1:
+        return first_line, b""
+    return first_line, tail[tail_nl + 1 :]
+
+
+def _read_regular_via_dirfd_bounded(
+    root: Path,
+    rel_parts: Sequence[str],
+    *,
+    max_bytes: int,
+) -> tuple[bytes, bytes] | None:
+    fd = _open_regular_via_dirfd(root, rel_parts)
+    if fd is None:
+        return None
+    try:
+        return _read_fd_head_and_tail(fd, max_bytes=max_bytes)
     finally:
         try:
             os.close(fd)
         except OSError:
             pass
-
-    data = b"".join(chunks)
-    if truncated:
-        nl = data.find(b"\n")
-        if nl == -1:
-            return b""
-        data = data[nl + 1 :]
-    return data
 
 
 def _iter_jsonl(data: bytes):
@@ -435,9 +559,56 @@ def _iter_jsonl(data: bytes):
             yield parsed
 
 
-def _extract_claude_turns(data: bytes) -> list[tuple[str, str, str | None]]:
+def _resolve_claude_project_dir_rel(projects_root: Path, norm_cwd: str) -> str | None:
+    """Resolve Claude's project subdir matching upstream `h-agent` slugging (rejecting ambiguity)."""
+    slug = _CLAUDE_SLUG_RE.sub("-", norm_cwd)
+    if len(slug) <= 200:
+        return slug
+    dir_fd = _open_dir_chain(projects_root)
+    if dir_fd is None:
+        return None
+    try:
+        entries = sorted(os.listdir(dir_fd))
+        prefix_dash = slug[:200] + "-"
+        matches: list[str] = []
+        for entry in entries:
+            if entry == slug or entry.startswith(prefix_dash):
+                try:
+                    st = os.lstat(entry, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    matches.append(entry)
+    except OSError:
+        return None
+    finally:
+        os.close(dir_fd)
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _extract_claude_turns(
+    data: bytes,
+    *,
+    expected_cwd: str,
+    expected_session_id: str,
+) -> list[tuple[str, str, str | None]]:
     turns: list[tuple[str, str, str | None]] = []
+    saw_cwd_match = False
+    saw_session_match = False
     for record in _iter_jsonl(data):
+        rec_cwd = record.get("cwd")
+        if isinstance(rec_cwd, str) and rec_cwd:
+            norm_rec_cwd = _normalize_abs_cwd(rec_cwd)
+            if norm_rec_cwd != expected_cwd:
+                return []
+            saw_cwd_match = True
+        rec_sid = record.get("sessionId")
+        if isinstance(rec_sid, str) and rec_sid:
+            if rec_sid != expected_session_id:
+                return []
+            saw_session_match = True
         if record.get("isSidechain") is True or record.get("isApiErrorMessage") is True or record.get("isSynthetic") is True:
             continue
         rec_type = record.get("type")
@@ -466,6 +637,8 @@ def _extract_claude_turns(data: bytes) -> list[tuple[str, str, str | None]]:
             continue
         ts = record.get("timestamp") if isinstance(record.get("timestamp"), str) else None
         turns.append((rec_type, "\n".join(parts), ts))
+    if not (saw_cwd_match and saw_session_match):
+        return []
     return turns
 
 
@@ -479,18 +652,38 @@ def _is_codex_bootstrap_prompt(text: str) -> bool:
     )
 
 
-def _extract_codex_turns(data: bytes, *, expected_cwd: str) -> list[tuple[str, str, str | None]]:
+def _validate_codex_session_meta(
+    first_line: bytes,
+    *,
+    expected_cwd: str,
+    expected_session_id: str,
+) -> bool:
+    if not first_line:
+        return False
+    try:
+        header = json.loads(first_line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+    if not isinstance(header, dict) or header.get("type") != "session_meta":
+        return False
+    payload = header.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("id") != expected_session_id:
+        return False
+    if payload.get("source") != "cli":
+        return False
+    meta_cwd = _normalize_abs_cwd(payload.get("cwd"))
+    return meta_cwd == expected_cwd
+
+
+def _extract_codex_turns(data: bytes) -> list[tuple[str, str, str | None]]:
     turns: list[tuple[str, str, str | None]] = []
     saw_real_user = False
     for record in _iter_jsonl(data):
         rec_type = record.get("type")
         payload = record.get("payload")
         if not isinstance(payload, dict):
-            continue
-        if rec_type == "session_meta":
-            meta_cwd = payload.get("cwd")
-            if isinstance(meta_cwd, str) and meta_cwd and meta_cwd != expected_cwd:
-                return []
             continue
         if rec_type != "response_item" or payload.get("type") != "message":
             continue
@@ -521,6 +714,57 @@ def _extract_codex_turns(data: bytes, *, expected_cwd: str) -> list[tuple[str, s
     return turns
 
 
+def _find_codex_rollout_rel(sessions_dir: Path, session_id: str) -> tuple[str, ...] | None:
+    """Walk ``sessions_dir`` via pinned ``dir_fd``s; return unique rel path or None if absent/ambiguous."""
+    try:
+        if has_symlink_component(sessions_dir):
+            return None
+    except OSError:
+        return None
+    root_fd = _open_dir_chain(sessions_dir)
+    if root_fd is None:
+        return None
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    suffix = f"-{session_id}.jsonl"
+    matches: list[tuple[str, ...]] = []
+
+    def _walk(cur_fd: int, rel: tuple[str, ...], depth: int) -> None:
+        if depth > 6 or len(matches) > 1:
+            return
+        try:
+            entries = sorted(os.listdir(cur_fd))
+        except OSError:
+            return
+        for entry in entries:
+            if len(matches) > 1:
+                return
+            try:
+                st = os.lstat(entry, dir_fd=cur_fd)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    child_fd = os.open(entry, dir_flags, dir_fd=cur_fd)
+                except OSError:
+                    continue
+                try:
+                    _walk(child_fd, rel + (entry,), depth + 1)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(st.st_mode) and entry.startswith("rollout-") and entry.endswith(suffix):
+                matches.append(rel + (entry,))
+
+    try:
+        _walk(root_fd, (), 0)
+    finally:
+        os.close(root_fd)
+
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
 def _extract_agy_text(obj: Any) -> str:
     if isinstance(obj, str):
         return obj.strip()
@@ -541,16 +785,20 @@ def _extract_agy_text(obj: Any) -> str:
     return ""
 
 
+def _extract_agy_timestamp(record: Mapping[str, Any]) -> str | None:
+    for key in ("created_at", "createdAt", "timestamp", "ts"):
+        val = record.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
 def _extract_agy_turns(data: bytes) -> list[tuple[str, str, str | None]]:
     turns: list[tuple[str, str, str | None]] = []
     for record in _iter_jsonl(data):
         kind = str(record.get("type") or record.get("stepType") or record.get("step_type") or "")
         role = record.get("role")
-        ts = (
-            record.get("timestamp")
-            if isinstance(record.get("timestamp"), str)
-            else (record.get("ts") if isinstance(record.get("ts"), str) else None)
-        )
+        ts = _extract_agy_timestamp(record)
         if (
             kind in ("USER_INPUT", "CORTEX_STEP_TYPE_USER_INPUT", "user")
             or role == "user"
@@ -572,34 +820,10 @@ def _extract_agy_turns(data: bytes) -> list[tuple[str, str, str | None]]:
     return turns
 
 
-def _find_codex_rollout(sessions_dir: Path, session_id: str) -> Path | None:
-    try:
-        if has_symlink_component(sessions_dir) or not sessions_dir.is_dir():
-            return None
-    except OSError:
-        return None
-    suffix = f"-{session_id}.jsonl"
-    matches: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(sessions_dir, followlinks=False):
-        current = Path(dirpath)
-        # Prune any symlinked subdirectories before descending.
-        dirnames[:] = sorted(d for d in dirnames if not (current / d).is_symlink())
-        for filename in sorted(filenames):
-            if filename.startswith("rollout-") and filename.endswith(suffix):
-                candidate = current / filename
-                if not candidate.is_symlink():
-                    matches.append(candidate)
-    if not matches:
-        return None
-    # Deterministic newest-path order (rollout-YYYY-MM-DD... sorts chronologically).
-    return matches[-1]
-
-
-def _source_id_slug(session_id: str) -> str:
-    cleaned = _SOURCE_SLUG_RE.sub("-", session_id[:12].lower()).strip("-")
-    if cleaned and not cleaned.isdigit():
-        return cleaned
-    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:12]
+def _exchange_source_id(session_id: str, user_text: str, assistant_text: str, occurrence: int) -> str:
+    """Collision-free, tail-shift-safe `source_id` derived from full session_id + content + occurrence."""
+    payload = json.dumps([session_id, user_text, assistant_text, occurrence], separators=(",", ":")).encode("utf-8")
+    return f"tx-{hashlib.sha256(payload).hexdigest()[:24]}"
 
 
 def _pair_turns(session_id: str, turns: list[tuple[str, str, str | None]]) -> list[dict[str, Any]]:
@@ -621,15 +845,17 @@ def _pair_turns(session_id: str, turns: list[tuple[str, str, str | None]]) -> li
     if cur_user or cur_asst:
         grouped.append((cur_user, cur_asst))
 
-    slug = _source_id_slug(session_id)
     exchanges: list[dict[str, Any]] = []
+    seen_content: dict[tuple[str, str], int] = {}
     # Leave headroom below MAX_TEXT_CHARS and MAX_REQUEST_BYTES for JSON metadata + pairs.
     max_side_chars = min(MAX_TEXT_CHARS // 3, 20_000)
-    for idx, (u_parts, a_parts) in enumerate(grouped):
+    for u_parts, a_parts in grouped:
         u_text = "\n\n".join(t for t, _ in u_parts).strip()[:max_side_chars]
         a_text = "\n\n".join(t for t, _ in a_parts).strip()[:max_side_chars]
         if not u_text and not a_text:
             continue
+        occ = seen_content.get((u_text, a_text), 0)
+        seen_content[(u_text, a_text)] = occ + 1
         pairs: list[dict[str, str]] = []
         if u_text:
             entry = {"role": "user", "content": u_text}
@@ -652,7 +878,7 @@ def _pair_turns(session_id: str, turns: list[tuple[str, str, str | None]]) -> li
             or now_iso()
         )
         exchanges.append({
-            "source_id": f"tmux-{slug}-{idx}",
+            "source_id": _exchange_source_id(session_id, u_text, a_text, occ),
             "text": combined,
             "pairs": pairs,
             "ts": ts,
@@ -671,45 +897,63 @@ def extract_session_exchanges(
 ) -> list[dict[str, Any]]:
     """Extract chronological (user, assistant) exchange dicts from a CLI's local transcript.
 
-    Symlink-safe (``O_NOFOLLOW``, regular-file ``fstat``, bounded read). Returns ``[]``
-    for ``grok`` or when the transcript is missing, unsafe, or unreadable.
+    Directory-fd symlink-pinned (``O_DIRECTORY | O_NOFOLLOW``, ``O_NONBLOCK``,
+    ``S_ISREG``, bounded read). Returns ``[]`` for ``grok`` or when the
+    transcript is missing, ambiguous, unsafe, or fails metadata validation.
     """
     if cli not in SUPPORTED_CLIS or cli == "grok":
         return []
-    if not isinstance(cwd, str) or not cwd or _has_control(cwd):
+    norm_cwd = _normalize_abs_cwd(cwd)
+    if norm_cwd is None:
         return []
-    if not _is_safe_session_id(session_id):
+    if not _is_safe_session_id(session_id) or not _is_safe_profile(profile):
         return []
 
     if cli == "claude":
         base = cli_config_dir("claude", profile, home_dir=home_dir)
-        project_dir = base / "projects" / cwd.replace("/", "-")
-        transcript = project_dir / f"{session_id}.jsonl"
-        data = _read_regular_file_bounded(transcript, max_bytes=max_bytes, root=project_dir)
-        if not data:
+        projects_root = base / "projects"
+        slug_dir = _resolve_claude_project_dir_rel(projects_root, norm_cwd)
+        if slug_dir is None:
             return []
-        turns = _extract_claude_turns(data)
+        loaded = _read_regular_via_dirfd_bounded(
+            projects_root, (slug_dir, f"{session_id}.jsonl"), max_bytes=max_bytes,
+        )
+        if loaded is None:
+            return []
+        _head, tail = loaded
+        if not tail:
+            return []
+        turns = _extract_claude_turns(tail, expected_cwd=norm_cwd, expected_session_id=session_id)
         return _pair_turns(session_id, turns)
 
     if cli == "codex":
         sessions_dir = cli_config_dir("codex", profile, home_dir=home_dir) / "sessions"
-        transcript = _find_codex_rollout(sessions_dir, session_id)
-        if transcript is None:
+        rel = _find_codex_rollout_rel(sessions_dir, session_id)
+        if rel is None:
             return []
-        data = _read_regular_file_bounded(transcript, max_bytes=max_bytes, root=sessions_dir)
-        if not data:
+        loaded = _read_regular_via_dirfd_bounded(sessions_dir, rel, max_bytes=max_bytes)
+        if loaded is None:
             return []
-        turns = _extract_codex_turns(data, expected_cwd=cwd)
+        first_line, tail = loaded
+        if not _validate_codex_session_meta(first_line, expected_cwd=norm_cwd, expected_session_id=session_id):
+            return []
+        if not tail:
+            return []
+        turns = _extract_codex_turns(tail)
         return _pair_turns(session_id, turns)
 
     if cli == "agy":
         home = Path(home_dir) if home_dir is not None else Path.home()
         brain_root = home / ".gemini" / "antigravity-cli" / "brain"
-        transcript = brain_root / session_id / ".system_generated" / "logs" / "transcript.jsonl"
-        data = _read_regular_file_bounded(transcript, max_bytes=max_bytes, root=brain_root)
-        if not data:
+        loaded = _read_regular_via_dirfd_bounded(
+            brain_root, (session_id, ".system_generated", "logs", "transcript.jsonl"), max_bytes=max_bytes,
+        )
+        if loaded is None:
             return []
-        turns = _extract_agy_turns(data)
+        _head, tail = loaded
+        if not tail:
+            return []
+        turns = _extract_agy_turns(tail)
         return _pair_turns(session_id, turns)
 
     return []
@@ -763,34 +1007,81 @@ def _build_handoff_message(
     session_id: str,
     office_cmd: str | None = None,
 ) -> str:
+    """Build bounded rollover handoff text; never raises on corrupt board JSON or Redis error."""
     cmd = office_cmd or os.environ.get("OFFICE_TOOLS", "h-mesh-office")
-    lines = [
-        f"[session rollover] Started a fresh session after archiving session {session_id[:12]} to long-term memory.",
-    ]
+    header = f"[session rollover] Started a fresh session after archiving session {session_id[:12]} to long-term memory."
+    footer = f'Prior session context is searchable via: {cmd} recall "<query>"'
+    lines = [header]
     try:
         raw = r.lindex(prefix(pod, tenant, agent, "tasks.doing"), 0)
-    except Exception:
-        raw = None
-    if raw is not None:
-        try:
+        if raw is not None:
             ticket = normalize_ticket(raw, state="doing")
-        except BoardError:
-            ticket = None
-        if isinstance(ticket, dict):
-            short_id = str(ticket.get("id", ""))[:8]
-            title = str(ticket.get("title", "")).strip()
-            lines.append(f"Open doing ticket: {short_id} — {title}")
-            notes = ticket.get("notes") or []
-            recent_notes = notes[-_HANDOFF_NOTES_LIMIT:]
-            if recent_notes:
-                lines.append("Recent ticket notes:")
-                for note in recent_notes:
-                    if isinstance(note, dict):
-                        note_text = str(note.get("text", "")).strip()
-                        if note_text:
-                            lines.append(f"- {note_text}")
-    lines.append(f'Prior session context is searchable via: {cmd} recall "<query>"')
-    return "\n".join(lines)
+            if isinstance(ticket, dict):
+                short_id = str(ticket.get("id", ""))[:8]
+                title = str(ticket.get("title", "")).strip()[:200]
+                lines.append(f"Open doing ticket: {short_id} — {title}")
+                notes = ticket.get("notes") or []
+                recent_notes = notes[-_HANDOFF_NOTES_LIMIT:]
+                if recent_notes:
+                    lines.append("Recent ticket notes:")
+                    for note in recent_notes:
+                        if isinstance(note, dict):
+                            note_text = str(note.get("text", "")).strip()[:400]
+                            if note_text:
+                                lines.append(f"- {note_text}")
+    except Exception:
+        lines = [header]
+    lines.append(footer)
+    text = "\n".join(lines)
+    if len(text) > MAX_HANDOFF_CHARS:
+        room = MAX_HANDOFF_CHARS - len(footer) - 5
+        text = text[: max(0, room)].rstrip() + "...\n" + footer
+    return text
+
+
+def _list_unique_window_panes(
+    session_name: str, *, socket: str | None = None,
+) -> dict[str, tuple[str, int] | None]:
+    """Map exact `window_name` -> ``(pane_id, pane_pid)`` when unique and valid, else ``None``."""
+    try:
+        rc, output, _ = tmux_ops.run_tmux(
+            "list-panes", "-s", "-t", session_name,
+            "-F", "#{window_name}\t#{pane_id}\t#{pane_pid}",
+            socket=socket,
+        )
+    except Exception:
+        return {}
+    if rc != 0:
+        return {}
+    panes: dict[str, tuple[str, int] | None] = {}
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        name, pane_id, raw_pid = parts
+        if not name:
+            continue
+        if name in panes:
+            # Duplicate window or multi-pane window: ambiguous target.
+            panes[name] = None
+            continue
+        if not _PANE_ID_RE.fullmatch(pane_id):
+            panes[name] = None
+            continue
+        try:
+            pane_pid = int(raw_pid)
+        except ValueError:
+            panes[name] = None
+            continue
+        panes[name] = (pane_id, pane_pid) if pane_pid > 0 else None
+    return panes
+
+
+def resolve_unique_agent_pane(
+    session_name: str, agent: str, *, socket: str | None = None,
+) -> tuple[str, int] | None:
+    """Return ``(pane_id, pane_pid)`` iff `agent` has one unambiguous pane with positive PID."""
+    return _list_unique_window_panes(session_name, socket=socket).get(agent)
 
 
 def _index_exchanges(
@@ -831,7 +1122,12 @@ def _index_exchanges(
         result = reply.get("result")
         if not isinstance(result, dict):
             return False, "malformed_result"
-        if result.get("indexed") is True or result.get("reason") == "duplicate":
+        if result.get("retryable") is True:
+            return False, str(result.get("reason") or "retryable")
+        indexed = result.get("indexed")
+        if indexed is True:
+            continue
+        if indexed is False and result.get("reason") == "duplicate":
             continue
         return False, str(result.get("reason") or "index_failed")
     return True, "ok"
@@ -846,6 +1142,21 @@ def _agent_model_for_rollover(agent: str, provider: dict | None) -> str | None:
         if sep and name == agent:
             model = value
     return model or None
+
+
+def _read_incarnation(r, pod: str, tenant: str, agent: str) -> str | None:
+    try:
+        return _text(r.get(incarnation_key(pod, tenant, agent)))
+    except Exception:
+        return None
+
+
+def _unwind_owned_markers(r, fresh_key: str, rolled_key: str, session_id: str) -> None:
+    for key in (fresh_key, rolled_key):
+        try:
+            r.eval(_CLEAR_IF_MATCH_LUA, 1, key, session_id)
+        except Exception:
+            pass
 
 
 def perform_rollover(
@@ -869,15 +1180,27 @@ def perform_rollover(
     log_file: str | Path | None = None,
     memory_client: MemoryClient | None = None,
     office_cmd: str | None = None,
+    pane_id: str | None = None,
+    pane_pid: int | None = None,
+    rollover_tokens: int | None = None,
+    soft_idle_seconds: float = DEFAULT_SOFT_IDLE_SECONDS,
+    now: datetime | None = None,
+    ingress_max: int | None = None,
+    expected_incarnation: str | None = None,
 ) -> dict[str, Any]:
-    """Archive the completed transcript into vector memory, respawn fresh, and send handoff.
+    """Archive the completed transcript into vector memory, respawn fresh, and admit handoff.
 
     Aborts cleanly without respawning if the session was already rolled over,
-    no transcript exchanges can be extracted, or `memory_indexer` fails/is unavailable.
+    the agent's pane is missing/ambiguous, no transcript exchanges can be
+    extracted, `memory_indexer` fails/is unavailable, or any precondition changes
+    while indexing.
     """
     valid = _validate_context_payload(reading)
     if valid is None:
         return {"rolled": False, "reason": "invalid_reading"}
+    norm_cwd = _normalize_abs_cwd(cwd)
+    if norm_cwd is None:
+        return {"rolled": False, "reason": "invalid_cwd"}
     session_id = valid["session_id"]
 
     rolled_key = prefix(pod, tenant, agent, ROLLED_SESSION_RESOURCE)
@@ -886,7 +1209,24 @@ def perform_rollover(
     if _text(r.get(rolled_key)) == session_id:
         return {"rolled": False, "reason": "already_rolled"}
 
-    exchanges = extract_session_exchanges(cli, cwd, session_id, profile=profile, home_dir=home_dir)
+    if expected_incarnation is None:
+        expected_incarnation = _read_incarnation(r, pod, tenant, agent)
+
+    if pane_id is not None and pane_pid is not None:
+        if not isinstance(pane_id, str) or not _PANE_ID_RE.fullmatch(pane_id) or type(pane_pid) is not int or pane_pid <= 0:
+            return {"rolled": False, "reason": "pane_unavailable"}
+        expected_pane = (pane_id, pane_pid)
+    else:
+        resolved = resolve_unique_agent_pane(session_name, agent, socket=socket)
+        if resolved is None:
+            log_record(
+                "tmux", "warning", destination=agent,
+                reason=f"rollover aborted for session {session_id[:12]}: agent pane missing or ambiguous",
+            )
+            return {"rolled": False, "reason": "pane_unavailable"}
+        expected_pane = resolved
+
+    exchanges = extract_session_exchanges(cli, norm_cwd, session_id, profile=profile, home_dir=home_dir)
     if not exchanges:
         log_record(
             "tmux", "warning", destination=agent,
@@ -905,81 +1245,138 @@ def perform_rollover(
         )
         return {"rolled": False, "reason": "index_failed", "detail": detail}
 
+    queue_limit = ingress_max if (isinstance(ingress_max, int) and ingress_max > 0) else _parse_ingress_max()
+
     with delivery_lock(r, pod=pod, tenant=tenant, agent=agent, acquire_timeout=5.0):
-        # Re-check safety conditions under the agent's delivery lock before killing the pane.
+        # Re-verify every safety precondition under the agent's delivery lock before respawning.
         if not is_member(r, pod=pod, tenant=tenant, agent=agent):
             return {"rolled": False, "reason": "not_enrolled"}
+        if port_type(r, pod=pod, tenant=tenant, agent=agent) not in TUI_PORT_TYPES:
+            return {"rolled": False, "reason": "port_changed"}
+        if _read_incarnation(r, pod, tenant, agent) != expected_incarnation:
+            return {"rolled": False, "reason": "incarnation_changed"}
+        current_cli = _text(r.get(prefix(pod, tenant, agent, "launch")))
+        current_profile = _text(r.get(prefix(pod, tenant, agent, "profile"))) or None
+        if current_cli != cli or current_profile != profile or _normalize_abs_cwd(get_agent_workdir(agent)) != norm_cwd:
+            return {"rolled": False, "reason": "config_changed"}
         if r.get(prefix(pod, tenant, agent, "paused")):
             return {"rolled": False, "reason": "paused"}
-        if int(r.llen(prefix(pod, tenant, agent, "ingress")) or 0) > 0:
+        ingress_depth = int(r.llen(prefix(pod, tenant, agent, "ingress")) or 0)
+        if ingress_depth > 0:
             return {"rolled": False, "reason": "ingress_non_empty"}
         raw_presence = r.hgetall(prefix(pod, tenant, agent, "presence")) or {}
         presence_state = _text(raw_presence.get(b"state") or raw_presence.get("state")) or "unknown"
+        presence_since = _parse_timestamp(_text(raw_presence.get(b"since") or raw_presence.get("since")))
         if presence_state != "idle":
             return {"rolled": False, "reason": "not_idle"}
+        if rollover_tokens is not None:
+            has_doing = r.lindex(prefix(pod, tenant, agent, "tasks.doing"), 0) is not None
+            if evaluate_rollover(
+                context_tokens=valid["context_tokens"],
+                rollover_tokens=rollover_tokens,
+                presence_state=presence_state,
+                presence_since=presence_since,
+                ingress_depth=ingress_depth,
+                paused=False,
+                has_doing_ticket=has_doing,
+                now=now,
+                soft_idle_seconds=soft_idle_seconds,
+            ) is None:
+                return {"rolled": False, "reason": "no_longer_eligible"}
         if _text(r.get(rolled_key)) == session_id:
             return {"rolled": False, "reason": "already_rolled"}
-
-        r.set(fresh_key, session_id, ex=FRESH_SESSION_TTL_SECONDS)
-        r.set(rolled_key, session_id, ex=ROLLED_SESSION_TTL_SECONDS)
-
-        cmd = (
-            tmux_ops.window_env(
-                agent,
-                tenant=tenant,
-                cwd=cwd,
-                cli=cli,
-                profile=profile,
-                provider=provider,
-                skip_permissions=skip_permissions,
-                claude_tools=claude_tools,
-                log_file=log_file,
+        current_pane = resolve_unique_agent_pane(session_name, agent, socket=socket)
+        if current_pane != expected_pane:
+            log_record(
+                "tmux", "warning", destination=agent,
+                reason=f"rollover aborted for session {session_id[:12]}: pane changed during indexing",
             )
-            + tmux_ops.start_agent_command(cli, resume=False, model=model)
+            return {"rolled": False, "reason": "pane_changed"}
+
+        # Build respawn command & bounded handoff text BEFORE publishing any Redis markers.
+        try:
+            cmd = (
+                tmux_ops.window_env(
+                    agent,
+                    tenant=tenant,
+                    cwd=norm_cwd,
+                    cli=cli,
+                    profile=profile,
+                    provider=provider,
+                    skip_permissions=skip_permissions,
+                    claude_tools=claude_tools,
+                    log_file=log_file,
+                )
+                + tmux_ops.start_agent_command(cli, resume=False, model=model)
+            )
+        except Exception as exc:
+            log_record(
+                "tmux", "warning", destination=agent,
+                reason=f"rollover aborted for session {session_id[:12]}: command build failed ({type(exc).__name__})",
+            )
+            return {"rolled": False, "reason": "command_build_failed"}
+
+        handoff_text = _build_handoff_message(
+            r, pod=pod, tenant=tenant, agent=agent, session_id=session_id, office_cmd=office_cmd,
         )
-        rc, _out, err = tmux_ops.run_tmux(
-            "respawn-pane", "-k", "-t", f"{session_name}:{agent}", "-c", cwd, *cmd,
-            socket=socket,
-        )
+
+        # Publish both markers atomically in a single Redis transaction.
+        pipe = r.pipeline(transaction=True)
+        pipe.set(fresh_key, session_id, ex=FRESH_SESSION_TTL_SECONDS)
+        pipe.set(rolled_key, session_id, ex=ROLLED_SESSION_TTL_SECONDS)
+        pipe.execute()
+
+        target_pane_id = expected_pane[0]
+        try:
+            rc, _out, err = tmux_ops.run_tmux(
+                "respawn-pane", "-k", "-t", target_pane_id, "-c", norm_cwd, *cmd,
+                socket=socket,
+            )
+        except Exception as exc:
+            _unwind_owned_markers(r, fresh_key, rolled_key, session_id)
+            log_record(
+                "tmux", "warning", destination=agent,
+                reason=f"rollover respawn-pane raised for session {session_id[:12]}: {type(exc).__name__}",
+            )
+            return {"rolled": False, "reason": "respawn_failed", "detail": type(exc).__name__}
+
         if rc != 0:
-            # Pane was not respawned: remove the markers so a later pass can retry.
-            try:
-                r.delete(fresh_key, rolled_key)
-            except redis.RedisError:
-                pass
+            _unwind_owned_markers(r, fresh_key, rolled_key, session_id)
             log_record(
                 "tmux", "warning", destination=agent,
                 reason=f"rollover respawn-pane failed for session {session_id[:12]}: {err}",
             )
             return {"rolled": False, "reason": "respawn_failed", "detail": err}
 
-    handoff_text = _build_handoff_message(
-        r, pod=pod, tenant=tenant, agent=agent, session_id=session_id, office_cmd=office_cmd,
-    )
-    handoff_sent = False
-    try:
-        envelope = build_envelope(
-            kind="Message",
-            source="watchdog",
-            destination=agent,
-            payload={"text": handoff_text},
-            pod=pod,
-            tenant=tenant,
-        )
-        admitted, _, _ = admit_ingress(
-            r,
-            pod=pod,
-            tenant=tenant,
-            destinations=[agent],
-            raw=encode_envelope(envelope),
-            limit=300,
-        )
-        handoff_sent = bool(admitted)
-    except Exception as exc:
-        log_record(
-            "tmux", "warning", destination=agent,
-            reason=f"rollover handoff send failed for session {session_id[:12]}: {type(exc).__name__}",
-        )
+        # Admit handoff under the same delivery_lock while confirming the same incarnation.
+        handoff_sent = False
+        try:
+            if (
+                is_member(r, pod=pod, tenant=tenant, agent=agent)
+                and _read_incarnation(r, pod, tenant, agent) == expected_incarnation
+            ):
+                envelope = build_envelope(
+                    kind="Message",
+                    source="watchdog",
+                    destination=agent,
+                    payload={"text": handoff_text},
+                    pod=pod,
+                    tenant=tenant,
+                )
+                admitted, _, _ = admit_ingress(
+                    r,
+                    pod=pod,
+                    tenant=tenant,
+                    destinations=[agent],
+                    raw=encode_envelope(envelope),
+                    limit=queue_limit,
+                )
+                handoff_sent = bool(admitted)
+        except Exception as exc:
+            log_record(
+                "tmux", "warning", destination=agent,
+                reason=f"rollover handoff send failed for session {session_id[:12]}: {type(exc).__name__}",
+            )
 
     log_record(
         "tmux", "session_rolled_over", destination=agent,
@@ -1019,6 +1416,8 @@ class ContextMonitor:
         probe_timeout: float = 5.0,
         log_file: str | Path | None = None,
         memory_client: MemoryClient | None = None,
+        stop_event: threading.Event | None = None,
+        ingress_max: int | None = None,
     ):
         self.r = r
         self.pod = pod
@@ -1032,6 +1431,8 @@ class ContextMonitor:
         self.probe_timeout = probe_timeout
         self.log_file = log_file
         self.memory_client = memory_client
+        self.stop_event = stop_event
+        self.ingress_max = ingress_max
 
     def _rollover_tokens(self) -> int | None:
         if self._explicit_rollover_tokens is not None:
@@ -1043,27 +1444,8 @@ class ContextMonitor:
             return self._explicit_soft_idle_seconds
         return parse_soft_idle_seconds(os.environ.get("TMUX_ROLLOVER_SOFT_IDLE_SECONDS"))
 
-    def _window_pids(self) -> dict[str, int]:
-        try:
-            rc, output, _ = tmux_ops.run_tmux(
-                "list-panes", "-s", "-t", self.session_name,
-                "-F", "#{window_name}\t#{pane_pid}",
-                socket=self.socket,
-            )
-        except Exception:
-            return {}
-        if rc != 0:
-            return {}
-        pids: dict[str, int] = {}
-        for line in output.splitlines():
-            try:
-                name, raw_pid = line.rsplit("\t", 1)
-                pid = int(raw_pid)
-                if pid > 0 and name not in pids:
-                    pids[name] = pid
-            except ValueError:
-                continue
-        return pids
+    def _window_panes(self) -> dict[str, tuple[str, int] | None]:
+        return _list_unique_window_panes(self.session_name, socket=self.socket)
 
     def _resolve_provider(self, agent: str) -> tuple[bool, dict | None]:
         """Return (ok, provider_or_None). ``ok=False`` means a bound provider is missing."""
@@ -1081,10 +1463,30 @@ class ContextMonitor:
             return False, None
         return True, provider
 
+    def _tui_agents_isolated(self) -> list[str]:
+        """Return enrolled TUI agent names, isolating any corrupt UTF-8 key/value per entry."""
+        registry_key = prefix(self.pod, self.tenant, resource="registry")
+        raw_keys = self.r.hkeys(registry_key) or []
+        agents: list[str] = []
+        for raw_key in raw_keys:
+            try:
+                name = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
+                validate_segment(name)
+                raw_pt = self.r.hget(registry_key, name)
+                if raw_pt is None:
+                    continue
+                pt = raw_pt.decode("utf-8") if isinstance(raw_pt, bytes) else str(raw_pt)
+                if pt in TUI_PORT_TYPES:
+                    agents.append(name)
+            except Exception:
+                continue
+        return sorted(set(agents))
+
     def poll_agent(
         self,
         agent: str,
         *,
+        pane_id: str | None = None,
         pid: int | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
@@ -1094,6 +1496,8 @@ class ContextMonitor:
         profile = _text(self.r.get(prefix(self.pod, self.tenant, agent, "profile"))) or None
         cwd = get_agent_workdir(agent)
         account = None if cli == "agy" else profile
+        incarnation_before = _read_incarnation(self.r, self.pod, self.tenant, agent)
+        expected_pane = (pane_id, pid) if (pane_id is not None and pid is not None) else None
 
         reading = probe_session_context(
             cli, cwd, account=account, pid=pid, timeout=self.probe_timeout,
@@ -1101,13 +1505,28 @@ class ContextMonitor:
         if reading is None:
             return None
 
+        # Fence stale background polls: verify enrollment, port_type, incarnation, and pane before writing.
+        if not is_member(self.r, pod=self.pod, tenant=self.tenant, agent=agent):
+            return None
+        if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=agent) not in TUI_PORT_TYPES:
+            return None
+        if _read_incarnation(self.r, self.pod, self.tenant, agent) != incarnation_before:
+            return None
+        if expected_pane is not None:
+            if resolve_unique_agent_pane(self.session_name, agent, socket=self.socket) != expected_pane:
+                return None
+
         write_agent_context(self.r, self.pod, self.tenant, agent, reading)
         clear_fresh_session_if_rotated(self.r, self.pod, self.tenant, agent, reading["session_id"])
+
+        if self.stop_event is not None and self.stop_event.is_set():
+            return reading
 
         cap = self._rollover_tokens()
         if cap is None:
             return reading
 
+        soft_idle = self._soft_idle_seconds()
         raw_presence = self.r.hgetall(prefix(self.pod, self.tenant, agent, "presence")) or {}
         presence_state = _text(raw_presence.get(b"state") or raw_presence.get("state")) or "unknown"
         presence_since = _parse_timestamp(_text(raw_presence.get(b"since") or raw_presence.get("since")))
@@ -1124,7 +1543,7 @@ class ContextMonitor:
             paused=paused,
             has_doing_ticket=has_doing,
             now=now,
-            soft_idle_seconds=self._soft_idle_seconds(),
+            soft_idle_seconds=soft_idle,
         )
         if trigger is None:
             return reading
@@ -1161,23 +1580,30 @@ class ContextMonitor:
             run_dir=self.run_dir,
             log_file=self.log_file,
             memory_client=self.memory_client,
+            pane_id=pane_id,
+            pane_pid=pid,
+            rollover_tokens=cap,
+            soft_idle_seconds=soft_idle,
+            now=now,
+            ingress_max=self.ingress_max,
+            expected_incarnation=incarnation_before,
         )
         return reading
 
     def tick(self, *, now: datetime | None = None) -> dict[str, dict[str, Any]]:
         """Poll every enrolled TUI agent once; per-agent failures are isolated."""
         results: dict[str, dict[str, Any]] = {}
-        tui_agents = sorted(
-            agent
-            for agent in members(self.r, pod=self.pod, tenant=self.tenant)
-            if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=agent) in TUI_PORT_TYPES
-        )
+        tui_agents = self._tui_agents_isolated()
         if not tui_agents:
             return results
-        pids = self._window_pids()
+        panes = self._window_panes()
         for agent in tui_agents:
+            if self.stop_event is not None and self.stop_event.is_set():
+                break
+            pane = panes.get(agent)
+            pane_id, pane_pid = pane if pane is not None else (None, None)
             try:
-                reading = self.poll_agent(agent, pid=pids.get(agent), now=now)
+                reading = self.poll_agent(agent, pane_id=pane_id, pid=pane_pid, now=now)
                 if reading is not None:
                     results[agent] = reading
             except Exception as exc:

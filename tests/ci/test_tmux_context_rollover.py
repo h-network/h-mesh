@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -21,12 +22,13 @@ H_APP = Path(__file__).resolve().parents[2] / "h-app"
 if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
-from core.envelope import parse as parse_envelope
-from core.keys import prefix
+from core.envelope import build as build_envelope, encode as encode_envelope, parse as parse_envelope
+from core.keys import incarnation_key, prefix
 from lib.board_interaction import serialize_ticket
 from lib.redis_features import supports_vector_sets
 from lib.vector_memory import SOCKET_NAME, MemoryClient
 from modules.api.server import ApiSettings, create_app
+from modules.office import port as office_port
 from modules.tmux import context_monitor as cm
 from modules.tmux.reconciler import TmuxReconciler
 from modules.watchdog.service import Watchdog
@@ -34,6 +36,7 @@ from services.memory_indexer import MemoryIndexer
 from _office_redis_helper import isolated_office_redis
 from test_api import request as api_request
 from test_vector_memory import BagEncoder
+import redis
 
 
 def _wait_until(predicate, timeout=8.0):
@@ -111,6 +114,8 @@ class ContextMonitorUnitTests(unittest.TestCase):
             json.dumps({**valid_claude, "reason": "not_found"}),
             json.dumps({**valid_claude, "reason": "ambiguous"}),
             json.dumps({**valid_claude, "reason": "unavailable"}),
+            json.dumps({**valid_claude, "reason": []}),
+            json.dumps({**valid_claude, "reason": 123}),
             json.dumps({**valid_claude, "context_tokens": None}),
             json.dumps({**valid_claude, "context_tokens": 0}),
             json.dumps({**valid_claude, "context_tokens": True}),
@@ -128,62 +133,128 @@ class ContextMonitorUnitTests(unittest.TestCase):
     def test_transcript_extraction_claude_codex_agy_grok_and_symlink_safety(self):
         tmp = Path(tempfile.mkdtemp(prefix="cm-ext-", dir="/tmp"))
         self.addCleanup(shutil.rmtree, tmp, True)
-        cwd = "/work/alice"
+        cwd = "/work/alice_v2.0"
 
-        # 1. Claude transcript (filters sidechain, synthetic, API error, pure tool_result/tool_use)
-        claude_dir = tmp / ".claude" / "projects" / cwd.replace("/", "-")
+        # 1. Claude transcript (non-alnum slugging, cwd & sessionId check, filters sidechain/synthetic/errors)
+        claude_slug = "-work-alice-v2-0"
+        claude_dir = tmp / ".claude" / "projects" / claude_slug
         claude_dir.mkdir(parents=True)
         claude_file = claude_dir / "sess1234567890ab.jsonl"
         claude_rows = [
-            {"type": "user", "timestamp": "2026-12-22T18:00:00Z", "message": {"content": "Check deploy window FLC-101"}},
-            {"type": "assistant", "timestamp": "2026-12-22T18:00:02Z", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
-            {"type": "user", "timestamp": "2026-12-22T18:00:03Z", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
-            {"type": "assistant", "timestamp": "2026-12-22T18:00:04Z", "isSidechain": True, "message": {"content": "ignore sidechain"}},
-            {"type": "assistant", "timestamp": "2026-12-22T18:00:05Z", "isApiErrorMessage": True, "message": {"content": "ignore api error"}},
-            {"type": "assistant", "timestamp": "2026-12-22T18:00:05Z", "message": {"model": "<synthetic>", "content": "ignore synthetic"}},
-            {"type": "assistant", "timestamp": "2026-12-22T18:00:06Z", "message": {"content": [{"type": "text", "text": "Deploy freeze starts Friday for FLC-101."}]}},
+            {"type": "user", "cwd": cwd, "sessionId": "sess1234567890ab", "timestamp": "2026-12-22T18:00:00Z", "message": {"content": "Check deploy window FLC-101"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "sess1234567890ab", "timestamp": "2026-12-22T18:00:02Z", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}},
+            {"type": "user", "cwd": cwd, "sessionId": "sess1234567890ab", "timestamp": "2026-12-22T18:00:03Z", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "sess1234567890ab", "timestamp": "2026-12-22T18:00:04Z", "isSidechain": True, "message": {"content": "ignore sidechain"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "sess1234567890ab", "timestamp": "2026-12-22T18:00:05Z", "isApiErrorMessage": True, "message": {"content": "ignore api error"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "sess1234567890ab", "timestamp": "2026-12-22T18:00:05Z", "message": {"model": "<synthetic>", "content": "ignore synthetic"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "sess1234567890ab", "timestamp": "2026-12-22T18:00:06Z", "message": {"content": [{"type": "text", "text": "Deploy freeze starts Friday for FLC-101."}]}},
         ]
         claude_file.write_text("\n".join(json.dumps(r) for r in claude_rows) + "\n", encoding="utf-8")
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp / "xdg")}, clear=False):
             exchanges = cm.extract_session_exchanges("claude", cwd, "sess1234567890ab", home_dir=tmp)
+            # Non-absolute cwd and unsafe profile rejected
+            self.assertEqual(cm.extract_session_exchanges("claude", "relative/path", "sess1234567890ab", home_dir=tmp), [])
+            self.assertEqual(cm.extract_session_exchanges("claude", cwd, "sess1234567890ab", profile="../evil", home_dir=tmp), [])
+            # Wrong sessionId inside file rejected
+            wrong_sid = claude_dir / "wrongsid0001.jsonl"
+            wrong_sid.write_text(claude_file.read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertEqual(cm.extract_session_exchanges("claude", cwd, "wrongsid0001", home_dir=tmp), [])
         self.assertEqual(len(exchanges), 1)
-        self.assertEqual(exchanges[0]["source_id"], "tmux-sess12345678-0")
+        self.assertRegex(exchanges[0]["source_id"], r"^tx-[0-9a-f]{24}$")
         self.assertIn("Check deploy window FLC-101", exchanges[0]["text"])
         self.assertIn("Deploy freeze starts Friday for FLC-101.", exchanges[0]["text"])
         self.assertNotIn("ignore sidechain", exchanges[0]["text"])
         self.assertNotIn("ignore api error", exchanges[0]["text"])
         self.assertNotIn("ignore synthetic", exchanges[0]["text"])
 
-        # 2. Codex transcript (skips initial # AGENTS.md bootstrap prompt)
+        # Claude >200-char slug prefix handling & ambiguity rejection
+        long_cwd = "/" + "/".join(["segment1234567890"] * 14)
+        long_prefix = cm._CLAUDE_SLUG_RE.sub("-", long_cwd)[:200]
+        long_dir1 = tmp / ".claude" / "projects" / f"{long_prefix}-hash1"
+        long_dir1.mkdir(parents=True)
+        long_rows = [
+            {"type": "user", "cwd": long_cwd, "sessionId": "longsess001", "timestamp": "2026-12-22T18:00:00Z", "message": {"content": "Long path prompt"}},
+            {"type": "assistant", "cwd": long_cwd, "sessionId": "longsess001", "timestamp": "2026-12-22T18:00:01Z", "message": {"content": [{"type": "text", "text": "Long path reply"}]}},
+        ]
+        (long_dir1 / "longsess001.jsonl").write_text("\n".join(json.dumps(r) for r in long_rows) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp / "xdg")}, clear=False):
+            self.assertEqual(len(cm.extract_session_exchanges("claude", long_cwd, "longsess001", home_dir=tmp)), 1)
+            # Adding a second matching >200-char prefix dir makes it ambiguous -> []
+            (tmp / ".claude" / "projects" / f"{long_prefix}-hash2").mkdir(parents=True)
+            self.assertEqual(cm.extract_session_exchanges("claude", long_cwd, "longsess001", home_dir=tmp), [])
+
+        # Collision-free (same 12-char session prefix -> distinct source_id) & tail-shift-safe
+        same_prefix_file = claude_dir / "sess1234567890cd.jsonl"
+        same_prefix_rows = [{**r, "sessionId": "sess1234567890cd"} for r in claude_rows]
+        same_prefix_file.write_text("\n".join(json.dumps(r) for r in same_prefix_rows) + "\n", encoding="utf-8")
+        two_turn_file = claude_dir / "tailshift0001.jsonl"
+        two_turn_rows = [
+            {"type": "user", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:00Z", "message": {"content": "Earlier turn alpha"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:01Z", "message": {"content": "Earlier reply alpha"}},
+            {"type": "user", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:02Z", "message": {"content": "Surviving turn beta"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:03Z", "message": {"content": "Surviving reply beta"}},
+            {"type": "user", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:04Z", "message": {"content": "Surviving turn beta"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": "tailshift0001", "timestamp": "2026-12-22T18:00:05Z", "message": {"content": "Surviving reply beta"}},
+        ]
+        two_turn_file.write_text("\n".join(json.dumps(r) for r in two_turn_rows) + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp / "xdg")}, clear=False):
+            other_ex = cm.extract_session_exchanges("claude", cwd, "sess1234567890cd", home_dir=tmp)
+            full_ex = cm.extract_session_exchanges("claude", cwd, "tailshift0001", home_dir=tmp)
+            # Rewrite without earlier turn (simulating 8 MiB tail shift)
+            two_turn_file.write_text("\n".join(json.dumps(r) for r in two_turn_rows[2:]) + "\n", encoding="utf-8")
+            shifted_ex = cm.extract_session_exchanges("claude", cwd, "tailshift0001", home_dir=tmp)
+        self.assertNotEqual(exchanges[0]["source_id"], other_ex[0]["source_id"])
+        self.assertEqual(len(full_ex), 3)
+        self.assertNotEqual(full_ex[1]["source_id"], full_ex[2]["source_id"])
+        self.assertEqual(full_ex[1]["source_id"], shifted_ex[0]["source_id"])
+        self.assertEqual(full_ex[2]["source_id"], shifted_ex[1]["source_id"])
+
+        # 2. Codex transcript (verifies first-line session_meta even when tail-truncated, rejects wrong source/ambiguous)
         codex_dir = tmp / ".codex" / "sessions" / "2026" / "12" / "22"
         codex_dir.mkdir(parents=True)
         codex_file = codex_dir / "rollout-2026-12-22T18-00-00-codexsess9999.jsonl"
         codex_rows = [
-            {"type": "session_meta", "payload": {"cwd": cwd}},
+            {"type": "session_meta", "payload": {"id": "codexsess9999", "cwd": cwd, "source": "cli"}},
             {"type": "response_item", "timestamp": "2026-12-22T18:00:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions for /work/alice"}]}},
+            {"type": "response_item", "timestamp": "2026-12-22T18:00:00Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Padding turn " + ("x" * 600)}]}},
             {"type": "response_item", "timestamp": "2026-12-22T18:00:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Summarize Redis 8 migration"}]}},
             {"type": "response_item", "timestamp": "2026-12-22T18:00:05Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Vector sets enabled on Redis 8.2."}]}},
         ]
         codex_file.write_text("\n".join(json.dumps(r) for r in codex_rows) + "\n", encoding="utf-8")
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp / "xdg")}, clear=False):
             cx = cm.extract_session_exchanges("codex", cwd, "codexsess9999", home_dir=tmp)
+            # Even when file > max_bytes, header is still verified from offset 0 before tail-seeking!
+            cx_tail = cm.extract_session_exchanges("codex", cwd, "codexsess9999", home_dir=tmp, max_bytes=500)
             cx_wrong_cwd = cm.extract_session_exchanges("codex", "/work/other", "codexsess9999", home_dir=tmp)
+            # Non-cli source rejected
+            non_cli_file = codex_dir / "rollout-2026-12-22T18-00-00-codexnoncli.jsonl"
+            non_cli_rows = [{"type": "session_meta", "payload": {"id": "codexnoncli", "cwd": cwd, "source": "exec"}}, *codex_rows[3:]]
+            non_cli_file.write_text("\n".join(json.dumps(r) for r in non_cli_rows) + "\n", encoding="utf-8")
+            self.assertEqual(cm.extract_session_exchanges("codex", cwd, "codexnoncli", home_dir=tmp), [])
+            # Ambiguous second rollout file for same session_id rejected
+            dup_dir = tmp / ".codex" / "sessions" / "2026" / "12" / "23"
+            dup_dir.mkdir(parents=True)
+            (dup_dir / "rollout-2026-12-23T18-00-00-codexsess9999.jsonl").write_text(codex_file.read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertEqual(cm.extract_session_exchanges("codex", cwd, "codexsess9999", home_dir=tmp), [])
         self.assertEqual(len(cx), 1)
         self.assertIn("Summarize Redis 8 migration", cx[0]["text"])
         self.assertIn("Vector sets enabled on Redis 8.2.", cx[0]["text"])
         self.assertNotIn("# AGENTS.md", cx[0]["text"])
+        self.assertEqual(len(cx_tail), 1)
+        self.assertIn("Vector sets enabled on Redis 8.2.", cx_tail[0]["text"])
         self.assertEqual(cx_wrong_cwd, [])
 
-        # 3. agy transcript
+        # 3. agy transcript (reads created_at timestamps)
         agy_log = tmp / ".gemini" / "antigravity-cli" / "brain" / "agysess0001" / ".system_generated" / "logs" / "transcript.jsonl"
         agy_log.parent.mkdir(parents=True)
         agy_rows = [
-            {"type": "USER_INPUT", "timestamp": "2026-12-22T18:00:00Z", "userInput": {"userResponse": "Inspect BGP peering"}},
-            {"type": "PLANNER_RESPONSE", "timestamp": "2026-12-22T18:00:04Z", "plannerResponse": {"response": "BGP session 65001 is established."}},
+            {"type": "USER_INPUT", "created_at": "2026-12-22T18:00:00Z", "userInput": {"userResponse": "Inspect BGP peering"}},
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-22T18:00:04Z", "plannerResponse": {"response": "BGP session 65001 is established."}},
         ]
         agy_log.write_text("\n".join(json.dumps(r) for r in agy_rows) + "\n", encoding="utf-8")
         ag = cm.extract_session_exchanges("agy", cwd, "agysess0001", home_dir=tmp)
         self.assertEqual(len(ag), 1)
+        self.assertEqual(ag[0]["ts"], "2026-12-22T18:00:04Z")
         self.assertIn("Inspect BGP peering", ag[0]["text"])
         self.assertIn("BGP session 65001 is established.", ag[0]["text"])
 
@@ -278,6 +349,69 @@ class ContextMonitorUnitTests(unittest.TestCase):
         self.assertEqual(record["job"], "context_monitor")
         self.assertEqual(record["reason"], "external-error")
 
+        # Non-blocking background pass: at most one thread runs at a time and stop_context_monitor joins cleanly.
+        entered = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+
+        class BlockingMonitor:
+            def tick(self, *, now=None):
+                calls.append(1)
+                entered.set()
+                release.wait(timeout=5.0)
+                return {}
+
+        wd_async = Watchdog(object(), pod="p", tenant="t", session_name="s", context_monitor=BlockingMonitor())
+        self.assertTrue(wd_async.trigger_context_poll())
+        self.assertTrue(entered.wait(timeout=2.0))
+        self.assertFalse(wd_async.trigger_context_poll())  # skipped while previous pass runs
+        release.set()
+        wd_async.stop_context_monitor(timeout=2.0)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(wd_async.trigger_context_poll())  # stopped
+
+        # Strict index-confirmation guard rejects contradictory/retryable/malformed replies.
+        for bad_reply in (
+            {"ok": True, "result": {"indexed": True, "retryable": True}},
+            {"ok": True, "result": {"indexed": False, "reason": "duplicate", "retryable": True}},
+            {"ok": True, "result": {"indexed": "yes"}},
+            {"ok": True, "result": {"indexed": None, "reason": "duplicate"}},
+            {"ok": "yes", "result": {"indexed": True}},
+            {"ok": True, "result": "bad"},
+        ):
+            with self.subTest(index_reply=bad_reply):
+                fake_client = MagicMock()
+                fake_client.call.return_value = bad_reply
+                ok, _detail = cm._index_exchanges(
+                    fake_client,
+                    agent="alice",
+                    session_id="s1",
+                    cli="claude",
+                    exchanges=[{"source_id": "tx-0123456789abcdef01234567", "text": "hi", "pairs": [], "ts": "2026-12-22T18:00:00Z"}],
+                )
+                self.assertFalse(ok)
+
+        # Ambiguous tmux panes return None from resolve_unique_agent_pane.
+        with patch(
+            "modules.tmux.ops.run_tmux",
+            return_value=(0, "alice\t%1\t100\nalice\t%2\t200\nbob\t%3\t300\n", ""),
+        ):
+            self.assertIsNone(cm.resolve_unique_agent_pane("s", "alice"))
+            self.assertEqual(cm.resolve_unique_agent_pane("s", "bob"), ("%3", 300))
+
+        # TmuxReconciler.has_fresh_session_marker fails closed (True -> resume=False) on RedisError.
+        rec = TmuxReconciler("p", "t", "redis://unused", session_name="s")
+        failing_r = MagicMock()
+        failing_r.get.side_effect = redis.ConnectionError("redis down")
+        self.assertTrue(rec.has_fresh_session_marker(failing_r, "alice"))
+
+        # Corrupt board JSON in tasks.doing still produces a safe minimal handoff message.
+        corrupt_r = MagicMock()
+        corrupt_r.lindex.return_value = b"{corrupt json"
+        handoff = cm._build_handoff_message(corrupt_r, pod="p", tenant="t", agent="alice", session_id="s123456789012")
+        self.assertIn("session rollover", handoff)
+        self.assertIn('recall "<query>"', handoff)
+
 
 class ContextMonitorIntegrationTests(unittest.TestCase):
     def setUp(self):
@@ -321,7 +455,9 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         reading2 = {**reading1, "context_tokens": 31000, "step_index": 4}
         self.assertTrue(cm.write_agent_context(self.r, self.pod, self.tenant, "alice", reading2))
 
-        # Malformed bytes in bob's context key degrade safely to None (no 500)
+        # Malformed bytes and corrupt JSON (unhashable reason: []) degrade safely to None (no 500)
+        self.r.set(prefix(self.pod, self.tenant, "bob", "context"), json.dumps({"reason": [], "context_tokens": 100}))
+        self.assertIsNone(cm.read_agent_context(self.r, self.pod, self.tenant, "bob"))
         self.r.set(prefix(self.pod, self.tenant, "bob", "context"), b"\xff\xfe{bad")
 
         token = "test-api-token-123456"
@@ -375,13 +511,13 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
 
         cwd = str(self.work_dir / "alice")
         Path(cwd).mkdir(parents=True)
-        claude_dir = self.home_dir / ".claude" / "projects" / cwd.replace("/", "-")
+        claude_dir = self.home_dir / ".claude" / "projects" / cm._CLAUDE_SLUG_RE.sub("-", cwd)
         claude_dir.mkdir(parents=True)
         session_id = "rollover0011223344"
         transcript = claude_dir / f"{session_id}.jsonl"
         rows = [
-            {"type": "user", "timestamp": "2026-12-22T18:00:01Z", "message": {"content": "Investigate BGP route leak ticket FLC-9001"}},
-            {"type": "assistant", "timestamp": "2026-12-22T18:00:05Z", "message": {"content": [{"type": "text", "text": "Confirmed prefix filter fix for FLC-9001 on edge router."}]}},
+            {"type": "user", "cwd": cwd, "sessionId": session_id, "timestamp": "2026-12-22T18:00:01Z", "message": {"content": "Investigate BGP route leak ticket FLC-9001"}},
+            {"type": "assistant", "cwd": cwd, "sessionId": session_id, "timestamp": "2026-12-22T18:00:05Z", "message": {"content": [{"type": "text", "text": "Confirmed prefix filter fix for FLC-9001 on edge router."}]}},
         ]
         transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
@@ -393,22 +529,34 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         }
 
         # 1. Grok (empty transcript) aborts cleanly without respawning
-        with patch("modules.tmux.ops.run_tmux") as mock_tmux:
+        def _grok_tmux(*args, **kwargs):
+            if args and args[0] == "list-panes":
+                return 0, "grokker\t%9\t5555\n", ""
+            raise AssertionError(f"unexpected tmux call: {args}")
+
+        with patch("modules.tmux.ops.run_tmux", side_effect=_grok_tmux):
             res_grok = cm.perform_rollover(
                 self.r, pod=self.pod, tenant=self.tenant, agent="grokker",
                 session_name="s", reading=reading, cli="grok", cwd=str(self.work_dir / "grokker"),
                 home_dir=self.home_dir, run_dir=self.run_dir,
             )
         self.assertEqual(res_grok, {"rolled": False, "reason": "empty_transcript"})
-        mock_tmux.assert_not_called()
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "grokker", cm.FRESH_SESSION_RESOURCE)))
 
         # 2. Unavailable memory_indexer aborts cleanly without respawning
         empty_run_dir = Path(tempfile.mkdtemp(prefix="cm-empty-", dir="/tmp"))
         self.addCleanup(shutil.rmtree, empty_run_dir, True)
+        respawn_seen: list[tuple] = []
+
+        def _alice_list_only(*args, **kwargs):
+            if args and args[0] == "list-panes":
+                return 0, "alice\t%7\t4321\n", ""
+            respawn_seen.append(args)
+            return 0, "", ""
+
         with (
             patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg")}, clear=False),
-            patch("modules.tmux.ops.run_tmux") as mock_tmux,
+            patch("modules.tmux.ops.run_tmux", side_effect=_alice_list_only),
         ):
             res_down = cm.perform_rollover(
                 self.r, pod=self.pod, tenant=self.tenant, agent="alice",
@@ -417,18 +565,62 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
             )
         self.assertFalse(res_down["rolled"])
         self.assertEqual(res_down["reason"], "index_failed")
-        mock_tmux.assert_not_called()
+        self.assertEqual(respawn_seen, [])
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
 
-        # 3. Full rollover with real MemoryIndexer + Redis 8.2
+        # 2b. Pane PID changing during indexing aborts cleanly without respawning
+        pid_seq = iter(["alice\t%7\t4321\n", "alice\t%7\t9999\n"])
+
+        def _changing_pid_tmux(*args, **kwargs):
+            if args and args[0] == "list-panes":
+                return 0, next(pid_seq), ""
+            respawn_seen.append(args)
+            return 0, "", ""
+
+        with (
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
+            patch("modules.tmux.ops.run_tmux", side_effect=_changing_pid_tmux),
+        ):
+            res_changed = cm.perform_rollover(
+                self.r, pod=self.pod, tenant=self.tenant, agent="alice",
+                session_name="office-sess", reading=reading, cli="claude", cwd=cwd,
+                home_dir=self.home_dir, run_dir=self.run_dir,
+            )
+        self.assertEqual(res_changed, {"rolled": False, "reason": "pane_changed"})
+        self.assertEqual(respawn_seen, [])
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+
+        # 2c. Pre-respawn OSError unwinds ONLY owned markers (never leaves stale markers behind)
+        def _oserror_respawn(*args, **kwargs):
+            if args and args[0] == "list-panes":
+                return 0, "alice\t%7\t4321\n", ""
+            raise OSError("tmux binary missing")
+
+        with (
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
+            patch("modules.tmux.ops.run_tmux", side_effect=_oserror_respawn),
+        ):
+            res_err = cm.perform_rollover(
+                self.r, pod=self.pod, tenant=self.tenant, agent="alice",
+                session_name="office-sess", reading=reading, cli="claude", cwd=cwd,
+                home_dir=self.home_dir, run_dir=self.run_dir,
+            )
+        self.assertEqual(res_err["rolled"], False)
+        self.assertEqual(res_err["reason"], "respawn_failed")
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE)))
+
+        # 3. Full rollover with real MemoryIndexer + Redis 8.2 (targets exact pane_id %7)
         respawn_calls: list[tuple] = []
 
         def _fake_tmux(*args, **kwargs):
+            if args and args[0] == "list-panes":
+                return 0, "alice\t%7\t4321\n", ""
             respawn_calls.append((args, kwargs))
             return 0, "", ""
 
         with (
-            patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg")}, clear=False),
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home_dir / "xdg"), "H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
             patch("modules.tmux.ops.run_tmux", side_effect=_fake_tmux),
         ):
             res_ok = cm.perform_rollover(
@@ -457,10 +649,10 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
             session_id,
         )
 
-        # Respawn invoked with -k and resume=False (no --continue)
+        # Respawn invoked with -k targeting exact pane_id %7 and resume=False (no --continue)
         self.assertEqual(len(respawn_calls), 1)
         tmux_args = list(respawn_calls[0][0])
-        self.assertEqual(tmux_args[:6], ["respawn-pane", "-k", "-t", "office-sess:alice", "-c", cwd])
+        self.assertEqual(tmux_args[:6], ["respawn-pane", "-k", "-t", "%7", "-c", cwd])
         self.assertNotIn("--continue", tmux_args)
         self.assertIn("claude", tmux_args)
 
@@ -524,6 +716,63 @@ class ContextMonitorIntegrationTests(unittest.TestCase):
         # Observing a NEW session_id clears the marker
         self.assertTrue(cm.clear_fresh_session_if_rotated(self.r, self.pod, self.tenant, "alice", "new-sess-2"))
         self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+
+        # Direct ContextMonitor.tick() & poll_agent():
+        # 1. Corrupt UTF-8 sibling key in registry must NOT block healthy sibling alice
+        self.r.hset(registry, b"\xff\xfe-bad", b"tmux")
+        self.r.set(incarnation_key(self.pod, self.tenant, "alice"), "inc-1")
+        valid_reading = {
+            "session_id": "tick-sess-1",
+            "context_tokens": 15000,
+            "estimated": False,
+            "observed_at": "2026-12-22T18:10:00Z",
+        }
+        monitor = cm.ContextMonitor(
+            self.r, pod=self.pod, tenant=self.tenant, session_name="test-sess",
+            home_dir=self.home_dir, run_dir=self.run_dir,
+        )
+        with (
+            patch.dict(os.environ, {"H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
+            patch("modules.tmux.ops.run_tmux", return_value=(0, "alice\t%5\t7777\n", "")),
+            patch("modules.tmux.context_monitor.probe_session_context", return_value=valid_reading),
+        ):
+            tick_out = monitor.tick()
+        self.assertEqual(tick_out, {"alice": valid_reading})
+        self.assertEqual(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"), valid_reading)
+
+        # 2. Stale-poll fencing: incarnation change during probe discards stale reading
+        self.r.set(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE), "rolled-old")
+
+        def _rotate_incarnation_mid_probe(*args, **kwargs):
+            self.r.set(incarnation_key(self.pod, self.tenant, "alice"), "inc-2")
+            return {**valid_reading, "session_id": "stale-sess-9", "context_tokens": 99999}
+
+        with (
+            patch.dict(os.environ, {"H_MESH_WORKDIR": str(self.work_dir)}, clear=False),
+            patch("modules.tmux.ops.run_tmux", return_value=(0, "alice\t%5\t7777\n", "")),
+            patch("modules.tmux.context_monitor.probe_session_context", side_effect=_rotate_incarnation_mid_probe),
+        ):
+            self.assertIsNone(monitor.poll_agent("alice", pane_id="%5", pid=7777))
+        # Stale reading not written and fresh-session marker not cleared!
+        self.assertEqual(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"), valid_reading)
+        self.assertEqual(
+            self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)).decode(),
+            "rolled-old",
+        )
+
+        # 3. StopAgent retirement clears context, tmux.fresh-session, and tmux.rolled-session
+        self.r.set(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE), "rolled-old")
+        self.r.hset(registry, "alice", "headless")  # avoid needing real tmux kill_window
+        stop_frame = build_envelope(
+            kind="StopAgent", source="pm", destination="host",
+            payload={"agent": "alice"}, pod=self.pod, tenant=self.tenant,
+        )
+        self.r.rpush(prefix(self.pod, self.tenant, agent="host", resource="ingress"), encode_envelope(stop_frame))
+        with patch.dict(os.environ, {"H_MESH_RUN_DIR": str(self.run_dir)}, clear=False):
+            office_port.deliver_office(self.r, pod=self.pod, tenant=self.tenant, agent="host")
+        self.assertIsNone(cm.read_agent_context(self.r, self.pod, self.tenant, "alice"))
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.FRESH_SESSION_RESOURCE)))
+        self.assertIsNone(self.r.get(prefix(self.pod, self.tenant, "alice", cm.ROLLED_SESSION_RESOURCE)))
 
 
 if __name__ == "__main__":
