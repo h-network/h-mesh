@@ -13,6 +13,7 @@ from lib.paths import get_agent_workdir, get_workdir_root
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from . import ops as tmux_ops
 from . import run_windows
+from .context_monitor import FRESH_SESSION_RESOURCE
 from .ops import write_agent_guide, window_env
 
 
@@ -135,6 +136,14 @@ class TmuxReconciler:
         key = prefix(self.pod, self.tenant, agent=agent, resource="resume")
         val = r.get(key)
         return val.decode() if isinstance(val, bytes) else (str(val) if val is not None else None)
+
+    def has_fresh_session_marker(self, r: redis.Redis, agent: str) -> bool:
+        """True while a rollover ``tmux.fresh-session`` marker requests a fresh start."""
+        try:
+            key = prefix(self.pod, self.tenant, agent=agent, resource=FRESH_SESSION_RESOURCE)
+            return bool(r.get(key))
+        except Exception:
+            return False
 
     def get_agent_skip_permissions(self, r: redis.Redis, agent: str) -> bool | None:
         key = prefix(self.pod, self.tenant, agent=agent, resource="skip-permissions")
@@ -443,7 +452,10 @@ class TmuxReconciler:
         first_cli = self.get_agent_cli(r, first_agent) if first_agent != "__init__" else None
         first_profile = self.get_agent_profile(r, first_agent) if first_agent != "__init__" else None
         first_resume_raw = self.get_agent_resume(r, first_agent) if first_agent != "__init__" else None
-        first_resume = True if first_resume_raw == "1" else (False if first_resume_raw == "0" else None)
+        if first_agent != "__init__" and self.has_fresh_session_marker(r, first_agent):
+            first_resume = False
+        else:
+            first_resume = True if first_resume_raw == "1" else (False if first_resume_raw == "0" else None)
         first_skip_permissions = (
             self.get_agent_skip_permissions(r, first_agent) if first_agent != "__init__" else None
         )
@@ -479,7 +491,10 @@ class TmuxReconciler:
                     self._provider_missing(agent, exc, now)
                     continue
                 resume_raw = self.get_agent_resume(r, agent)
-                resume = True if resume_raw == "1" else (False if resume_raw == "0" else None)
+                if self.has_fresh_session_marker(r, agent):
+                    resume = False
+                else:
+                    resume = True if resume_raw == "1" else (False if resume_raw == "0" else None)
                 skip_permissions = self.get_agent_skip_permissions(r, agent)
                 claude_tools = self.get_agent_claude_tools(r, agent)
                 self.create_window(

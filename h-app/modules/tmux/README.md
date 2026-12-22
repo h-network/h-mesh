@@ -325,3 +325,47 @@ symlinks, and rewrites agy's shared file atomically instead of deleting it.
   `delivery_unverified` / `blocked` markers. Headless and OpenShell `grok`
   agents do not depend on tmux transcript tailing (they report structured
   completion and usage directly from `h-agent run --json`).
+
+## Context monitor and opt-in clean rollover (`context_monitor.py`)
+
+`modules/tmux/context_monitor.py` adds read-only session context telemetry and
+optional clean rollover for interactive `tmux` agents without ever touching
+provider `/compact` or modifying Claude's `statusLine` / CLI config:
+
+- **Read-only probe (`probe_session_context`):** runs
+  `h-agent session info <cli> --cwd <cwd> [--account <account>] [--pid <pid>] --json`
+  with a bounded timeout and strict field validation (`session_id`, positive int
+  `context_tokens`, boolean `estimated`, `observed_at`, optional non-negative int
+  `step_index`). Non-zero exits (e.g. older `h-agent`), timeouts, malformed JSON,
+  or `reason` in `{not_found, ambiguous, unavailable}` degrade cleanly to `None`.
+- **Redis snapshot:** latest valid reading is stored under
+  `prefix(pod, tenant, agent, "context")` (24 h TTL), deduplicating unchanged
+  `(session_id, observed_at, step_index)` polls and exposed on `GET /agents` and
+  `GET /agents/{agent}` via `read_agent_context`.
+- **Symlink-safe transcript extractor (`extract_session_exchanges`):** opens
+  Claude (`<claude-config>/projects/<cwd-slug>/<session_id>.jsonl`), Codex
+  (`<codex-config>/sessions/**/rollout-*-<session_id>.jsonl`, skipping initial
+  `# AGENTS.md` bootstrap prompts), and `agy`
+  (`~/.gemini/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript.jsonl`)
+  with `O_NOFOLLOW | O_NONBLOCK`, `S_ISREG` verification, and an 8 MiB bound.
+  `grok` returns `[]` cleanly.
+- **Opt-in two-stage rollover (`TMUX_ROLLOVER_TOKENS`):** disabled by default
+  (monitoring only unless set to an integer `>= 1000`). Never triggers while
+  `paused`, non-`idle` (`working`/`unknown`), or while ingress messages are
+  queued:
+  - **Soft watermark (`int(cap * 0.75)`):** eligible when `idle`, ingress empty,
+    and either no open `doing` ticket (clean post-`done` boundary) or idle for
+    `>= TMUX_ROLLOVER_SOFT_IDLE_SECONDS` (default `120`).
+  - **Hard watermark (`cap`):** eligible as soon as `idle` and ingress empty.
+- **Safe rollover sequence:** deduplicates by `session_id`
+  (`tmux.rolled-session`, 24 h TTL), aborts without respawning if no exchanges
+  can be extracted (e.g. `grok`) or if synchronous indexing via
+  `MemoryClient.call("index", ...)` fails/is unavailable, sets
+  `prefix(pod, tenant, agent, "tmux.fresh-session")` (1 h TTL) under the agent's
+  `delivery_lock`, respawns the pane with `tmux respawn-pane -k` (`resume=False`),
+  and queues a compact structured handoff message listing any open `doing` ticket
+  + up to 3 recent notes + a `recall` hint.
+- **`tmux/reconciler.py` integration:** while `tmux.fresh-session` is set,
+  missing-window launches pass `resume=False` (ignoring prior session history).
+  Once `context_monitor` observes a new `session_id` different from the
+  rolled-over one, it atomically deletes `tmux.fresh-session`.

@@ -17,6 +17,7 @@ from core.queues import admit_ingress
 from core.registry import COLLEAGUE_PORT_TYPES, TUI_PORT_TYPES, is_interoffice, is_member, members, port_type
 from lib.profile_env import cli_config_dir
 from modules.tmux import deliver_tmux, run_tmux
+from modules.tmux.context_monitor import ContextMonitor, parse_poll_seconds
 from modules.watchdog.activity import ActivityTailer
 from modules.watchdog.presence import PresenceSampler
 from modules.watchdog.verification import DeliveryVerifier
@@ -166,6 +167,7 @@ class Watchdog:
         ack_loop_threshold: int = 3,
         ack_loop_window_seconds: float = 120,
         home_root: str | Path | None = None,
+        context_monitor: ContextMonitor | None = None,
     ):
         self.r = r
         self.pod = pod
@@ -186,6 +188,26 @@ class Watchdog:
         self._explicit_home_root = home_root is not None
         self.home_root = Path(home_root) if home_root is not None else Path.home()
         self._reported_blocks: set[tuple[str, str, str]] = set()
+        self.context_monitor = context_monitor
+
+    def poll_context(self, *, now: datetime | None = None) -> dict:
+        """Best-effort interactive tmux context monitor + opt-in rollover pass."""
+        try:
+            monitor = self.context_monitor
+            if monitor is None:
+                monitor = ContextMonitor(
+                    self.r,
+                    pod=self.pod,
+                    tenant=self.tenant,
+                    session_name=self.session_name,
+                    socket=self.socket,
+                    home_dir=self.home_root if self._explicit_home_root else None,
+                )
+                self.context_monitor = monitor
+            return monitor.tick(now=now)
+        except Exception as exc:
+            self._error("context_monitor", exc)
+            return {}
 
     def _agents(self) -> list[str]:
         return sorted(
@@ -1284,7 +1306,9 @@ def main() -> None:
     # sampling it at 30s would make "the agent typed" observable up to 30s late
     # and turn healthy agents into unverified ones.
     observe_seconds = float(os.environ.get("ACTIVITY_POLL_SECONDS", "2"))
+    context_poll_seconds = parse_poll_seconds(os.environ.get("TMUX_CONTEXT_POLL_SECONDS"))
     next_observe = 0.0
+    next_context = 0.0
 
     if not alerting:
         log_record("watchdog", "alerting_disabled",
@@ -1292,6 +1316,7 @@ def main() -> None:
 
     next_poll = 0.0
     next_credentials = 0.0
+    poll_context = getattr(watchdog, "poll_context", None)
     while True:
         if time.monotonic() >= next_observe:
             try:
@@ -1299,6 +1324,12 @@ def main() -> None:
             except Exception as exc:
                 watchdog._error("observers", exc)
             next_observe = time.monotonic() + observe_seconds
+        if callable(poll_context) and time.monotonic() >= next_context:
+            try:
+                poll_context()
+            except Exception as exc:
+                watchdog._error("context_monitor", exc)
+            next_context = time.monotonic() + context_poll_seconds
         # ⚠ Gated separately from the observers. The loop now wakes every
         # observe_seconds (2s) to sample activity, and poll() is the expensive
         # one — it shells out to tmux and reads presence and a ticket per agent.
@@ -1315,4 +1346,4 @@ def main() -> None:
                 next_credentials = time.monotonic() + 3600
             except Exception as exc:
                 watchdog._error("credentials", exc)
-        time.sleep(min(interval, observe_seconds))
+        time.sleep(min(interval, observe_seconds, context_poll_seconds))

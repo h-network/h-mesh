@@ -156,6 +156,14 @@ class AgentPresence(BaseModel):
     last_activity: str
 
 
+class AgentContext(BaseModel):
+    session_id: str
+    context_tokens: int
+    estimated: bool
+    observed_at: str
+    step_index: int | None = None
+
+
 class AgentDetail(BaseModel):
     agent: str
     port_type: str | None
@@ -167,6 +175,10 @@ class AgentDetail(BaseModel):
     model: str | None = Field(description="colleague agents: the agent's own `model` setting, else its bound provider's model name, else null; never an address or token")
     effort: str | None = Field(description="colleague agents: the agent's `effort` setting, else null")
     capabilities: TargetCapabilities | None = Field(description="null for `api`, `host`, `office`, `relay` and any unknown port type")
+    context: AgentContext | None = Field(
+        default=None,
+        description="latest interactive tmux session context telemetry (`h-agent session info`), else null",
+    )
 
 
 EVENTS_CURSOR_DESC = (
@@ -226,6 +238,10 @@ class AgentStatusResponse(BaseModel):
     paused: bool = Field(description="true while the agent's pause marker is set (`PauseAgent` sets it, `ResumeAgent` clears it); false if absent or unreadable")
     delivery_unverified: dict[str, Any] | None
     ingress_stalled: dict[str, Any] | None
+    context: AgentContext | None = Field(
+        default=None,
+        description="latest interactive tmux session context telemetry (`h-agent session info`), else null",
+    )
     events_cursor: str | None = Field(default=None, description=EVENTS_CURSOR_DESC)
 
 
