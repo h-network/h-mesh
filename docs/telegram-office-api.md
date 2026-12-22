@@ -248,6 +248,12 @@ emitted **only on a state change**: a steady `working` with a moving
 `last_activity` emits none, so clients keep the last `state` per agent and read
 `GET /agents` after a reconnect or a `410` for the current snapshot.
 
+`GET /agents` (`agent_details[].context`) and `GET /agents/{agent}` (`context`)
+also include optional interactive `tmux` context telemetry
+(`{session_id, context_tokens, estimated, observed_at, step_index?}`) from
+read-only `h-agent session info` polling, or `null` when unavailable or for
+non-`tmux` agents.
+
 ## 7. Wake-up versus the authoritative mailbox
 
 Two things look alike and differ.

@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -42,7 +43,7 @@ def _wd(agent: str) -> str:
 
 
 def _claude_slug(agent: str) -> str:
-    return _wd(agent).replace("/", "-")
+    return re.sub(r"[^A-Za-z0-9]", "-", _wd(agent))
 
 
 def _write_lines(path: Path, records: list) -> None:

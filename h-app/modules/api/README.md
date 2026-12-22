@@ -159,6 +159,11 @@ except `GET /capabilities`, which a cooperation token may also call (see
     "choices": []}`; it is never `fixed` with a `null`.
     `supports_attachment_context` is `false`. Everything is computed from
     stored configuration: no CLI is started and no login file is read.
+  - `context`: for `tmux` agents, the latest read-only `h-agent session info`
+    snapshot (`{session_id, context_tokens, estimated, observed_at, step_index?}`)
+    written by the watchdog's context monitor, or `null` when unavailable,
+    unreadable, or for non-`tmux` / unknown agents (also returned as `context`
+    on `GET /agents/{agent}`). Never fails `/agents` on a Redis hiccup.
 - `GET /capabilities`: see below (also open to a cooperation token).
 - `POST /agents` hires an agent: it queues the same `StartAgent` for the host
   that `h-mesh-office hire` does and returns `202 {agent, port_type, cli,

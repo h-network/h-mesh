@@ -2,6 +2,7 @@
 
 import json
 import os
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -10,13 +11,14 @@ from pathlib import Path
 import redis
 
 from core.envelope import EnvelopeError, build, encode
-from core.keys import prefix
+from core.keys import prefix, validate_segment
 from core.logging import log_record, mirror
 from core.policy import require_allowed
 from core.queues import admit_ingress
 from core.registry import COLLEAGUE_PORT_TYPES, TUI_PORT_TYPES, is_interoffice, is_member, members, port_type
 from lib.profile_env import cli_config_dir
 from modules.tmux import deliver_tmux, run_tmux
+from modules.tmux.context_monitor import ContextMonitor, parse_poll_seconds
 from modules.watchdog.activity import ActivityTailer
 from modules.watchdog.presence import PresenceSampler
 from modules.watchdog.verification import DeliveryVerifier
@@ -166,6 +168,7 @@ class Watchdog:
         ack_loop_threshold: int = 3,
         ack_loop_window_seconds: float = 120,
         home_root: str | Path | None = None,
+        context_monitor: ContextMonitor | None = None,
     ):
         self.r = r
         self.pod = pod
@@ -186,20 +189,96 @@ class Watchdog:
         self._explicit_home_root = home_root is not None
         self.home_root = Path(home_root) if home_root is not None else Path.home()
         self._reported_blocks: set[tuple[str, str, str]] = set()
+        self.context_monitor = context_monitor
+        self._context_lock = threading.Lock()
+        self._context_thread: threading.Thread | None = None
+        self._context_stop = threading.Event()
+        self._last_presence_observed_at: float | None = None
+        self._presence_stale_seconds: float = 15.0
+
+    def record_presence_observed(self, *, monotonic_now: float | None = None) -> None:
+        """Record a clean ActivityTailer + PresenceSampler pass so rollover knows presence is fresh."""
+        self._last_presence_observed_at = time.monotonic() if monotonic_now is None else monotonic_now
+
+    def is_presence_fresh(self, *, max_age_seconds: float | None = None, monotonic_now: float | None = None) -> bool:
+        """True iff presence observers completed cleanly within the staleness window."""
+        ts = self._last_presence_observed_at
+        if ts is None:
+            return False
+        limit = self._presence_stale_seconds if max_age_seconds is None else max_age_seconds
+        now_m = time.monotonic() if monotonic_now is None else monotonic_now
+        return (now_m - ts) <= limit
+
+    def poll_context(self, *, now: datetime | None = None) -> dict:
+        """Best-effort interactive tmux context monitor + opt-in rollover pass."""
+        try:
+            monitor = self.context_monitor
+            if monitor is None:
+                monitor = ContextMonitor(
+                    self.r,
+                    pod=self.pod,
+                    tenant=self.tenant,
+                    session_name=self.session_name,
+                    socket=self.socket,
+                    home_dir=self.home_root if self._explicit_home_root else None,
+                    stop_event=self._context_stop,
+                    ingress_max=self.ingress_max,
+                    presence_fresh=self.is_presence_fresh,
+                )
+                self.context_monitor = monitor
+            return monitor.tick(now=now)
+        except Exception as exc:
+            self._error("context_monitor", exc)
+            return {}
+
+    def trigger_context_poll(self) -> bool:
+        """Start at most one non-blocking background context pass; skip if previous pass still runs."""
+        if self._context_stop.is_set():
+            return False
+        with self._context_lock:
+            if self._context_thread is not None and self._context_thread.is_alive():
+                return False
+            thread = threading.Thread(
+                target=self.poll_context,
+                name="watchdog-context-monitor",
+                daemon=True,
+            )
+            self._context_thread = thread
+            thread.start()
+            return True
+
+    def stop_context_monitor(self, timeout: float = 5.0) -> None:
+        """Signal any in-flight context monitor pass to stop and wait up to `timeout` seconds."""
+        self._context_stop.set()
+        with self._context_lock:
+            thread = self._context_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def _registry_agents(self, allowed_port_types: frozenset[str]) -> list[str]:
+        """Return enrolled agents matching `allowed_port_types`, isolating corrupt UTF-8/segment entries."""
+        registry_key = prefix(self.pod, self.tenant, resource="registry")
+        raw_keys = self.r.hkeys(registry_key) or []
+        found: list[str] = []
+        for raw_key in raw_keys:
+            try:
+                name = raw_key.decode("utf-8") if isinstance(raw_key, bytes) else str(raw_key)
+                validate_segment(name)
+                raw_pt = self.r.hget(registry_key, name)
+                if raw_pt is None:
+                    continue
+                pt = raw_pt.decode("utf-8") if isinstance(raw_pt, bytes) else str(raw_pt)
+                if pt in allowed_port_types:
+                    found.append(name)
+            except (UnicodeDecodeError, KeyError, ValueError, TypeError):
+                continue
+        return sorted(set(found))
 
     def _agents(self) -> list[str]:
-        return sorted(
-            agent
-            for agent in members(self.r, pod=self.pod, tenant=self.tenant)
-            if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=agent) in TUI_PORT_TYPES
-        )
+        return self._registry_agents(TUI_PORT_TYPES)
 
     def _colleagues(self) -> list[str]:
-        return sorted(
-            agent
-            for agent in members(self.r, pod=self.pod, tenant=self.tenant)
-            if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=agent) in COLLEAGUE_PORT_TYPES
-        )
+        return self._registry_agents(COLLEAGUE_PORT_TYPES)
 
     def _window_activity(self) -> dict[str, int]:
         rc, output, _ = run_tmux(
@@ -1284,7 +1363,11 @@ def main() -> None:
     # sampling it at 30s would make "the agent typed" observable up to 30s late
     # and turn healthy agents into unverified ones.
     observe_seconds = float(os.environ.get("ACTIVITY_POLL_SECONDS", "2"))
+    context_poll_seconds = parse_poll_seconds(os.environ.get("TMUX_CONTEXT_POLL_SECONDS"))
+    if hasattr(watchdog, "_presence_stale_seconds"):
+        watchdog._presence_stale_seconds = max(15.0, observe_seconds * 5.0)
     next_observe = 0.0
+    next_context = 0.0
 
     if not alerting:
         log_record("watchdog", "alerting_disabled",
@@ -1292,27 +1375,42 @@ def main() -> None:
 
     next_poll = 0.0
     next_credentials = 0.0
-    while True:
-        if time.monotonic() >= next_observe:
-            try:
-                run_observers(watchdog, observers, watchdog._agents())
-            except Exception as exc:
-                watchdog._error("observers", exc)
-            next_observe = time.monotonic() + observe_seconds
-        # ⚠ Gated separately from the observers. The loop now wakes every
-        # observe_seconds (2s) to sample activity, and poll() is the expensive
-        # one — it shells out to tmux and reads presence and a ticket per agent.
-        # Ungated it would run 15x more often than WATCHDOG_INTERVAL asks for.
-        if alerting and time.monotonic() >= next_poll:
-            try:
-                watchdog.poll()
-            except Exception as exc:
-                watchdog._error("observations", exc)
-            next_poll = time.monotonic() + interval
-        if alerting and time.monotonic() >= next_credentials:
-            try:
-                watchdog.check_credentials()
-                next_credentials = time.monotonic() + 3600
-            except Exception as exc:
-                watchdog._error("credentials", exc)
-        time.sleep(min(interval, observe_seconds))
+    record_observed = getattr(watchdog, "record_presence_observed", None)
+    trigger_context = getattr(watchdog, "trigger_context_poll", None)
+    stop_context = getattr(watchdog, "stop_context_monitor", None)
+    try:
+        while True:
+            if time.monotonic() >= next_observe:
+                try:
+                    failed = run_observers(watchdog, observers, watchdog._agents())
+                    if callable(record_observed) and "activity" not in failed and "presence" not in failed:
+                        record_observed()
+                except Exception as exc:
+                    watchdog._error("observers", exc)
+                next_observe = time.monotonic() + observe_seconds
+            if callable(trigger_context) and time.monotonic() >= next_context:
+                try:
+                    trigger_context()
+                except Exception as exc:
+                    watchdog._error("context_monitor", exc)
+                next_context = time.monotonic() + context_poll_seconds
+            # ⚠ Gated separately from the observers. The loop now wakes every
+            # observe_seconds (2s) to sample activity, and poll() is the expensive
+            # one — it shells out to tmux and reads presence and a ticket per agent.
+            # Ungated it would run 15x more often than WATCHDOG_INTERVAL asks for.
+            if alerting and time.monotonic() >= next_poll:
+                try:
+                    watchdog.poll()
+                except Exception as exc:
+                    watchdog._error("observations", exc)
+                next_poll = time.monotonic() + interval
+            if alerting and time.monotonic() >= next_credentials:
+                try:
+                    watchdog.check_credentials()
+                    next_credentials = time.monotonic() + 3600
+                except Exception as exc:
+                    watchdog._error("credentials", exc)
+            time.sleep(min(interval, observe_seconds, context_poll_seconds))
+    finally:
+        if callable(stop_context):
+            stop_context()

@@ -341,7 +341,7 @@ def test_watchdog_activity_tailer_and_credentials_use_private_default_and_legacy
     relocated_work.mkdir()
     monkeypatch.setenv("H_MESH_WORKDIR", str(relocated_work))
 
-    alice_slug = get_agent_workdir("alice").replace("/", "-")
+    alice_slug = re.sub(r"[^A-Za-z0-9]", "-", get_agent_workdir("alice"))
     bob_cwd = get_agent_workdir("bob")
 
     pod, tenant = "p", "t"

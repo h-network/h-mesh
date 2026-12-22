@@ -53,6 +53,7 @@ from lib.vector_memory import (
 )
 from core.receipts import trace as trace_delivery
 from modules.office.usage_report import collect_usage, finite_number, load_record as _json_record, parse_timestamp
+from modules.tmux.context_monitor import read_agent_context
 from . import capabilities, idempotency, schemas, wave3
 from .agui import (
     MAX_PROMPT_BYTES as AGUI_MAX_PROMPT_BYTES,
@@ -461,7 +462,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/capabilities',
         },
         "/agents": {
-            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort and capabilities (the delivery paths and what a target supports, `tuning.accounts` being the host's account names for the agent's CLI; null for non-colleague participants) -- never a provider URL or token), plus `events_cursor`, the newest `/events/stream` id read before the snapshot (null if that stream is empty or its newest id cannot be read: then omit `after`, never send a blank one; otherwise open `/events/stream?after=` it). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
+            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort, capabilities (the delivery paths and what a target supports, `tuning.accounts` being the host's account names for the agent's CLI; null for non-colleague participants) and `context` (latest interactive tmux `h-agent session info` telemetry `{session_id, context_tokens, estimated, observed_at, step_index?}`, else null) -- never a provider URL or token), plus `events_cursor`, the newest `/events/stream` id read before the snapshot (null if that stream is empty or its newest id cannot be read: then omit `after`, never send a blank one; otherwise open `/events/stream?after=` it). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents',
         },
         "/providers": {
@@ -513,7 +514,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages/stream"',
         },
         "/agents/{agent}": {
-            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, any separate unverified-delivery marker for an agent, and `events_cursor` (the newest `/events/stream` id read before the snapshot; null if empty or unreadable: omit `after`, never send it blank). DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
+            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, any separate unverified-delivery marker, optional interactive tmux `context` telemetry (`{session_id, context_tokens, estimated, observed_at, step_index?}` or null) for an agent, and `events_cursor` (the newest `/events/stream` id read before the snapshot; null if empty or unreadable: omit `after`, never send it blank). DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
@@ -1578,6 +1579,10 @@ def create_app(
                     )
                     if colleague else None
                 ),
+                "context": (
+                    read_agent_context(client, settings.pod, settings.tenant, name)
+                    if kind == "tmux" else None
+                ),
             })
         return {"agents": names, "agent_details": details, "events_cursor": events_cursor}
 
@@ -2206,6 +2211,10 @@ def create_app(
             "paused": _paused(agent),
             "delivery_unverified": delivery_unverified,
             "ingress_stalled": ingress_stalled,
+            "context": (
+                read_agent_context(client, settings.pod, settings.tenant, agent)
+                if agent_port_type == "tmux" else None
+            ),
             "events_cursor": events_cursor,
         }
 
