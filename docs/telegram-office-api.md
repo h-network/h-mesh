@@ -42,13 +42,14 @@ Errors are `{"detail": "..."}` (a string, or a list for framework `422`).
 | `GET /agents/{agent}/memory/search`, `GET /memory/search` | operator, paired device (read only) | `{agent or scope, available, hits[], untrusted_block}`; `available: false` (never an error) when the memory indexer is down |
 | `POST /memory` | operator | write one record into the shared office memory: `201 {scope, source_id, indexed, record_id?, reason?}`; `400` for a bad body (control-only text, a `source_id` that breaks the key-segment rule: no leading hyphen, not all digits, not `pod`/`tenant`/`agent`/`all`), `422` for a body that is not a JSON object, `503` when the indexer is down, busy, times out or says to retry |
 | `DELETE /agents/{agent}/memory`, `DELETE /memory` | operator | forget an agent's (or the office's) long-term memory, `{..., deleted}`; direct Redis fallback only when the indexer's socket is absent or refuses connections, `503` for any ambiguous failure (timeout, busy, shutting down) |
-| `GET /agents` | operator, paired device | `{agents, lead, agent_details[], events_cursor}`; `lead` is the office lead's name or `null`, `agent_details[].lead` is `true` for that agent only; `agent_details[].presence` is `{state, since, last_activity}`; `agent_details[].switching` is the in-flight port swap or `null` (section 11) |
-| `GET /agents/{agent}` | operator, paired device | queue depths, `presence`, `paused`, `lead` (boolean), `switching` (section 11), `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
+| `GET /agents` | operator, paired device | `{agents, lead, agent_details[], events_cursor}`; `lead` is the office lead's name or `null`, `agent_details[].lead` is `true` for that agent only; `agent_details[].presence` is `{state, since, last_activity}`; `agent_details[].switching` is the in-flight port swap or `null` (section 11); `agent_details[].cluster` is an `openshell` agent's cluster (`default` or a registered name), else `null` |
+| `GET /agents/{agent}` | operator, paired device | queue depths, `presence`, `paused`, `lead` (boolean), `switching` (section 11), `cluster` (`openshell` agents, else `null`), `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
 | `POST /agents/{agent}/envelopes` | operator, coop (`Message` only), paired device (`Message`, `AddTicket`, `Attachment` to an agent; `PauseAgent` / `ResumeAgent` to `host`) | `202 {stream_id, correlation_id}` |
 | `GET /agents/{agent}/messages?after=&limit=` | operator, coop (own mailbox), paired device | `{agent, messages[], next_cursor}` |
 | `GET /messages?after=&limit=` | operator, paired device | the office feed `{messages[], next_cursor}` |
 | `GET /deliveries/{stream_id}` | operator, paired device | `{stream_id, state, locations[], confirmation, reason}` (section 5; `reason` only for a failed `SwitchPort`) |
 | `POST /agents/{agent}/port` | operator only (`agents_switch_port`) | live tmux <-> headless swap: `202 {agent, from_port_type, port_type, stream_id}` (section 11) |
+| `GET /clusters`, `POST /clusters`, `DELETE /clusters/{name}` | operator only (`clusters`) | OpenShell clusters: `{clusters[]}`, `201` summary, `{deleted}` (section 11) |
 | `GET /alerts?after=&limit=` | operator, paired device | `{alerts[], next_cursor, events_cursor}`; every newly emitted alert carries `alert_id` (an older stored one has none) |
 | `GET /agents/{agent}/activity?after=&limit=` | operator, paired device | stored activity events |
 | SSE: see section 3 | | |
@@ -348,14 +349,14 @@ Office identity is `<pod>/<tenant>`: `office` in `GET /whoami`, and `office` and
 `office_grants` is `overview`, `agents_read`, `agents_admin`, `providers`,
 `board_read`, `board_write`, `documents`, `usage`, `alerts`, `messages_feed`,
 `events_stream`, `deliveries`, `broadcast`, `offices`, `coops`, `terminal_watch`, `memory`,
-`agents_switch_port` (`POST /agents/{agent}/port`, section 11),
+`agents_switch_port` (`POST /agents/{agent}/port`, section 11), `clusters` (`/clusters`, section 11),
 and `target_grants_by_port_type` adds per target: `headless` and `openshell`
 `submit`, `cancel`, `contexts`, `attachments`; `tmux` `submit`, `attachments`,
 `activity_stream`, `terminal_watch`. A coop token has no office grants and only
 `submit` (when it may send `Message`). A paired device (`docs/pairing.md`) has the operator's
 per-target actions and the office grants `overview`, `agents_read`, `board_read`, `board_write`, `documents`,
 `usage`, `alerts`, `messages_feed`, `events_stream`, `deliveries`, `terminal_watch` (no `agents_admin`,
-`providers`, `broadcast`, `offices`, `coops`, `memory` or `agents_switch_port`, and no `accounts` / `memory` key).
+`providers`, `broadcast`, `offices`, `coops`, `memory`, `agents_switch_port` or `clusters`, and no `accounts` / `memory` key).
 
 `events_stream` names `GET /events/stream`; `deliveries` names
 `GET /deliveries/{stream_id}`. Both are for the operator and paired devices, **never a cooperation token**. `/events/stream`
@@ -412,6 +413,37 @@ can end differently: `GET /deliveries/{stream_id}` reports `partial`, and
 `GET /agents/{agent}/dead` shows the copies that dead-lettered.
 
 ## 11. Targets, tickets and conversations
+
+- **OpenShell clusters** (operator only, grant `clusters`; `403` for a paired device and a
+  cooperation token) are named remote gateways an `openshell` agent can run on instead of the
+  env-backed default. `GET /clusters` lists the default (`source: "env"`, only when
+  `OPENSHELL_GATEWAY_ENDPOINT` is set) and every registered cluster (`source: "registry"`) as
+  `{name, source, endpoint, tls_mode, has_bearer_token, image, has_policy, description, agent_count}`;
+  `tls_mode` is `mtls`, `tls` or `plaintext-loopback`. A stored row that no longer validates is listed as
+  `{name, source, valid: false, error}` and can be cleared with `DELETE`. Nothing secret is ever shown, and
+  nothing secret is ever stored: a cluster holds the host **paths** of its TLS files and the **name** of
+  the environment variable that carries its bearer token. `POST /clusters`
+  `{name, endpoint, tls_ca?, tls_cert?, tls_key?, bearer_token_env?, image?, policy_json?, description?}`
+  (no other field) answers `201` with the summary:
+
+  | rule | |
+  |---|---|
+  | `name` | a lowercase name (letters, digits, hyphens; not all digits), never `default`; at most 32 clusters |
+  | `endpoint` | bare `host:port` (`172.16.1.29:17670`, `[::1]:17670`); a `http://` / `https://` scheme, userinfo, path, query or whitespace is `400` (the gRPC SDK cannot resolve a URL) |
+  | TLS | fail closed: any endpoint but literal `127.0.0.1` / `localhost` / `::1` needs `tls_ca`; `tls_cert` and `tls_key` come together (mTLS) |
+  | TLS files | absolute paths to regular files with no symlink on the way; `tls_key` must not be readable by group or others (`chmod 600`); checked again every time a connection is built |
+  | `bearer_token_env` | the NAME of a host variable matching `OPENSHELL_CLUSTER_TOKEN_[A-Z0-9_]+`, read when connecting; a token value is `400` and is never echoed; `has_bearer_token` only says whether the variable is set |
+  | `image` / `policy_json` | optional; the cluster's sandbox image and policy (a JSON object string, same keys as `OPENSHELL_SANDBOX_POLICY_JSON`), else the `OPENSHELL_SANDBOX_*` defaults |
+  | `description` | printable ASCII, at most 200 characters |
+
+  `409` for a name already registered or the 32-cluster limit. `DELETE /clusters/{name}` answers
+  `200 {"deleted": name}`, `404` unknown, `409` while any enrolled agent is bound to it (the check and the
+  delete are one atomic step), `400` for `default`. Bind an agent with `cluster` on `POST /agents`
+  (only with `port_type: "openshell"`; `400` for any other port type, for `default` and for an unknown or
+  unusable cluster; omitted means the env-backed default). `GET /agents` (`agent_details[].cluster`) and
+  `GET /agents/{agent}` (`cluster`) show it: the cluster name, `default` for the env-backed gateway, `null`
+  for any other port type. An agent is only ever served by its own cluster: if that cluster is gone,
+  corrupt or unreachable its messages are dead-lettered (`gateway_unavailable`), never sent to another one.
 
 - **Switch port** (`POST /agents/{agent}/port`, operator only, grant
   `agents_switch_port`) moves a `tmux` or `headless` colleague to the other port

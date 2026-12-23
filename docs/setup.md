@@ -83,7 +83,7 @@ Roster hires pass `--port <mode>` for non-tmux agents. Only `headless` and `open
 
 ```bash
 AGENTS=architect,worker DEFAULT_CLI=grok DEFAULT_PORT=headless DEFAULT_EFFORT=medium \
-  AGENT_PORTS=worker=openshell OPENSHELL_GATEWAY_ENDPOINT=https://gw.example:8443 \
+  AGENT_PORTS=worker=openshell OPENSHELL_GATEWAY_ENDPOINT=gw.example:8443 \
   ./setup.sh --host --non-interactive
 ```
 

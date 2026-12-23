@@ -1,6 +1,6 @@
 """Reconciler loop for OpenShell sandboxes backing enrolled `openshell` agents.
 
-Mirrors `modules/tmux/reconciler.py`: Redis (`core.registry.member_types`) is
+Mirrors `modules/tmux/reconciler.py`: Redis (the registry, via `lib.openshell_clusters.bindings`) is
 the single source of truth for desired `openshell` agents, and this reconciler
 converges the OpenShell workspace's sandboxes to match:
 
@@ -20,11 +20,21 @@ converges the OpenShell workspace's sandboxes to match:
   agent is no longer enrolled with `port_type == "openshell"`: calls
   `delete_sandbox`. Sandboxes without our ownership labels or belonging to
   other pods/tenants are never deleted.
+
+Several clusters (`lib/openshell_clusters.py`): the env-backed default gateway (when
+`OPENSHELL_GATEWAY_ENDPOINT` is set) and every cluster registered in Redis are reconciled in turn, each pass on its
+own client and isolated from the others, so one unreachable remote cluster never stalls a healthy one. An agent is
+reconciled only on the cluster it is bound to (`<agent>:openshell.cluster`, none = the default gateway), with that
+cluster's image and policy (falling back to `OPENSHELL_SANDBOX_IMAGE` / `OPENSHELL_SANDBOX_POLICY_JSON` for what the
+cluster does not set). An agent whose binding or cluster is missing or corrupt is reported and left alone: it is
+never created on, nor garbage-collected from, any other cluster. A retired agent's sandbox is found on every
+configured cluster by its ownership labels, so deleting the binding at retirement does not strand it.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import signal
 import threading
 from typing import Mapping
@@ -34,10 +44,11 @@ from openshell._proto import openshell_pb2
 
 from core.keys import prefix
 from core.logging import log_record
-from core.registry import member_types
+from lib import openshell_clusters
 from lib.git_identity import sandbox_git_identity_seed_command
+from lib.openshell_clusters import ClusterConfig, ClusterError
 
-from .client import OpenShellClient, OpenShellNotFound, OpenShellUnavailable
+from .client import OPENSHELL_GATEWAY_ENDPOINT_ENV, OpenShellClient, OpenShellNotFound, OpenShellUnavailable
 from .naming import sandbox_name, workspace_name
 
 LABEL_MANAGED_BY = "h-mesh.managed-by"
@@ -165,8 +176,9 @@ class OpenShellReconciler:
             self.policy: dict[str, object] = dict(policy)
         else:
             self.policy = {}
-        self._workspace_ensured = False
+        self._ensured: set[str | None] = set()  # clusters (None = the default gateway) whose workspace exists
         self._git_seeded: set[str] = set()
+        self._clients: dict[str | None, tuple[ClusterConfig | None, OpenShellClient]] = {}
         self._stop_event = threading.Event()
 
     def request_stop(self) -> None:
@@ -207,8 +219,26 @@ class OpenShellReconciler:
             return
         self._git_seeded.add(sandbox_id)
 
-    def reconcile_once(self, r, client: OpenShellClient) -> dict[str, list[str]]:
-        """Run one deterministic reconciliation pass and return an action summary."""
+    def reconcile_once(
+        self,
+        r,
+        client: OpenShellClient,
+        *,
+        cluster: str | None = None,
+        image: str | None = None,
+        policy: Mapping[str, object] | None = None,
+        assignments: Mapping[str, object] | None = None,
+    ) -> dict[str, list[str]]:
+        """Run one deterministic reconciliation pass on ONE cluster and return an action summary.
+
+        `cluster` names it (None = the default gateway); only the agents bound to it are created or started
+        there, and a sandbox of any other agent that carries our ownership labels is retired from it. `image` and
+        `policy` are that cluster's; omitted, the reconciler's own (the env defaults) apply.
+        """
+        image = self.image if image is None else image
+        policy = self.policy if policy is None else dict(policy)
+        if assignments is None:
+            assignments = openshell_clusters.bindings(r, self.pod, self.tenant)
         summary: dict[str, list[str]] = {
             "created": [],
             "started": [],
@@ -216,10 +246,10 @@ class OpenShellReconciler:
             "errors": [],
         }
 
-        if not self._workspace_ensured:
+        if cluster not in self._ensured:
             try:
                 client.ensure_workspace()
-                self._workspace_ensured = True
+                self._ensured.add(cluster)
             except OpenShellUnavailable as exc:
                 log_record(
                     "openshell_reconciler",
@@ -229,11 +259,10 @@ class OpenShellReconciler:
                 summary["errors"].append(f"ensure_workspace: {exc}")
                 return summary
 
-        desired_types = member_types(r, pod=self.pod, tenant=self.tenant)
-        desired_agents = sorted(
-            agent for agent, pt in desired_types.items() if pt == "openshell"
-        )
+        desired_agents = sorted(agent for agent, bound in assignments.items() if bound == cluster)
         desired_set = set(desired_agents)
+        # An unreadable binding says nothing about where the sandbox belongs: never delete on its account.
+        desired_set |= {agent for agent, bound in assignments.items() if isinstance(bound, ClusterError)}
 
         for agent in desired_agents:
             sbx_name = sandbox_name(agent)
@@ -244,12 +273,12 @@ class OpenShellReconciler:
                 try:
                     created_ref = client.create_sandbox(
                         sbx_name,
-                        image=self.image,
+                        image=image,
                         labels=labels,
-                        **self.policy,
+                        **policy,
                     )
                 except OpenShellNotFound as exc:
-                    self._workspace_ensured = False
+                    self._ensured.discard(cluster)
                     log_record(
                         "openshell_reconciler",
                         "sandbox_create_failed",
@@ -326,7 +355,7 @@ class OpenShellReconciler:
         try:
             sandboxes = client.list_sandboxes()
         except OpenShellNotFound as exc:
-            self._workspace_ensured = False
+            self._ensured.discard(cluster)
             log_record(
                 "openshell_reconciler",
                 "sandbox_list_failed",
@@ -432,8 +461,82 @@ class OpenShellReconciler:
 
         return summary
 
+    def _client_for(self, label: str | None, config: ClusterConfig | None) -> OpenShellClient:
+        """The cached client of one cluster, rebuilt when its registration changed. Raises OpenShellUnavailable."""
+        cached = self._clients.get(label)
+        if cached is not None and cached[0] == config:
+            return cached[1]
+        if cached is not None:
+            self._drop_client(label)
+        workspace = workspace_name(self.pod, self.tenant)
+        client = OpenShellClient(workspace) if config is None else OpenShellClient.from_cluster(workspace, config)
+        self._clients[label] = (config, client)
+        return client
+
+    def _drop_client(self, label: str | None) -> None:
+        cached = self._clients.pop(label, None)
+        self._ensured.discard(label)
+        if cached is not None:
+            try:
+                cached[1].close()
+            except Exception:
+                pass
+
+    def reconcile_all(self, r, *, environ: Mapping[str, str] | None = None) -> dict[str, object]:
+        """One pass over every configured cluster: the env default (when set) and each registered one.
+
+        Each cluster is its own try block, client and summary, so an unreachable or misconfigured cluster costs
+        only its own agents a retry. Returns `{"clusters": {name: summary}, "errors": [...]}` (the default
+        gateway is named `default`); `errors` holds what no single cluster's summary can: a corrupt registry row,
+        or an agent whose binding points nowhere usable.
+        """
+        env = environ if environ is not None else os.environ
+        result: dict[str, object] = {"clusters": {}, "errors": []}
+        errors: list[str] = result["errors"]  # type: ignore[assignment]
+        assignments = openshell_clusters.bindings(r, self.pod, self.tenant)
+        entries = openshell_clusters.read_all(r, self.pod, self.tenant)
+        usable = {entry.name: entry.config for entry in entries if entry.config is not None}
+        for entry in entries:
+            if entry.config is None:
+                errors.append(f"cluster {entry.name}: {entry.error}")
+        for agent, bound in sorted(assignments.items()):
+            if isinstance(bound, ClusterError):
+                errors.append(f"agent {agent}: {bound}")
+            elif bound is not None and bound not in usable:
+                errors.append(f"agent {agent}: bound cluster {bound!r} is not registered or is corrupt; left alone")
+        targets: list[tuple[str | None, ClusterConfig | None]] = []
+        default_configured = bool((env.get(OPENSHELL_GATEWAY_ENDPOINT_ENV) or "").strip())
+        if default_configured:
+            targets.append((None, None))
+        elif any(bound is None for bound in assignments.values()):
+            errors.append(f"agent(s) without a cluster need {OPENSHELL_GATEWAY_ENDPOINT_ENV}, which is not set")
+        targets.extend((name, config) for name, config in usable.items())
+        live = {label for label, _ in targets}
+        for label in [label for label in self._clients if label not in live]:
+            self._drop_client(label)  # unregistered since the last pass
+        for label, config in targets:
+            name = openshell_clusters.DEFAULT_CLUSTER if label is None else label
+            try:
+                client = self._client_for(label, config)
+                result["clusters"][name] = self.reconcile_once(  # type: ignore[index]
+                    r, client, cluster=label,
+                    image=(config.image if config and config.image else None),
+                    policy=(config.policy if config and config.policy_json else None),
+                    assignments=assignments,
+                )
+            except Exception as exc:  # one cluster failing is its own summary, never the pass
+                log_record("openshell_reconciler", "cluster_reconcile_error", reason=f"{name}: {type(exc).__name__}: {exc}")
+                result["clusters"][name] = {"created": [], "started": [], "deleted": [], "errors": [f"{name}: {exc}"]}  # type: ignore[index]
+                if isinstance(exc, OpenShellUnavailable):
+                    self._drop_client(label)  # rebuilt next pass: the files or the token may have been fixed
+        return result
+
     def run_forever(self, *, client: OpenShellClient | None = None) -> None:
-        """Run reconcile_once() on `poll_seconds` cadence until SIGTERM/SIGINT."""
+        """Reconcile on `poll_seconds` cadence until SIGTERM/SIGINT.
+
+        With no `client`, every configured cluster is reconciled each pass (`reconcile_all`); an injected `client`
+        is used as the one default gateway (tests, single-cluster embedding).
+        """
         def _handle_signal(_signum, _frame) -> None:
             self.request_stop()
 
@@ -441,8 +544,6 @@ class OpenShellReconciler:
         signal.signal(signal.SIGINT, _handle_signal)
 
         r = redis.Redis.from_url(self.redis_url)
-        owns_client = client is None
-        client = client or OpenShellClient(workspace_name(self.pod, self.tenant))
         try:
             log_record(
                 "openshell_reconciler",
@@ -451,7 +552,10 @@ class OpenShellReconciler:
             )
             while not self._stop_event.is_set():
                 try:
-                    self.reconcile_once(r, client)
+                    if client is not None:
+                        self.reconcile_once(r, client)
+                    else:
+                        self.reconcile_all(r)
                 except Exception as exc:
                     log_record(
                         "openshell_reconciler",
@@ -460,6 +564,6 @@ class OpenShellReconciler:
                     )
                 self._stop_event.wait(self.poll_seconds)
         finally:
-            if owns_client:
-                client.close()
+            for label in list(self._clients):
+                self._drop_client(label)
             log_record("openshell_reconciler", "stopped")

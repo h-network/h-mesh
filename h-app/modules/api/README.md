@@ -212,6 +212,24 @@ offices, audit, dead letters and memory writes stay operator-only (`403` for a d
   `host_error`). `tmux -> headless` loses unsent keystrokes and a pending permission
   prompt in the live pane. The API only validates and queues; the host does the swap
   (`modules/office/port.py` + `modules/office/swap_hooks.py`).
+- `GET /clusters`, `POST /clusters`, `DELETE /clusters/{name}` (operator only, grant
+  `clusters`; a paired device or cooperation token is `403`) manage the named remote
+  OpenShell clusters of `lib/openshell_clusters.py`. `GET` returns `{clusters: [...]}`:
+  the env-backed `default` (`source: "env"`, when `OPENSHELL_GATEWAY_ENDPOINT` is set)
+  then each registry row (`source: "registry"`) as `{name, source, endpoint, tls_mode,
+  has_bearer_token, image, has_policy, description, agent_count}`; a row that fails
+  validation is `{name, source, valid: false, error}` (the response model drops unset
+  fields, so a good row never carries `valid`/`error`). `POST {name, endpoint, tls_ca?,
+  tls_cert?, tls_key?, bearer_token_env?, image?, policy_json?, description?}` answers
+  `201`; `400` for anything `lib/openshell_clusters.parse_record` / `check_file` refuses
+  (bare `host:port` only, fail-closed TLS, 0600 symlink-free key, token variable NAME
+  only), `409` for a duplicate name or the 32-cluster limit. `DELETE` answers
+  `{"deleted": name}`, `404` unknown, `409` while an enrolled agent is bound, `400` for
+  `default`. `POST /agents` takes an optional `cluster` (only with `port_type:
+  openshell`; `400` otherwise or when it is not a usable registered cluster) that rides
+  `StartAgent`; `GET /agents` (`agent_details[].cluster`) and `GET /agents/{agent}`
+  (`cluster`) show it (`default` for the env gateway, `null` for other port types, `null`
+  for an unreadable binding). No path, token or token variable is ever returned.
 - `GET /providers` returns `{"providers": [{name, url, model, small_model,
   has_token}]}` from `lib/provider_config.py`. A token value is never
   returned; an unreadable provider store is a generic `500`.
@@ -420,7 +438,7 @@ more) as an `api` participant, or a revoked or unknown token, gets the same
     "office_grants": ["overview", "agents_read", "agents_admin", "providers",
       "board_read", "board_write", "documents", "usage", "alerts",
       "messages_feed", "events_stream", "deliveries", "broadcast", "offices", "coops",
-      "terminal_watch", "memory", "agents_switch_port"],
+      "terminal_watch", "memory", "agents_switch_port", "clusters"],
     "target_grants_by_port_type": {
       "headless": ["submit", "cancel", "contexts", "attachments"],
       "openshell": ["submit", "cancel", "contexts", "attachments"],

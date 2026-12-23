@@ -34,6 +34,8 @@ from openshell import ExecChunk, ExecResult, SandboxClient, SandboxError, Sandbo
 # object already carries.
 from openshell._proto import datamodel_pb2, openshell_pb2, sandbox_pb2
 
+from lib.openshell_clusters import ClusterConfig, ClusterError, bearer_token, verify_files
+
 OPENSHELL_GATEWAY_ENDPOINT_ENV = "OPENSHELL_GATEWAY_ENDPOINT"
 # mTLS material, all optional -- the real test gateway requires client-cert
 # auth (confirmed directly: a plaintext/no-cert attempt gets a TLS
@@ -91,6 +93,11 @@ def _endpoint(explicit: str | None) -> str:
     if not endpoint:
         raise OpenShellUnavailable(
             f"no OpenShell gateway endpoint: pass one explicitly or set {OPENSHELL_GATEWAY_ENDPOINT_ENV}"
+        )
+    if "://" in endpoint:
+        raise OpenShellUnavailable(
+            f"OpenShell gateway endpoint must be bare host:port (e.g. 10.0.0.5:17670 or [::1]:17670), "
+            f"not a URL: the gRPC SDK cannot resolve a http:// or https:// scheme"
         )
     return endpoint
 
@@ -171,6 +178,41 @@ class OpenShellClient:
         # the ids the port passes around address an exec on openshell 0.0.116,
         # the names address it on 0.1.x (see `_exec_target`).
         self._names: dict[str, str] = {}
+
+    @classmethod
+    def from_cluster(
+        cls,
+        workspace: str,
+        config: ClusterConfig,
+        *,
+        environ: Mapping[str, str] | None = None,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    ) -> "OpenShellClient":
+        """A client for one registered cluster (`lib.openshell_clusters`), refusing anything that is not safe.
+
+        Everything is re-checked right before the channel is built, not trusted from when the cluster was
+        registered: the TLS files (absolute, no symlink, regular, a private key with no group/other bits), the
+        TLS policy (a non-loopback endpoint needs `tls_ca`) and the bearer-token variable (set when configured).
+        Any failure is `OpenShellUnavailable`, never a downgrade to a weaker channel.
+        """
+        try:
+            if not config.loopback and not config.tls_ca:
+                raise ClusterError("invalid", "a non-loopback endpoint requires TLS (tls_ca)")
+            verify_files(config)
+            token = bearer_token(config, environ)
+        except ClusterError as exc:
+            raise OpenShellUnavailable(f"cluster {config.name!r} cannot be used: {exc}") from exc
+        tls = None
+        if config.tls_ca or config.tls_cert or config.tls_key:
+            tls = TlsConfig(
+                ca_path=pathlib.Path(config.tls_ca) if config.tls_ca else None,
+                cert_path=pathlib.Path(config.tls_cert) if config.tls_cert else None,
+                key_path=pathlib.Path(config.tls_key) if config.tls_key else None,
+            )
+        sandbox_client = SandboxClient(
+            config.endpoint, tls=tls, bearer_token=token, timeout=timeout, cluster_name=config.name,
+        )
+        return cls(workspace, timeout=timeout, sandbox_client=sandbox_client)
 
     def _remember(self, ref):
         name = getattr(ref, "name", None)
@@ -516,7 +558,12 @@ class OpenShellClient:
         offset: int = 0,
         label_selector: str | None = None,
     ) -> list[SandboxRef]:
-        """List sandboxes in this client's workspace."""
+        """List sandboxes in this client's workspace.
+
+        The 0.1.x SDK's ``list`` is a ``Pager`` that yields ``Page(items=[SandboxRef...], next_page_token)``
+        objects, not refs: every page is flattened (older SDKs and test fakes yield refs directly). A workspace
+        that does not exist yet (nothing was ever created in it) holds zero sandboxes; it is not an outage.
+        """
         try:
             try:
                 result = self._client.list(
@@ -526,8 +573,17 @@ class OpenShellClient:
                 result = self._client.list(
                     workspace=self.workspace, limit=limit, offset=offset, label_selector=label_selector
                 )
-            return [self._remember(ref) for ref in result]
+            refs = []
+            for entry in result:
+                items = getattr(entry, "items", None)
+                if isinstance(items, (list, tuple)) and hasattr(entry, "next_page_token"):
+                    refs.extend(items)
+                else:
+                    refs.append(entry)
+            return [self._remember(ref) for ref in refs]
         except (grpc.RpcError, SandboxError) as exc:
+            if _is_not_found(exc):
+                return []
             raise OpenShellUnavailable(f"list_sandboxes() failed: {exc}") from exc
 
     def stop_sandbox(self, name: str) -> SandboxRef:

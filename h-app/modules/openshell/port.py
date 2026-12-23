@@ -77,6 +77,7 @@ from lib.port_memory import (
     with_recalled_context,
 )
 from lib.profile_env import agent_account_conflict_vars, resolve_claude_profile_env
+from lib.openshell_clusters import ClusterError, bound_cluster, get_cluster
 from lib.presence_events import decode_presence_state, publish_presence_transition
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.reply_correlation import record_delivered
@@ -1283,6 +1284,22 @@ def _agent_config(r, pod: str, tenant: str, agent: str) -> dict:
     }
 
 
+def _cluster_client(
+    r, pod: str, tenant: str, workspace: str, agent: str, binding: "str | ClusterError",
+) -> OpenShellClient:
+    """The client of the agent's bound cluster, or a DeadLetter (`gateway_unavailable`) before any effect."""
+    if isinstance(binding, ClusterError):
+        raise DeadLetter(f"gateway_unavailable: the cluster binding of {agent!r} is unreadable; not routing it elsewhere")
+    try:
+        config = get_cluster(r, pod, tenant, binding)
+    except ClusterError as exc:
+        raise DeadLetter(f"gateway_unavailable: cluster {binding!r} for {agent!r}: {exc}") from exc
+    try:
+        return OpenShellClient.from_cluster(workspace, config)
+    except OpenShellUnavailable as exc:
+        raise DeadLetter(f"gateway_unavailable: {exc}") from exc
+
+
 def deliver_openshell(
     r,
     pod: str,
@@ -1297,20 +1314,39 @@ def deliver_openshell(
     config = _agent_config(r, pod, tenant, agent)
     sbx_name = sandbox_name(agent)
     owns_client = client is None
-    client = client or OpenShellClient(workspace_name(pod, tenant))
+    workspace = workspace_name(pod, tenant)
+    # Strict binding: the agent's sandbox lives on exactly the cluster named by `<agent>:openshell.cluster` (none =
+    # the env-backed default gateway). A binding or cluster that is missing, corrupt or unusable is a dead letter
+    # for the turn that needs the sandbox, never a silent route to another cluster. Resolved lazily, so a message
+    # that needs no sandbox (AddTicket, ListContexts) is unaffected by a broken cluster.
+    binding: str | None | ClusterError
+    try:
+        binding = bound_cluster(r, pod, tenant, agent)
+    except ClusterError as exc:
+        binding = exc
+    resolved: dict[str, OpenShellClient] = {}
+    if client is None and binding is None:
+        client = OpenShellClient(workspace)  # the default gateway: as before, a missing endpoint fails here
+
+    def sandbox_client() -> OpenShellClient:
+        if client is not None:
+            return client
+        if "client" not in resolved:
+            resolved["client"] = _cluster_client(r, pod, tenant, workspace, agent, binding)
+        return resolved["client"]
 
     openers = {
         "Message": lambda env: _deliver_text(
-            r, pod, tenant, agent, env, client, sbx_name, config, is_message=True
+            r, pod, tenant, agent, env, sandbox_client(), sbx_name, config, is_message=True
         ),
         "Command": lambda env: _deliver_text(
-            r, pod, tenant, agent, env, client, sbx_name, config, is_message=False
+            r, pod, tenant, agent, env, sandbox_client(), sbx_name, config, is_message=False
         ),
         "AddTicket": lambda env: add_ticket(
             r=r, pod=pod, tenant=tenant, agent=agent, envelope=env
         ),
         "Attachment": lambda env: _deliver_attachment(
-            r, pod, tenant, agent, env, client, sbx_name, config
+            r, pod, tenant, agent, env, sandbox_client(), sbx_name, config
         ),
         "ListContexts": lambda env: _deliver_list_contexts(
             r, pod, tenant, agent, env
@@ -1329,7 +1365,8 @@ def deliver_openshell(
         )
     finally:
         if owns_client:
-            client.close()
+            for opened in ([client] if client is not None else []) + list(resolved.values()):
+                opened.close()
 
 
 def main(argv: list[str] | None = None) -> None:

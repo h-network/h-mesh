@@ -196,6 +196,33 @@ def _note_memory_indexer_skipped(reason: str) -> None:
         logging.getLogger("daemons").info("memory indexer not started: %s", reason)
 
 
+def _openshell_clusters_registered(env: Mapping[str, str]) -> bool:
+    """Whether this office has named OpenShell clusters registered in Redis (`POST /clusters`).
+
+    Needs the office identity (POD and TENANT) and a Redis that answers within two seconds; anything less is
+    "no", so a start never fails or stalls for want of this optional daemon. The cluster registry is read when the
+    daemons start: registering the FIRST cluster of an office that has no `OPENSHELL_GATEWAY_ENDPOINT` takes effect
+    at the next `h-mesh start` / upgrade (later ones are picked up by the running reconciler).
+    """
+    pod, tenant = str(env.get("POD") or "").strip(), str(env.get("TENANT") or "").strip()
+    if not pod or not tenant:
+        return False
+    try:
+        import redis
+
+        from lib.openshell_clusters import has_clusters
+
+        client = redis.Redis.from_url(
+            env.get("REDIS_URL") or "redis://127.0.0.1:6379/0", socket_connect_timeout=2, socket_timeout=2,
+        )
+        try:
+            return has_clusters(client, pod, tenant)
+        finally:
+            client.close()
+    except Exception:
+        return False
+
+
 def enabled_daemon_modules(env: dict) -> dict[str, str]:
     """The daemons this run should have running: the always-on set, plus the
     optional ones whose required config is actually present in env.
@@ -214,7 +241,8 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
     isolated ``web_hui`` launcher (and ``api``); ``WEB_MODE=off`` or unset
     leaves it disabled; any other non-empty ``WEB_MODE`` fails closed with
     ``DaemonError``.
-    A non-empty OPENSHELL_GATEWAY_ENDPOINT enables ``openshell_reconciler``.
+    A non-empty OPENSHELL_GATEWAY_ENDPOINT, or any named cluster registered in Redis, enables
+    ``openshell_reconciler``.
     """
     modules = dict(DAEMON_MODULES)
     mode = _normalize_telegram_mode(env.get("TELEGRAM_MODE"))
@@ -242,7 +270,7 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
             modules["session"] = OPTIONAL_DAEMON_MODULES["session"]
     if web_hui_enabled:
         modules["web_hui"] = OPTIONAL_DAEMON_MODULES["web_hui"]
-    if (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip():
+    if (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip() or _openshell_clusters_registered(env):
         modules["openshell_reconciler"] = OPTIONAL_DAEMON_MODULES["openshell_reconciler"]
     reason = memory_indexer_skip_reason(env)
     if reason is None:
