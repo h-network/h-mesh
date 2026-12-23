@@ -123,10 +123,12 @@ Retry it. `deleted` is `true` when at least one record was removed.
 
 ## Web UI and operator endpoints
 
-All require the office-wide `API_TOKEN` or a paired-device token (`docs/pairing.md` section 6 lists what a device
-may call, `/agents`, `/agents/{agent}`, `/alerts` and `/alerts/stream` included); cooperation tokens receive `403`,
+The routes below are for the office-wide `API_TOKEN`; cooperation tokens receive `403`,
 except `GET /capabilities`, which a cooperation token may also call (see
-"Authentication" below).
+"Authentication" below). A paired-device token (`docs/pairing.md` section 6) reaches only the subset in
+`_DEVICE_ROUTES` (server.py): among these, `/agents`, `/agents/{agent}`, `/alerts`, `/alerts/stream`, the feeds and
+streams, the board, contexts, `/usage`, `/deliveries/{stream_id}` and the documents. Hiring and retiring, providers, coops,
+offices, audit, dead letters and memory writes stay operator-only (`403` for a device).
 
 - `GET /agents` keeps `{"agents": [...]}` and adds `"agent_details"`: one
   object per agent with `agent`, `port_type`, `cli`, `provider` and, additively
@@ -201,7 +203,7 @@ except `GET /capabilities`, which a cooperation token may also call (see
 
 ### Contexts, providers, deliveries, dead letters, usage
 
-All operator-token only (cooperation tokens receive `403`):
+Operator token (cooperation tokens receive `403`; a paired device may only read `GET /agents/{agent}/contexts`, delete a context, and read `GET /deliveries/{stream_id}` and `GET /usage`, while `/providers`, dead letters and the rest below are operator-only):
 
 - `GET /agents/{agent}/contexts` returns `{agent, contexts, context_details}`.
   `contexts` is unchanged (names, sorted); `context_details` has one

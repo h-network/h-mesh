@@ -36,20 +36,20 @@ Errors are `{"detail": "..."}` (a string, or a list for framework `422`).
 
 | endpoint | auth | answer |
 |---|---|---|
-| `GET /health` | operator | `{"status": "ok"}` |
-| `GET /whoami` | operator, coop | office, bound participant, allowed kinds |
-| `GET /capabilities` | operator, coop | what this token can do; `limits` carry the real byte caps; for the operator also `accounts` (section 9) and `memory: {available}` |
-| `GET /agents/{agent}/memory/search`, `GET /memory/search` | operator | `{agent or scope, available, hits[], untrusted_block}`; `available: false` (never an error) when the memory indexer is down |
+| `GET /health` | operator, paired device | `{"status": "ok"}` |
+| `GET /whoami` | operator, coop, paired device | office, bound participant, allowed kinds |
+| `GET /capabilities` | operator, coop, paired device | what this token can do; `limits` carry the real byte caps; for the operator also `accounts` (section 9) and `memory: {available}` |
+| `GET /agents/{agent}/memory/search`, `GET /memory/search` | operator, paired device (read only) | `{agent or scope, available, hits[], untrusted_block}`; `available: false` (never an error) when the memory indexer is down |
 | `POST /memory` | operator | write one record into the shared office memory: `201 {scope, source_id, indexed, record_id?, reason?}`; `400` for a bad body (control-only text, a `source_id` that breaks the key-segment rule: no leading hyphen, not all digits, not `pod`/`tenant`/`agent`/`all`), `422` for a body that is not a JSON object, `503` when the indexer is down, busy, times out or says to retry |
 | `DELETE /agents/{agent}/memory`, `DELETE /memory` | operator | forget an agent's (or the office's) long-term memory, `{..., deleted}`; direct Redis fallback only when the indexer's socket is absent or refuses connections, `503` for any ambiguous failure (timeout, busy, shutting down) |
 | `GET /agents` | operator, paired device | `{agents, lead, agent_details[], events_cursor}`; `lead` is the office lead's name or `null`, `agent_details[].lead` is `true` for that agent only; `agent_details[].presence` is `{state, since, last_activity}` |
 | `GET /agents/{agent}` | operator, paired device | queue depths, `presence`, `paused`, `lead` (boolean), `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
-| `POST /agents/{agent}/envelopes` | operator, coop (`Message` only) | `202 {stream_id, correlation_id}` |
-| `GET /agents/{agent}/messages?after=&limit=` | operator, coop (own mailbox) | `{agent, messages[], next_cursor}` |
-| `GET /messages?after=&limit=` | operator | the office feed `{messages[], next_cursor}` |
-| `GET /deliveries/{stream_id}` | operator | `{stream_id, state, locations[], confirmation}` (section 5) |
+| `POST /agents/{agent}/envelopes` | operator, coop (`Message` only), paired device (`Message`, `AddTicket`, `Attachment` to an agent; `PauseAgent` / `ResumeAgent` to `host`) | `202 {stream_id, correlation_id}` |
+| `GET /agents/{agent}/messages?after=&limit=` | operator, coop (own mailbox), paired device | `{agent, messages[], next_cursor}` |
+| `GET /messages?after=&limit=` | operator, paired device | the office feed `{messages[], next_cursor}` |
+| `GET /deliveries/{stream_id}` | operator, paired device | `{stream_id, state, locations[], confirmation}` (section 5) |
 | `GET /alerts?after=&limit=` | operator, paired device | `{alerts[], next_cursor, events_cursor}`; every newly emitted alert carries `alert_id` (an older stored one has none) |
-| `GET /agents/{agent}/activity?after=&limit=` | operator | stored activity events |
+| `GET /agents/{agent}/activity?after=&limit=` | operator, paired device | stored activity events |
 | SSE: see section 3 | | |
 
 ### `POST /agents/{agent}/envelopes`
@@ -153,7 +153,7 @@ status field, not an alert kind.
 
 | `kind` | fields beyond the common ones |
 |---|---|
-| `blocked` | `agent` (str), `since` (UTC ISO: the original pending-delivery marker's timestamp, written when the message was delivered to the pane, so it is earlier than `ts`, the moment the watchdog gave its verdict), `stream_id` (str, `""` when unknown), `unconsumed_s` (int, 0 or more) |
+| `blocked` | `agent` (str), `since` (UTC ISO: the original pending-delivery marker's timestamp, written when the delivery was **attempted**, before the text is submitted to the pane, so it marks the attempt and not a confirmed delivery; `ts` is the watchdog scan that emitted the alert, which can be later than the verification), `stream_id` (str, `""` when unknown), `unconsumed_s` (int, 0 or more) |
 | `stalled` | `agent` (str), `ticket` (str, the ticket title), `doing_age_s` (int), `no_activity_s` (int or `null`), `no_output_s` (int or `null`), `unchecked` (list of str, `[]` or `["activity"]`). Present only when they apply: `window_missing` (`true`), `blocked` (`{since, stream_id, unconsumed_s}`), `last_activity_kind` (`input`, `tool` or `output`), `last_activity_tool` (str, only when the kind is `tool`) |
 | `credential` | **no** `agent`; `account` (str), `cli` (str), `status` (`absent`, `unknown`, `expired`, `expiring` or `present`), `expires_ts` (UTC ISO or `null`) |
 

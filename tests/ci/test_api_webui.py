@@ -61,7 +61,8 @@ class WebUiApiTests(unittest.TestCase):
     LEAD = prefix(POD, TENANT, resource="lead")
 
     def roster(self):
-        self.redis.registry.update({"alice": "tmux", "api": "api", "host": "office"})
+        for name, kind in {"alice": "tmux", "api": "api", "host": "office"}.items():
+            self.redis.registry.setdefault(name, kind)  # keep a row a test has deliberately made wrong
         status, body = self.call("GET", "/agents")
         self.assertEqual(status, 200)
         return body, {item["agent"]: item["lead"] for item in body["agent_details"]}
@@ -98,11 +99,15 @@ class WebUiApiTests(unittest.TestCase):
                 self.redis.kv[self.LEAD] = name.encode()
                 self.redis.registry.update({"alice": "tmux", name: "tmux"})  # a corrupt registry row
                 body, flags = self.roster()
+                self.assertEqual(self.redis.registry[name], "tmux")  # the row really is mislabelled while it is checked
+                row = next(item for item in body["agent_details"] if item["agent"] == name)
+                self.assertEqual(row["port_type"], "tmux")
                 self.assertIsNone(body["lead"])
                 self.assertFalse(any(flags.values()))
-                self.assertIs(self.call("GET", f"/agents/{name}")[1]["lead"], False)
+                status = self.call("GET", f"/agents/{name}")[1]
+                self.assertEqual((status["port_type"], status["lead"]), ("tmux", False))
                 self.redis.registry.pop(name)
-                self.redis.registry["api"], self.redis.registry["host"] = "api", "office"
+                self.redis.registry.update({"api": "api", "host": "office"})
 
     def test_a_lead_enrolled_after_the_roster_was_listed_is_not_reported_on_that_roster(self):
         self.redis.kv[self.LEAD] = b"carol"
