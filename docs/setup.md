@@ -137,6 +137,7 @@ The install makes the top-level `core`, `lib`, `modules`, and `services` package
 - `h-mesh` — the unified command dispatcher (`h-mesh start`, `h-mesh upgrade`, ...)
 - `h-mesh-headless-port AGENT` — direct headless delivery-port invocation
 - `h-mesh-office` — the operator CLI
+- `h-mesh-pair` — host-side QR device pairing CLI (also `h-mesh pair`; see [`docs/pairing.md`](pairing.md))
 - `h-mesh-clone-to-all` — the standalone clone-to-all compatibility command
 - `h-mesh-upgrade` — pull, reinstall, and cleanly restart the daemons `setup.sh` started
 - `h-mesh-start` — start those same daemons if not already running, without pulling or reinstalling

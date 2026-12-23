@@ -816,12 +816,81 @@ class PairingControlClient:
     def for_tenant(cls, tenant: str, **kwargs: Any) -> "PairingControlClient":
         return cls(control_socket_path(tenant), **kwargs)
 
+    @staticmethod
+    def _peer_is_same_user(conn: socket.socket) -> bool:
+        return PairingControlServer._same_user(conn)
+
+    def _pin_and_validate_socket(self, check_path: Path) -> tuple[int | None, tuple[int, int]]:
+        """Validate non-symlink path, Unix socket mode, and UID ownership, returning ``(pin_fd, (dev, ino))``."""
+        from services.memory_indexer import _pin
+
+        if not self.socket_path or ".." in Path(self.socket_path).parts:
+            raise PairingControlError("unavailable", "invalid pairing socket path")
+        try:
+            if has_symlink_component(check_path):
+                raise PairingControlError("unavailable", "refusing symlinked pairing socket path")
+        except PairingControlError:
+            raise
+        except OSError as exc:
+            raise PairingControlError("unavailable", f"cannot inspect pairing socket ({type(exc).__name__})") from None
+
+        try:
+            pin = _pin(check_path)
+        except FileNotFoundError:
+            raise PairingControlError("unavailable", "the API's pairing socket does not exist (FileNotFoundError)") from None
+        except OSError as exc:
+            raise PairingControlError("unavailable", f"cannot inspect pairing socket ({type(exc).__name__})") from None
+        try:
+            try:
+                info = os.fstat(pin) if pin is not None else os.lstat(check_path)
+            except FileNotFoundError:
+                raise PairingControlError("unavailable", "the API's pairing socket does not exist (FileNotFoundError)") from None
+            except OSError as exc:
+                raise PairingControlError("unavailable", f"cannot inspect pairing socket ({type(exc).__name__})") from None
+            if stat.S_ISLNK(info.st_mode):
+                raise PairingControlError("unavailable", "refusing symlinked pairing socket path")
+            if not stat.S_ISSOCK(info.st_mode):
+                raise PairingControlError("unavailable", "pairing socket path is not a Unix socket")
+            if info.st_uid != os.geteuid():
+                raise PairingControlError("unavailable", "pairing socket is owned by another user")
+            return pin, (info.st_dev, info.st_ino)
+        except BaseException:
+            if pin is not None:
+                os.close(pin)
+            raise
+
+    @staticmethod
+    def _verify_connected_socket(check_path: Path, pin: int | None, identity: tuple[int, int]) -> None:
+        """Re-check path has no symlinks and still refers to the same pinned Unix socket inode."""
+        from services.memory_indexer import _same_file
+
+        try:
+            if has_symlink_component(check_path):
+                raise PairingControlError("unavailable", "pairing socket path became a symlink during connect")
+            after = os.lstat(check_path)
+        except PairingControlError:
+            raise
+        except OSError:
+            raise PairingControlError("unavailable", "pairing socket changed during connect") from None
+        if (
+            not stat.S_ISSOCK(after.st_mode)
+            or after.st_uid != os.geteuid()
+            or not _same_file(check_path, pin, identity)
+        ):
+            raise PairingControlError("unavailable", "pairing socket changed during connect")
+
     def call(self, method: str, **params: Any) -> Any:
         payload = json.dumps({"method": method, "params": params}, separators=(",", ":")).encode("utf-8") + b"\n"
+        raw_path = Path(self.socket_path)
+        check_path = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
+        pin, identity = self._pin_and_validate_socket(check_path)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                 conn.settimeout(self.timeout)
-                conn.connect(self.socket_path)
+                conn.connect(str(check_path))
+                if not self._peer_is_same_user(conn):
+                    raise PairingControlError("unavailable", "pairing socket peer UID mismatch")
+                self._verify_connected_socket(check_path, pin, identity)
                 conn.sendall(payload)
                 buffer = b""
                 while not buffer.endswith(b"\n"):
@@ -836,10 +905,15 @@ class PairingControlClient:
             raise
         except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise PairingControlError("unavailable", f"the API's pairing socket did not answer ({type(exc).__name__})") from None
+        finally:
+            if pin is not None:
+                os.close(pin)
         if not isinstance(reply, dict):
             raise PairingControlError("unavailable", "bad reply")
-        if not reply.get("ok"):
-            raise PairingControlError(str(reply.get("error", "error")), str(reply.get("message", "")))
+        if reply.get("ok") is not True:
+            if reply.get("ok") is False:
+                raise PairingControlError(str(reply.get("error", "error")), str(reply.get("message", "")))
+            raise PairingControlError("unavailable", "bad reply")
         return reply.get("result")
 
     def issue(self, url: str | None = None) -> dict[str, Any]:

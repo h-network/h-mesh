@@ -18,9 +18,10 @@ A disposable client fixture is `h-app/tools/pair_mock.py`.
    (unreadable, not a regular file, too large, not PEM, or a symlink to any of those) the API **refuses to start**
    (exit status 1, `refusing to start: API_TLS_CERT is not usable` in the log): it never serves the original path
    unpinned, and never pairs without the validated copy.
-2. An operator on the host asks the running API for an **invitation** over its local control socket
-   (`$H_MESH_RUN_DIR/api-pair.sock`, `PairingControlClient.issue()`; the `h-mesh pair` command of the next change
-   wraps it). The reply carries the QR payload and the code for manual entry.
+2. An operator on the host runs `h-mesh pair` (or `h-mesh-pair`, wrapping `PairingControlClient` over
+   `$H_MESH_RUN_DIR/api-pair.sock`) to ask the running API for an **invitation**. The reply carries the QR payload
+   (rendered directly in the terminal via `qrencode -t ANSIUTF8` on stdin when `qrencode` is installed) and the code
+   for manual entry.
 3. The client scans the QR code, **pins** `cert_sha256` (no CA is trusted), connects to `url` and sends
    `POST /api/v1/pair` with the code and a device name.
 4. The reply carries `device_id` and the device's `token`, **once**. Every later call uses
@@ -130,6 +131,47 @@ optional (`url_required` and `unknown_method`, for one, omit it). The `error` is
 **control socket's own code**, not an HTTP status: `pairing_throttled` (the cooldown), `pairing_unavailable` (the device
 store failed), `url_required` (a wildcard bind and no `url`), `invalid_request`, `unknown_method`. `PairingControlClient`
 raises `PairingControlError(code, message)`. The numbers in section 3 belong to `POST /api/v1/pair` only.
+
+## 5a. Operator CLI (`h-mesh pair`)
+
+The host-side `h-mesh pair` command (also installed as `h-mesh-pair`, implemented in `h-app/services/pair_cli.py`) wraps
+the local control socket for day-to-day pairing and device management:
+
+```sh
+# Issue a 120 s invitation (renders QR via qrencode on stdin + prints manual fields)
+h-mesh pair --tenant mytenant --url https://office.example.com:8443
+
+# Issue using the API's non-wildcard bind address, or output structured JSON
+h-mesh pair --tenant mytenant
+h-mesh pair --tenant mytenant --url https://office.example.com:8443 --json
+
+# List paired devices (human table or {"devices":[...]})
+h-mesh pair --devices --tenant mytenant
+h-mesh pair --devices --tenant mytenant --json
+
+# Revoke one paired device by its 16-lowercase-hex device_id
+h-mesh pair --revoke 0123456789abcdef --tenant mytenant
+```
+
+* **Socket resolution & verification:** `--socket PATH` and `--tenant` are mutually exclusive (passing both exits `2`).
+  `--socket PATH` overrides `$TENANT` and `$H_MESH_RUN_DIR`. Without `--socket`, `$H_MESH_RUN_DIR/api-pair.sock` takes
+  precedence over the tenant-derived path (`~/.h-mesh/run/<tenant>/api-pair.sock`) even when `--tenant` is given.
+  Before sending any command, `PairingControlClient` refuses missing, non-socket, symlinked, or wrong-UID paths, pins
+  the socket inode across `connect()`, and verifies the connected peer's effective UID via `SO_PEERCRED` (failing
+  closed if unavailable or mismatched).
+* **Mutual exclusion:** `--url`, `--devices`, and `--revoke` are mutually exclusive. `--url` (HTTPS origin) and
+  `--revoke` (16 lowercase hex) are validated before any IPC call.
+* **TTY guard, QR rendering & privacy:** human issue mode refuses to run when stdout is not a TTY (before contacting
+  the API, so a redirected invocation neither leaks a pairing code into logs/pipes nor replaces an active invitation).
+  Pass `--json` explicitly for non-TTY automation; treat its stdout as sensitive (it carries the live one-time `code`
+  and `qr_json` and must never be written to logs or shared output). In interactive human mode, `h-mesh pair` prints a
+  private-display warning, pipes the compact QR v1 JSON to `qrencode -t ANSIUTF8` via **stdin** (never in argv, no
+  shell) when `qrencode` is on `PATH` (falling back gracefully with a hint when absent), and always prints `URL`,
+  `SHA-256`, grouped `Code` (`XXXXX-XXXXX`), and `Expires in 120s`. No pairing codes or secrets are ever written to
+  files or logs.
+* **Exit codes:** `0` on success, `2` on invalid CLI arguments/flags, `1` on non-TTY human issue refusal,
+  control-socket errors (`url_required`, `pairing_throttled`, `pairing_unavailable`, socket unreachable/unverified), or
+  when `--revoke` does not find the device.
 
 ## 6. What a paired device may call
 
