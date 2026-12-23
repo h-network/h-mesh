@@ -260,5 +260,7 @@ itself at import from the same variable.
   (leaving `H_UI_PATH` untouched when `TELEGRAM_MODE=hui` is active, and
   clearing `H_UI_PATH` when neither `WEB_MODE=hui` nor `TELEGRAM_MODE=hui` is
   active) and unsets them before daemons start. For mounting a local `h-ui`
-  checkout into a container via `H_UI_PATH`, see
+  checkout into a container via `H_UI_PATH` and bridging a host browser into
+  the container's loopback via `./container/bootstrap.sh --web` (Docker port
+  publishing cannot reach the loopback-only gateway), see
   [`docs/container.md`](../../docs/container.md).
