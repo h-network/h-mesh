@@ -429,10 +429,12 @@ def fetch_launch_link(
     exec_prefix: Sequence[str],
     *,
     tenant: str,
-    expected_port: int,
+    expected_bind: str,
     reissue: bool = False,
 ) -> tuple[str, str]:
     """Fetch (or reissue) the container's one-time launch link via ``h-mesh web ... --json``."""
+    expected_canonical, _expected_host, _expected_port = validate_loopback_bind(expected_bind)
+
     def _run_web_cli(mode_flag: str) -> subprocess.CompletedProcess[str]:
         try:
             return subprocess.run(
@@ -464,10 +466,11 @@ def fetch_launch_link(
     if not isinstance(data, dict) or not isinstance(data.get("url"), str):
         raise BridgeError("h-mesh web returned an unexpected response")
 
-    url, canonical_bind, link_port, _token = validate_launch_link(data["url"])
-    if link_port != expected_port:
+    url, canonical_bind, _link_port, _token = validate_launch_link(data["url"])
+    if canonical_bind != expected_canonical:
         raise BridgeError(
-            f"container web launch link targets port {link_port}, but host bridge is bound to port {expected_port}"
+            f"container web launch link targets {canonical_bind}, "
+            f"but host bridge is bound to {expected_canonical}"
         )
     return url, canonical_bind
 
@@ -912,7 +915,7 @@ def run(argv: Sequence[str] | None = None) -> int:
             url, _bind = fetch_launch_link(
                 exec_prefix,
                 tenant=tenant,
-                expected_port=port,
+                expected_bind=canonical_bind,
                 reissue=args.reissue,
             )
         except BridgeError as exc:

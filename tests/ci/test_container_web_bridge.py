@@ -441,6 +441,37 @@ class ContainerWebBridgeTests(unittest.TestCase):
             self.assertIn(reissue_url, out_tty.getvalue())
             self.assertNotIn(tok, err_tty.getvalue())
 
+            # 3b. Same-port link on a different loopback host (e.g. [::1]:<port> or localhost:<port>
+            #     when host bridge is bound to 127.0.0.1:<port>) fails closed without printing token.
+            for bad_host_bind in (f"[::1]:{free_port}", f"localhost:{free_port}"):
+                mismatch_dir = tmp / f"mismatch-{bad_host_bind.replace(':', '_').replace('[', '').replace(']', '')}"
+                mismatch_dir.mkdir()
+                mismatch_tok = "C" * 43
+                mismatch_docker = _make_fake_docker_script(
+                    mismatch_dir,
+                    pid_log=pid_log,
+                    running=True,
+                    live_bind=bind_str,
+                    link_url=f"http://{bad_host_bind}/#launch={mismatch_tok}",
+                )
+                out_m, err_m = io.StringIO(), io.StringIO()
+                with (
+                    patch.object(bridge_mod, "_stdout_is_tty", return_value=True),
+                    patch.object(bridge_mod.LoopbackExecBridge, "serve_forever", _stop_immediately),
+                ):
+                    with redirect_stdout(out_m), redirect_stderr(err_m):
+                        rc_m = bridge_mod.run([
+                            "--project-name", "h-mesh-lab-ops",
+                            "--compose-file", str(compose_file),
+                            "--env-file", str(env_file),
+                            "--tenant", "ops",
+                            "--docker-cmd", str(mismatch_docker),
+                        ])
+                self.assertEqual(rc_m, 1, bad_host_bind)
+                self.assertEqual(out_m.getvalue(), "")
+                self.assertNotIn(mismatch_tok, err_m.getvalue())
+                self.assertIn("bound to", err_m.getvalue())
+
         # 4. docs/container.md must NOT contain broken Docker port publishing for 8787 and must document --web.
         container_md = (REPO_ROOT / "docs" / "container.md").read_text(encoding="utf-8")
         self.assertNotIn("127.0.0.1:8787:8787", container_md)
