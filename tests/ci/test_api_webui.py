@@ -52,10 +52,66 @@ class WebUiApiTests(unittest.TestCase):
         self.assertEqual({k: bob[k] for k in ("agent", "port_type", "cli", "provider")},
                          {"agent": "bob", "port_type": "headless", "cli": "codex", "provider": "local"})
         # additive capability fields (see tests/test_api_capabilities.py for the full contract)
-        self.assertEqual(sorted(bob), ["agent", "capabilities", "cli", "context", "delivery_unverified", "effort", "model",
-                                       "paused", "port_type", "presence", "provider"])
+        self.assertEqual(sorted(bob), ["agent", "capabilities", "cli", "context", "delivery_unverified", "effort", "lead",
+                                       "model", "paused", "port_type", "presence", "provider"])
         self.assertEqual(details["api"]["cli"], None)
         self.assertEqual(set(details), set(body["agents"]))
+
+    # the office lead on GET /agents and GET /agents/{agent}
+    LEAD = prefix(POD, TENANT, resource="lead")
+
+    def roster(self):
+        self.redis.registry.update({"alice": "tmux", "api": "api", "host": "office"})
+        status, body = self.call("GET", "/agents")
+        self.assertEqual(status, 200)
+        return body, {item["agent"]: item["lead"] for item in body["agent_details"]}
+
+    def test_the_lead_is_reported_once_on_the_roster_and_on_each_agent(self):
+        self.redis.kv[self.LEAD] = b"alice"
+        body, flags = self.roster()
+        self.assertEqual(body["lead"], "alice")
+        self.assertEqual({name for name, flag in flags.items() if flag}, {"alice"})
+        self.assertTrue(all(isinstance(flag, bool) for flag in flags.values()))
+        self.assertIs(self.call("GET", "/agents/alice")[1]["lead"], True)
+        for other in ("bob", "shell", "api", "host"):
+            self.assertIs(self.call("GET", f"/agents/{other}")[1]["lead"], False, other)
+
+    def test_without_a_lead_nothing_is_the_lead(self):
+        body, flags = self.roster()
+        self.assertIsNone(body["lead"])
+        self.assertFalse(any(flags.values()))
+        self.assertIs(self.call("GET", "/agents/bob")[1]["lead"], False)
+
+    def test_a_stored_lead_that_is_not_an_enrolled_colleague_is_never_reported(self):
+        for stored in (b"api", b"host", b"ghost", b"BAD_NAME", b"", b"\xff\xfe", b"a" * 200, b"bob\n"):
+            with self.subTest(stored=stored):
+                self.redis.kv[self.LEAD] = stored
+                body, flags = self.roster()
+                self.assertIsNone(body["lead"])
+                self.assertFalse(any(flags.values()))
+                self.assertIs(self.call("GET", "/agents/bob")[1]["lead"], False)
+                self.assertEqual(self.call("GET", "/agents/api")[1]["lead"], False)
+
+    def test_a_lead_key_that_cannot_be_read_never_fails_the_roster(self):
+        self.redis.kv[self.LEAD] = b"alice"
+        real = self.redis.get
+
+        def broken(key, *args, **kwargs):
+            if key == self.LEAD:
+                raise RuntimeError("WRONGTYPE")
+            return real(key, *args, **kwargs)
+
+        with patch.object(self.redis, "get", broken):
+            body, flags = self.roster()
+            self.assertIsNone(body["lead"])
+            self.assertFalse(any(flags.values()))
+            self.assertEqual(self.call("GET", "/agents/bob")[0], 200)
+
+    def test_the_lead_fields_are_in_the_openapi_schema(self):
+        schemas = self.call("GET", "/openapi.json")[1]["components"]["schemas"]
+        self.assertIn("lead", schemas["AgentsResponse"]["properties"])
+        self.assertIn("lead", schemas["AgentDetail"]["properties"])
+        self.assertIn("lead", schemas["AgentStatusResponse"]["properties"])
 
     # POST /agents
     def test_hire_queues_start_agent_for_the_host(self):

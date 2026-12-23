@@ -170,6 +170,7 @@ class AgentContext(BaseModel):
 class AgentDetail(BaseModel):
     agent: str
     port_type: str | None
+    lead: bool = Field(default=False, description="true only for the office lead, an enrolled colleague; the same value as `GET /agents/{agent}`")
     cli: str | None = Field(description="launch CLI of a colleague agent, else null")
     provider: str | None = Field(description="the provider's name only, never its address or token")
     presence: AgentPresence = Field(description="same shape as `GET /agents/{agent}`; `state` is `working`, `idle` or `unknown`, never `offline`")
@@ -193,6 +194,7 @@ EVENTS_CURSOR_DESC = (
 
 class AgentsResponse(BaseModel):
     agents: list[str]
+    lead: str | None = Field(default=None, description="the office lead's name, or null when no enrolled colleague is the lead")
     agent_details: list[AgentDetail]
     events_cursor: str | None = Field(default=None, description=EVENTS_CURSOR_DESC)
 
@@ -236,6 +238,7 @@ class AgentQueueDepths(BaseModel):
 class AgentStatusResponse(BaseModel):
     agent: str
     port_type: str | None
+    lead: bool = Field(default=False, description="true only when this agent is the office lead (an enrolled colleague)")
     depths: AgentQueueDepths
     presence: AgentPresence
     paused: bool = Field(description="true while the agent's pause marker is set (`PauseAgent` sets it, `ResumeAgent` clears it); false if absent or unreadable")

@@ -42,8 +42,8 @@ Errors are `{"detail": "..."}` (a string, or a list for framework `422`).
 | `GET /agents/{agent}/memory/search`, `GET /memory/search` | operator | `{agent or scope, available, hits[], untrusted_block}`; `available: false` (never an error) when the memory indexer is down |
 | `POST /memory` | operator | write one record into the shared office memory: `201 {scope, source_id, indexed, record_id?, reason?}`; `400` for a bad body (control-only text, a `source_id` that breaks the key-segment rule: no leading hyphen, not all digits, not `pod`/`tenant`/`agent`/`all`), `422` for a body that is not a JSON object, `503` when the indexer is down, busy, times out or says to retry |
 | `DELETE /agents/{agent}/memory`, `DELETE /memory` | operator | forget an agent's (or the office's) long-term memory, `{..., deleted}`; direct Redis fallback only when the indexer's socket is absent or refuses connections, `503` for any ambiguous failure (timeout, busy, shutting down) |
-| `GET /agents` | operator | `{agents, agent_details[], events_cursor}`; `agent_details[].presence` is `{state, since, last_activity}` |
-| `GET /agents/{agent}` | operator | queue depths, `presence`, `paused`, `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
+| `GET /agents` | operator | `{agents, lead, agent_details[], events_cursor}`; `lead` is the office lead's name or `null`, `agent_details[].lead` is `true` for that agent only; `agent_details[].presence` is `{state, since, last_activity}` |
+| `GET /agents/{agent}` | operator | queue depths, `presence`, `paused`, `lead` (boolean), `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
 | `POST /agents/{agent}/envelopes` | operator, coop (`Message` only) | `202 {stream_id, correlation_id}` |
 | `GET /agents/{agent}/messages?after=&limit=` | operator, coop (own mailbox) | `{agent, messages[], next_cursor}` |
 | `GET /messages?after=&limit=` | operator | the office feed `{messages[], next_cursor}` |

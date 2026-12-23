@@ -130,6 +130,12 @@ except `GET /capabilities`, which a cooperation token may also call (see
 - `GET /agents` keeps `{"agents": [...]}` and adds `"agent_details"`: one
   object per agent with `agent`, `port_type`, `cli`, `provider` and, additively
   (so an existing roster consumer keeps working):
+  - `lead`: a boolean, `true` for exactly one agent, the office lead. The response also has a top-level
+    `"lead"` (the lead's name, or `null`), and `GET /agents/{agent}` returns the same boolean. The lead is read
+    from the office's `lead` key and reported only when it names an enrolled colleague (`tmux`, `headless` or
+    `openshell`): a missing, non-UTF-8, malformed or stale value, `api`/`host`, or an unreadable key reads
+    `null` / `false` and never fails the roster. A client can use it to refuse retiring the lead without
+    knowing a host environment variable. Operator and paired-device tokens see the same value.
   - `presence`: `{state, since, last_activity}`, the same object
     `GET /agents/{agent}` returns, so a roster refresh needs no per-agent
     request. `state` is only `working`, `idle` or `unknown`: a missing or
