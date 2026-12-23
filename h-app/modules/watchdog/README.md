@@ -1,8 +1,8 @@
 # watchdog
 
-Agent observability: stalls, blocked deliveries, credential expiry, and board
-hygiene (stuck `doing`/`todo`/`hold` tickets, unanswered client messages,
-ack-loops).
+Agent observability: stalls, blocked deliveries, credential expiry, remote
+OpenShell cluster/sandbox liveness, and board hygiene (stuck
+`doing`/`todo`/`hold` tickets, unanswered client messages, ack-loops).
 
 **Observe-only, by design.** `service.Watchdog`'s docstring says it plainly:
 report tenant stalls and blocked deliveries without repairing either. Nothing
@@ -26,8 +26,8 @@ actual logic stays here, same convention `modules/tmux` already established.
 Two channels, deliberately different:
 
 - **`alerts` stream** (`_alert`): stalls, blocked deliveries, credential
-  status changes. Passive -- a stream a human or client may or may not be
-  watching.
+  status changes, and OpenShell cluster/sandbox liveness (`kind: "sandbox"`).
+  Passive -- a stream a human or client may or may not be watching.
 - **Lead directly** (`_notify_lead`): doing/todo/hold/unreplied/
   ack-loop nags. The watchdog is not a roster member with an egress queue
   anyone drains, so it cannot use `core.channels.send`. Instead it builds the
@@ -273,3 +273,15 @@ cadence (default `30` s, still running as telemetry when `WATCHDOG_ENABLED=0`),
 so probe failures never disrupt watchdog health or alerting. Automatic pane
 respawn stays disabled unless the operator explicitly opts in via
 `TMUX_ROLLOVER_TOKENS` (`>= 1000`).
+
+`Watchdog.check_sandboxes()` runs on a separate non-overlapping background
+thread (`trigger_sandbox_check()` / `stop_sandbox_monitor()` in `main()`'s
+`finally:`) on the `WATCHDOG_SANDBOX_INTERVAL` cadence (default `30` s; `0`
+disables; respects `WATCHDOG_ENABLED=0`) with bounded RPC timeouts
+(`WATCHDOG_SANDBOX_RPC_TIMEOUT`, default `5` s) so a slow or unreachable remote
+OpenShell gateway never stalls the 2 s observer loop. Each cluster (active
+env-backed `default` + registered clusters from `lib/openshell_clusters.py`) is
+probed in isolation via `OpenShellClient.list_sandboxes()`:
+- Cluster unreachable emits `{"kind": "sandbox", "cluster": ..., "status": "unreachable", "reason": "gateway_unavailable" | "invalid_config"}` (closed static reason vocabulary; never leaks raw exceptions, file paths, or token env var names) and suppresses per-agent alerts for that cluster while it is unreachable.
+- When a cluster is reachable, bound `openshell` agents whose sandbox is absent past `WATCHDOG_SANDBOX_GRACE_SEC` (default `15` s) or not in `SANDBOX_PHASE_READY` emit `{"kind": "sandbox", "cluster": ..., "agent": ..., "status": "unready", "reason": "missing" | "not_ready"}`.
+- Recovery (`status: "ready"`) is emitted **only** after a prior alert for that cluster or agent; deduplication state lives in `<pod>:<tenant>:sandbox.alerted` and stale fields for removed clusters or retired agents are pruned automatically.

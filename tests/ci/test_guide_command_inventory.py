@@ -101,6 +101,9 @@ def test_guide_lead_gets_lead_commands_and_ordinary_agent_does_not():
         # Operator-only commands appear in NEITHER colleague nor lead agent guides
         for op_only in (
             "provider-add",
+            "cluster-add",
+            "clusters",
+            "cluster-rm",
             "provider-rm",
             "clone-to-all",
             "office-add",
