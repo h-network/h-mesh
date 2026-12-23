@@ -1,0 +1,148 @@
+# QR device pairing
+
+A phone or desktop client (h-ui) pairs with an h-mesh office by scanning a QR code, then holds its own
+**revocable bearer token**. The wire contract is the one h-agent's `serve-pair` defines
+(`h-agent-dev/serve-pair`, `docs/pairing.md`), so one scanner pairs with either backend; what is h-mesh's own is
+the **scope** a paired device gets (below) and the discovery value `backend: "mesh"`.
+
+Implementation: `h-app/lib/device_pairing.py`, wired in `h-app/modules/api/server.py` and `h-app/services/api.py`.
+A disposable client fixture is `h-app/tools/pair_mock.py`.
+
+## 1. The flow
+
+1. The API listens with TLS (`API_TLS_CERT` / `API_TLS_KEY`). At startup it hashes the **leaf** certificate and
+   prints the bound origin and `cert_sha256` (public values, never a secret). Without TLS, or with an unusable
+   certificate, pairing is off: `POST /api/v1/pair` answers `503 pairing_unavailable`.
+2. An operator on the host asks the running API for an **invitation** over its local control socket
+   (`$H_MESH_RUN_DIR/api-pair.sock`, `PairingControlClient.issue()`; the `h-mesh pair` command of the next change
+   wraps it). The reply carries the QR payload and the code for manual entry.
+3. The client scans the QR code, **pins** `cert_sha256` (no CA is trusted), connects to `url` and sends
+   `POST /api/v1/pair` with the code and a device name.
+4. The reply carries `device_id` and the device's `token`, **once**. Every later call uses
+   `Authorization: Bearer <token>`.
+
+## 2. The QR payload (v1)
+
+Exactly four keys, in this order, compact JSON, no `backend` key:
+
+```json
+{"v":1,"url":"https://office.example.com:8443","cert_sha256":"<64 lowercase hex>","code":"ABCD2345EF"}
+```
+
+* `url`: an HTTPS **origin**: a DNS hostname or IPv4 address and an optional port; no userinfo, path, query or
+  fragment (IPv6 literals are not accepted).
+* `cert_sha256`: the SHA-256 of the DER of the first certificate in `API_TLS_CERT`, 64 lowercase hex characters.
+  `API_TLS_CERT` must be the real file: a path that is (or sits behind) a symlink, is not a regular file, is over
+  256 KiB or holds no PEM certificate disables pairing rather than pinning a hash nobody can check.
+* `code`: ten characters of `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `I`, `O`, `0`, `1`), drawn with `secrets`.
+  Shown for manual entry as `XXXXX-XXXXX`. The API accepts upper or ASCII lower case, with or without that one
+  middle hyphen.
+
+## 3. `POST /api/v1/pair`
+
+Unauthenticated: the code is the credential. `Content-Type: application/json`, at most **1024 bytes**, a JSON object
+with **exactly** the keys `code` and `name`.
+
+* `name`: 1-64 printable ASCII characters (`0x20`-`0x7e`) with no leading or trailing space. A name already in use
+  (compared case-insensitively) gets ` (2)`, ` (3)`, ... appended, the base cut so the result stays within 64.
+
+`201`, with `Cache-Control: no-store`:
+
+```json
+{"device_id": "0123456789abcdef", "name": "Alice's iPhone", "token": "<opaque bearer, shown once>"}
+```
+
+`name` is the name as stored (possibly suffixed). `device_id` is 16 lowercase hex characters.
+
+Every refusal has the same shape and also carries `Cache-Control: no-store`:
+`{"error": {"code": "...", "message": "..."}}`.
+
+| status | `code` | when |
+|---|---|---|
+| 400 | `invalid_request` | wrong `Content-Type`, not JSON, over 1024 bytes, not exactly `{code, name}`, a malformed code or name. Never spends or counts against a code |
+| 401 | `invalid_code` | the code matches nothing. **Identical** whether or not an invitation is pending, so a probe learns nothing |
+| 410 | `code_spent` | the code was already used, was replaced by a newer invitation, expired, or was retired by the throttle |
+| 429 | `pairing_throttled` | during the 60 s cooldown (below), whatever code is sent |
+| 503 | `pairing_unavailable` | no TLS / unusable certificate, the 128-device limit is reached, or device storage is unavailable. A full or unavailable store does not burn the invitation |
+
+### The invitation
+
+* One **active** invitation per listener, **120 s**. Issuing another replaces it; the old code then answers `410`.
+* It lives in the API process's memory and is bound to that process and its certificate. **Restarting the API
+  discards it** (the old code is then `401`, not even remembered as spent); paired devices are untouched.
+* Redeeming is **single-winner**: of any number of simultaneous requests carrying the live code exactly one pairs;
+  the rest get `410`.
+* **Throttle**: five wrong codes (`401`) within a sliding 60 s retire the active invitation and start a 60 s
+  **listener-wide** cooldown. The fifth miss itself is still `401`; from the next request until the cooldown ends
+  every request is `429` (even with the right code, which by then answers `410`). Malformed requests (`400`) and
+  spent codes (`410`) are not guesses.
+
+## 4. Devices and tokens
+
+Devices are in Redis under `prefix(pod, tenant, "api", "devices")` (hash `device_id -> JSON`). The token is
+`secrets.token_urlsafe(32)`; only its **SHA-256** is stored, compared in constant time. The raw token exists in the
+pairing response and nowhere else, so a Redis dump cannot be replayed.
+
+* At most **128** devices.
+* Rotating or changing `API_TOKEN` does **not** revoke a paired device, and revoking a device does not touch
+  `API_TOKEN` or another device.
+* Revoking deletes the record: the token is `401` on the next request, and that device's open SSE streams end
+  (section 6).
+
+## 5. The local control socket
+
+`$H_MESH_RUN_DIR/api-pair.sock` (`~/.h-mesh/run/<tenant>/` by default), mode `0600`, only same-UID peers
+(`SO_PEERCRED`), refusing a symlinked path and replacing only a socket nobody listens on, exactly like the memory
+indexer's. Started with the API when pairing is on, removed on shutdown (only the socket it created).
+Newline-delimited JSON; `PairingControlClient` is the helper:
+
+| method | params | result |
+|---|---|---|
+| `issue` | `url` (optional when the API binds one specific host, required for a wildcard bind) | `{url, cert_sha256, code, grouped_code, expires_in, qr_json}` |
+| `devices` | | `[{device_id, name, created_at}]`, oldest first; never a token or digest |
+| `revoke` | `device_id` | `{revoked: bool, device_id}`; also closes that device's open streams at once |
+
+## 6. What a paired device may call
+
+A device is a person's phone, not the operator. Anything not listed is `403` before any handler runs.
+
+| allowed | |
+|---|---|
+| `GET /health`, `/whoami`, `/capabilities` | `/whoami` adds `kind: "device"`, `device_id`, `device_name` |
+| `GET /agents`, `/agents/{agent}`, `/agents/{agent}/activity`, `/activity/stream`, `/usage`, `/runs/stream` | |
+| `GET /messages`, `/messages/stream`, `/agents/{agent}/messages`, `/messages/stream`, `/events/stream`, `/alerts`, `/alerts/stream`, `/usage`, `/deliveries/{stream_id}` | |
+| `GET /board`, `GET`/`POST /agents/{agent}/board`, `PATCH`/`DELETE /agents/{agent}/board/{ticket}` | |
+| `GET /agents/{agent}/contexts`, `GET`/`DELETE /agents/{agent}/contexts/{context}` | hot turns only |
+| `POST /agents/{agent}/ag-ui`, `POST /agents/{agent}/runs/{run_id}/cancel` | |
+| `GET /documents`, `/documents/{ref}`, `/documents/{ref}/raw` | read only |
+| `GET /agents/{agent}/memory/search`, `GET /memory/search` | read only; not advertised as a grant |
+| `POST /agents/{agent}/envelopes` | kinds `Message`, `AddTicket`, `Attachment` to a concrete agent; `PauseAgent`, `ResumeAgent` to `host` only |
+
+Denied (`403`): hiring and retiring agents (`POST /agents`, `DELETE /agents/{agent}`), `StartAgent` / `StopAgent`,
+any other envelope kind (`Command`, ...), a broadcast to `all`, a message to `host` / `api` / `relay`, an envelope
+with `as`, `kid` or `sig`, `/providers`, `/coops`, `/offices`, `/agents/{agent}/audit`, `POST /documents`,
+`POST` / `DELETE /memory`, `DELETE /agents/{agent}/memory`, `/agents/{agent}/dead`, and the API docs routes.
+
+`GET /capabilities` for a device: `backend: "mesh"`, `api_version: "2.0"`, `session_scope: "target"`,
+`caller: {role: "device", participant: null, kinds: [...]}`, the operator's per-target grants and
+`office_grants` = `overview`, `agents_read`, `board_read`, `board_write`, `documents`, `usage`, `alerts`,
+`messages_feed`, `events_stream`, `deliveries`, `terminal_watch`. It has **no** `agents_admin`, `providers`,
+`broadcast`, `offices`, `coops` or `memory`, and **no** `accounts` or `memory` key.
+
+**Streams.** Every SSE stream a device opens (`/events/stream`, `/messages/stream`, `/alerts/stream`,
+`/agents/{agent}/messages/stream`, `.../activity/stream`, `.../runs/stream`, and an `ag-ui` run) is tied to its token.
+On revocation, that device's streams end with `event: error` / `{"error": "token revoked"}` (an `ag-ui` run ends with
+a `RUN_ERROR` and its run is cancelled) within a second, and **only** that device's: other devices' and the
+operator's streams, and running jobs, continue.
+
+## 7. Discovery
+
+A scanner can tell a mesh office from an h-agent one with `GET /capabilities` (`backend: "mesh"`). `pair_mock.py`
+reproduces this shape for client development:
+
+```sh
+python h-app/tools/pair_mock.py --scenario ok        # ok | expired | used | throttled
+```
+
+It prints the QR JSON, serves `POST /api/v1/pair` and `GET /capabilities` on a self-signed loopback certificate
+(needs the `openssl` CLI) and keeps nothing.

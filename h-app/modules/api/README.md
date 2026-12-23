@@ -291,7 +291,7 @@ validated by FastAPI.
 
 ## Authentication: office-wide token and cooperation tokens
 
-Two kinds of bearer token are accepted (`authorize` in `server.py`):
+Three kinds of bearer token are accepted (`authorize` in `server.py`):
 
 - **`API_TOKEN`** (office-wide): full power over every route, including
   `Command`, `StartAgent` and any `as`. Whoever holds it can paste into any
@@ -304,6 +304,9 @@ Two kinds of bearer token are accepted (`authorize` in `server.py`):
   stores only the SHA-256 of the secret in the `coop-tokens` hash
   (`token-id -> {participant, sha256, kinds, created_ts, revoked}`); the full
   token is shown once at grant time.
+- **Paired-device token** (QR pairing, `lib/device_pairing.py`, `docs/pairing.md`): one opaque token per
+  phone or desktop client, minted once by the unauthenticated `POST /api/v1/pair` and stored only as a SHA-256
+  digest in Redis. It is revocable per device, survives an `API_TOKEN` rotation, and has the narrower scope below.
 
 A cooperation token may do exactly this, everything else is `403`:
 
@@ -319,6 +322,22 @@ activity, contexts, `/alerts`, `/restdoc`, `/docs`, `/redoc`, `/openapi.json`,
 `/health`, and any non-`Message` kind (`Command`, `StartAgent`, `StopAgent`,
 `PauseAgent`, `ResumeAgent`, `Attachment`, ...).
 
+### Paired devices (`POST /api/v1/pair`)
+
+`POST /api/v1/pair` is the one route that needs no token: a one-time 10-character code (issued on the host over the
+local `api-pair.sock`) is the credential. It answers `201` + `Cache-Control: no-store` with `{device_id, name,
+token}` or the `{"error": {"code", "message"}}` shapes `400 invalid_request`, `401 invalid_code`,
+`410 code_spent`, `429 pairing_throttled`, `503 pairing_unavailable`. Pairing needs TLS (`API_TLS_CERT` /
+`API_TLS_KEY`); without it the route is `503`. The full contract (QR payload, invitation rules, throttle,
+control socket) is `docs/pairing.md`.
+
+A device token may call the routes in `_DEVICE_ROUTES` (server.py) and, on `POST /agents/{agent}/envelopes`, only
+`Message`, `AddTicket` and `Attachment` to a concrete agent and `PauseAgent` / `ResumeAgent` to `host`; everything
+else is `403` before any handler runs: hiring and retiring, `StartAgent` / `StopAgent`, a broadcast, `as`,
+`/providers`, `/coops`, `/offices`, `/audit`, `POST /documents`, the memory writes and deletes, and `/dead`.
+`GET /capabilities` answers `role: "device"` with `DEVICE_OFFICE_GRANTS` and **no** `accounts` or `memory`.
+Revoking a device ends its open SSE streams (`event: error`, `token revoked`) and only its.
+
 ### `GET /whoami`
 
 Lets a caller check a token (and the participant it is meant for) before the
@@ -330,7 +349,8 @@ first send. Accepted for a cooperation token and for the office-wide
 ```
 
 `participant` is the participant bound to the presented token (`null` for the
-office-wide token, which is bound to none; its `kinds` is `["*"]`). `api` is the
+office-wide token, which is bound to none; its `kinds` is `["*"]`). A paired device's answer adds
+`kind: "device"`, `device_id` and `device_name` (and `kinds` is its envelope kinds); the other shapes are unchanged. `api` is the
 version of this response. A refusal is `401` with a JSON body that has the usual
 human `detail` and a top-level machine-readable `reason`:
 

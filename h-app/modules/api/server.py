@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -66,6 +67,18 @@ from lib import audit as audit_store
 from lib.coop_tokens import TOKEN_PREFIX as COOP_TOKEN_PREFIX
 from lib.coop_tokens import diagnose as diagnose_coop_token
 from lib.coop_tokens import verify as verify_coop_token
+from lib.device_pairing import (
+    PAIR_PATH,
+    MAX_BODY_BYTES as PAIR_MAX_BODY_BYTES,
+    DeviceStore,
+    PairedDevice,
+    PairingError,
+    PairingManager,
+    invalid_request as pair_invalid_request,
+    leaf_cert_sha256,
+    parse_pair_request,
+    unavailable as pair_unavailable,
+)
 
 DEFAULT_ENVELOPE_MAX_BYTES = 1_048_576
 # Comfortably under both clients/telegram/bot.py's 90s idle-read timeout and
@@ -135,6 +148,33 @@ _HIRE_KEYS = frozenset({"name", "cli", "port_type", "provider", "profile", "mode
 _COOP_POST_RE = re.compile(r"^/agents/([^/]+)/envelopes$")
 _COOP_READ_RE = re.compile(r"^/agents/([^/]+)/messages(?:/stream)?$")
 WHOAMI_PATH = "/whoami"
+# What a paired device (lib/device_pairing.py) may call: method and a full-match path pattern. Everything
+# else is 403 before any handler runs. A device is a person's phone, not the operator: it never hires or
+# retires, never reaches providers, cooperations, offices, the audit, the dead letters or the memory
+# writes. Envelopes are further limited in `_enforce_device_post`.
+_A = r"[^/]+"
+_DEVICE_ROUTES = tuple(
+    (method, re.compile(pattern))
+    for method, patterns in {
+        "GET": (
+            r"/health", r"/whoami", r"/capabilities", r"/agents", rf"/agents/{_A}", r"/messages", r"/messages/stream",
+            rf"/agents/{_A}/messages", rf"/agents/{_A}/messages/stream", r"/events/stream", rf"/deliveries/{_A}",
+            r"/board", rf"/agents/{_A}/board", r"/alerts", r"/alerts/stream", r"/usage", rf"/agents/{_A}/usage",
+            rf"/agents/{_A}/activity", rf"/agents/{_A}/activity/stream", rf"/agents/{_A}/runs/stream",
+            rf"/agents/{_A}/contexts", rf"/agents/{_A}/contexts/{_A}", r"/documents", rf"/documents/{_A}",
+            rf"/documents/{_A}/raw", rf"/agents/{_A}/memory/search", r"/memory/search",
+        ),
+        "POST": (
+            rf"/agents/{_A}/board", rf"/agents/{_A}/runs/{_A}/cancel", rf"/agents/{_A}/ag-ui", rf"/agents/{_A}/envelopes",
+        ),
+        "PATCH": (rf"/agents/{_A}/board/{_A}",),
+        "DELETE": (rf"/agents/{_A}/board/{_A}", rf"/agents/{_A}/contexts/{_A}"),
+    }.items()
+    for pattern in patterns
+)
+DEVICE_KINDS = capabilities.DEVICE_KINDS
+# A device may pause or resume an agent (the lifecycle door `host`), never start or stop one.
+DEVICE_LIFECYCLE_KINDS = frozenset({"PauseAgent", "ResumeAgent"})
 CAPABILITIES_PATH = "/capabilities"
 WHOAMI_API_VERSION = 1
 # GET .../memory/search and the memory writes wait for the indexer's one encoder; the capabilities
@@ -1036,6 +1076,29 @@ def _check_replay_cursor(client: Any, key: str, cursor: str | None) -> None:
         )
 
 
+class _StreamGuard:
+    """Per-stream revocation check for a paired device: `revoked` is an in-memory flag looked at on
+    every pass (a revocation closes THAT device's streams at once), and `recheck` asks Redis about the
+    token every `interval` seconds (a revocation made by another process)."""
+
+    def __init__(self, revoked: Any, recheck: Any, interval: float | None = None) -> None:
+        self._revoked, self._recheck = revoked, recheck
+        self._interval = COOP_STREAM_RECHECK_INTERVAL_S if interval is None else interval
+        self._last = time.monotonic()
+
+    async def still_valid(self) -> bool:
+        if self._revoked():
+            return False
+        now = time.monotonic()
+        if now - self._last >= self._interval:
+            self._last = now
+            try:
+                return bool(await asyncio.to_thread(self._recheck))
+            except Exception:
+                return False  # storage failure fails closed
+        return True
+
+
 async def _stream_response(
     request: Request,
     client: Any,
@@ -1052,6 +1115,7 @@ async def _stream_response(
     cursor = after if after is not None else header_last_id
     # One XRANGE: keep it off the event loop, like every other Redis read of a stream.
     await asyncio.to_thread(_check_replay_cursor, client, key, cursor)
+    guard = getattr(request.state, "stream_guard", None)
 
     async def event_generator():
         nonlocal cursor
@@ -1059,6 +1123,9 @@ async def _stream_response(
         last_checked = last_sent
         while True:
             if await request.is_disconnected():
+                break
+            if guard is not None and not await guard.still_valid():
+                yield 'event: error\ndata: {"error": "token revoked"}\n\n'
                 break
             if still_authorized is not None and time.monotonic() - last_checked >= COOP_STREAM_RECHECK_INTERVAL_S:
                 last_checked = time.monotonic()
@@ -1137,6 +1204,45 @@ def _authorize_coop_route(request: Request, principal: dict[str, Any]) -> None:
             raise HTTPException(status_code=404, detail="invalid client agent")
         return
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="not permitted for a cooperation token")
+
+
+def _authorize_device_route(request: Request) -> None:
+    """A paired device reaches only the routes in `_DEVICE_ROUTES`; everything else is 403 before any handler."""
+    path = request.url.path
+    if any(method == request.method and pattern.fullmatch(path) for method, pattern in _DEVICE_ROUTES):
+        return
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="not permitted for a paired device")
+
+
+def _enforce_device_post(client: Any, settings: "ApiSettings", local_agent: str, envelope: dict[str, Any]) -> None:
+    """Rules a paired device's envelope must satisfy, all 403. Runs before anything is written.
+
+    Kinds: Message, AddTicket and Attachment to a concrete agent; PauseAgent and ResumeAgent to `host`
+    only. Never a broadcast, StartAgent/StopAgent, a message to `api`/`relay`, or `as` another participant.
+    """
+    def deny(detail: str) -> None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+    if any(name in envelope for name in ("as", "kid", "sig")):
+        deny("a paired device cannot post as another participant")
+    if "text" in envelope and set(envelope) <= {"text"}:
+        kind = "Message"
+    else:
+        kind = envelope.get("kind")
+    if not isinstance(kind, str) or kind not in DEVICE_KINDS:
+        deny("envelope kind not permitted for a paired device")
+    if kind in DEVICE_LIFECYCLE_KINDS:
+        if local_agent != "host":
+            deny("pause and resume are addressed to host")
+        return
+    if local_agent in COOP_FORBIDDEN_DESTINATIONS or local_agent == "relay":
+        deny("destination not permitted for a paired device")
+    try:
+        destination_type = port_type(client, pod=settings.pod, tenant=settings.tenant, agent=local_agent)
+    except (KeyError, TypeError):
+        destination_type = None
+    if destination_type in COOP_FORBIDDEN_DESTINATION_TYPES:
+        deny("destination not permitted for a paired device")
 
 
 def _enforce_coop_post(client: Any, settings: "ApiSettings", coop: dict[str, Any], local_agent: str, envelope: dict[str, Any]) -> None:
@@ -1321,12 +1427,32 @@ def _clean_feed_message(message: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _listener_cert_sha256(settings: "ApiSettings") -> str | None:
+    """The leaf certificate hash of this listener, or None when it has none (plaintext) or it is unusable.
+
+    Pairing needs a certificate the client can pin; an unreadable one disables pairing (the listener still
+    serves) rather than pairing against a hash nobody can check.
+    """
+    if not (settings.api_tls_cert and settings.api_tls_key):
+        return None
+    try:
+        return leaf_cert_sha256(settings.api_tls_cert)
+    except ValueError as exc:
+        logging.getLogger("api").error("device pairing disabled: %s", exc)
+        return None
+
+
 def create_app(
     *, settings: ApiSettings | None = None, redis_client: Any = None, memory_socket: str | Path | None = None,
+    pairing: PairingManager | None = None,
 ) -> FastAPI:
     settings = settings or ApiSettings.from_env()
     settings.validate()
     client = redis_client or redis.Redis.from_url(settings.redis_url)
+    device_store = DeviceStore(client, settings.pod, settings.tenant)
+    if pairing is None:
+        pairing = PairingManager(device_store, cert_sha256=_listener_cert_sha256(settings))
+    device_store = pairing.store
     bearer = HTTPBearer(auto_error=False)
 
     def authorize(
@@ -1334,6 +1460,10 @@ def create_app(
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> None:
         request.state.coop = None
+        request.state.device = None
+        request.state.stream_guard = None
+        if request.method == "POST" and request.url.path == PAIR_PATH:
+            return  # the one unauthenticated route: the code in the body is the credential
         whoami = request.method == "GET" and request.url.path == WHOAMI_PATH
         # /capabilities answers a bad cooperation token with the same reasoned 401 as /whoami.
         whoami = whoami or (request.method == "GET" and request.url.path == CAPABILITIES_PATH)
@@ -1352,7 +1482,19 @@ def create_app(
         if hmac.compare_digest(credentials.credentials, settings.api_token):
             return  # the office-wide token keeps full power
         if not credentials.credentials.startswith(f"{COOP_TOKEN_PREFIX}."):
-            raise unauthorized("unknown_token")
+            token = credentials.credentials
+            try:
+                device = device_store.authenticate(token)
+            except Exception:
+                device = None  # storage failure fails closed
+            if device is None:
+                raise unauthorized("unknown_token")
+            request.state.device = device
+            request.state.stream_guard = _StreamGuard(
+                lambda: pairing.is_revoked(device.device_id), lambda: device_store.authenticate(token) is not None,
+            )
+            _authorize_device_route(request)
+            return
         try:
             principal = verify_coop_token(
                 client, settings.pod, settings.tenant, credentials.credentials
@@ -1381,6 +1523,7 @@ def create_app(
     )
     app.state.redis = client
     app.state.settings = settings
+    app.state.pairing = pairing
     app.add_exception_handler(ReasonedHTTPException, _reasoned_http_exception_handler)
     # The memory indexer's socket (`$H_MESH_RUN_DIR/memory.sock`). Only the operator token ever reaches
     # code that uses it: a cooperation token is refused before any handler runs.
@@ -1459,23 +1602,51 @@ def create_app(
         causes neither the listing nor the probe.
         """
         coop, participant, kinds = _caller(request)
+        device = getattr(request.state, "device", None)
+        # A paired device sees neither the host's account inventory nor the memory probe (operator only).
+        operator = coop is None and device is None
         return capabilities.capabilities_response(
-            pod=settings.pod, tenant=settings.tenant, coop=coop, participant=participant, kinds=kinds,
+            pod=settings.pod, tenant=settings.tenant, coop=coop, participant=participant,
+            kinds=list(DEVICE_KINDS) if device is not None else kinds, device=device is not None,
             prompt_bytes=AGUI_MAX_PROMPT_BYTES, envelope_bytes=DEFAULT_ENVELOPE_MAX_BYTES,
             attachment_bytes=ATTACHMENT_MAX_BYTES, document_bytes=ATTACHMENT_MAX_BYTES,
-            accounts=_discover_accounts(capabilities.ACCOUNT_CLIS) if coop is None else None,
-            memory_available=memory_probe.ping() if coop is None else None,
+            accounts=_discover_accounts(capabilities.ACCOUNT_CLIS) if operator else None,
+            memory_available=memory_probe.ping() if operator else None,
         )
 
-    @app.get(WHOAMI_PATH, response_model=schemas.WhoamiResponse)
+    @app.get(WHOAMI_PATH, response_model=schemas.WhoamiResponse, response_model_exclude_unset=True)
     def whoami(request: Request) -> dict[str, Any]:
         _, participant, kinds = _caller(request)
-        return {
-            "office": f"{settings.pod}/{settings.tenant}",
-            "participant": participant,
-            "kinds": kinds,
-            "api": WHOAMI_API_VERSION,
-        }
+        office = f"{settings.pod}/{settings.tenant}"
+        device: PairedDevice | None = getattr(request.state, "device", None)
+        if device is not None:
+            # Additive: an operator or cooperation token's answer keeps its exact shape.
+            return {
+                "office": office, "participant": None, "kinds": list(DEVICE_KINDS), "api": WHOAMI_API_VERSION,
+                "kind": "device", "device_id": device.device_id, "device_name": device.name,
+            }
+        return {"office": office, "participant": participant, "kinds": kinds, "api": WHOAMI_API_VERSION}
+
+    @app.post(PAIR_PATH, include_in_schema=False, status_code=status.HTTP_201_CREATED)
+    async def pair_device(request: Request) -> JSONResponse:
+        """Redeem a pairing code for a per-device token (unauthenticated; docs/pairing.md)."""
+        headers = {"Cache-Control": "no-store"}
+        try:
+            if not pairing.enabled:
+                raise pair_unavailable()
+            declared = request.headers.get("content-length")
+            if declared is not None and (not declared.isdigit() or int(declared) > PAIR_MAX_BODY_BYTES):
+                raise pair_invalid_request("request body is larger than 1024 bytes")
+            body = b""
+            async for chunk in request.stream():
+                body += chunk
+                if len(body) > PAIR_MAX_BODY_BYTES:
+                    raise pair_invalid_request("request body is larger than 1024 bytes")
+            code, name = parse_pair_request(request.headers.get("content-type"), body)
+            result = await asyncio.to_thread(pairing.claim, code, name)
+        except PairingError as exc:
+            return JSONResponse(exc.body(), status_code=exc.status, headers=headers)
+        return JSONResponse(result, status_code=status.HTTP_201_CREATED, headers=headers)
 
     def _agent_setting(agent: str, resource: str) -> str | None:
         try:
@@ -1939,6 +2110,7 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
 
         translator = AgUiEventTranslator(parsed.thread_id, parsed.run_id, agent)
+        guard = getattr(request.state, "stream_guard", None)
 
         def _request_cancel() -> None:
             try:
@@ -2020,6 +2192,11 @@ def create_app(
 
                 while not translator.finished:
                     if await request.is_disconnected():
+                        break
+                    if guard is not None and not await guard.still_valid():
+                        await asyncio.to_thread(_request_cancel)
+                        for ev in translator.error_events("token revoked", "token_revoked"):
+                            yield format_agui_sse(ev)
                         break
                     try:
                         entries, last_id = await asyncio.to_thread(
@@ -2239,8 +2416,11 @@ def create_app(
                     detail=detail,
                 ) from exc
             raise HTTPException(status_code=404, detail="invalid agent") from exc
+        device: PairedDevice | None = getattr(request.state, "device", None)
         if coop is not None:
             _enforce_coop_post(client, settings, coop, local_agent, envelope)
+        if device is not None:
+            _enforce_device_post(client, settings, local_agent, envelope)
         if local_agent != "all":
             if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=local_agent):
                 raise HTTPException(status_code=404, detail="unknown agent")
@@ -2305,7 +2485,12 @@ def create_app(
                 )
         reservation = None
         if idempotency_key is not None:
-            principal = f"coop:{coop['participant']}" if coop is not None else f"operator:{source}"
+            if coop is not None:
+                principal = f"coop:{coop['participant']}"
+            elif device is not None:
+                principal = f"device:{device.device_id}"
+            else:
+                principal = f"operator:{source}"
             reservation = (
                 idempotency.redis_key(settings.pod, settings.tenant, principal, idempotency_key),
                 idempotency.fingerprint(destination=local_agent, source=source, kind=kind, payload=payload),

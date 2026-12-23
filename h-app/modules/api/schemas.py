@@ -58,10 +58,13 @@ class WhoamiResponse(BaseModel):
     participant: str | None = Field(description="the participant a cooperation token is bound to; null for the office-wide token")
     kinds: list[str] = Field(description="envelope kinds the caller may post; `[\"*\"]` for the office-wide token")
     api: int
+    kind: Literal["device"] | None = Field(default=None, description="present only for a paired device token")
+    device_id: str | None = Field(default=None, description="a paired device's id (16 lowercase hex); device tokens only")
+    device_name: str | None = Field(default=None, description="a paired device's name; device tokens only")
 
 
 class CapabilitiesCaller(BaseModel):
-    role: Literal["operator", "coop"]
+    role: Literal["operator", "coop", "device"]
     participant: str | None = Field(description="the bound participant for a cooperation token, else null")
     kinds: list[str] = Field(description="envelope kinds the caller may post; `[\"*\"]` for the office-wide token")
 
