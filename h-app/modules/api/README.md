@@ -76,15 +76,17 @@ context-memory (`headless` or `openshell`) agent by calling
 returning `{"agent": "...", "context": "...", "removed": <keys removed>}`
 (idempotent: `removed: 0` when nothing was stored). Uses the same auth and
 scope rules as `GET /agents/{agent}/contexts` (requires the office-wide
-`API_TOKEN`; cooperation tokens receive `403`, unknown or non-memory agents
+`API_TOKEN` or a paired-device token; cooperation tokens receive `403`, unknown or non-memory agents
 receive `404`, and malformed or over-length (>62 chars) context names receive
 `400`).
 
-## Long-term vector memory (operator only)
+## Long-term vector memory (operator; read-only search for paired devices)
 
 The office's shared memory indexer (`services/memory_indexer.py`, over the Unix
-socket `$H_MESH_RUN_DIR/memory.sock`) is exposed through five routes. All of them
-require the office-wide `API_TOKEN`: a cooperation token gets `403` before any
+socket `$H_MESH_RUN_DIR/memory.sock`) is exposed through five routes. The two `GET .../memory/search`
+routes also work with a paired-device token (read only); `POST /memory` and both `DELETE` routes are
+operator-only (`403` for a device). All of them require the office-wide `API_TOKEN` or, for search, a
+paired-device token: a cooperation token gets `403` before any
 handler runs, so it never reaches the socket or the memory keys, and it never
 sees the `memory` grant or `memory` key of `GET /capabilities`.
 
@@ -127,7 +129,8 @@ The routes below are for the office-wide `API_TOKEN`; cooperation tokens receive
 except `GET /capabilities`, which a cooperation token may also call (see
 "Authentication" below). A paired-device token (`docs/pairing.md` section 6) reaches only the subset in
 `_DEVICE_ROUTES` (server.py): among these, `/agents`, `/agents/{agent}`, `/alerts`, `/alerts/stream`, the feeds and
-streams, the board, contexts, `/usage`, `/deliveries/{stream_id}` and the documents. Hiring and retiring, providers, coops,
+streams, the board (reads and writes), contexts, `/usage`, `/deliveries/{stream_id}` and document **reads** (`GET /documents`,
+`/documents/{ref}`, `/documents/{ref}/raw`). `POST /documents`, hiring and retiring, providers, coops,
 offices, audit, dead letters and memory writes stay operator-only (`403` for a device).
 
 - `GET /agents` keeps `{"agents": [...]}` and adds `"agent_details"`: one
@@ -203,7 +206,7 @@ offices, audit, dead letters and memory writes stay operator-only (`403` for a d
 
 ### Contexts, providers, deliveries, dead letters, usage
 
-Operator token (cooperation tokens receive `403`; a paired device may only read `GET /agents/{agent}/contexts`, delete a context, and read `GET /deliveries/{stream_id}` and `GET /usage`, while `/providers`, dead letters and the rest below are operator-only):
+Operator token (cooperation tokens receive `403`; a paired device may only call `GET /agents/{agent}/contexts`, `GET` and `DELETE /agents/{agent}/contexts/{context}`, `GET /deliveries/{stream_id}`, `GET /usage` and `GET /agents/{agent}/usage`, while `/providers`, dead letters and the rest below are operator-only):
 
 - `GET /agents/{agent}/contexts` returns `{agent, contexts, context_details}`.
   `contexts` is unchanged (names, sorted); `context_details` has one
@@ -254,7 +257,8 @@ only of bad entries there can repeat.
 
 ### Live runs and the unified event stream
 
-Operator token only (cooperation tokens receive `403`):
+Operator token or paired-device token (cooperation tokens receive `403`): a device may open `GET /agents/{agent}/runs/stream`,
+`POST /agents/{agent}/runs/{run_id}/cancel` and `GET /events/stream`.
 
 - `GET /agents/{agent}/runs/stream?after=&stream_id=` is SSE (`event: run`) of a
   headless or openshell agent's live run events (`modules/headless/README.md`
@@ -659,7 +663,7 @@ HTTP/SSE adapter at `POST /agents/{agent}/ag-ui` so headless and openshell h-mes
 directly into OpenBot, CopilotKit, and any AG-UI 1.0 client without extra
 packages.
 
-- **Auth & eligibility:** operator token only (`403` for `coop.*` tokens),
+- **Auth & eligibility:** operator token or paired-device token (`403` for `coop.*` tokens),
   enrolled agent (`404` otherwise), and `port_type` of `headless` or `openshell` (`400` for
   `tmux`, `api`, or `host`).
 - **Input validation & server-managed history scope (`400` before any envelope
@@ -738,8 +742,11 @@ curl -N -X POST \
 
 ## Wave 3 REST routes (`/documents`, `/coops`, `/offices`, task board writes)
 
-All Wave 3 routes (`modules/api/wave3.py`) are **operator-only** (`403 Forbidden`
-for any `coop.*` token), perform **zero outbound network calls**, reject lone
+All Wave 3 routes (`modules/api/wave3.py`) are operator-only (`403 Forbidden`
+for any `coop.*` token) except the ones a paired device may use (`docs/pairing.md` section 6): `GET /documents`,
+`/documents/{ref}` and `/documents/{ref}/raw`, and the task-board reads and writes (`GET /board`,
+`GET`/`POST /agents/{agent}/board`, `PATCH`/`DELETE /agents/{agent}/board/{ticket}`). `POST /documents`, `/coops` and
+`/offices` are operator-only for a device too (`403`). They perform **zero outbound network calls**, reject lone
 UTF-16 surrogates before any Redis write, tolerate malformed existing Redis
 entries on list reads, and advertise typed Pydantic OpenAPI 3.1 models in
 `modules/api/schemas.py`.
