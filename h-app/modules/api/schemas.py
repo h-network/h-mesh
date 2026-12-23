@@ -267,13 +267,13 @@ class ClusterSummary(_Open):
     name: str
     source: Literal["env", "registry"] = Field(description="`env`: the default gateway from OPENSHELL_GATEWAY_*; `registry`: registered with `POST /clusters`")
     endpoint: str | None = None
-    tls_mode: Literal["mtls", "tls", "plaintext-loopback", "plaintext"] | None = Field(default=None, description="`plaintext` only for a legacy env-backed default that is neither TLS nor loopback")
+    tls_mode: Literal["mtls", "tls", "plaintext-loopback"] | None = None
     has_bearer_token: bool | None = Field(default=None, description="whether the token variable is set on this host; the value is never shown")
     image: str | None = None
     has_policy: bool | None = None
     description: str | None = None
     agent_count: int | None = Field(default=None, description="enrolled openshell agents bound to this cluster")
-    valid: bool | None = Field(default=None, description="present (false) only for a stored row that cannot be used; `error` says why and `DELETE /clusters/{name}` clears it")
+    valid: bool | None = Field(default=None, description="present (false) only for a cluster that cannot be used; `error` says why. `DELETE /clusters/{name}` clears a registry row; an env-backed `default` is fixed in the environment")
     error: str | None = Field(default=None, description="why a stored row is unusable; present only with `valid: false`")
 
 

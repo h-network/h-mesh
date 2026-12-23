@@ -47,11 +47,24 @@ sandbox base image configured via `OPENSHELL_SANDBOX_IMAGE` MUST have:
   `[::1]:17670`), never a URL: the gRPC SDK cannot resolve a `http://` or
   `https://` scheme (`errors resolving https://...`), so the client refuses one
   with a clear message before dialling.
-- Optional mTLS and bearer authentication:
+- TLS and bearer authentication:
   - `OPENSHELL_GATEWAY_TLS_CA`
   - `OPENSHELL_GATEWAY_TLS_CERT`
   - `OPENSHELL_GATEWAY_TLS_KEY`
   - `OPENSHELL_GATEWAY_BEARER_TOKEN`
+
+  The default gateway is held to the **same fail-closed policy as a registered
+  cluster** (below): plaintext gRPC only for the literal loopback hosts
+  `127.0.0.1`, `localhost` and `::1`; any other endpoint requires
+  `OPENSHELL_GATEWAY_TLS_CA`; `OPENSHELL_GATEWAY_TLS_CERT` and `_KEY` are set
+  together (mTLS); every TLS path is absolute, normalized and a regular file
+  reached without a symlink, and the key has no group/other permission bits
+  (`chmod 600`). `OpenShellClient` refuses to build a channel otherwise
+  (`OpenShellUnavailable`), so a remote gateway is never reached in
+  plaintext, and `GET /clusters` lists such a default as `valid: false` with
+  the reason. An empty TLS variable counts as unset. (Upgrade note: an office
+  that pointed a non-loopback endpoint at a plaintext gateway, used relative
+  TLS paths or a group-readable key must fix the environment.)
 
 **Exposing an OpenShell v0.1.12 gateway over a LAN or any remote link (mTLS):**
 the gateway certificate must name the address clients dial. Start the gateway

@@ -127,6 +127,14 @@ class ClusterEntry:
 
 # --- field validation -------------------------------------------------------------------------------------------
 
+def _utf8(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
 def _printable(value: str) -> bool:
     return all(32 <= ord(c) < 127 for c in value)
 
@@ -178,6 +186,10 @@ def _path(field: str, value: object) -> str:
         raise ClusterError("invalid", f"{field} must be a non-empty absolute path")
     if len(value) > MAX_PATH or any(ord(c) < 32 or ord(c) == 127 for c in value):
         raise ClusterError("invalid", f"{field} must be a path without control characters")
+    try:
+        value.encode("utf-8")
+    except UnicodeError:  # a lone surrogate (JSON "\ud800") has no file-system spelling
+        raise ClusterError("invalid", f"{field} must be valid UTF-8 text") from None
     if not os.path.isabs(value) or os.path.normpath(value) != value or value == "/":
         raise ClusterError("invalid", f"{field} must be an absolute, normalized path to a file")
     return value
@@ -188,7 +200,7 @@ def _parse_policy(raw: str | None) -> dict[str, object]:
 
     try:
         return parse_policy_json(raw)
-    except ValueError as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise ClusterError("invalid", f"policy_json: {exc}") from None
 
 
@@ -225,8 +237,11 @@ def parse_record(name: str, data: object) -> ClusterConfig:
         values["image"] = image
     policy = data.get("policy_json")
     if policy is not None:
-        if not isinstance(policy, str) or len(policy) > MAX_POLICY_JSON or any(ord(c) < 32 and c not in "\n\r\t" for c in policy):
-            raise ClusterError("invalid", "policy_json must be a JSON object given as a string")
+        if (
+            not isinstance(policy, str) or len(policy) > MAX_POLICY_JSON
+            or any(ord(c) < 32 and c not in "\n\r\t" for c in policy) or not _utf8(policy)
+        ):
+            raise ClusterError("invalid", "policy_json must be a JSON object given as a string of valid UTF-8 text")
         _parse_policy(policy)
         values["policy_json"] = policy
     description = data.get("description")
@@ -259,8 +274,9 @@ def check_file(field: str, path: str, *, private: bool = False) -> None:
             os.close(fd)
             fd = child
         file_fd = os.open(leaf, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    except OSError as exc:
-        raise ClusterError("invalid", f"{field} is not readable without following a symlink ({exc.strerror or 'error'})") from None
+    except (OSError, UnicodeError, ValueError) as exc:
+        reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else "error"
+        raise ClusterError("invalid", f"{field} is not readable without following a symlink ({reason})") from None
     finally:
         os.close(fd)
     try:
@@ -279,6 +295,34 @@ def verify_files(config: ClusterConfig) -> None:
         value = getattr(config, field)
         if value is not None:
             check_file(field, value, private=(field == "tls_key"))
+
+
+def gateway_config(name: str, endpoint: object, environ: Mapping[str, str] | None = None) -> ClusterConfig:
+    """The env-backed gateway as a ClusterConfig, under exactly the rules of a registered cluster.
+
+    `endpoint` is bare `host:port`; the TLS files come from ``OPENSHELL_GATEWAY_TLS_CA`` / ``_CERT`` / ``_KEY``
+    (an empty value is unset). Plaintext is for literal loopback only, anything else needs the CA, and the client
+    pair comes together. The files themselves are checked by :func:`verify_files`. Raises :class:`ClusterError`.
+    """
+    env = environ if environ is not None else os.environ
+    values: dict[str, object] = {"name": name, "endpoint": normalize_endpoint(endpoint)}
+    for field, variable in zip(_PATH_FIELDS, ("CA", "CERT", "KEY")):
+        raw = (env.get(f"OPENSHELL_GATEWAY_TLS_{variable}") or "").strip()
+        if raw:
+            values[field] = _path(f"OPENSHELL_GATEWAY_TLS_{variable}", raw)
+    if (values.get("tls_cert") is None) != (values.get("tls_key") is None):
+        raise ClusterError("invalid", "OPENSHELL_GATEWAY_TLS_CERT and OPENSHELL_GATEWAY_TLS_KEY must be set together (mTLS), or neither")
+    config = ClusterConfig(**values)
+    if not config.loopback and not config.tls_ca:
+        raise ClusterError("invalid", "a non-loopback OPENSHELL_GATEWAY_ENDPOINT requires TLS: set OPENSHELL_GATEWAY_TLS_CA (and _CERT + _KEY for mTLS)")
+    return config
+
+
+def default_config(environ: Mapping[str, str] | None = None) -> ClusterConfig | None:
+    """The env-backed `default` gateway, or None when `OPENSHELL_GATEWAY_ENDPOINT` is not set. ClusterError if unusable."""
+    env = environ if environ is not None else os.environ
+    raw = (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip()
+    return gateway_config(DEFAULT_CLUSTER, raw, env) if raw else None
 
 
 def bearer_token(config: ClusterConfig, environ: Mapping[str, str] | None = None) -> str | None:
@@ -442,27 +486,31 @@ def cluster_summary(config: ClusterConfig, agent_count: int, environ: Mapping[st
 
 
 def default_summary(environ: Mapping[str, str] | None, agent_count: int) -> dict[str, object] | None:
-    """The env-backed `default` gateway, or None when `OPENSHELL_GATEWAY_ENDPOINT` is not set."""
+    """The env-backed `default` gateway, or None when `OPENSHELL_GATEWAY_ENDPOINT` is not set.
+
+    Judged by the same fail-closed rules as a registered cluster (TLS files included): a gateway that cannot be
+    used is `{name, source, endpoint, agent_count, valid: false, error}`, never shown as healthy."""
     env = environ if environ is not None else os.environ
     raw = (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip()
     if not raw:
         return None
     try:
-        endpoint = normalize_endpoint(raw)
-    except ClusterError:
-        endpoint = "(invalid)"  # never echo a malformed value: it may carry credentials
-    cert, key, ca = (env.get(f"OPENSHELL_GATEWAY_TLS_{part}") for part in ("CERT", "KEY", "CA"))
-    if cert and key:
-        mode = "mtls"
-    elif ca or cert or key:
-        mode = "tls"
-    else:
-        mode = "plaintext-loopback" if endpoint != "(invalid)" and split_endpoint(endpoint)[0] in LOOPBACK_HOSTS else "plaintext"
+        config = default_config(env)
+        verify_files(config)
+    except ClusterError as exc:
+        try:
+            endpoint = normalize_endpoint(raw)
+        except ClusterError:
+            endpoint = "(invalid)"  # never echo a malformed value: it may carry credentials
+        return {
+            "name": DEFAULT_CLUSTER, "source": "env", "endpoint": endpoint, "agent_count": agent_count,
+            "valid": False, "error": str(exc),
+        }
     return {
         "name": DEFAULT_CLUSTER,
         "source": "env",
-        "endpoint": endpoint,
-        "tls_mode": mode,
+        "endpoint": config.endpoint,
+        "tls_mode": config.tls_mode,
         "has_bearer_token": bool((env.get("OPENSHELL_GATEWAY_BEARER_TOKEN") or "").strip()),
         "image": (env.get("OPENSHELL_SANDBOX_IMAGE") or "").strip() or None,
         "has_policy": bool((env.get("OPENSHELL_SANDBOX_POLICY_JSON") or "").strip()),

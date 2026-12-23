@@ -218,7 +218,7 @@ offices, audit, dead letters and memory writes stay operator-only (`403` for a d
   the env-backed `default` (`source: "env"`, when `OPENSHELL_GATEWAY_ENDPOINT` is set)
   then each registry row (`source: "registry"`) as `{name, source, endpoint, tls_mode,
   has_bearer_token, image, has_policy, description, agent_count}`; a row that fails
-  validation is `{name, source, valid: false, error}` (the response model drops unset
+  validation (or an env `default` that is plaintext to a non-loopback host, half an mTLS pair, or has a bad TLS file / group-readable key) is `{name, source, valid: false, error}` (the response model drops unset
   fields, so a good row never carries `valid`/`error`). `POST {name, endpoint, tls_ca?,
   tls_cert?, tls_key?, bearer_token_env?, image?, policy_json?, description?}` answers
   `201`; `400` for anything `lib/openshell_clusters.parse_record` / `check_file` refuses

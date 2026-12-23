@@ -420,7 +420,11 @@ can end differently: `GET /deliveries/{stream_id}` reports `partial`, and
   `OPENSHELL_GATEWAY_ENDPOINT` is set) and every registered cluster (`source: "registry"`) as
   `{name, source, endpoint, tls_mode, has_bearer_token, image, has_policy, description, agent_count}`;
   `tls_mode` is `mtls`, `tls` or `plaintext-loopback`. A stored row that no longer validates is listed as
-  `{name, source, valid: false, error}` and can be cleared with `DELETE`. Nothing secret is ever shown, and
+  `{name, source, valid: false, error}` and can be cleared with `DELETE`; an env-backed `default`
+  that breaks the same rules (a non-loopback endpoint without `OPENSHELL_GATEWAY_TLS_CA`, half an
+  mTLS pair, a bad TLS file or a group-readable key) is listed `valid: false` with the reason and is
+  fixed in the environment. The default is held to the same fail-closed TLS policy as a registered
+  cluster: no plaintext connection to a non-loopback gateway, ever. Nothing secret is ever shown, and
   nothing secret is ever stored: a cluster holds the host **paths** of its TLS files and the **name** of
   the environment variable that carries its bearer token. `POST /clusters`
   `{name, endpoint, tls_ca?, tls_cert?, tls_key?, bearer_token_env?, image?, policy_json?, description?}`

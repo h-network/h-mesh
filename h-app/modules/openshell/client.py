@@ -34,7 +34,9 @@ from openshell import ExecChunk, ExecResult, SandboxClient, SandboxError, Sandbo
 # object already carries.
 from openshell._proto import datamodel_pb2, openshell_pb2, sandbox_pb2
 
-from lib.openshell_clusters import ClusterConfig, ClusterError, bearer_token, verify_files
+from lib.openshell_clusters import (
+    DEFAULT_CLUSTER, ClusterConfig, ClusterError, bearer_token, gateway_config, verify_files,
+)
 
 OPENSHELL_GATEWAY_ENDPOINT_ENV = "OPENSHELL_GATEWAY_ENDPOINT"
 # mTLS material, all optional -- the real test gateway requires client-cert
@@ -102,26 +104,6 @@ def _endpoint(explicit: str | None) -> str:
     return endpoint
 
 
-def _tls_from_env() -> TlsConfig | None:
-    """Build TlsConfig from env-supplied paths, or None for a plaintext channel.
-
-    None is a deliberate, valid choice (e.g. a local dev gateway with no
-    TLS at all) -- this only builds a config when at least one of the
-    three paths is actually set, rather than defaulting to `TlsConfig()`
-    (system roots, no client identity) the moment any env var is present.
-    """
-    ca = os.environ.get(OPENSHELL_GATEWAY_TLS_CA_ENV)
-    cert = os.environ.get(OPENSHELL_GATEWAY_TLS_CERT_ENV)
-    key = os.environ.get(OPENSHELL_GATEWAY_TLS_KEY_ENV)
-    if not (ca or cert or key):
-        return None
-    return TlsConfig(
-        ca_path=pathlib.Path(ca) if ca else None,
-        cert_path=pathlib.Path(cert) if cert else None,
-        key_path=pathlib.Path(key) if key else None,
-    )
-
-
 def _takes_workspace(function) -> bool:
     """Whether an SDK call takes the keyword-only ``workspace=`` (openshell >= 0.1).
 
@@ -164,12 +146,7 @@ class OpenShellClient:
             raise ValueError("workspace must be a non-empty string")
         self.workspace = workspace
         self.timeout = timeout
-        self._client = sandbox_client or SandboxClient(
-            _endpoint(endpoint),
-            tls=_tls_from_env(),
-            bearer_token=os.environ.get(OPENSHELL_GATEWAY_BEARER_TOKEN_ENV),
-            timeout=timeout,
-        )
+        self._client = sandbox_client or self._gateway_client(endpoint, timeout)
         # Built lazily from `self._client` in the real case (needs its live
         # grpc channel); accepted directly here so tests can inject a fake
         # without needing a fake that also mimics `SandboxClient._channel`.
@@ -178,6 +155,29 @@ class OpenShellClient:
         # the ids the port passes around address an exec on openshell 0.0.116,
         # the names address it on 0.1.x (see `_exec_target`).
         self._names: dict[str, str] = {}
+
+    @staticmethod
+    def _gateway_client(endpoint: str | None, timeout: float) -> SandboxClient:
+        """The env-backed gateway's SDK client, under the same fail-closed rules as a registered cluster.
+
+        Plaintext only for literal loopback; any other endpoint needs ``OPENSHELL_GATEWAY_TLS_CA`` (and the
+        cert + key together for mTLS), every TLS file an absolute symlink-free regular file and the key
+        private (0600). Anything less is `OpenShellUnavailable` before a channel is built."""
+        try:
+            config = gateway_config(DEFAULT_CLUSTER, _endpoint(endpoint), os.environ)
+            verify_files(config)
+        except ClusterError as exc:
+            raise OpenShellUnavailable(f"OpenShell gateway cannot be used: {exc}") from exc
+        tls = None
+        if config.tls_ca or config.tls_cert or config.tls_key:
+            tls = TlsConfig(
+                ca_path=pathlib.Path(config.tls_ca) if config.tls_ca else None,
+                cert_path=pathlib.Path(config.tls_cert) if config.tls_cert else None,
+                key_path=pathlib.Path(config.tls_key) if config.tls_key else None,
+            )
+        return SandboxClient(
+            config.endpoint, tls=tls, bearer_token=os.environ.get(OPENSHELL_GATEWAY_BEARER_TOKEN_ENV), timeout=timeout,
+        )
 
     @classmethod
     def from_cluster(

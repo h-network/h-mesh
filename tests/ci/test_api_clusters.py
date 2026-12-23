@@ -140,6 +140,37 @@ class ClusterRouteTests(ClusterApiCase):
         self.assertIn(self.call("POST", "/clusters", None)[0], (400, 422))
         self.assertEqual(self.r.hlen(oc.clusters_key(self.pod, self.tenant)), 0)
 
+    def test_a_deeply_nested_policy_is_400_not_500_and_a_stored_one_never_breaks_the_listing(self):
+        deep = '{"a":' + "[" * 8000 + "]" * 8000 + "}"
+        for nested in (deep, '{"a":' + "[" * 20000 + "]" * 20000 + "}"):
+            code, body, _ = self.create(policy_json=nested)
+            self.assertEqual(code, 400, body)
+        self.assertEqual(self.r.hlen(oc.clusters_key(self.pod, self.tenant)), 0)
+        self.assertEqual(self.create()[0], 201)
+        self.r.hset(oc.clusters_key(self.pod, self.tenant), "deep", json.dumps({"endpoint": "127.0.0.1:1", "policy_json": deep}))
+        self.r.hset(oc.clusters_key(self.pod, self.tenant), "deeprow", "[" * 30000 + "]" * 30000)
+        code, body, _ = self.call("GET", "/clusters")
+        self.assertEqual(code, 200)
+        rows = {c["name"]: c for c in body["clusters"]}
+        self.assertEqual(rows["lab"]["endpoint"], "gw.example.com:443")
+        self.assertIs(rows["deep"]["valid"], False)
+        self.assertIs(rows["deeprow"]["valid"], False)
+        self.assertEqual(self.call("DELETE", "/clusters/deep")[0], 200)
+
+    def test_a_lone_surrogate_is_400_not_500_and_the_listing_survives_a_stored_one(self):
+        for field in ("tls_ca", "tls_cert", "tls_key"):
+            with self.subTest(field=field):
+                body = self.body()
+                body[field] = "/etc/h/\ud800.pem"
+                code, _, _ = raw_request(self.app, "POST", "/clusters", token=TOKEN, body=body)
+                self.assertEqual(code, 400)
+        self.assertEqual(self.r.hlen(oc.clusters_key(self.pod, self.tenant)), 0)
+        self.assertEqual(self.create()[0], 201)
+        self.r.hset(oc.clusters_key(self.pod, self.tenant), "bad", json.dumps({**{k: v for k, v in self.body().items() if k != "name"}, "tls_ca": "/x/\ud800"}))
+        code, body, _ = self.call("GET", "/clusters")
+        self.assertEqual(code, 200)
+        self.assertIs({c["name"]: c for c in body["clusters"]}["bad"]["valid"], False)
+
     def test_a_duplicate_name_and_the_limit_are_409(self):
         self.assertEqual(self.create()[0], 201)
         self.assertEqual(self.create(endpoint="other.example.com:443")[0], 409)
@@ -153,7 +184,7 @@ class ClusterRouteTests(ClusterApiCase):
 
     def test_the_default_gateway_is_listed_from_the_environment_and_cannot_be_deleted(self):
         self.assertEqual(self.call("GET", "/clusters")[1], {"clusters": []})
-        env = {"OPENSHELL_GATEWAY_ENDPOINT": "gw.example.com:443", "OPENSHELL_GATEWAY_TLS_CA": "/x/ca",
+        env = {"OPENSHELL_GATEWAY_ENDPOINT": "gw.example.com:443", "OPENSHELL_GATEWAY_TLS_CA": self.ca,
                "OPENSHELL_GATEWAY_BEARER_TOKEN": "env-bearer-value", "OPENSHELL_SANDBOX_IMAGE": "env:1"}
         with patch.dict(os.environ, env):
             self.create()
@@ -164,8 +195,20 @@ class ClusterRouteTests(ClusterApiCase):
             self.assertEqual((default["endpoint"], default["tls_mode"], default["has_bearer_token"], default["image"]),
                              ("gw.example.com:443", "tls", True, "env:1"))
             self.assertNotIn("env-bearer-value", raw.decode())
+            self.assertNotIn(self.ca, raw.decode())
             self.assertEqual(self.call("DELETE", "/clusters/default")[0], 400)
             self.assertEqual(self.call("POST", "/clusters", {"name": "default", "endpoint": "127.0.0.1:1"})[0], 400)
+
+    def test_a_default_gateway_that_would_be_plaintext_to_a_remote_host_is_listed_invalid(self):
+        with patch.dict(os.environ, {"OPENSHELL_GATEWAY_ENDPOINT": "172.16.1.29:17670"}):
+            code, body, _ = self.call("GET", "/clusters")
+        self.assertEqual(code, 200)
+        (default,) = body["clusters"]
+        self.assertEqual((default["name"], default["source"], default["valid"]), ("default", "env", False))
+        self.assertIn("OPENSHELL_GATEWAY_TLS_CA", default["error"])
+        self.assertNotIn("tls_mode", default)
+        with patch.dict(os.environ, {"OPENSHELL_GATEWAY_ENDPOINT": "127.0.0.1:50051"}):
+            self.assertEqual(self.call("GET", "/clusters")[1]["clusters"][0]["tls_mode"], "plaintext-loopback")
 
     def test_agent_counts_include_unbound_agents_on_the_default(self):
         self.create()

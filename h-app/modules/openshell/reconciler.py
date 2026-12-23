@@ -107,6 +107,8 @@ def parse_policy_json(raw: str | None) -> dict[str, object]:
         parsed = json.loads(raw)
     except ValueError as exc:
         raise ValueError(f"OPENSHELL_SANDBOX_POLICY_JSON is not valid JSON: {exc}") from exc
+    except RecursionError:
+        raise ValueError("OPENSHELL_SANDBOX_POLICY_JSON is nested too deeply") from None
     if not isinstance(parsed, dict):
         raise ValueError("OPENSHELL_SANDBOX_POLICY_JSON must be a JSON object")
     unknown = sorted(set(parsed) - ALLOWED_POLICY_KEYS)

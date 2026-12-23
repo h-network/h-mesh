@@ -42,6 +42,8 @@ from modules.openshell.reconciler import OpenShellReconciler, ownership_labels
 from services import daemons
 
 POD = "acme"
+DEEP_JSON = '{"a":' + "[" * 8000 + "]" * 8000 + "}"  # the deepest a 16 KiB policy can be
+DEEPER_JSON = '{"a":' + "[" * 20000 + "]" * 20000 + "}"  # past the parser's recursion limit (RecursionError)
 
 
 def _record(**overrides):
@@ -139,6 +141,42 @@ class RecordTests(unittest.TestCase):
             with self.subTest(field=field, value=repr(bad)[:30]):
                 with self.assertRaises(oc.ClusterError):
                     oc.parse_record("lab", _record(**{field: bad}))
+
+    def test_a_deeply_nested_policy_is_invalid_not_a_crash(self):
+        self.assertLessEqual(len(DEEP_JSON), oc.MAX_POLICY_JSON)
+        for deep in (DEEP_JSON, DEEPER_JSON):
+            with self.assertRaises(oc.ClusterError) as caught:
+                oc.parse_record("lab", _record(policy_json=deep))
+            self.assertEqual(caught.exception.code, "invalid")
+            with self.assertRaises(oc.ClusterError):
+                oc.ClusterConfig(name="lab", endpoint="127.0.0.1:1", policy_json=deep).policy
+        # below the size cap the parser itself is what must hold: RecursionError becomes ValueError / ClusterError
+        with self.assertRaises(ValueError) as caught:
+            reconciler_module.parse_policy_json(DEEPER_JSON)
+        self.assertNotIsInstance(caught.exception, RecursionError)
+        self.assertIn("nested too deeply", str(caught.exception))
+        with self.assertRaises(oc.ClusterError) as caught:
+            oc._parse_policy(DEEPER_JSON)
+        self.assertEqual(caught.exception.code, "invalid")
+
+    def test_a_lone_surrogate_is_invalid_text_not_a_crash(self):
+        lone = "\ud800"
+        remote = _record(endpoint="gw.example.com:443", tls_ca="/etc/h/ca.pem")
+        for field in ("tls_ca", "tls_cert", "tls_key"):
+            for value in (f"/etc/h/{lone}.pem", lone, "/etc/h/ok.pem" + lone):
+                data = {**remote, "tls_cert": "/etc/h/c.pem", "tls_key": "/etc/h/k.pem"}
+                data[field] = value
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(oc.ClusterError, "UTF-8|absolute"):
+                        oc.parse_record("lab", data)
+        for field in ("image", "description", "policy_json", "bearer_token_env", "endpoint"):
+            with self.subTest(field=field):
+                with self.assertRaises(oc.ClusterError):
+                    oc.parse_record("lab", _record(**{field: "a" + lone}))
+        with self.assertRaises(oc.ClusterError):
+            oc.parse_record(lone, _record())
+        with self.assertRaises(oc.ClusterError):  # even a path that slipped past parsing cannot crash the file check
+            oc.check_file("tls_ca", "/etc/h/" + lone)
 
     def test_names_are_segments_and_never_default(self):
         for bad in ("default", "Lab", "lab_1", "123", "a b", "", "x" * 200, None):
@@ -239,24 +277,59 @@ class SummaryTests(unittest.TestCase):
         self.assertFalse(oc.cluster_summary(config, 0, {})["has_bearer_token"])
         self.assertFalse(oc.cluster_summary(config, 0, {"OPENSHELL_CLUSTER_TOKEN_LAB": "  "})["has_bearer_token"])
 
-    def test_the_env_default_is_marked_env_and_never_echoes_a_malformed_endpoint(self):
+    def test_the_env_default_is_marked_env_and_summarized_like_a_cluster(self):
         self.assertIsNone(oc.default_summary({}, 0))
         self.assertIsNone(oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": "  "}, 0))
-        env = {
-            "OPENSHELL_GATEWAY_ENDPOINT": "gw.example.com:443", "OPENSHELL_GATEWAY_TLS_CA": "/p/ca",
-            "OPENSHELL_GATEWAY_TLS_CERT": "/p/c", "OPENSHELL_GATEWAY_TLS_KEY": "/p/k", "OPENSHELL_GATEWAY_BEARER_TOKEN": "tok-value",
-            "OPENSHELL_SANDBOX_IMAGE": "img:2", "OPENSHELL_SANDBOX_POLICY_JSON": "{}",
-        }
-        summary = oc.default_summary(env, 3)
-        self.assertEqual((summary["name"], summary["source"], summary["endpoint"], summary["tls_mode"]), ("default", "env", "gw.example.com:443", "mtls"))
-        self.assertEqual((summary["has_bearer_token"], summary["image"], summary["has_policy"], summary["agent_count"]), (True, "img:2", True, 3))
-        self.assertNotIn("tok-value", json.dumps(summary))
-        bad = oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": "user:hunter2@gw:1"}, 0)
-        self.assertEqual(bad["endpoint"], "(invalid)")
-        self.assertNotIn("hunter2", json.dumps(bad))
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(os.path.realpath(raw))
+            for name, mode in (("ca", 0o644), ("cert", 0o644), ("key", 0o600)):
+                (tmp / name).write_text("pem")
+                (tmp / name).chmod(mode)
+            env = {
+                "OPENSHELL_GATEWAY_ENDPOINT": "GW.example.com:443", "OPENSHELL_GATEWAY_TLS_CA": str(tmp / "ca"),
+                "OPENSHELL_GATEWAY_TLS_CERT": str(tmp / "cert"), "OPENSHELL_GATEWAY_TLS_KEY": str(tmp / "key"),
+                "OPENSHELL_GATEWAY_BEARER_TOKEN": "tok-value", "OPENSHELL_SANDBOX_IMAGE": "img:2", "OPENSHELL_SANDBOX_POLICY_JSON": "{}",
+            }
+            summary = oc.default_summary(env, 3)
+            self.assertEqual((summary["name"], summary["source"], summary["endpoint"], summary["tls_mode"]), ("default", "env", "gw.example.com:443", "mtls"))
+            self.assertEqual((summary["has_bearer_token"], summary["image"], summary["has_policy"], summary["agent_count"]), (True, "img:2", True, 3))
+            self.assertNotIn("valid", summary)
+            self.assertNotIn("tok-value", json.dumps(summary))
+            self.assertNotIn(str(tmp), json.dumps(summary))
+            ca_only = {k: v for k, v in env.items() if k not in ("OPENSHELL_GATEWAY_TLS_CERT", "OPENSHELL_GATEWAY_TLS_KEY")}
+            self.assertEqual(oc.default_summary(ca_only, 0)["tls_mode"], "tls")
+            (tmp / "key").chmod(0o640)  # a loose key makes the default unusable, and the summary says so
+            loose = oc.default_summary(env, 3)
+            self.assertIs(loose["valid"], False)
+            self.assertIn("chmod 600", loose["error"])
+            self.assertNotIn("tls_mode", loose)
         self.assertEqual(oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": "127.0.0.1:1"}, 0)["tls_mode"], "plaintext-loopback")
-        self.assertEqual(oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": "gw.example.com:1"}, 0)["tls_mode"], "plaintext")
-        self.assertEqual(oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": "gw.example.com:1", "OPENSHELL_GATEWAY_TLS_CA": "/p"}, 0)["tls_mode"], "tls")
+        self.assertEqual(oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": "localhost:1"}, 0)["tls_mode"], "plaintext-loopback")
+        self.assertEqual(oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": "[::1]:1"}, 0)["tls_mode"], "plaintext-loopback")
+
+    def test_a_non_loopback_default_without_a_ca_is_reported_invalid_never_plaintext(self):
+        for endpoint in ("gw.example.com:443", "10.0.0.5:17670", "127.0.0.2:1", "0.0.0.0:1"):
+            with self.subTest(endpoint=endpoint):
+                summary = oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": endpoint}, 1)
+                self.assertIs(summary["valid"], False)
+                self.assertIn("OPENSHELL_GATEWAY_TLS_CA", summary["error"])
+                self.assertEqual((summary["name"], summary["source"], summary["endpoint"], summary["agent_count"]), ("default", "env", endpoint, 1))
+                self.assertNotIn("tls_mode", summary)
+        half = {"OPENSHELL_GATEWAY_ENDPOINT": "gw.example.com:443", "OPENSHELL_GATEWAY_TLS_CA": "/p/ca", "OPENSHELL_GATEWAY_TLS_CERT": "/p/c"}
+        self.assertIn("together", oc.default_summary(half, 0)["error"])
+        self.assertIn("OPENSHELL_GATEWAY_TLS_CA", oc.default_summary({**half, "OPENSHELL_GATEWAY_TLS_CERT": ""}, 0)["valid"] is False and
+                      oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": "gw.example.com:443", "OPENSHELL_GATEWAY_TLS_CERT": "/p/c", "OPENSHELL_GATEWAY_TLS_KEY": "/p/k"}, 0)["error"])
+        missing = oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": "gw.example.com:443", "OPENSHELL_GATEWAY_TLS_CA": "/nonexistent/ca.pem"}, 0)
+        self.assertIs(missing["valid"], False)
+        relative = oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": "gw.example.com:443", "OPENSHELL_GATEWAY_TLS_CA": "ca.pem"}, 0)
+        self.assertIs(relative["valid"], False)
+
+    def test_a_malformed_default_endpoint_is_invalid_and_never_echoed(self):
+        for raw in ("user:hunter2@gw:1", "https://gw.example.com:443", "http://127.0.0.1:1", "gw.example.com"):
+            summary = oc.default_summary({"OPENSHELL_GATEWAY_ENDPOINT": raw}, 0)
+            self.assertIs(summary["valid"], False, raw)
+            self.assertEqual(summary["endpoint"], "(invalid)")
+            self.assertNotIn("hunter2", json.dumps(summary))
 
     def test_bearer_token_reads_the_environment_and_fails_closed_when_it_is_missing(self):
         config = oc.parse_record("lab", _record(bearer_token_env="OPENSHELL_CLUSTER_TOKEN_LAB"))
@@ -367,6 +440,39 @@ class RegistryTests(RedisCase):
             oc.get_cluster(self.r, self.pod, self.tenant, "garbage")
         self.assertEqual(caught.exception.code, "corrupt")
         self.assertEqual(oc.get_cluster(self.r, self.pod, self.tenant, "good-one").name, "good-one")
+
+    def test_a_deeply_nested_policy_in_a_stored_row_is_isolated_like_any_corrupt_row(self):
+        self.add("good")
+        self.r.hset(oc.clusters_key(self.pod, self.tenant), "deep", json.dumps({"endpoint": "127.0.0.1:1", "policy_json": DEEP_JSON}))
+        self.r.hset(oc.clusters_key(self.pod, self.tenant), "deeper", json.dumps({"endpoint": "127.0.0.1:1", "policy_json": DEEPER_JSON}))
+        self.r.hset(oc.clusters_key(self.pod, self.tenant), "deeprow", "[" * 30000 + "]" * 30000)  # the row itself nested too deeply
+        entries = {entry.name: entry for entry in oc.read_all(self.r, self.pod, self.tenant)}
+        self.assertIsNotNone(entries["good"].config)
+        for name in ("deep", "deeper", "deeprow"):
+            self.assertIsNone(entries[name].config, name)
+            self.assertTrue(entries[name].error, name)
+        with self.assertRaises(oc.ClusterError) as caught:
+            oc.get_cluster(self.r, self.pod, self.tenant, "deep")
+        self.assertEqual(caught.exception.code, "corrupt")
+        with self.assertRaises(oc.ClusterError):
+            self.add("rejected", policy_json=DEEP_JSON)
+        self.assertFalse(self.r.hexists(oc.clusters_key(self.pod, self.tenant), "rejected"))
+
+    def test_a_lone_surrogate_in_a_stored_row_is_isolated_and_a_write_is_refused(self):
+        self.add("good")
+        table = oc.clusters_key(self.pod, self.tenant)
+        for name, field in (("bad-ca", "tls_ca"), ("bad-cert", "tls_cert"), ("bad-key", "tls_key")):
+            row = {"endpoint": "gw.example.com:443", "tls_ca": self.ca, "tls_cert": self.cert, "tls_key": self.key}
+            row[field] = "/etc/h/\ud800.pem"
+            self.r.hset(table, name, json.dumps(row))  # json.dumps writes the \ud800 escape
+        entries = {entry.name: entry for entry in oc.read_all(self.r, self.pod, self.tenant)}
+        self.assertIsNotNone(entries["good"].config)
+        for name in ("bad-ca", "bad-cert", "bad-key"):
+            self.assertIsNone(entries[name].config, name)
+        for field in ("tls_ca", "tls_cert", "tls_key"):
+            with self.assertRaises(oc.ClusterError):
+                self.add("rejected", **{field: "/etc/h/\ud800.pem"})
+        self.assertFalse(self.r.hexists(table, "rejected"))
 
     def test_a_row_that_would_not_pass_today_is_not_trusted_from_redis(self):
         self.r.hset(oc.clusters_key(self.pod, self.tenant), "weak", json.dumps({"endpoint": "gw.example.com:443", "tls_cert": "/a", "tls_key": "/b"}))
@@ -723,6 +829,24 @@ class MultiClusterReconcilerTests(RedisCase):
         self.assertTrue(before.closed)
         self.assertNotIn("dc-a", self.rec._clients)
 
+    def test_a_default_gateway_that_fails_the_tls_policy_is_isolated_from_the_clusters(self):
+        self.add("dc-a")
+        self.enrol("on-a", cluster="dc-a")
+        self.enrol("on-default")
+        real_default = reconciler_module.OpenShellClient
+
+        class Refusing(real_default):
+            def __new__(cls, workspace, **kwargs):
+                raise OpenShellUnavailable("OpenShell gateway cannot be used: a non-loopback OPENSHELL_GATEWAY_ENDPOINT requires TLS")
+
+        Refusing.from_cluster = real_default.from_cluster
+        with patch.object(reconciler_module, "OpenShellClient", Refusing):
+            result = self.run_pass()
+        self.assertEqual(result["clusters"]["dc-a"]["created"], ["on-a"])
+        self.assertTrue(any("requires TLS" in e for e in result["errors"]) or result["clusters"].get("default", {}).get("errors"))
+        self.assertEqual(self.gw("dc-a").created[0]["agent"], "on-a")
+        self.assertNotIn(None, self.gateways)  # nothing was created on a default gateway
+
     def test_the_legacy_single_client_pass_is_unchanged_for_unbound_agents(self):
         self.enrol("sbx")
         gateway = FakeGateway("legacy", self.pod, self.tenant)
@@ -947,6 +1071,97 @@ class ListSandboxesTests(RedisCase):
         summary = rec.reconcile_once(self.r, client)
         self.assertEqual(summary["created"], ["sbx"])
         self.assertEqual(summary["errors"], [])
+
+
+class EnvGatewayClientTests(unittest.TestCase):
+    """The env-backed `default` gateway is held to the same fail-closed policy as a registered cluster."""
+
+    def setUp(self):
+        self.dir = Path(os.path.realpath(self.enterContext(tempfile.TemporaryDirectory())))
+        for name, mode in (("ca.pem", 0o644), ("cert.pem", 0o644), ("key.pem", 0o600)):
+            (self.dir / name).write_text("pem")
+            (self.dir / name).chmod(mode)
+        self.fake = self.enterContext(patch.object(client_module, "SandboxClient"))
+        self.env = self.enterContext(patch.dict(os.environ))
+        for name in [n for n in os.environ if n.startswith("OPENSHELL_GATEWAY_")]:
+            os.environ.pop(name)
+
+    def configure(self, endpoint, **tls):
+        for name in [n for n in os.environ if n.startswith("OPENSHELL_GATEWAY_TLS_")]:
+            os.environ.pop(name)
+        os.environ["OPENSHELL_GATEWAY_ENDPOINT"] = endpoint
+        for key, value in tls.items():
+            os.environ[f"OPENSHELL_GATEWAY_TLS_{key.upper()}"] = str(self.dir / value) if value else ""
+
+    def test_plaintext_is_for_literal_loopback_only(self):
+        for endpoint in ("127.0.0.1:50051", "localhost:50051", "[::1]:50051"):
+            self.configure(endpoint)
+            OpenShellClient("ws")
+            self.assertIsNone(self.fake.call_args.kwargs["tls"], endpoint)
+        self.fake.reset_mock()
+        for endpoint in ("172.16.1.29:17670", "gw.example.com:443", "127.0.0.2:1", "0.0.0.0:1"):
+            self.configure(endpoint)
+            with self.assertRaisesRegex(OpenShellUnavailable, "OPENSHELL_GATEWAY_TLS_CA"):
+                OpenShellClient("ws")
+        self.fake.assert_not_called()  # no channel of any kind was built
+
+    def test_an_explicit_endpoint_is_held_to_the_same_rule(self):
+        self.configure("127.0.0.1:1")
+        with self.assertRaisesRegex(OpenShellUnavailable, "OPENSHELL_GATEWAY_TLS_CA"):
+            OpenShellClient("ws", endpoint="10.0.0.5:17670")
+        self.fake.assert_not_called()
+
+    def test_a_remote_gateway_with_a_ca_or_mtls_builds_a_tls_channel_with_the_env_bearer_token(self):
+        self.configure("172.16.1.29:17670", ca="ca.pem")
+        OpenShellClient("ws")
+        tls = self.fake.call_args.kwargs["tls"]
+        self.assertEqual((str(tls.ca_path), tls.cert_path, tls.key_path), (str(self.dir / "ca.pem"), None, None))
+        os.environ["OPENSHELL_GATEWAY_BEARER_TOKEN"] = "env-token"
+        self.configure("172.16.1.29:17670", ca="ca.pem", cert="cert.pem", key="key.pem")
+        OpenShellClient("ws")
+        call = self.fake.call_args
+        self.assertEqual(call.args, ("172.16.1.29:17670",))
+        self.assertEqual((str(call.kwargs["tls"].cert_path), str(call.kwargs["tls"].key_path)), (str(self.dir / "cert.pem"), str(self.dir / "key.pem")))
+        self.assertEqual(call.kwargs["bearer_token"], "env-token")
+
+    def test_half_mtls_is_refused_even_on_loopback(self):
+        for tls in ({"cert": "cert.pem"}, {"key": "key.pem"}, {"ca": "ca.pem", "cert": "cert.pem"}):
+            self.configure("127.0.0.1:1", **tls)
+            with self.assertRaisesRegex(OpenShellUnavailable, "together"):
+                OpenShellClient("ws")
+        self.fake.assert_not_called()
+
+    def test_the_tls_files_are_checked_like_a_clusters(self):
+        self.configure("172.16.1.29:17670", ca="ca.pem", cert="cert.pem", key="key.pem")
+        key = self.dir / "key.pem"
+        key.chmod(0o644)
+        with self.assertRaisesRegex(OpenShellUnavailable, "chmod 600"):
+            OpenShellClient("ws")
+        key.chmod(0o600)
+        key.unlink()
+        key.symlink_to(self.dir / "ca.pem")
+        with self.assertRaises(OpenShellUnavailable):
+            OpenShellClient("ws")
+        key.unlink()
+        os.mkfifo(key)
+        with self.assertRaises(OpenShellUnavailable):
+            OpenShellClient("ws")
+        self.configure("172.16.1.29:17670", ca="missing.pem")
+        with self.assertRaises(OpenShellUnavailable):
+            OpenShellClient("ws")
+        os.environ["OPENSHELL_GATEWAY_TLS_CA"] = "relative/ca.pem"
+        with self.assertRaises(OpenShellUnavailable):
+            OpenShellClient("ws")
+        self.fake.assert_not_called()
+
+    def test_an_empty_tls_variable_is_unset_not_a_path(self):
+        self.configure("127.0.0.1:1", ca="", cert="", key="")
+        OpenShellClient("ws")
+        self.assertIsNone(self.fake.call_args.kwargs["tls"])
+
+    def test_no_endpoint_is_still_unavailable(self):
+        with self.assertRaisesRegex(OpenShellUnavailable, "no OpenShell gateway endpoint"):
+            OpenShellClient("ws")
 
 
 class EnvEndpointTests(unittest.TestCase):
