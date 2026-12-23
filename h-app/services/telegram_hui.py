@@ -512,6 +512,10 @@ def inspect_voice_env(env: Mapping[str, str]) -> _VoicePathIdentities | None:
         )
 
     assert raw_helper is not None and raw_dir is not None
+    if raw_helper != raw_helper.strip():
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not have leading or trailing whitespace")
+    if raw_dir != raw_dir.strip():
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not have leading or trailing whitespace")
     helper_path, helper_ancestors, helper_id, helper_fds = _inspect_voice_helper(raw_helper, keep_fds=True)
     try:
         dir_path, dir_ancestors, dir_id, dir_fds = _inspect_voice_dir(raw_dir, keep_fds=True)
@@ -590,17 +594,89 @@ def validate_office_participant(raw: str | None) -> str | None:
     return segment
 
 
-def validate_no_alert_push(raw: str | None) -> str | None:
-    """Validate optional ``NO_ALERT_PUSH`` for persistence: ``'0'`` or ``'1'``."""
+def normalize_no_alert_push(raw: str | None) -> str | None:
+    """Validate and normalize optional ``NO_ALERT_PUSH`` (ASCII-space-trimmed ``'0'`` or ``'1'``)."""
     if raw is None or raw == "":
         return None
-    if not isinstance(raw, str) or raw not in ("0", "1"):
+    if not isinstance(raw, str) or _has_control_or_newline(raw):
         raise HuiLaunchConfigError("NO_ALERT_PUSH must be '0' or '1'")
-    return raw
+    trimmed = raw.strip(" ")
+    if trimmed not in ("0", "1"):
+        raise HuiLaunchConfigError("NO_ALERT_PUSH must be '0' or '1'")
+    return trimmed
+
+
+validate_no_alert_push = normalize_no_alert_push
+
+
+def _open_regular_nofollow_walk(path: Path) -> int:
+    """Open ``path`` as a regular file via a component-by-component no-follow
+    directory walk (supporting both absolute and relative paths).
+
+    Raises ``FileNotFoundError`` if absent, ``HuiLaunchConfigError`` on unsafe
+    paths (``..``, symlinks, non-regular targets), or ``OSError`` on I/O errors.
+    """
+    raw_str = str(path)
+    if ".." in raw_str.split("/") or ".." in path.parts:
+        raise HuiLaunchConfigError("unsafe '..' component in tenant env path")
+    parts = path.parts
+    if not parts:
+        raise HuiLaunchConfigError("empty tenant env path")
+    cur_fd = -1
+    leaf_fd = -1
+    try:
+        if path.is_absolute():
+            if len(parts) < 2:
+                raise HuiLaunchConfigError("tenant env path is not a regular file")
+            cur_fd = os.open("/", _O_DIR_WALK)
+            parent_parts = parts[1:-1]
+            leaf = parts[-1]
+        else:
+            cur_fd = os.open(".", _O_DIR_WALK)
+            parent_parts = parts[:-1]
+            leaf = parts[-1]
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            raise HuiLaunchConfigError("tenant env walk root is not a directory")
+        for part in parent_parts:
+            if part in ("", "."):
+                continue
+            try:
+                next_fd = os.open(part, _O_DIR_WALK, dir_fd=cur_fd)
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise HuiLaunchConfigError("symlinked or non-directory ancestor in tenant env path") from None
+                raise
+            _close_fd(cur_fd)
+            cur_fd = next_fd
+            if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                raise HuiLaunchConfigError("non-directory ancestor in tenant env path")
+        try:
+            leaf_fd = os.open(leaf, _O_REG_OPEN, dir_fd=cur_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise HuiLaunchConfigError("symlinked tenant env file") from None
+            if exc.errno == errno.EISDIR:
+                raise HuiLaunchConfigError("non-regular tenant env file") from None
+            raise
+        if not stat.S_ISREG(os.fstat(leaf_fd).st_mode):
+            raise HuiLaunchConfigError("non-regular tenant env file")
+        result_fd = leaf_fd
+        leaf_fd = -1
+        return result_fd
+    finally:
+        if leaf_fd >= 0:
+            _close_fd(leaf_fd)
+        if cur_fd >= 0:
+            _close_fd(cur_fd)
 
 
 def _read_persisted_tenant_env_safe(tenant: str) -> tuple[dict[str, str], list[str]]:
-    """Read persisted ``<state_dir>/<tenant>/env`` safely without following symlinks."""
+    """Read persisted ``<state_dir>/<tenant>/env`` via a component-by-component
+    no-follow walk, preserving raw values (without stripping) for strict validation."""
     try:
         valid_tenant = validate_segment(tenant)
     except KeyError:
@@ -611,14 +687,9 @@ def _read_persisted_tenant_env_safe(tenant: str) -> tuple[dict[str, str], list[s
         return {}, [
             "warning: could not resolve persisted tenant env path while preserving optional hui settings"
         ]
-    if has_symlink_component(path):
-        return {}, ["warning: ignoring symlinked tenant env file while preserving optional hui settings"]
     fd = -1
     try:
-        fd = os.open(path, _O_REG_OPEN)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return {}, ["warning: ignoring non-regular tenant env file while preserving optional hui settings"]
+        fd = _open_regular_nofollow_walk(path)
         chunks: list[bytes] = []
         total = 0
         while total <= _MAX_TENANT_ENV_BYTES:
@@ -632,6 +703,8 @@ def _read_persisted_tenant_env_safe(tenant: str) -> tuple[dict[str, str], list[s
         text = b"".join(chunks).decode("utf-8")
     except FileNotFoundError:
         return {}, []
+    except HuiLaunchConfigError as exc:
+        return {}, [f"warning: ignoring {exc} while preserving optional hui settings"]
     except (OSError, UnicodeDecodeError) as exc:
         return {}, [
             f"warning: could not read persisted tenant env while preserving optional hui settings "
@@ -642,12 +715,11 @@ def _read_persisted_tenant_env_safe(tenant: str) -> tuple[dict[str, str], list[s
             _close_fd(fd)
 
     values: dict[str, str] = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+    for raw_line in text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#") or "=" not in raw_line:
             continue
-        key, _, value = line.partition("=")
-        values[key.strip()] = value.strip()
+        raw_key, _, raw_value = raw_line.partition("=")
+        values[raw_key.strip()] = raw_value
     return values, []
 
 
@@ -774,8 +846,10 @@ def _build_hui_env_with_identities(
     else:
         allowed_id = validate_single_positive_chat_id(raw_chat_env, env_name="TELEGRAM_CHAT_ID")
 
-    raw_no_alert = env.get("NO_ALERT_PUSH")
-    no_alert_push = isinstance(raw_no_alert, str) and raw_no_alert.strip(" ") == "1"
+    try:
+        no_alert_push = normalize_no_alert_push(env.get("NO_ALERT_PUSH")) == "1"
+    except HuiLaunchConfigError:
+        no_alert_push = False
 
     raw_api_url = env.get("API_URL")
     raw_legacy_api_url = env.get("H_MESH_API_URL")

@@ -395,12 +395,15 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 with self.assertRaises(telegram_hui.HuiLaunchConfigError):
                     telegram_hui.build_hui_env(source, pod="acme", tenant="hq")
 
-            # Alerts: always explicit H_UI_OFFICE_ALERT_PUSH ("0" iff NO_ALERT_PUSH=1, else "1"),
-            # never TELEGRAM_ALERT_CHAT_IDS
-            no_alerts = telegram_hui.build_hui_env({**source, "NO_ALERT_PUSH": "1"}, pod="acme", tenant="hq")
-            self.assertEqual(no_alerts["H_UI_OFFICE_ALERT_PUSH"], "0")
-            self.assertNotIn("TELEGRAM_ALERT_CHAT_IDS", no_alerts)
-            for push_on_val in ("", "0", "false", "1\n"):
+            # NO_ALERT_PUSH uses ONE shared ASCII-space normalizer in launcher and setup:
+            # "1" / " 1 " -> H_UI_OFFICE_ALERT_PUSH="0"; "0" / " 0 " / invalid -> "1"
+            for push_off_val in ("1", " 1 ", " 1", "1 "):
+                no_alerts = telegram_hui.build_hui_env(
+                    {**source, "NO_ALERT_PUSH": push_off_val}, pod="acme", tenant="hq"
+                )
+                self.assertEqual(no_alerts["H_UI_OFFICE_ALERT_PUSH"], "0")
+                self.assertNotIn("TELEGRAM_ALERT_CHAT_IDS", no_alerts)
+            for push_on_val in ("", "0", " 0 ", "false", "1\n", "\t1"):
                 on_alerts = telegram_hui.build_hui_env(
                     {**source, "NO_ALERT_PUSH": push_on_val}, pod="acme", tenant="hq"
                 )
@@ -1426,7 +1429,8 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             [
                 "bash",
                 "-c",
-                export_block
+                "set -euo pipefail\n"
+                + export_block
                 + '\nprintf "ALLOWED=%s|CHAT=%s|MODE=%s\\n" "${TELEGRAM_ALLOWED_CHAT_IDS:-}" "${TELEGRAM_CHAT_ID:-}" "${TELEGRAM_MODE:-}"',
             ],
             env={
@@ -1442,6 +1446,32 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(r_amb.stdout.strip(), "ALLOWED=|CHAT=777888|MODE=hui")
+
+        # Export block must also pass under `set -euo pipefail` for classic, unset/default, and headless modes
+        for mode_env, expected_mode in (
+            ({"TELEGRAM_MODE": "classic"}, ""),
+            ({}, ""),
+            ({"TELEGRAM_MODE": "headless"}, "headless"),
+        ):
+            r_mode = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    "set -euo pipefail\n"
+                    + export_block
+                    + '\nprintf "CHAT=%s|MODE=%s\\n" "${TELEGRAM_CHAT_ID:-}" "${TELEGRAM_MODE:-}"',
+                ],
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "TELEGRAM_BOT_TOKEN": "123456:AMB_TEST_TOKEN",
+                    "TELEGRAM_CHAT_ID": "777888",
+                    **mode_env,
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(r_mode.stdout.strip(), f"CHAT=777888|MODE={expected_mode}")
 
         # Actual setup.sh input paths:
         # (a) Ambient TELEGRAM_CHAT_ID with trailing LF is preserved (not stripped by command substitution)
@@ -1529,12 +1559,13 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 },
             )
 
-            # Non-empty ambient overrides persisted; empty ambient does NOT clobber persisted
+            # Non-empty ambient overrides persisted; empty ambient does NOT clobber persisted;
+            # NO_ALERT_PUSH ASCII-space padding (" 1 ", " 0 ") normalizes consistently with launcher
             kept_ovr, warns_ovr = telegram_hui.filter_optional_hui_env(
                 {
                     "TELEGRAM_VOICE_HELPER": "",
                     "H_UI_OFFICE_PARTICIPANT": "api",
-                    "NO_ALERT_PUSH": "0",
+                    "NO_ALERT_PUSH": " 0 ",
                 },
                 persisted=persisted_ok,
             )
@@ -1543,6 +1574,10 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             self.assertEqual(kept_ovr["TELEGRAM_VOICE_DIR"], str(voice_dir))
             self.assertEqual(kept_ovr["H_UI_OFFICE_PARTICIPANT"], "api")
             self.assertEqual(kept_ovr["NO_ALERT_PUSH"], "0")
+
+            kept_sp1, warns_sp1 = telegram_hui.filter_optional_hui_env({"NO_ALERT_PUSH": " 1 "})
+            self.assertEqual(warns_sp1, [])
+            self.assertEqual(kept_sp1, {"NO_ALERT_PUSH": "1"})
 
             # Half-configured or invalid voice drops BOTH helper and dir with warning;
             # invalid participant / NO_ALERT_PUSH / TELEGRAM_API_BASE drop with warnings
@@ -1560,13 +1595,54 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             for key_name in ("TELEGRAM_VOICE_HELPER/TELEGRAM_VOICE_DIR", "H_UI_OFFICE_PARTICIPANT", "NO_ALERT_PUSH", "TELEGRAM_API_BASE"):
                 self.assertTrue(any(key_name in w for w in warns_bad), f"expected warning mentioning {key_name}: {warns_bad}")
 
-            for bad_no_alert in ("true", "1\n", " 1 ", "2"):
+            for bad_no_alert in ("true", "1\n", "\t1", "   ", "2"):
                 k_na, w_na = telegram_hui.filter_optional_hui_env({"NO_ALERT_PUSH": bad_no_alert})
                 self.assertEqual(k_na, {})
                 self.assertEqual(len(w_na), 1)
             k_ws, w_ws = telegram_hui.filter_optional_hui_env({"TELEGRAM_API_BASE": "   "})
             self.assertEqual(k_ws, {})
             self.assertEqual(len(w_ws), 1)
+
+            # Raw persisted validation (no pre-strip) & trailing/leading whitespace refusal on voice paths:
+            # 1) Create real files/dirs WITH trailing spaces alongside stripped siblings; both launcher
+            #    and setup filter must refuse them rather than persisting or retargeting to the sibling.
+            trailing_helper = voice_box / "voice_helper.py "
+            trailing_helper.write_text("print('trailing')\n", encoding="utf-8")
+            os.chmod(trailing_helper, 0o644)
+            trailing_dir = voice_box / "voice dir "
+            trailing_dir.mkdir(mode=0o755)
+            for ws_helper, ws_dir in (
+                (str(trailing_helper), str(voice_dir)),
+                (f" {voice_helper}", str(voice_dir)),
+                (str(voice_helper), str(trailing_dir)),
+                (str(voice_helper), f" {voice_dir}"),
+            ):
+                k_vws, w_vws = telegram_hui.filter_optional_hui_env(
+                    {"TELEGRAM_VOICE_HELPER": ws_helper, "TELEGRAM_VOICE_DIR": ws_dir}
+                )
+                self.assertEqual(k_vws, {}, f"must drop whitespace-padded voice pair {(ws_helper, ws_dir)!r}")
+                self.assertEqual(len(w_vws), 1)
+                with self.assertRaises(telegram_hui.HuiLaunchConfigError):
+                    telegram_hui.validate_voice_env(
+                        {"TELEGRAM_VOICE_HELPER": ws_helper, "TELEGRAM_VOICE_DIR": ws_dir}
+                    )
+
+            # 2) Persisted raw file with tab-padded participant and trailing-space voice helper
+            #    must be dropped with warnings (not silently stripped into valid/different targets!)
+            raw_t_dir = state_root / "rawcheck"
+            raw_t_dir.mkdir(parents=True)
+            (raw_t_dir / "env").write_text(
+                f"H_UI_OFFICE_PARTICIPANT=\ttelegram\n"
+                f"TELEGRAM_VOICE_HELPER={trailing_helper}\n"
+                f"TELEGRAM_VOICE_DIR={voice_dir}\n"
+                f"NO_ALERT_PUSH= 1 \n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"H_MESH_STATE_DIR": str(state_root)}, clear=False):
+                k_raw, w_raw = telegram_hui.filter_optional_hui_env_for_tenant("rawcheck", environ={})
+            self.assertEqual(k_raw, {"NO_ALERT_PUSH": "1"})
+            self.assertTrue(any("H_UI_OFFICE_PARTICIPANT" in w for w in w_raw), f"must reject tab-padded participant: {w_raw}")
+            self.assertTrue(any("TELEGRAM_VOICE_HELPER/TELEGRAM_VOICE_DIR" in w for w in w_raw), f"must reject trailing-space helper: {w_raw}")
 
             # Invalid tenant segment fails closed with exit 2 on CLI
             r_bad_tenant = subprocess.run(
@@ -1578,16 +1654,48 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             )
             self.assertEqual(r_bad_tenant.returncode, 2)
 
-            # Symlinked tenant env is ignored with warning and zero FD leaks
+            # No-follow tenant env walk checks: leaf symlink, swapped parent symlink (abs & relative),
+            # valid relative state root, and FIFO (must not block) — all with zero FD leaks
             sym_target = base / "real-env"
             sym_target.write_text("NO_ALERT_PUSH=1\n", encoding="utf-8")
             (state_root / "symt").mkdir(parents=True)
             (state_root / "symt" / "env").symlink_to(sym_target)
+            real_parent = base / "real-parent-tenant"
+            real_parent.mkdir()
+            (real_parent / "env").write_text("NO_ALERT_PUSH=1\n", encoding="utf-8")
+            (state_root / "symparent").symlink_to(real_parent)
+            (state_root / "fifot").mkdir(parents=True)
+            os.mkfifo(state_root / "fifot" / "env")
+
             fds_before = set(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
             with patch.dict(os.environ, {"H_MESH_STATE_DIR": str(state_root)}, clear=False):
                 k_sym, w_sym = telegram_hui.filter_optional_hui_env_for_tenant("symt", environ={})
+                k_par, w_par = telegram_hui.filter_optional_hui_env_for_tenant("symparent", environ={})
+                k_fifo, w_fifo = telegram_hui.filter_optional_hui_env_for_tenant("fifot", environ={})
             self.assertEqual(k_sym, {})
-            self.assertTrue(any("symlinked tenant env" in w for w in w_sym))
+            self.assertTrue(any("symlinked tenant env" in w for w in w_sym), f"got {w_sym}")
+            self.assertEqual(k_par, {})
+            self.assertTrue(any("symlinked" in w for w in w_par), f"got {w_par}")
+            self.assertEqual(k_fifo, {})
+            self.assertTrue(any("non-regular tenant env" in w for w in w_fifo), f"got {w_fifo}")
+
+            # Relative H_MESH_STATE_DIR: valid tenant env works; symlinked parent fails closed
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(base)
+                rel_state = Path("rel-state")
+                (rel_state / "relok").mkdir(parents=True)
+                (rel_state / "relok" / "env").write_text("H_UI_OFFICE_PARTICIPANT=telegram\n", encoding="utf-8")
+                (rel_state / "relsym").symlink_to(real_parent)
+                with patch.dict(os.environ, {"H_MESH_STATE_DIR": "rel-state"}, clear=False):
+                    k_rel_ok, w_rel_ok = telegram_hui.filter_optional_hui_env_for_tenant("relok", environ={})
+                    k_rel_sym, w_rel_sym = telegram_hui.filter_optional_hui_env_for_tenant("relsym", environ={})
+                self.assertEqual(k_rel_ok, {"H_UI_OFFICE_PARTICIPANT": "telegram"})
+                self.assertEqual(w_rel_ok, [])
+                self.assertEqual(k_rel_sym, {})
+                self.assertTrue(any("symlinked" in w for w in w_rel_sym), f"got {w_rel_sym}")
+            finally:
+                os.chdir(orig_cwd)
             if fds_before is not None:
                 self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before)
 
@@ -1618,6 +1726,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                     },
                 )
                 setup_rewrite_script = (
+                    "set -euo pipefail\n"
                     f'PYTHON="{sys.executable}"\n'
                     'TENANT="huikeep"\n'
                     'TELEGRAM_BOT_TOKEN="123456:HUI_KEEP_SECRET"\n'
@@ -1759,6 +1868,45 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             self.assertIn("H_UI_OFFICE_PARTICIPANT=telegram\n", boot_after)
             self.assertIn("NO_ALERT_PUSH=1\n", boot_after)
             self.assertIn("TELEGRAM_API_BASE=http://127.0.0.1:9000\n", boot_after)
+
+            # Hand-edited .env whose last line (NO_ALERT_PUSH=1) has NO trailing LF must not concatenate
+            # with a newly appended key; an already-LF-terminated or empty .env must not get extra blank lines.
+            no_lf_env = base / "no-lf.env"
+            no_lf_env.write_text("TELEGRAM_BOT_TOKEN=123456:OLD_TOKEN_VAL\nNO_ALERT_PUSH=1", encoding="utf-8")
+            subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'ENV_FILE="{no_lf_env}"\n'
+                    + m_upsert.group(1)
+                    + '\nupsert_env_line TELEGRAM_MODE "hui"'
+                    + '\nupsert_env_line TELEGRAM_CHAT_ID "777888"',
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(
+                no_lf_env.read_text(encoding="utf-8").splitlines(),
+                [
+                    "TELEGRAM_BOT_TOKEN=123456:OLD_TOKEN_VAL",
+                    "NO_ALERT_PUSH=1",
+                    "TELEGRAM_MODE=hui",
+                    "TELEGRAM_CHAT_ID=777888",
+                ],
+            )
+            empty_env = base / "empty.env"
+            subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'ENV_FILE="{empty_env}"\n' + m_upsert.group(1) + '\nupsert_env_line TELEGRAM_MODE "hui"',
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(empty_env.read_text(encoding="utf-8"), "TELEGRAM_MODE=hui\n")
 
 
 if __name__ == "__main__":

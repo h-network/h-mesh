@@ -118,11 +118,16 @@ itself at import from the same variable.
   passed as `BACKEND_CA_FILE`).
 - **Alert push controls:** `services.telegram_hui` does **not** pass
   `TELEGRAM_ALERT_CHAT_IDS`. It always passes an explicit
-  `H_UI_OFFICE_ALERT_PUSH="0"` when `NO_ALERT_PUSH=1`, else `"1"`.
+  `H_UI_OFFICE_ALERT_PUSH="0"` when `NO_ALERT_PUSH` normalizes (ASCII-space
+  trimmed) to `"1"`, else `"1"`. Accepted `NO_ALERT_PUSH` values are `"0"` and
+  `"1"` (optional leading/trailing ASCII spaces are normalized to `"0"`/`"1"`
+  when preserved by `setup.sh`; any other non-empty value is dropped with a
+  warning by `setup.sh` and treated as alerts enabled).
 - **Optional voice passthrough:** `TELEGRAM_VOICE_HELPER` (printable, absolute,
   symlink-free, readable regular file — no `+x` bit required, as `h-ui` runs it
   via `python -I -B -S <helper>`) and `TELEGRAM_VOICE_DIR` (printable,
-  absolute, symlink-free, existing readable and searchable directory) are
+  absolute, symlink-free, existing readable and searchable directory) must have
+  no leading or trailing whitespace, are
   validated with no-follow descriptors (`O_CLOEXEC` pins held across setup),
   re-checked by `st_nlink >= 1` and `(st_dev, st_ino)` across parent and target
   immediately after redirecting stdin and before `os.execve`, and passed through
