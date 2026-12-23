@@ -68,6 +68,8 @@ itself at import from the same variable.
 | `telegram_headless.py` | `clients.telegram_headless` AG-UI streaming polling client (`TELEGRAM_MODE=headless`) |
 | `telegram_hui.py` | Isolated `os.execve` launcher for `h_ui.surfaces.telegram_office` (`TELEGRAM_MODE=hui`, single positive private chat ID, allowlisted env) |
 | `telegram_pairing.py` | One-link `/start <nonce>` (or direct positive `--chat-id`) pairing helper for `TELEGRAM_MODE=hui`; refuses to run while any `telegram_*` poller is active and persists `0600` tenant env |
+| `web_hui.py` | Isolated supervised launcher for `h_ui.surfaces.web` (`WEB_MODE=hui`, loopback-only `H_UI_WEB_BIND`/`BACKEND_URL`, allowlisted env, `READY\n` handshake, `0600` `web-hui.link`, clean signal/link teardown) |
+| `web_cli.py` | Host-side `h-mesh web` (`h-mesh-web`) operator CLI: `--link` reads private `0600` `<run_dir>/web-hui.link` safely (refusing non-TTY human output unless `--json`), `--reissue` restarts `web_hui` and prints the fresh link |
 | `web_console.py` | `clients.web.server.WebConsoleServer` HTTP/WS proxy server |
 | `interoffice_relay.py` | Always-on idle supervisor for recorded offices' reply SSE streams; see `modules/interoffice/README.md`. |
 | `session.py` | `modules.session.app` WebSocket daemon (tmux control-mode session door) |
@@ -155,3 +157,57 @@ itself at import from the same variable.
   in-place upsert, so operator-added optional `hui` keys in `.env` already
   survive container reruns and are then validated by `setup.sh` inside the
   container.
+
+## `WEB_MODE=hui` (`web_hui` launcher & `h-mesh web`)
+
+- **Enablement (`services.daemons`):** setting `WEB_MODE=hui` alongside
+  `API_TOKEN` (or `H_MESH_API_TOKEN`) enables `web_hui` (and `api`) in
+  `enabled_daemon_modules()`. `WEB_MODE=off` or unset leaves `web_hui` disabled
+  (and `stop_disabled_daemons()` stops any previously running instance); any
+  other non-empty `WEB_MODE` fails closed with `DaemonError`.
+- **Isolated child environment (`services.web_hui`):** validates daemon
+  identity (`require_daemon_identity`), constructs a narrow allowlisted env
+  (never passing `REDIS_URL`, provider secrets, Telegram tokens, or arbitrary
+  host env), and spawns `h_ui.surfaces.web` via `python -I -u` (installed
+  package, or an absolute, printable, symlink-free `H_UI_PATH` checkout
+  containing `h_ui/surfaces/web/__main__.py`):
+  - `H_UI_WEB_BIND`: loopback-only `<host>:<port>` (`127.0.0.1`, `localhost`,
+    or `[::1]`, port `1-65535`, default `127.0.0.1:8787`).
+  - `BACKEND_URL`: literal loopback `http://` only (`http://127.0.0.1:<port>`,
+    `http://localhost:<port>`, `http://[::1]:<port>`, port `1-65535`, no
+    credentials, query, fragment, or path; derived from `API_URL` /
+    `H_MESH_API_URL` / `API_HOST` / `API_BIND` + `API_PORT`).
+  - `BACKEND_TOKEN`: validated `API_TOKEN` / `H_MESH_API_TOKEN` (non-empty
+    ASCII without whitespace or control chars; never printed/logged).
+  - `H_UI_WEB_LAUNCH_TOKEN`: fresh per-launch `secrets.token_urlsafe(32)`
+    (never printed or logged).
+  - `XDG_STATE_HOME`: `<state_dir>/<tenant>/h-ui-web-state` (created/verified
+    mode `0700` via no-follow walk).
+  - Optional `H_UI_WEB_OFFICE_LEAD`: fallback only, validated
+    `^[a-z0-9][a-z0-9-]{0,62}$` not all digits; omitted when unset.
+  - Minimal `PATH`, `HOME`, `LANG` passthrough.
+- **Readiness handshake & `0600` launch link:** the supervisor spawns the child
+  with `stdin=DEVNULL` and waits up to 30 s for exact `READY\n` on stdout
+  (terminating the child and exiting non-zero on early exit, non-`READY`
+  output, or timeout). Only after `READY\n` does it atomically publish
+  `http://<bind>/#launch=<launch_token>` to `<run_dir>/web-hui.link` (mode
+  `0600`, temp file + `O_NOFOLLOW` + `os.replace` inside a caller-owned `0700`
+  run dir; never written to logs). On `SIGTERM`/`SIGINT` or child exit, the
+  supervisor removes only its owned link file (verified by `(st_dev, st_ino)`),
+  forwards `SIGTERM` (escalating to `SIGKILL` after 10 s), and reaps cleanly.
+- **Operator CLI (`h-mesh web` / `h-mesh-web`):** operator-only (refused with
+  exit `2` on `h-mesh-agent web`):
+  - `h-mesh web --link [--tenant T] [--json]` reads `<run_dir>/web-hui.link`
+    via a component-by-component no-follow walk (`O_NOFOLLOW | O_NONBLOCK`,
+    regular file, UID match, mode `0600`, strict link validation). Human output
+    refuses non-TTY stdout so launch tokens cannot leak into redirected logs;
+    pass `--json` explicitly for automation.
+  - `h-mesh web --reissue [--tenant T] [--pod P] [--venv V] [--json]` cleanly
+    restarts `web_hui` via `services.daemons`, waits for a fresh link with a
+    distinct token, and prints it under the same TTY/`--json` guard.
+- **Preservation across `setup.sh` reruns:** `setup.sh` preserves validated
+  `WEB_MODE`, `H_UI_WEB_BIND`, `H_UI_PATH`, and `H_UI_WEB_OFFICE_LEAD` across
+  tenant-env rewrites via `python -m services.web_hui --filter-optional-env
+  --tenant <tenant>` (dropping invalid values with a warning). For mounting a
+  local `h-ui` checkout into a container via `H_UI_PATH`, see
+  [`docs/container.md`](../../docs/container.md).

@@ -17,8 +17,9 @@ exactly one of three buckets, and it's worth checking a new one against
 these before assuming it's covered:
   - a background daemon that belongs here (DAEMON_MODULES or
     OPTIONAL_DAEMON_MODULES) -- switch, tmux_reconciler, watchdog, api,
-    telegram_bot, telegram_headless, telegram_hui, session, openshell_reconciler,
-    memory_indexer (only when its [memory]/Redis 8 prerequisites hold).
+    telegram_bot, telegram_headless, telegram_hui, web_hui, session,
+    openshell_reconciler, memory_indexer (only when its [memory]/Redis 8
+    prerequisites hold).
   - a short-lived, per-message process the reconciler spawns on demand, not
     a persistent daemon at all -- modules.tmux.port and
     modules.openshell.port (see modules/office/port.py's own
@@ -26,7 +27,7 @@ these before assuming it's covered:
     never meant to run unprompted.
   - a CLI a human or another script invokes directly, not something
     setup.sh starts in the background -- h-mesh (the dispatcher),
-    h-mesh-agent, h-mesh-pair, h-mesh-clone-to-all, h-mesh-upgrade, h-mesh-start.
+    h-mesh-agent, h-mesh-pair, h-mesh-web, h-mesh-clone-to-all, h-mesh-upgrade, h-mesh-start.
   - services.web_console (the browser console / Mini App gateway) is a
     real, persistent daemon-shaped process, but it isn't in
     pyproject.toml's scripts at all and has its own separate, documented
@@ -95,6 +96,7 @@ OPTIONAL_DAEMON_MODULES = {
     "telegram_bot": "services.telegram_bot",
     "telegram_headless": "services.telegram_headless",
     "telegram_hui": "services.telegram_hui",
+    "web_hui": "services.web_hui",
     "session": "services.session",
     "openshell_reconciler": "services.openshell_reconciler",
     "memory_indexer": "services.memory_indexer",
@@ -123,6 +125,20 @@ def _normalize_telegram_mode(raw: object) -> str:
     if mode in ("headless", "hui", "off"):
         return mode
     raise DaemonError(f"invalid TELEGRAM_MODE {raw!r}: must be 'classic', 'headless', 'hui', or 'off'")
+
+
+def _normalize_web_mode(raw: object) -> str:
+    """Normalize WEB_MODE: '' / None -> '', 'hui' -> 'hui', 'off' -> 'off'."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise DaemonError(f"invalid WEB_MODE {raw!r}: must be 'hui' or 'off'")
+    mode = raw.strip().lower()
+    if mode in ("", "off"):
+        return mode
+    if mode == "hui":
+        return mode
+    raise DaemonError(f"invalid WEB_MODE {raw!r}: must be 'hui' or 'off'")
 
 
 _MEMORY_PYTHON_MODULES = ("numpy", "onnxruntime", "tokenizers")
@@ -184,15 +200,24 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
     - ``TELEGRAM_MODE=off`` -> disables all Telegram daemons even if credentials
       remain in a lower-precedence config layer.
     - Any unknown non-empty ``TELEGRAM_MODE`` fails closed with ``DaemonError``.
+    ``WEB_MODE=hui`` (with ``API_TOKEN`` / ``H_MESH_API_TOKEN``) enables the
+    isolated ``web_hui`` launcher (and ``api``); ``WEB_MODE=off`` or unset
+    leaves it disabled; any other non-empty ``WEB_MODE`` fails closed with
+    ``DaemonError``.
     A non-empty OPENSHELL_GATEWAY_ENDPOINT enables ``openshell_reconciler``.
     """
     modules = dict(DAEMON_MODULES)
     mode = _normalize_telegram_mode(env.get("TELEGRAM_MODE"))
+    web_mode = _normalize_web_mode(env.get("WEB_MODE"))
     telegram_enabled = (
         mode != "off"
         and bool(env.get("TELEGRAM_BOT_TOKEN") and env.get("TELEGRAM_CHAT_ID"))
     )
-    if env.get("API_TOKEN") or telegram_enabled:
+    web_hui_enabled = (
+        web_mode == "hui"
+        and bool(env.get("API_TOKEN") or env.get("H_MESH_API_TOKEN"))
+    )
+    if env.get("API_TOKEN") or telegram_enabled or web_hui_enabled:
         modules["api"] = OPTIONAL_DAEMON_MODULES["api"]
     if telegram_enabled:
         if mode == "headless":
@@ -205,6 +230,8 @@ def enabled_daemon_modules(env: dict) -> dict[str, str]:
             # which is generated when Telegram is configured. An API-only opt-in,
             # headless, or hui Telegram mode does not enable the tmux session door.
             modules["session"] = OPTIONAL_DAEMON_MODULES["session"]
+    if web_hui_enabled:
+        modules["web_hui"] = OPTIONAL_DAEMON_MODULES["web_hui"]
     if (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip():
         modules["openshell_reconciler"] = OPTIONAL_DAEMON_MODULES["openshell_reconciler"]
     reason = memory_indexer_skip_reason(env)

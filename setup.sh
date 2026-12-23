@@ -1274,6 +1274,23 @@ if [ "${TELEGRAM_MODE:-}" = "hui" ] && [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n 
         echo "warning: could not validate optional TELEGRAM_MODE=hui settings; dropping them" >&2
     fi
 fi
+# Whole-config rewrites also preserve validated WEB_MODE=hui and H_UI_* settings
+# (WEB_MODE, H_UI_WEB_BIND, H_UI_PATH, H_UI_WEB_OFFICE_LEAD); invalid values are
+# dropped with a warning rather than persisted, and WEB_MODE=off disables web_hui.
+WEB_HUI_OPT_KEYS=()
+WEB_HUI_OPT_VALS=()
+if _web_hui_filtered="$("$PYTHON" -m services.web_hui --filter-optional-env --tenant "$TENANT")"; then
+    while IFS= read -r _web_line; do
+        [ -n "$_web_line" ] || continue
+        _web_k="${_web_line%%=*}"
+        _web_v="${_web_line#*=}"
+        WEB_HUI_OPT_KEYS+=("$_web_k")
+        WEB_HUI_OPT_VALS+=("$_web_v")
+        persist_line "$_web_k" "$_web_v"
+    done <<< "$_web_hui_filtered"
+else
+    echo "warning: could not validate optional WEB_MODE=hui / H_UI_* settings; dropping them" >&2
+fi
 persist_line API_TOKEN "$RESOLVED_API_TOKEN"
 # The API door's bind/port are carried across the whole-config rewrite (and set
 # by the host wizard's exposure prompt). Only the persisted value or the
@@ -1351,6 +1368,12 @@ else
     while IFS= read -r _tg_var; do
         [ -n "$_tg_var" ] && unset "$_tg_var"
     done < <(compgen -v TELEGRAM_ || true)
+fi
+unset WEB_MODE H_UI_WEB_BIND H_UI_PATH H_UI_WEB_OFFICE_LEAD
+if [ "${WEB_HUI_OPT_KEYS+set}" = "set" ] && [ "${#WEB_HUI_OPT_KEYS[@]}" -gt 0 ]; then
+    for _web_idx in "${!WEB_HUI_OPT_KEYS[@]}"; do
+        export "${WEB_HUI_OPT_KEYS[$_web_idx]}=${WEB_HUI_OPT_VALS[$_web_idx]}"
+    done
 fi
 
 echo

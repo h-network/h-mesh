@@ -55,6 +55,11 @@ _SERVICE_ROUTES: dict[str, _Route] = {
         "upgrade an h-mesh installation", "services.upgrade", accepts_argv=True
     ),
     "watchdog": _Route("run the watchdog service", "services.watchdog"),
+    "web": _Route(
+        "print or reissue the h-ui web one-time launch link",
+        "services.web_cli",
+        accepts_argv=True,
+    ),
 }
 
 

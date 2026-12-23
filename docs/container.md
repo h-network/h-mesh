@@ -107,3 +107,48 @@ Four named volumes per office carry state that must survive a container recreate
 `docker compose down` keeps all four; `down -v` drops them. `docker compose logs -f` shows the same daemon logs `$H_MESH_RUN_DIR` would on a bare host, tailed by the entrypoint. The image ships **Redis 8.2** (with native Vector Sets, launched by `entrypoint.sh` with `--maxmemory-policy volatile-lru` so non-expiring keys like the registry, boards, and vector memory are never evicted ahead of volatile keys if `maxmemory` is set), installs `h-mesh` with the optional `[memory]` extra (`numpy`, `onnxruntime`, `tokenizers`), and bakes the SHA-256-verified `all-MiniLM-L6-v2` ONNX embedding model into `/opt/h-mesh/models/all-MiniLM-L6-v2` (`H_MESH_MEMORY_MODEL_DIR=/opt/h-mesh/models/all-MiniLM-L6-v2`). `h-agent`, its CLIs, `jq`, `qrencode` (so `docker exec -it h-mesh-<pod>-<tenant> h-mesh pair --url https://<host>:<port>` renders QR codes directly in the terminal; see [`docs/pairing.md`](pairing.md)), and `h-mesh`'s own package are installed at image build time (with `H_AGENT_INSTALL_UI=0` so the image stays lean and does not pull `h-agent`'s standalone `h-ui` copy) so a running container never needs outbound network just to boot. To build against a specific `h-agent` branch or tag, pass `--build-arg H_AGENT_VERSION=<ref>` (defaults to `main`, deriving the installer URL unless `H_AGENT_INSTALLER_URL` is explicitly overridden).
 
 `clients/web` (the legacy browser console) is not part of this image -- it has its own separate container path; see [`h-app/clients/web/README.md`](../h-app/clients/web/README.md).
+
+## Running `h-ui` surfaces (`WEB_MODE=hui` / `TELEGRAM_MODE=hui`) via `H_UI_PATH`
+
+The stock container image intentionally does **not** bake `h-ui` into the image. To run the isolated `h-ui` Web UI (`WEB_MODE=hui`) or Telegram office surface (`TELEGRAM_MODE=hui`) inside a containerized office without building a custom image, mount a pinned local `h-ui` checkout **read-only** into the container and set `H_UI_PATH` in `offices/<pod>/<tenant>/.env`:
+
+1. Add a small Compose overlay next to your office `.env` (for example, `offices/<pod>/<tenant>/compose.hui.yaml`):
+
+   ```yaml
+   services:
+     h-mesh:
+       volumes:
+         - /host/path/to/h-ui:/opt/h-ui:ro
+       # Optional: if accessing WEB_MODE=hui from the host browser, forward only loopback:
+       ports:
+         - "127.0.0.1:8787:8787"
+   ```
+
+   Keep the mount path symlink-free and read-only (`:ro`). Do **not** bind `0.0.0.0:8787` — `services.web_hui` enforces loopback-only `H_UI_WEB_BIND` (`127.0.0.1`, `localhost`, or `[::1]`) and loopback-only `http://` `BACKEND_URL` inside the container.
+
+2. Add the `WEB_MODE=hui` settings to `offices/<pod>/<tenant>/.env` (operator-added keys survive `bootstrap.sh` and `setup.sh` reruns once validated):
+
+   ```dotenv
+   WEB_MODE=hui
+   H_UI_PATH=/opt/h-ui
+   H_UI_WEB_BIND=127.0.0.1:8787
+   # Optional fallback lead name (validated ^[a-z0-9][a-z0-9-]{0,62}$, not all digits):
+   # H_UI_WEB_OFFICE_LEAD=pm
+   ```
+
+3. Start or recreate the container including the overlay:
+
+   ```bash
+   docker compose -p h-mesh-POD-TENANT \
+     -f container/compose.yaml -f offices/POD/TENANT/compose.hui.yaml \
+     --env-file offices/POD/TENANT/.env up -d
+   ```
+
+4. Read or rotate the private `0600` one-time browser launch link from an interactive terminal (or pass `--json` for scripted consumers):
+
+   ```bash
+   docker exec -it h-mesh-POD-TENANT h-mesh web --link --tenant TENANT
+   docker exec -it h-mesh-POD-TENANT h-mesh web --reissue --tenant TENANT
+   ```
+
+See [`h-app/services/README.md`](../h-app/services/README.md) for the full `WEB_MODE=hui` environment contract and security guarantees.
