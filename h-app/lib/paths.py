@@ -51,7 +51,7 @@ def resolve_workdir_owner(
 ) -> tuple[int, int] | None:
     """Return the non-root (uid, gid) that should own workspace paths when running as root.
 
-    When a workspace provisioning step (`h-mesh-office clone-to-all`, a root
+    When a workspace provisioning step (`h-mesh clone-to-all`, a root
     setup/hire invocation, or `docker exec -u 0`) runs as root (`euid == 0`),
     creating directories or cloning a repository leaves them owned by `0:0`.
     Agents run as the unprivileged workspace user (e.g. `ubuntu`), so a
@@ -169,7 +169,7 @@ def ensure_workdir_ownership(
 
 
 def resolve_venv_bin(venv_dir: str | Path | None = None) -> str:
-    """Resolve the directory containing venv executables (e.g. h-mesh-office, python).
+    """Resolve the directory containing venv executables (e.g. h-mesh, h-mesh-agent, python).
 
     Resolution hierarchy:
     1. Explicit venv_dir argument (either the venv root or venv's bin dir directly).
@@ -208,7 +208,7 @@ def build_pane_path(
 
     Instead of blindly inheriting the daemon's ambient PATH, we assemble PATH
     from known-required locations in priority order:
-    1. Virtualenv bin directory (where h-mesh-office, h-mesh, and repo tools live)
+    1. Virtualenv bin directory (where h-mesh, h-mesh-agent, and repo tools live)
     2. User binary directories ($PREFIX/bin, ~/.local/bin, ~/bin where h-agent and user tools live)
     3. Any additional entries from the caller's ambient PATH
     4. Standard system binary directories (/usr/local/bin, /usr/bin, /bin, etc.)

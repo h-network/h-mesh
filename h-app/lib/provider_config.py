@@ -7,7 +7,7 @@ Two places hold the address:
 * the base config -- ``PROVIDER_<UPPER>_URL|_TOKEN|_MODEL|_SMALL_MODEL`` in the
   daemon's ``os.environ``, else the tenant's persisted ``env`` file
   (``services.tenant_config``), which callers whose shell carries no
-  ``PROVIDER_*`` variables (``h-mesh-office providers``) still see;
+  ``PROVIDER_*`` variables (``h-mesh providers``) still see;
 * ``<state_dir>/<tenant>/providers.json`` -- changes made at runtime by the
   lead (``provider-add`` / ``provider-rm``). Every consumer re-reads it on each
   lookup, so a change is live without restarting any daemon.

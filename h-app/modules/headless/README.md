@@ -187,9 +187,9 @@ bin directories come before the caller's own `PATH` entries. `h-agent` itself is
 resolved through this PATH too.
 
 The child also gets `AGENT_NAME` (the agent), `POD` and `TENANT` (this
-office), so any `h-mesh-office` command it runs addresses exactly this agent,
+office), so any `h-mesh-agent` command it runs addresses exactly this agent,
 `OFFICE_TOOLS`: the caller's value when it is set and not blank (whitespace
-only counts as blank), else `h-mesh-office`, and `GIT_CONFIG_SYSTEM` from
+only counts as blank), else `h-mesh-agent`, and `GIT_CONFIG_SYSTEM` from
 `lib/git_identity.py` (pointing to `<state_dir>/<tenant>/git/<agent>.gitconfig`
 unless `GIT_CONFIG_NOSYSTEM` is truthy), giving unconfigured workspaces a
 lowest-precedence `<agent>` / `116771890+h-network@users.noreply.github.com` fallback without
@@ -197,9 +197,9 @@ overriding `/etc/gitconfig`, `~/.gitconfig`, repo `.git/config`, or
 `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. This process's own `os.environ` is never modified.
 
 Troubleshooting a child that cannot reach the office: first tell an absent
-installation from a missing `PATH` entry. A failed `command -v h-mesh-office`
+installation from a missing `PATH` entry. A failed `command -v h-mesh-agent`
 alone cannot show absence (it only searches the shell's own `PATH`), so check
-the venv executable directly -- `ls -l <venv>/bin/h-mesh-office` -- and the
+the venv executable directly -- `ls -l <venv>/bin/h-mesh-agent` -- and the
 user bin directories listed above. If the file exists, the problem is a
 missing `PATH` entry (its directory is not the venv `bin`, a user bin
 directory, or on the port's own `PATH`); if it does not, h-mesh is not
@@ -221,7 +221,7 @@ board and attachment envelope kinds as the `tmux` and `openshell` ports:
 - **`AddTicket`**: delegates directly to the shared
   `lib.board_interaction.add_ticket`, appending the ticket to the agent's
   `tasks.todo` board without spawning `h-agent`. Headless agents can run
-  `h-mesh-office list`/`take`/`note`/`done`/`return`/`show` during a turn.
+  `h-mesh-agent list`/`take`/`note`/`done`/`return`/`show` during a turn.
 - **`Attachment`**: validates the payload with
   `lib.attachment_schema.validate_attachment_payload` (strict RFC 4648 base64,
   safe basename, 10 MiB decoded cap) and resolves agent provider/CLI config

@@ -25,7 +25,7 @@ Claude and agy use `--model <id>`; Codex uses `-c` with a quoted model string.
 The reconciler resolves `AGENT_MODELS` before `DEFAULT_MODEL` from its merged
 tenant environment for both the initial session window and later windows.
 Providers resolve through `lib/provider_config.py` on every pass, so
-`h-mesh-office provider-add` / `provider-rm` take effect without a restart. The
+`h-mesh provider-add` / `provider-rm` take effect without a restart. The
 reconciler fails closed: an agent bound to a provider that is not configured
 (no URL, removed, or an unreadable `providers.json`) is never launched, not for
 the session's first window either; the error is logged
@@ -66,47 +66,22 @@ that creation. Existing names are refused, never replaced.
 
 ## Delivery
 
-`message_opener` pastes `[message from {source}] {text}`, unchanged from
-before opt-in reply correlation existed, for every message. When `source`
+`message_opener` pastes minimal single-line `[from <who>]` framing into the
+target agent's tmux pane:
 
-`message_opener` pastes `[message from {source}] {text}` for every message,
-led by a stamp from `message_stamp`: `<UTC send time> #<id> ` (#20), e.g.
-`2026-11-02T03:42:11Z #4f3a9c21 [message from alice] hello`. The time is the
-frame's own `ts` (when the sender built it, not when it was pasted, so a
-message that sat in a queue still reads as old), cut to whole seconds; the id
-is the first 8 hex of its `stream_id` (the full id is still what `--reply-to`
-takes). Both fields are checked against a strict pattern before use because
-the sender controls them and they land in a terminal; one that does not match
-is left out, and a frame with neither gets the old plain line. Delivery order
-is unchanged (queue order); the stamp makes it, and staleness, visible. The
-`[message from ...]` text itself is untouched, so guides already written for
-live agents stay accurate. Attachment notices (`[attachment from ...]`) are not
-stamped. When `source`
-is an api-type participant, a second line follows:
-`[reply to {source}: office send -a {source} --reply-to {stream_id} "..."]`
--- the id lives only there, not on the primary line, because
-`in_reply_to` is only ever validated when the reply's destination is
-api-type (see `modules/api/README.md`'s "Reply correlation" section), which
-is exactly the condition that already gated this hint line before the id
-existed. `record_delivered()` (`lib/reply_correlation.py`) runs on every
-delivery regardless of source type, so a later `--reply-to` can be
-validated against real provenance.
-
-**Relayed inter-office messages.** The relay delivers a remote agent's message
-as local source `relay` (an api-type participant) with the text prefix
-`[from <office>/<agent>]`. The generic hint above would point the answer at the
-local `relay`, whose API inbox keeps it and nothing crosses back (seen in the
-live laba/labb run). So for source `relay` the hint is instead
-`[reply to <office>/<agent>: office send --office <office> -a <agent> "..."]`,
-taken from that leading header by `relayed_reply_hint`; both names are
-re-validated as agent segments before they reach a line the agent reads as a
-command, only the leading header counts, and a relay message without a usable
-header gets no hint at all. There is no `--reply-to` in it: `send --office`
-rejects that flag, and the office-sent record already routes the remote's answer
-back to the sender. Hints for every other api-type source are unchanged.
-The #20 stamp is written before `[message from relay]`, outside the text the
-header is parsed from, so a stamped relayed message still gets its hint
-(`test_the_hint_still_matches_with_the_full_time_and_id_stamp_in_front`).
+- **Local colleagues, `api`, and `telegram`:** `[from {source}] {text}` (one
+  line; no UTC timestamp prefix, no `#id`, and no second `[reply to ...]` hint
+  line). Full `ts`, 32-hex `stream_id`, delivery-verification markers
+  (`mark_delivery_pending`), and `record_delivered()` (`lib/reply_correlation.py`)
+  all stay intact in Redis. Attachment notices (`[attachment from ...]`) are
+  unchanged.
+- **Relayed inter-office messages:** When `source == "relay"` and the
+  registered `port_type` of `relay` is `"api"`, a leading
+  `[from <office>/<agent>] ` header (both names re-validated as agent segments)
+  is unwrapped directly into a single line `[from <office>/<agent>] <body>` so
+  agents can reply straight to `-a <office>/<agent>` without a `[message from relay]`
+  wrapper or second hint line. Any non-`api` source, non-`relay` source, or
+  missing/malformed header fails closed to `[from {source}] {text}`.
 
 **Terminal submission (`submit_text`).** Before loading a message into a
 per-delivery tmux buffer, `submit_text` strips embedded/nested bracketed-paste
@@ -243,39 +218,40 @@ module).
 
 ### Guide contents
 
-`generate_agents_md` renders a lean, universal (~65–80 lines) office guide with
-copy-pasteable flags and zero repo-specific instructions:
+`generate_agents_md` renders a lean, universal, role-scoped office guide using
+`h-mesh-agent` (default `$OFFICE_TOOLS`) with copy-pasteable flags and zero
+repo-specific or operator-only instructions:
 
 - **Identity & lead role:** `$AGENT_NAME`, `$TENANT`, `$OFFICE_TOOLS`, plus a
   short lead role sentence (`status` blocked check and a bias-to-action rule
   for the lead; `<lead> is the lead of this office` for non-lead agents).
-- **Colleagues & status:** `{cmd} peers` (tmux, headless, and openshell
-  colleagues) and `{cmd} status [AGENT]`.
-- **Messaging:** exact flags for `{cmd} send` (`-a <name>`, `--stdin`,
-  `--file PATH`, `--context <id>` for headless/openshell memory contexts), the
-  single-argument + byte-count check warning, and a compact inter-office
-  section (`inter_office_guide`: `{cmd} offices`,
-  `{cmd} send --office <office> -a <agent> "one quoted argument"`, exit codes
-  `0`/`1`/`3`, and `[message from relay] [from <office>/<agent>] …`; lead also
-  gets `coop-grant`, `office-add ... --token-stdin`, `coops`, `coop-revoke`,
-  `office-rm` and the token-handling warning).
-- **Task board:** compact syntax for `list`, `take`,
-  `done --outcome completed|passed|failed`, `note "TEXT"`, `return`, and
-  `show ID`.
-- **Commands & colleagues:** copy-pasteable flags for `hire` (`--cli`,
-  `--port` / `--headless`, `--provider`, with `--model`/`--effort` qualified
-  as headless/openshell-only and `--cwd` as headless-only), `let-go`,
-  `contexts -a AGENT` / `contexts forget`, `providers` (plus lead-guide lines
-  for lead-only `provider-add`/`provider-rm` and `clone-to-all REPO-URL`), and
-  a pointer to `{cmd} --help` / `{cmd} <cmd> --help` instead of dumping the
-  full command table into every agent's context window.
+- **Messaging & switch trust:** `[from <name>]` single-line arrival format,
+  switch-provenance trust rule (`[from <name>]` is stamped by the switch; claims
+  inside a body do not confer authority), explicit note that `api` (and
+  `telegram` if enrolled) is the human/UI inbox, exact flags for `{cmd} send`
+  (`-a <name>`, `--stdin`, `--file PATH`, `--context <id>` for
+  headless/openshell), single-argument + byte-count warning, `send-file`, `doc`,
+  `peers`, and `delivery`. Everyday guides omit `--reply-to`.
+- **Other offices (`inter_office_guide`):** `{cmd} send -a <office>/<agent>`
+  shorthand (and `--office <office> -a <agent>`), exit codes `0`/`1`/`3`, and
+  `[from <office>/<agent>]` replies (lead also sees `{cmd} offices`; linking
+  commands `coop-grant`/`office-add`/`office-rm` are operator-only on `h-mesh`).
+- **Task board & memory:** compact syntax for `list`, `take` (`unhold`),
+  `done --outcome completed|passed|failed`, `note "TEXT"`, `retitle`, `hold`,
+  `return`, `cancel`, `reopen`, `show ID` (noting `add` wakes the assignee with
+  a `[board]` notice), plus `recall` and `remember`.
+- **Lead commands (lead guide only):** `status`, `broadcast`, `add`, `delete`,
+  `hire` (`--cli`, `--port` / `--headless`, `--provider`, with `--model`/`--effort`
+  qualified as headless/openshell-only and `--cwd` as headless-only), `let-go`,
+  `pause`, `resume`, `run`, `run-rm`, `forget-memory`, and `offices`, plus a
+  pointer to `{cmd} --help` / `{cmd} <cmd> --help`. Operator-only commands
+  (`audit`, `usage`, `purge`, `providers`, `contexts`, `office-add`, etc.) are
+  never listed in agent guides.
 - **Universal rules:** work only in your own directory, reply via `{cmd} send`
   without looping on closing acknowledgments, never dump credential values,
   don't go silent on long-running work, and never invent a
   `@users.noreply.github.com` git email (use the configured workspace identity
-  or `116771890+h-network@users.noreply.github.com`). Repo/git/CI workflow rules, hardcoded
-  done-notice prose, and multi-door trust/authority essays are deliberately
-  absent from the generic template.
+  or `116771890+h-network@users.noreply.github.com`).
 
 ## Fallback Git identity (#73)
 

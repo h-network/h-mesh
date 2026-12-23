@@ -294,7 +294,7 @@ class HeadlessPortTests(unittest.TestCase):
             self.skipTest("real Redis server not available at REDIS_URL")
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        # A nonstandard venv holds the fake h-agent and a real h-mesh-office
+        # A nonstandard venv holds the fake h-agent and a real h-mesh-agent
         # shim; the inherited PATH is minimal and lacks both, so only the
         # rebuilt child PATH can resolve them. HOME is a throwaway so a real
         # ~/.local/bin/h-agent never shadows the fake.
@@ -302,9 +302,10 @@ class HeadlessPortTests(unittest.TestCase):
         self.bin = self.venv / "bin"
         self.bin.mkdir(parents=True)
         fake_h_agent.install(self.bin)
-        office = self.bin / "h-mesh-office"
+        office = self.bin / "h-mesh-agent"
         office.write_text(
-            f'#!/bin/sh\nPYTHONPATH="{H_APP}" exec "{sys.executable}" -m modules.office.cli "$@"\n'
+            f'#!/bin/sh\nPYTHONPATH="{H_APP}" exec "{sys.executable}" -c '
+            '\'import sys; from modules.office.cli import agent_main; agent_main(sys.argv[1:])\' "$@"\n'
         )
         office.chmod(0o755)
         self.home = Path(self.tmp.name) / "home"
@@ -1200,7 +1201,7 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual(dict(os.environ), before)
 
     def test_office_tools_defaults_to_h_mesh_office_and_an_explicit_value_wins(self):
-        for value, expected in ((None, "h-mesh-office"), ("", "h-mesh-office"), ("  \t ", "h-mesh-office"),
+        for value, expected in ((None, "h-mesh-agent"), ("", "h-mesh-agent"), ("  \t ", "h-mesh-agent"),
                                 ("/custom/office-tools", "/custom/office-tools")):
             with patch.dict(os.environ):
                 os.environ.pop("OFFICE_TOOLS", None)

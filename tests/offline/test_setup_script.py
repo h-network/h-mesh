@@ -557,7 +557,7 @@ def test_setup_seeds_registry_and_runs_e2e_hire_and_message(managed_tmpdir):
             time.sleep(0.2)
 
         assert delivered, f"Message was not delivered to worker1 pane. Last pane text:\n{pane_output}"
-        assert "[message from host] welcome to h-mesh worker1" in pane_output
+        assert "[from host] welcome to h-mesh worker1" in pane_output
 
     finally:
         # Stop background daemons cleanly via pidfd with exit confirmation

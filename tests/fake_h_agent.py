@@ -36,7 +36,7 @@ config = json.load(open(config_path)) if os.path.exists(config_path) else {{}}
 office_results = []
 for args in config.get("office", []):
     try:
-        proc = subprocess.run([os.environ.get("OFFICE_TOOLS", "h-mesh-office")] + args,
+        proc = subprocess.run([os.environ.get("OFFICE_TOOLS", "h-mesh-agent")] + args,
                               capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         office_results.append({{"args": args, "returncode": proc.returncode,
                                 "stdout": proc.stdout[:300], "stderr": proc.stderr[:300]}})

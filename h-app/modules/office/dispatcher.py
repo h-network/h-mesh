@@ -1,7 +1,9 @@
-"""Unified ``h-mesh`` command dispatcher.
+"""Operator ``h-mesh`` command dispatcher.
 
-This is a routing layer over the existing command implementations.  The
-standalone ``h-mesh-*`` entry points remain supported and authoritative.
+Combines all host infrastructure/service commands (``_SERVICE_ROUTES``) and all
+office commands (including operator-only admin commands). Inside agent windows,
+colleagues and leads use the role-gated ``h-mesh-agent`` entry point
+(``modules.office.cli:agent_main``).
 """
 
 from __future__ import annotations

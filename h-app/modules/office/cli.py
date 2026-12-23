@@ -28,7 +28,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
 from datetime import datetime, timezone
@@ -124,21 +124,35 @@ class _UsageErrorParser(argparse.ArgumentParser):
     --cli/--wait help text for the exit code contract this protects.
     """
 
-    def __init__(self, *args, usage_error_exit_code: int = 2, **kwargs):
+    def __init__(
+        self,
+        *args,
+        usage_error_exit_code: int = 2,
+        error_hint: Callable[[str], str | None] | None = None,
+        **kwargs,
+    ):
         self._usage_error_exit_code = usage_error_exit_code
+        self._error_hint = error_hint
         super().__init__(*args, **kwargs)
 
     def error(self, message: str) -> None:
         self.print_usage(sys.stderr)
-        self.exit(self._usage_error_exit_code, f"{self.prog}: error: {message}\n")
+        hint = self._error_hint(message) if self._error_hint is not None else None
+        suffix = f"hint: {hint}\n" if hint else ""
+        self.exit(self._usage_error_exit_code, f"{self.prog}: error: {message}\n{suffix}")
 
 
 def _operation_parser(
-    command: str, description: str, *, usage_error_exit_code: int = 2
+    command: str,
+    description: str,
+    *,
+    usage_error_exit_code: int = 2,
+    error_hint: Callable[[str], str | None] | None = None,
 ) -> argparse.ArgumentParser:
     return _UsageErrorParser(
         prog=f"office {command}", description=description,
         usage_error_exit_code=usage_error_exit_code,
+        error_hint=error_hint,
     )
 
 
@@ -260,9 +274,22 @@ def _resolve_message_text(args, command: str) -> str:
     raise OfficeError(f"office {command} requires message text, --stdin, or --file")
 
 
+def _send_usage_hint(message: str) -> str | None:
+    if "unrecognized arguments" in message and any(
+        flag in message for flag in ("--body", "--message", "-m")
+    ):
+        return "pass the message as one quoted positional argument, or use --stdin / --file PATH"
+    return None
+
+
 def _send_command(argv: list[str]) -> None:
-    parser = _operation_parser("send", "Send a message to one agent.")
-    parser.add_argument("-a", "--agent", metavar="AGENT", required=True, help="destination agent")
+    parser = _operation_parser(
+        "send", "Send a message to one agent.", error_hint=_send_usage_hint
+    )
+    parser.add_argument(
+        "-a", "--agent", metavar="AGENT", required=True,
+        help="destination agent (or <office>/<agent> for another office)",
+    )
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--stdin", action="store_true", help="read message text from stdin")
     sources.add_argument("--file", type=Path, metavar="PATH", help="read message text from a file")
@@ -270,8 +297,8 @@ def _send_command(argv: list[str]) -> None:
         "--reply-to",
         metavar="STREAM_ID",
         help=(
-            "opt in to exact reply correlation: name the stream_id shown in the "
-            "'[message <id> from ...]' line you are answering. Best-effort -- "
+            "opt in to exact reply correlation: name the 32-hex stream_id of "
+            "the message you are answering. Best-effort -- "
             "silently dropped by the recipient's door if it doesn't validate, "
             "same as not passing it at all."
         ),
@@ -280,9 +307,9 @@ def _send_command(argv: list[str]) -> None:
         "--context",
         metavar="CONTEXT",
         help=(
-            "for a context-memory destination (headless or openshell): the memory context this message belongs "
-            "to -- same context on a later send recalls this one, a fresh context or none starts "
-            "(or stays) memory-free. Ignored by every other destination port_type."
+            "for a context-memory destination (headless or openshell): the named memory context this message "
+            "belongs to -- same context on a later send recalls that thread's recent turns; omitting --context "
+            "uses the agent's default rolling 'office' context. Ignored by every other destination port_type."
         ),
     )
     parser.add_argument(
@@ -290,9 +317,9 @@ def _send_command(argv: list[str]) -> None:
         metavar="OFFICE",
         help=(
             "send to agent AGENT in another office from this office's address book "
-            "(see 'office offices') instead of a local agent. Exit 0 = accepted by "
-            "the remote office (queued, not delivered); 1 = refused, provably nothing "
-            "sent; 3 = outcome unknown (timeout/reset/bad reply) -- do not blindly retry."
+            "(see 'offices') instead of a local agent (shorthand: -a <office>/<agent>). "
+            "Exit 0 = accepted by the remote office (queued, not delivered); 1 = refused, "
+            "provably nothing sent; 3 = outcome unknown (timeout/reset/bad reply) -- do not blindly retry."
         ),
     )
     parser.add_argument(
@@ -306,9 +333,26 @@ def _send_command(argv: list[str]) -> None:
         raise OfficeError("office send requires -a <agent>")
     text = _resolve_message_text(args, "send")
     if args.office is not None:
+        if "/" in args.agent:
+            raise OfficeError("cannot combine --office with -a <office>/<agent>; use one form")
         if args.reply_to is not None or args.context is not None:
             raise OfficeError("--office cannot be combined with --reply-to or --context")
         _send_to_office(args.office, args.agent, text)
+        return
+    if "/" in args.agent:
+        parts = args.agent.split("/")
+        if len(parts) != 2:
+            raise OfficeError(f"invalid remote target {args.agent!r}: expected <office>/<agent>")
+        try:
+            office_name = validate_segment(parts[0])
+            remote_agent = validate_segment(parts[1])
+        except KeyError:
+            raise OfficeError(
+                f"invalid remote target {args.agent!r}: both office and agent must be valid segment names"
+            ) from None
+        if args.reply_to is not None or args.context is not None:
+            raise OfficeError("cross-office send (-a <office>/<agent>) cannot be combined with --reply-to or --context")
+        _send_to_office(office_name, remote_agent, text)
         return
 
     if args.reply_to is not None and not is_valid_reply_id(args.reply_to):
@@ -1356,7 +1400,7 @@ def _await_hire_confirmation(
 # not paste N lines into one agent's pane. The suppressed tickets are still on
 # the board, and the notice that does go out points at `list`.
 _ADD_NOTICE_WINDOW_SECONDS = 30
-_OFFICE_CMD = os.environ.get("OFFICE_TOOLS", "h-mesh-office")
+_OFFICE_CMD = os.environ.get("OFFICE_TOOLS", "h-mesh-agent")
 
 
 def _one_line(value: str, limit: int = 100) -> str:
@@ -2022,8 +2066,17 @@ def _show_everywhere(r, *, pod: str, tenant: str, reference: str) -> None:
         raise OfficeError(f"no task matches id {reference!r} on any board")
 
 
+def _show_usage_hint(message: str) -> str | None:
+    if "required: id" in message:
+        return "pass a ticket id or unique prefix (run 'list' to see ticket IDs)"
+    return None
+
+
 def _show_command(argv: list[str]) -> None:
-    parser = _operation_parser("show", "Read one ticket without changing its board state.")
+    parser = _operation_parser(
+        "show", "Read one ticket without changing its board state.",
+        error_hint=_show_usage_hint,
+    )
     parser.add_argument("id", help="ticket id or unique prefix")
     parser.add_argument("-a", "--agent", metavar="AGENT",
                         help="board owner (default: you); 'all' searches every enrolled board and "
@@ -2348,8 +2401,20 @@ def _board_state_holding(r, *, pod: str, tenant: str, agent: str, ticket_id: str
     return None
 
 
+def _add_usage_hint(message: str) -> str | None:
+    if "unrecognized arguments" in message and any(
+        flag in message for flag in ("--body", "--desc", "--message", "-m")
+    ):
+        return "use -d TEXT, --description-stdin, or --description-file PATH for the ticket description"
+    if "-d/--description" in message:
+        return "provide the description via -d TEXT, --description-stdin, or --description-file PATH"
+    return None
+
+
 def _add_command(argv: list[str]) -> None:
-    parser = _operation_parser("add", "Add a task to another agent's board.")
+    parser = _operation_parser(
+        "add", "Add a task to another agent's board.", error_hint=_add_usage_hint
+    )
     parser.add_argument("-a", "--agent", required=True, metavar="AGENT[,AGENT...]",
                          help="board owner; several comma-separated owners get the SAME ticket id "
                               "on each board")
@@ -4171,6 +4236,102 @@ _COMMANDS: tuple[str, ...] = tuple(name for names, _, _ in _COMMAND_TABLE for na
 _DESCRIPTIONS: dict[str, str] = {name: desc for names, desc, _ in _COMMAND_TABLE for name in names}
 _DISPATCH: dict[str, "callable"] = {name: handler for names, _, handler in _COMMAND_TABLE for name in names}
 
+# Role-based command sets for `h-mesh-agent`:
+# - Colleague (17 primary commands + `unhold` alias of `take`)
+# - Lead (those 17 + 12 lead-only commands = 29 primary commands)
+# - Operator-only (remaining 17 commands, available ONLY on `h-mesh`)
+COLLEAGUE_PRIMARY_COMMANDS: tuple[str, ...] = (
+    "send",
+    "send-file",
+    "doc",
+    "peers",
+    "delivery",
+    "list",
+    "take",
+    "done",
+    "return",
+    "show",
+    "note",
+    "retitle",
+    "hold",
+    "cancel",
+    "reopen",
+    "recall",
+    "remember",
+)
+COLLEAGUE_ALIASES: tuple[str, ...] = ("unhold",)
+COLLEAGUE_COMMANDS: frozenset[str] = frozenset(COLLEAGUE_PRIMARY_COMMANDS) | frozenset(COLLEAGUE_ALIASES)
+
+LEAD_ONLY_COMMANDS: tuple[str, ...] = (
+    "broadcast",
+    "add",
+    "delete",
+    "forget-memory",
+    "status",
+    "hire",
+    "let-go",
+    "pause",
+    "resume",
+    "run",
+    "run-rm",
+    "offices",
+)
+LEAD_PRIMARY_COMMANDS: tuple[str, ...] = COLLEAGUE_PRIMARY_COMMANDS + LEAD_ONLY_COMMANDS
+LEAD_COMMANDS: frozenset[str] = COLLEAGUE_COMMANDS | frozenset(LEAD_ONLY_COMMANDS)
+OPERATOR_ONLY_COMMANDS: frozenset[str] = frozenset(_COMMANDS) - LEAD_COMMANDS
+
+
+_NON_LEAD_PARTICIPANTS: frozenset[str] = _FIXED_PARTICIPANTS | frozenset({"relay", "all"})
+
+
+def _service_route_names() -> frozenset[str]:
+    from modules.office.dispatcher import _SERVICE_ROUTES
+
+    return frozenset(_SERVICE_ROUTES)
+
+
+def _caller_is_lead() -> bool:
+    """Return True only when $AGENT_NAME matches a valid, enrolled colleague Redis lead.
+
+    Fails closed (returns False -> colleague role) when AGENT_NAME is unset or
+    reserved, pod/tenant is invalid, Redis is unreachable/malformed, the stored
+    lead fails segment/fixed-participant checks, or the lead is not enrolled as
+    a colleague (``COLLEAGUE_PORT_TYPES``).
+    """
+    source = os.environ.get("AGENT_NAME")
+    if not source or source in _NON_LEAD_PARTICIPANTS:
+        return False
+    pod = os.environ.get("POD", "default")
+    tenant = os.environ.get("TENANT", "default")
+    r = None
+    try:
+        validate_segment(source)
+        key = prefix(pod, tenant, resource="lead")
+        r = redis.Redis.from_url(
+            os.environ.get("REDIS_URL") or _REDIS_URL,
+            socket_connect_timeout=1.0,
+            socket_timeout=1.0,
+        )
+        raw_lead = r.get(key)
+        if not isinstance(raw_lead, (bytes, str)):
+            return False
+        lead = _text(raw_lead)
+        if not lead or lead in _NON_LEAD_PARTICIPANTS:
+            return False
+        validate_segment(lead)
+        if lead != source:
+            return False
+        pt = port_type(r, pod=pod, tenant=tenant, agent=lead)
+    except (KeyError, redis.RedisError, UnicodeDecodeError, OSError, ValueError):
+        return False
+    finally:
+        if r is not None:
+            try:
+                r.close()
+            except Exception:
+                pass
+    return pt in COLLEAGUE_PORT_TYPES
+
 
 def _root_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -4179,6 +4340,23 @@ def _root_parser() -> argparse.ArgumentParser:
     )
     subcommands = parser.add_subparsers(dest="command", metavar="COMMAND")
     for name in _COMMANDS:
+        subcommands.add_parser(name, help=_DESCRIPTIONS[name], add_help=False)
+    return parser
+
+
+def _agent_parser(*, is_lead: bool) -> argparse.ArgumentParser:
+    allowed = LEAD_PRIMARY_COMMANDS if is_lead else COLLEAGUE_PRIMARY_COMMANDS
+    role_desc = (
+        "Message peers, manage your task board, and lead this office."
+        if is_lead
+        else "Message peers and manage your task board in this office."
+    )
+    parser = argparse.ArgumentParser(
+        prog="h-mesh-agent",
+        description=role_desc,
+    )
+    subcommands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    for name in allowed:
         subcommands.add_parser(name, help=_DESCRIPTIONS[name], add_help=False)
     return parser
 
@@ -4203,7 +4381,42 @@ def _dispatch(args: list[str]) -> None:
         raise SystemExit(exc.exit_code) from exc
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def _agent_dispatch(args: list[str]) -> None:
+    if not args or args[0] in ("-h", "--help"):
+        parser = _agent_parser(is_lead=_caller_is_lead())
+        if not args:
+            parser.print_help()
+            return
+        parser.parse_args(args)
+        return
+
+    command, remainder = args[0], args[1:]
+    if command in OPERATOR_ONLY_COMMANDS or command in _service_route_names():
+        print(
+            f"h-mesh-agent: error: '{command}' is an operator-only command (use 'h-mesh {command}')",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    if command in LEAD_ONLY_COMMANDS:
+        if not _caller_is_lead():
+            print(
+                f"h-mesh-agent: error: '{command}' is restricted to the office lead",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+    elif command not in COLLEAGUE_COMMANDS:
+        parser = _agent_parser(is_lead=_caller_is_lead())
+        parser.error(f"unknown command: {command}")
+        return
+
+    try:
+        _DISPATCH[command](remainder)
+    except OfficeError as exc:
+        print(f"h-mesh-agent: error: {exc}", file=sys.stderr)
+        raise SystemExit(exc.exit_code) from exc
+
+
+def _run_with_quiet_log(runner: Callable[[list[str]], None], argv: Sequence[str] | None) -> None:
     # ⚠ Scoped, not global. This command runs inside an agent's window, so its
     # stdout is a pane and bus telemetry printed there is a signpost the agent
     # does not need (core/logging.py's own H_MESH_LOG_QUIET note). Restore the
@@ -4213,7 +4426,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     previous_quiet = os.environ.get("H_MESH_LOG_QUIET")
     os.environ["H_MESH_LOG_QUIET"] = "1"
     try:
-        _dispatch(list(sys.argv[1:] if argv is None else argv))
+        runner(list(sys.argv[1:] if argv is None else argv))
         # Flush inside the try: if a reader closed the pipe with output still
         # buffered, the BrokenPipeError surfaces here (and is caught below)
         # rather than from the interpreter's shutdown flush after main()
@@ -4234,6 +4447,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             os.environ.pop("H_MESH_LOG_QUIET", None)
         else:
             os.environ["H_MESH_LOG_QUIET"] = previous_quiet
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    _run_with_quiet_log(_dispatch, argv)
+
+
+def agent_main(argv: Sequence[str] | None = None) -> None:
+    """Role-gated ``h-mesh-agent`` entry point (17 colleague / 29 lead commands)."""
+    _run_with_quiet_log(_agent_dispatch, argv)
 
 
 def clone_to_all_entrypoint(argv: Sequence[str] | None = None) -> None:

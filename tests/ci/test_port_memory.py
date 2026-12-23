@@ -890,8 +890,11 @@ class HeadlessScenarios(PortScenarioCase):
         self.bin = Path(self.tmp.name) / "venv" / "bin"
         self.bin.mkdir(parents=True)
         fake_h_agent.install(self.bin)
-        office = self.bin / "h-mesh-office"
-        office.write_text(f'#!/bin/sh\nPYTHONPATH="{H_APP}" exec "{sys.executable}" -m modules.office.cli "$@"\n')
+        office = self.bin / "h-mesh-agent"
+        office.write_text(
+            f'#!/bin/sh\nPYTHONPATH="{H_APP}" exec "{sys.executable}" -c '
+            '\'import sys; from modules.office.cli import agent_main; agent_main(sys.argv[1:])\' "$@"\n'
+        )
         office.chmod(0o755)
         home = Path(self.tmp.name) / "home"
         home.mkdir()

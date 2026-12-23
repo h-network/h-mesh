@@ -179,7 +179,7 @@ offices, audit, dead letters and memory writes stay operator-only (`403` for a d
     on `GET /agents/{agent}`). Never fails `/agents` on a Redis hiccup.
 - `GET /capabilities`: see below (also open to a cooperation token).
 - `POST /agents` hires an agent: it queues the same `StartAgent` for the host
-  that `h-mesh-office hire` does and returns `202 {agent, port_type, cli,
+  that `h-mesh hire` does and returns `202 {agent, port_type, cli,
   stream_id}`. Body: `name` (required), `cli` (`claude`|`codex`|`agy`|`grok`,
   default `claude`), `port_type` (`headless`|`tmux`|`openshell`, default
   `headless`), and optional `provider`, `profile`, `model`, `effort`
@@ -188,7 +188,7 @@ offices, audit, dead letters and memory writes stay operator-only (`403` for a d
   (`host`, `api`, `relay`, `all`, `switch`, `watchdog`, `office`), is `400`; an
   already-enrolled name is `409`. The host performs the start, so `202` means
   queued, not running.
-- `DELETE /agents/{agent}` queues a `StopAgent` (as `h-mesh-office let-go`) and
+- `DELETE /agents/{agent}` queues a `StopAgent` (as `h-mesh let-go`) and
   returns `202 {agent, stream_id}`. `host`, `api` and `relay` are `403`, an
   unknown agent `404`, a participant that is not a colleague agent `400`.
 - `GET /providers` returns `{"providers": [{name, url, model, small_model,
@@ -214,7 +214,7 @@ Operator token (cooperation tokens receive `403`; a paired device may only call 
   (`ChatMemory.list_chat_summaries`, computed from the existing keys). A context
   whose turns have all expired has `turn_count: 0` and `updated_at: null`.
 - `POST /providers` adds or updates a runtime provider (same store and rules as
-  `h-mesh-office provider-add`): body `{name, url, model, small_model?, token?}`.
+  `h-mesh provider-add`): body `{name, url, model, small_model?, token?}`.
   `201` when created, `200` when updated; the body is the redacted provider plus
   `existed`. The token is write-only; every `400` message names the field, never
   the URL or token. The endpoint is never contacted (no probe, so no SSRF
@@ -222,7 +222,7 @@ Operator token (cooperation tokens receive `403`; a paired device may only call 
   `{"removed": name}` otherwise); agents bound to it dead-letter their next
   message instead of falling back to the vendor. An unreadable provider store
   is a generic `500`.
-- `GET /deliveries/{stream_id}` is `h-mesh-office delivery` over HTTP (read-only,
+- `GET /deliveries/{stream_id}` is `h-mesh delivery` over HTTP (read-only,
   no waiting): `state` is queued, delivering, delivered, failed, unresolved,
   partial (a broadcast whose copies are at different stages) or unknown, with `locations` and, when retained, `confirmation`. A `stream_id`
   that is not 32 lowercase hex characters is `400`.
@@ -232,7 +232,7 @@ Operator token (cooperation tokens receive `403`; a paired device may only call 
   frame only, not why it was rejected, so there is no reason field; an entry
   that does not parse comes back as `valid: false` with the parse error and a
   200-character preview.
-- `GET /usage?since=<ISO-8601>` is the data of `h-mesh-office usage --json`
+- `GET /usage?since=<ISO-8601>` is the data of `h-mesh usage --json`
   (`modules/office/usage_report.py` serves both): priced `rows`, headless
   native-counter rows, `total_usd` and a `by_agent` summary. An unparseable
   `since` is `400`. `GET /agents/{agent}/usage?limit=` (1-500, default 50)

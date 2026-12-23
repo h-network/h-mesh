@@ -26,7 +26,7 @@ these before assuming it's covered:
     never meant to run unprompted.
   - a CLI a human or another script invokes directly, not something
     setup.sh starts in the background -- h-mesh (the dispatcher),
-    h-mesh-office, h-mesh-clone-to-all, h-mesh-upgrade, h-mesh-start.
+    h-mesh-agent, h-mesh-pair, h-mesh-clone-to-all, h-mesh-upgrade, h-mesh-start.
   - services.web_console (the browser console / Mini App gateway) is a
     real, persistent daemon-shaped process, but it isn't in
     pyproject.toml's scripts at all and has its own separate, documented

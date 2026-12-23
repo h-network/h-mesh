@@ -6,13 +6,13 @@ command, with a blue explanation before it:
 
 1. **`pm` in tmux** -- `./setup.sh --host --non-interactive` sets up h-mesh with one agent, `pm`.
 2. **Multi-CLI tmux colleagues** -- `pm` hires `tmux` colleagues on different CLIs (`codex`, `grok`
-   by default); `h-mesh-office peers` and `status` show the shared roster and board.
+   by default); `h-mesh peers` and `status` show the shared roster and board.
 3. **Headless colleagues sharing a context** -- `pm` hires `headless` agents on different CLIs
    (`claude`, `codex`, `grok`) and sends each of them messages under the same
    `--context sprint-review`. Memory is per agent: each one keeps its own turns under that context
-   name and recalls them later (they do not read each other's); `h-mesh-office contexts -a <agent>`
+   name and recalls them later (they do not read each other's); `h-mesh contexts -a <agent>`
    shows each agent's live contexts.
-4. **Release** -- `h-mesh-office let-go <agent>` retires every hired agent, and `peers` / `status`
+4. **Release** -- `h-mesh let-go <agent>` retires every hired agent, and `peers` / `status`
    show the office back to `pm`.
 
 ```sh

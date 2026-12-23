@@ -65,10 +65,12 @@ def test_the_pasted_line_is_stamp_then_the_unchanged_header():
         patch("modules.tmux.port.list_windows", return_value={"bob"}),
         patch("modules.tmux.port.port_type", return_value="tmux"),
         patch("modules.tmux.port.submit_text") as submit,
-        patch("modules.tmux.port.mark_delivery_pending"),
-        patch("modules.tmux.port.record_delivered"),
+        patch("modules.tmux.port.mark_delivery_pending") as mark_pending,
+        patch("modules.tmux.port.record_delivered") as rec_deliv,
     ):
         message_opener(r, "p", "t", "bob", _env(), "sess")
     pasted = submit.call_args.args[2]
-    assert pasted == "2026-11-02T03:42:11Z #4f3a9c21 [message from alice] hello\n"
-    assert re.fullmatch(r"\S+ #[0-9a-f]{8} \[message from alice\] hello\n", pasted)
+    # Minimal [from <who>] framing: no UTC timestamp prefix, no #id, no second hint line
+    assert pasted == "[from alice] hello\n"
+    mark_pending.assert_called_once()
+    rec_deliv.assert_called_once()
