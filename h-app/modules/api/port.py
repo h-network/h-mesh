@@ -12,7 +12,7 @@ from core.envelope import EnvelopeError, parse, parse_for_switch
 from core.keys import prefix
 from core.logging import configure_logging, log_record
 from lib.ingress_snapshot import snapshot_ingress
-from lib.reply_correlation import is_valid_reply_id, was_delivered
+from lib.reply_correlation import claim_unanswered, is_valid_reply_id, mark_answered, was_delivered
 
 MAILBOX_MAXLEN = 1000
 
@@ -55,6 +55,34 @@ def _record(event: str, envelope: dict, agent: str, reason: str | None = None) -
         pass
 
 
+def _auto_correlate(r, *, pod: str, tenant: str, agent: str, envelope: dict) -> None:
+    """Give a `Message` that names no `in_reply_to` the newest delivered-and-unanswered prompt this client
+    sent to the replying agent, exactly once.
+
+    `agent` is the API participant whose mailbox this is, `l2.source` the replying agent. The pointer is
+    claimed atomically (see lib/reply_correlation.claim_unanswered), so the next unsolicited message gets
+    nothing, and the claimed id is then checked with `was_delivered` like an explicit one: anything that
+    does not verify is simply left off. Only `Message` envelopes are correlated, never a message the agent
+    sent without that opt-in being possible (a malformed or untrusted `in_reply_to` the sender DID name is
+    dropped by the caller, not replaced here). Any error leaves the envelope as it was: delivery goes on.
+    """
+    if envelope.get("kind") != "Message":
+        return
+    reply_source = envelope.get("l2", {}).get("source")
+    if not isinstance(reply_source, str) or not reply_source:
+        return
+    try:
+        claimed = claim_unanswered(r, pod=pod, tenant=tenant, agent=reply_source, source=agent)
+        if claimed is None:
+            return
+        if was_delivered(r, pod=pod, tenant=tenant, agent=reply_source, stream_id=claimed, source=agent) is not True:
+            return
+    except Exception:
+        return
+    envelope["in_reply_to"] = claimed
+    _record("reply_correlation_inferred", envelope, agent)
+
+
 def _drop_untrustworthy_reply_correlation(r, *, pod: str, tenant: str, agent: str, envelope: dict) -> None:
     """Strip an in_reply_to that doesn't validate, before this envelope is
     ever stored in a client's mailbox.
@@ -91,6 +119,7 @@ def _drop_untrustworthy_reply_correlation(r, *, pod: str, tenant: str, agent: st
     would be a different, false claim about what happened.
     """
     if "in_reply_to" not in envelope:
+        _auto_correlate(r, pod=pod, tenant=tenant, agent=agent, envelope=envelope)
         return
     in_reply_to = envelope["in_reply_to"]
     if not is_valid_reply_id(in_reply_to):
@@ -104,6 +133,8 @@ def _drop_untrustworthy_reply_correlation(r, *, pod: str, tenant: str, agent: st
         return
     verdict = was_delivered(r, pod=pod, tenant=tenant, agent=reply_source, stream_id=in_reply_to, source=agent)
     if verdict is True:
+        # The prompt is answered: the next, proactive message must not be correlated to it.
+        mark_answered(r, pod=pod, tenant=tenant, agent=reply_source, source=agent, stream_id=in_reply_to)
         return
     envelope.pop("in_reply_to", None)
     # Closed literals only -- never the id or either agent name interpolated

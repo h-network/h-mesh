@@ -2,6 +2,8 @@
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -22,6 +24,9 @@ from modules.tmux.context_monitor import ContextMonitor, parse_poll_seconds
 from modules.watchdog.activity import ActivityTailer
 from modules.watchdog.presence import PresenceSampler
 from modules.watchdog.verification import DeliveryVerifier
+
+# How long a lead-port child gets to exit on SIGTERM at shutdown before SIGKILL.
+KICK_STOP_GRACE_SECONDS = 5.0
 
 
 def _text(value) -> str | None:
@@ -195,6 +200,10 @@ class Watchdog:
         self._context_stop = threading.Event()
         self._last_presence_observed_at: float | None = None
         self._presence_stale_seconds: float = 15.0
+        # In-flight lead-port kicks, one slot per (port_type, lead): see `_kick_port`.
+        self._kick_lock = threading.Lock()
+        self._kicks: dict[tuple[str, str], dict] = {}
+        self._kicks_stopped = False
 
     def record_presence_observed(self, *, monotonic_now: float | None = None) -> None:
         """Record a clean ActivityTailer + PresenceSampler pass so rollover knows presence is fresh."""
@@ -432,8 +441,19 @@ class Watchdog:
             return result
         return None
 
+    def _port_type_of(self, agent: str) -> str:
+        """The agent's port type for the stall check; anything unreadable counts as `tmux` (the original rule)."""
+        try:
+            return port_type(self.r, pod=self.pod, tenant=self.tenant, agent=agent) or "tmux"
+        except Exception:
+            return "tmux"
+
     def _check_stalls(self, agents: list[str], windows: dict[str, int], now: datetime) -> None:
-        """Report an old, non-working, silent-window ticket as `stalled`.
+        """Report an old, non-working, silent ticket as `stalled`; `agents` are colleagues of any port type.
+
+        A `tmux` agent is judged by its window's silence as before. A `headless` / `openshell` one has no
+        window: it is judged by `doing_age_s` and presence alone (see the port-type branch below), reports
+        `no_output_s: null` and never `window_missing`.
 
         ⚠ This three-signal check cannot tell "genuinely stuck" from "idle
         because it's waiting on a reply" -- an agent that asked the lead a
@@ -484,15 +504,26 @@ class Watchdog:
             else:
                 no_activity = max(0, int((now - last_activity).total_seconds()))
 
-            window_activity = windows.get(agent)
-            if window_activity is None:
+            if self._port_type_of(agent) != "tmux":
+                # A headless or openshell colleague has no terminal window, so there is no window-silence
+                # signal: `no_output_s` is null and `window_missing` is never set. What it has is presence
+                # (its port writes `working` / `idle` and `last_activity` around every run): an `idle`
+                # agent whose last activity is at least `silence_seconds` old, or one with no readable
+                # activity at all (`unchecked: ["activity"]`), is the same "old ticket, nothing happening".
                 no_output = None
-                window_missing = True
-            else:
-                no_output = max(0, int(now_s - window_activity))
                 window_missing = False
-                if no_output < self.silence_seconds:
+                if no_activity is not None and no_activity < self.silence_seconds:
                     continue
+            else:
+                window_activity = windows.get(agent)
+                if window_activity is None:
+                    no_output = None
+                    window_missing = True
+                else:
+                    no_output = max(0, int(now_s - window_activity))
+                    window_missing = False
+                    if no_output < self.silence_seconds:
+                        continue
 
             ticket_id = ticket.get("id")
             if not isinstance(ticket_id, str) or not ticket_id:
@@ -575,7 +606,7 @@ class Watchdog:
             "lead_alert_no_lead", "no_lead", "lead {lead!r} is not a registered agent",
         ),
         "no_lead_wrong_port_type": (
-            "lead_alert_no_lead", "no_lead", "lead {lead!r} port_type is not tmux",
+            "lead_alert_no_lead", "no_lead", "lead {lead!r} port_type is not a colleague type (tmux, headless or openshell)",
         ),
         "unknown": (
             "lead_alert_unknown", "unknown",
@@ -641,7 +672,9 @@ class Watchdog:
         )
 
     def _notify_lead(self, lead: str, text: str) -> None:
-        """Paste one message directly into the lead's pane.
+        """Deliver one message directly to the lead: a paste into a `tmux` lead's pane, or a started port process
+        (`_kick_port`) for a `headless` / `openshell` lead, whose port runs it as a turn that is never answered.
+        Everything below describes the `tmux` paste unless it says otherwise.
 
         ⚠ This is the one place the watchdog addresses a participant instead of
         the alerts stream. `core.channels.send` cannot be reused as-is: it
@@ -713,7 +746,8 @@ class Watchdog:
         if not is_member(self.r, pod=self.pod, tenant=self.tenant, agent=lead):
             self._log_lead_alert("no_lead_unregistered", lead, envelope["stream_id"])
             return
-        if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=lead) not in TUI_PORT_TYPES:
+        lead_type = port_type(self.r, pod=self.pod, tenant=self.tenant, agent=lead)
+        if lead_type not in COLLEAGUE_PORT_TYPES:
             self._log_lead_alert("no_lead_wrong_port_type", lead, envelope["stream_id"])
             return
         try:
@@ -764,12 +798,112 @@ class Watchdog:
         # exception.
         self._log_lead_alert("admitted", lead, envelope["stream_id"])
         try:
-            deliver_tmux(
-                self.r, self.pod, self.tenant, lead,
-                session_name=self.session_name, socket=self.socket,
-            )
+            if lead_type in TUI_PORT_TYPES:
+                deliver_tmux(
+                    self.r, self.pod, self.tenant, lead,
+                    session_name=self.session_name, socket=self.socket,
+                )
+            else:
+                self._kick_port(lead, lead_type)
         except Exception as exc:
             self._error("lead_alert_kick", exc)
+
+    def _kick_port(self, agent: str, port_type_name: str) -> None:
+        """Start the lead's own port process (`modules.<port_type>.port <agent>`), the way the switch's kick does,
+        with at most ONE such process per (port_type, lead) at a time.
+
+        A headless or openshell lead takes the alert as a real turn, which can run for minutes, so it is NEVER
+        run in this process (unlike `deliver_tmux`, a paste): the child drains the lead's ingress itself, under
+        its delivery lock, and a thread reaps it. The alert is already durably admitted, so a kick that arrives
+        while that child is still running is COALESCED into a single re-kick: the child may already have passed
+        the new entry, so when it exits the thread starts one more only if the lead's ingress is not empty.
+        However many alerts arrive meanwhile, they cost at most one extra process, never one each. The child
+        inherits this process's environment (Redis URL, provider and profile roots) with the pod and tenant stated
+        explicitly. Nothing is awaited by the poll, and a child that fails leaves the alert queued for the next
+        kick or the switch's ingress recovery. After `stop_port_kicks` no further child is started and a running one is terminated.
+        """
+        key = (port_type_name, agent)
+        with self._kick_lock:
+            if self._kicks_stopped:
+                return
+            running = self._kicks.get(key)
+            if running is not None:
+                running["again"] = True
+                return
+            self._kicks[key] = {"again": False}
+        try:
+            threading.Thread(
+                target=self._run_port_kicks, args=(key, agent, port_type_name),
+                name=f"lead-alert-{agent}", daemon=True,
+            ).start()
+        except Exception:
+            with self._kick_lock:
+                self._kicks.pop(key, None)
+            raise
+
+    def _run_port_kicks(self, key: tuple[str, str], agent: str, port_type_name: str) -> None:
+        env = dict(os.environ)
+        env.update({"POD": self.pod, "TENANT": self.tenant})
+        try:
+            while True:
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", f"modules.{port_type_name}.port", agent],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                )
+                with self._kick_lock:
+                    stopped = self._kicks_stopped
+                    if not stopped:
+                        self._kicks[key]["proc"] = proc
+                if stopped:  # shutdown began while it was being started: it never gets to run
+                    self._terminate(proc)
+                    return
+                proc.wait()
+                with self._kick_lock:
+                    again = self._kicks[key]["again"] and not self._kicks_stopped
+                    self._kicks[key]["again"] = False
+                if not (again and self._ingress_pending(agent)):
+                    return
+        except Exception as exc:
+            self._error("lead_alert_kick", exc)
+        finally:
+            with self._kick_lock:
+                self._kicks.pop(key, None)
+
+    def _ingress_pending(self, agent: str) -> bool:
+        try:
+            return int(self.r.llen(prefix(self.pod, self.tenant, agent, "ingress"))) > 0
+        except Exception:
+            return False
+
+    @staticmethod
+    def _terminate(proc) -> None:
+        """SIGTERM, a short grace, then SIGKILL; always reaped."""
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=KICK_STOP_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        except Exception:
+            pass  # already gone, or not ours to signal: shutdown goes on
+
+    def stop_port_kicks(self) -> None:
+        """Shutdown: refuse every new or re-kicked lead-port process, and stop the live ones.
+
+        Sets the latch first (under the lock, so nothing can start behind it), then takes each tracked child
+        down with SIGTERM, `KICK_STOP_GRACE_SECONDS` of grace and SIGKILL, and reaps it. A lead turn that was
+        running is interrupted (an alert the port had already claimed follows `core.channels.receive`'s normal
+        handling of an interrupted delivery; one still queued is restarted by the switch's ingress recovery),
+        and no child outlives the watchdog. These are best-effort nags that re-fire on their own next threshold
+        crossing. Safe to call twice.
+        """
+        with self._kick_lock:
+            self._kicks_stopped = True
+            live = [slot["proc"] for slot in self._kicks.values() if slot.get("proc") is not None]
+        for proc in live:
+            self._terminate(proc)
 
     def _check_doing_duration(self, agents: list[str], now: datetime) -> None:
         """Tell the lead directly when a ticket has sat in `doing` too long.
@@ -1169,7 +1303,7 @@ class Watchdog:
             self._error("window_activity", exc)
             windows = {}
         try:
-            self._check_stalls(agents, windows, now)
+            self._check_stalls(colleagues, windows, now)
         except Exception as exc:
             self._error("stalls", exc)
         try:
@@ -1378,6 +1512,7 @@ def main() -> None:
     record_observed = getattr(watchdog, "record_presence_observed", None)
     trigger_context = getattr(watchdog, "trigger_context_poll", None)
     stop_context = getattr(watchdog, "stop_context_monitor", None)
+    stop_kicks = getattr(watchdog, "stop_port_kicks", None)
     try:
         while True:
             if time.monotonic() >= next_observe:
@@ -1412,5 +1547,7 @@ def main() -> None:
                     watchdog._error("credentials", exc)
             time.sleep(min(interval, observe_seconds, context_poll_seconds))
     finally:
+        if callable(stop_kicks):
+            stop_kicks()
         if callable(stop_context):
             stop_context()

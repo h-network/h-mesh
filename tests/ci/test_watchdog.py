@@ -9,6 +9,8 @@ import shutil
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 import uuid
 from collections import defaultdict
@@ -868,13 +870,184 @@ def _no_kick():
     return fake_deliver_tmux
 
 
+class LeadPortKickTests(unittest.TestCase):
+    """`Watchdog._kick_port` keeps at most one lead-port process per (port_type, lead): no Redis, no real process."""
+
+    def setUp(self):
+        from unittest.mock import MagicMock
+
+        self.pending = 0
+        self.redis = MagicMock()
+        self.redis.llen.side_effect = lambda key: self.pending
+        self.watchdog = Watchdog(self.redis, pod=POD, tenant=TENANT, session_name=TENANT)
+        self.started, self.gates, self.children = [], [], []
+        self.stubborn = False
+        self.lock = threading.Lock()
+
+        outer = self
+
+        class Child:
+            stubborn = False  # ignores SIGTERM: only kill() ends it
+
+            def __init__(self):
+                self.gate = threading.Event()
+                self.signals = []
+                with outer.lock:
+                    outer.gates.append(self.gate)
+                    outer.children.append(self)
+
+            def wait(self, timeout=None):
+                if not self.gate.wait(10 if timeout is None else timeout) and timeout is not None:
+                    raise service.subprocess.TimeoutExpired("port", timeout)
+
+            def terminate(self):
+                self.signals.append("TERM")
+                if not outer.stubborn:
+                    self.gate.set()
+
+            def kill(self):
+                self.signals.append("KILL")
+                self.gate.set()
+
+        def popen(argv, **kwargs):
+            with outer.lock:
+                outer.started.append(argv[-1] if argv[-2] == "-m" else argv)
+            return Child()
+
+        patcher = patch.object(service.subprocess, "Popen", popen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(lambda: [gate.set() for gate in list(self.gates)])
+
+    def until(self, condition, what):
+        deadline = time.time() + 5
+        while not condition() and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(condition(), what)
+
+    def idle(self):
+        with self.watchdog._kick_lock:
+            return not self.watchdog._kicks
+
+    def release_all(self):
+        for gate in list(self.gates):
+            gate.set()
+
+    def test_repeated_alerts_while_a_kick_is_in_flight_start_one_process_then_one_more(self):
+        self.pending = 3
+        for _ in range(200):
+            self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the first process")
+        time.sleep(0.1)
+        self.assertEqual(len(self.started), 1)  # 199 alerts did not start 199 processes
+        self.gates[0].set()
+        self.until(lambda: len(self.started) == 2, "one coalesced re-kick")
+        for _ in range(200):
+            self.watchdog._kick_port("boss", "headless")
+        time.sleep(0.1)
+        self.assertEqual(len(self.started), 2)
+        self.pending = 0
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        self.assertEqual(len(self.started), 2)  # nothing queued, so no third process
+
+    def test_no_re_kick_when_the_lead_ingress_is_empty_at_exit(self):
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the process")
+        self.watchdog._kick_port("boss", "headless")
+        self.pending = 0
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        self.assertEqual(len(self.started), 1)
+
+    def test_a_quiet_exit_leaves_the_slot_free_for_the_next_alert(self):
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the process")
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 2, "a fresh process for a later alert")
+
+    def test_each_port_type_and_lead_has_its_own_slot(self):
+        self.watchdog._kick_port("boss", "headless")
+        self.watchdog._kick_port("boss", "openshell")
+        self.watchdog._kick_port("chief", "headless")
+        self.until(lambda: len(self.started) == 3, "three independent processes")
+
+    def test_nothing_is_started_after_stop_and_a_running_process_is_not_re_kicked(self):
+        self.pending = 5
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the process")
+        self.watchdog._kick_port("boss", "headless")  # marks a re-kick...
+        self.watchdog.stop_port_kicks()  # ...that shutdown cancels
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        self.assertEqual(len(self.started), 1)
+        self.watchdog._kick_port("chief", "headless")
+        time.sleep(0.1)
+        self.assertEqual(len(self.started), 1)
+
+    def test_shutdown_terminates_and_reaps_every_live_child_and_refuses_new_ones(self):
+        self.pending = 5
+        self.watchdog._kick_port("boss", "headless")
+        self.watchdog._kick_port("chief", "openshell")
+        self.until(lambda: len(self.started) == 2, "two live children")
+        self.watchdog._kick_port("boss", "headless")  # a pending re-kick that shutdown must cancel
+        self.watchdog.stop_port_kicks()
+        self.assertEqual([c.signals for c in self.children], [["TERM"], ["TERM"]])  # SIGTERM was enough
+        self.until(self.idle, "both slots are reaped and freed")
+        self.watchdog._kick_port("boss", "headless")
+        self.watchdog._kick_port("late", "headless")
+        time.sleep(0.1)
+        self.assertEqual(len(self.started), 2)  # nothing started after shutdown, not even the re-kick
+        self.watchdog.stop_port_kicks()  # idempotent
+
+    def test_shutdown_falls_back_to_sigkill_for_a_child_that_ignores_sigterm(self):
+        self.stubborn = True
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the child")
+        self.until(lambda: self.watchdog._kicks.get(("headless", "boss"), {}).get("proc") is not None, "the child is tracked")
+        with patch.object(service, "KICK_STOP_GRACE_SECONDS", 0.05):
+            self.watchdog.stop_port_kicks()
+        self.assertEqual(self.children[0].signals, ["TERM", "KILL"])
+        self.until(self.idle, "the slot is freed")
+
+    def test_a_child_started_just_as_shutdown_begins_is_terminated_not_leaked(self):
+        original = service.subprocess.Popen
+        entered, proceed = threading.Event(), threading.Event()
+
+        def slow_popen(*args, **kwargs):
+            child = original(*args, **kwargs)
+            entered.set()
+            proceed.wait(5)
+            return child
+
+        with patch.object(service.subprocess, "Popen", slow_popen):
+            self.watchdog._kick_port("boss", "headless")
+            self.assertTrue(entered.wait(5))
+            self.watchdog.stop_port_kicks()  # no live child is tracked yet
+            proceed.set()
+            self.until(self.idle, "the late child is dealt with")
+        self.assertEqual(self.children[0].signals, ["TERM"])
+
+    def test_a_process_that_cannot_start_frees_its_slot_and_is_reported(self):
+        errors = []
+        with patch.object(service.subprocess, "Popen", side_effect=OSError("no exec")), \
+                patch.object(Watchdog, "_error", staticmethod(lambda job, exc: errors.append(job))):
+            self.watchdog._kick_port("boss", "headless")
+            self.until(self.idle, "the slot is freed")
+        self.assertEqual(errors, ["lead_alert_kick"])
+        self.watchdog._kick_port("boss", "headless")  # and a later alert can start one
+        self.until(lambda: len(self.started) == 1, "a process after the failure")
+
+
 class WatchdogTests(_IsolatedWatchdogCase):
     def setUp(self):
         super().setUp()
         self._live_patches = []
 
     def tearDown(self):
-        for p in self._live_patches:
+        for p in reversed(self._live_patches):  # LIFO: a target patched twice must unwind to the real attribute
             p.stop()
 
     def _set(self, target, name, value):
@@ -1001,6 +1174,74 @@ class WatchdogTests(_IsolatedWatchdogCase):
         self.assertEqual(alert["agent"], "sme-2")
         self.assertIsNone(alert["no_output_s"])
         self.assertTrue(alert["window_missing"])
+
+    def _alerts(self, r):
+        return [json.loads(fields["alert"]) for _, fields in r.streams.get(prefix(POD, TENANT, resource="alerts"), [])]
+
+    def _port_agent(self, r, name, port_type, *, state="idle", last_activity="2026-08-09T13:51:00Z", started="2026-08-09T13:46:00Z"):
+        r.hashes[prefix(POD, TENANT, resource="registry")][name] = port_type
+        _doing_agent(r, name, started=started)
+        presence = {"state": state}
+        if last_activity is not None:
+            presence["last_activity"] = last_activity
+        r.hashes[_key(name, "presence")] = presence
+
+    def test_a_headless_or_openshell_stall_is_judged_by_presence_with_no_window_fields(self):
+        for port_type in ("headless", "openshell"):
+            with self.subTest(port_type=port_type):
+                r = RealTestRedis(agents=("architect",))
+                self._port_agent(r, "research", port_type)
+                self._set(service, "run_tmux", _quiet_windows())
+
+                _watchdog(r).poll(now=NOW)
+
+                (alert,) = self._alerts(r)
+                alert.pop("alert_id")
+                self.assertEqual(alert, {
+                    "v": 1, "ts": "2026-08-09T14:00:00.000Z", "kind": "stalled", "writer": "watchdog",
+                    "agent": "research", "ticket": "review the auth change", "doing_age_s": 840,
+                    "no_activity_s": 540, "no_output_s": None, "unchecked": [],
+                })
+                self.assertNotIn("window_missing", alert)
+
+    def test_a_headless_stall_needs_old_activity_and_a_non_working_state(self):
+        for label, kwargs in (
+            ("working", {"state": "working"}),
+            ("recent activity", {"last_activity": "2026-08-09T13:58:00Z"}),
+            ("young ticket", {"started": "2026-08-09T13:58:00Z"}),
+        ):
+            with self.subTest(label):
+                r = RealTestRedis(agents=("architect",))
+                self._port_agent(r, "research", "headless", **kwargs)
+                self._set(service, "run_tmux", _quiet_windows())
+
+                _watchdog(r).poll(now=NOW)
+
+                self.assertEqual(self._alerts(r), [])
+
+    def test_a_headless_stall_with_unreadable_presence_is_reported_as_unchecked(self):
+        r = RealTestRedis(agents=("architect",))
+        self._port_agent(r, "research", "headless", state="unknown", last_activity=None)
+        self._set(service, "run_tmux", _quiet_windows())
+
+        _watchdog(r).poll(now=NOW)
+
+        (alert,) = self._alerts(r)
+        self.assertEqual((alert["agent"], alert["no_activity_s"], alert["no_output_s"], alert["unchecked"]), ("research", None, None, ["activity"]))
+        self.assertNotIn("window_missing", alert)
+
+    def test_a_tmux_stall_keeps_its_window_rule_next_to_a_headless_one(self):
+        r = RealTestRedis()
+        _stalled_agent(r)  # tmux sme-2: silent window
+        self._port_agent(r, "research", "headless")
+        self._set(service, "run_tmux", lambda *args, socket=None: (0, "architect\t1786283999\nsme-2\t1786283580", ""))
+
+        _watchdog(r).poll(now=NOW)
+
+        by_agent = {alert["agent"]: alert for alert in self._alerts(r)}
+        self.assertEqual(set(by_agent), {"sme-2", "research"})
+        self.assertEqual(by_agent["sme-2"]["no_output_s"], 420)
+        self.assertIsNone(by_agent["research"]["no_output_s"])
 
     # -- blocked ------------------------------------------------------------
 
@@ -1257,7 +1498,7 @@ class WatchdogTests(_IsolatedWatchdogCase):
         no_lead = [e for e in events if e.get("event") == "lead_alert_no_lead"]
         self.assertEqual(len(no_lead), 1)
         self.assertEqual(no_lead[0]["destination"], "api")
-        self.assertIn("port_type is not tmux", no_lead[0]["reason"])
+        self.assertIn("port_type is not a colleague type", no_lead[0]["reason"])
         _assert_admission_only_evidence(self, _watchdog_records(out, destination="api"))
 
     def test_lead_window_missing_dead_letters_with_a_real_record_not_replayed(self):
@@ -1893,6 +2134,62 @@ class WatchdogTests(_IsolatedWatchdogCase):
         watchdog.poll(now=NOW)
         self.assertEqual(r.hashes[_key("sme-2", "unreplied.alerted")], {})
 
+    def test_a_headless_or_openshell_lead_is_admitted_and_its_port_is_started(self):
+        for port_type in ("headless", "openshell"):
+            with self.subTest(port_type=port_type):
+                r = RealTestRedis(agents=("sme-2",))
+                r.hashes[prefix(POD, TENANT, resource="registry")]["boss"] = port_type
+                _doing_agent(r)
+                _lead(r, name="boss")
+                self._set(service, "run_tmux", _quiet_windows())
+                self._set(service, "deliver_tmux", _no_kick())
+                started = []
+                self._set(service.Watchdog, "_kick_port", lambda self_, agent, kind: started.append((agent, kind)))
+
+                out = _capture(lambda: _watchdog(r).poll(now=NOW))
+
+                envelopes = [parse(raw) for raw in r.lists[_key("boss", "ingress")]]
+                self.assertEqual(len(envelopes), 1)
+                self.assertEqual((envelopes[0]["l2"]["source"], envelopes[0]["kind"]), ("watchdog", "Message"))
+                self.assertIn("[alert from watchdog]", envelopes[0]["payload"]["text"])
+                self.assertEqual(started, [("boss", port_type)])
+                _assert_admission_only_evidence(self, _watchdog_records(out, destination="boss"))
+
+    def test_the_lead_port_kick_runs_the_leads_own_port_module_and_never_waits_for_it(self):
+        r = RealTestRedis()
+        calls = []
+
+        class Child:
+            def wait(self):
+                calls.append("waited")
+
+        def popen(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return Child()
+
+        with patch.object(service.subprocess, "Popen", popen):
+            _watchdog(r)._kick_port("boss", "headless")
+            deadline = time.time() + 5
+            while "waited" not in calls and time.time() < deadline:
+                time.sleep(0.01)
+        argv, kwargs = calls[0]
+        self.assertEqual(argv, [sys.executable, "-m", "modules.headless.port", "boss"])
+        self.assertEqual((kwargs["env"]["POD"], kwargs["env"]["TENANT"]), (POD, TENANT))
+        self.assertIn("waited", calls)  # reaped by a thread, never by the poll
+
+    def test_a_tmux_lead_still_gets_the_in_process_paste_and_no_port_process(self):
+        r = RealTestRedis()
+        _doing_agent(r)
+        _lead(r)
+        self._set(service, "run_tmux", _quiet_windows())
+        kicks, fake = _kicks()
+        self._set(service, "deliver_tmux", fake)
+        self._set(service.Watchdog, "_kick_port", lambda *a: self.fail("a tmux lead is pasted, not started"))
+
+        _watchdog(r).poll(now=NOW)
+
+        self.assertEqual(kicks, ["architect"])
+
     def test_unreplied_duration_does_nothing_without_a_configured_lead(self):
         r = RealTestRedis()
         _unreplied_agent(r)
@@ -1910,7 +2207,8 @@ class WatchdogTests(_IsolatedWatchdogCase):
         r.hashes[registry]["sandbox"] = "openshell"
         _lead(r)
         # Seed a stale doing ticket + blocked marker on the headless agent to prove
-        # pane/board checks stay strictly scoped to TUI_PORT_TYPES.
+        # pane/board checks (blocked, doing/todo/hold duration, ack loop) stay scoped to TUI_PORT_TYPES. Only
+        # the stall check looks at every colleague (see the stalled alert below).
         r.lists[_key("research", "tasks.doing")].append(json.dumps({
             "id": "t1", "title": "Should be ignored",
             "started_ts": "2026-08-09T12:00:00Z",
@@ -1927,8 +2225,11 @@ class WatchdogTests(_IsolatedWatchdogCase):
 
         watchdog.poll(now=NOW)
 
-        # No stalled/window_missing/blocked alerts on the alerts stream for headless/openshell.
-        self.assertEqual(r.streams.get(prefix(POD, TENANT, resource="alerts"), []), [])
+        # No blocked or window_missing alert for headless/openshell; the stale ticket on a headless colleague with
+        # no readable presence IS a stalled alert, with no window fields.
+        alerts = [json.loads(fields["alert"]) for _, fields in r.streams.get(prefix(POD, TENANT, resource="alerts"), [])]
+        self.assertEqual([(a["kind"], a["agent"], a["no_output_s"], "window_missing" in a) for a in alerts],
+                         [("stalled", "research", None, False)])
         # Unreplied client traffic to headless DOES still notify the lead.
         texts = [parse(raw)["payload"]["text"] for raw in r.lists[_key("architect", "ingress")]]
         self.assertEqual(texts, [
@@ -1982,7 +2283,7 @@ class WatchdogCredentialTests(_IsolatedWatchdogCase):
         self.addCleanup(shutil.rmtree, self.tmp_path, ignore_errors=True)
 
     def tearDown(self):
-        for p in self._live_patches:
+        for p in reversed(self._live_patches):  # LIFO: a target patched twice must unwind to the real attribute
             p.stop()
 
     def _set(self, target, name, value):
@@ -2255,7 +2556,7 @@ class WatchdogFailureIsolationTests(_IsolatedWatchdogCase):
         self._live_patches = []
 
     def tearDown(self):
-        for p in self._live_patches:
+        for p in reversed(self._live_patches):  # LIFO: a target patched twice must unwind to the real attribute
             p.stop()
 
     def _set(self, target, name, value):
@@ -2292,7 +2593,7 @@ class WatchdogMainLoopTests(_IsolatedWatchdogCase):
         self._live_patches = []
 
     def tearDown(self):
-        for p in self._live_patches:
+        for p in reversed(self._live_patches):  # LIFO: a target patched twice must unwind to the real attribute
             p.stop()
 
     def _set(self, target, name, value):

@@ -620,10 +620,13 @@ check on its value.
 There are exactly three states, not two, and the third is permanent, not
 transitional:
 
-- **correlated** -- the replying agent passed a real, previously-delivered
-  id (`office send --reply-to STREAM_ID`, or automatically for OpenShell
-  agents, whose reply is generated mechanically from the envelope that
-  triggered it). `in_reply_to` is present and trustworthy.
+- **correlated** -- `in_reply_to` is present and trustworthy, in one of three
+  ways: the replying agent passed a real, previously-delivered id
+  (`office send --reply-to STREAM_ID`, which is exact and always wins);
+  automatically for headless and OpenShell agents, whose reply is generated
+  mechanically from the envelope that triggered it; or **inferred** by
+  `deliver_api` for a `Message` that names no `in_reply_to` at all (see
+  "Auto-correlation" below).
 - **uncorrelated (the permanent fallback)** -- the replying agent didn't opt
   in, can't opt in (an older CLI, a route that doesn't go through `office
   send`), or is talking on a route this feature doesn't cover. `in_reply_to`
@@ -646,15 +649,28 @@ transitional:
   module docstring for why this key is deliberately not the same one
   `modules/tmux/port.py`'s `mark_delivery_pending` writes for watchdog.
 
-Design note, in the words of the client this shipped for: **correlated when
-the replying agent passes it, accepted behaviour when not.** An earlier
-design considered inferring correlation automatically from delivery order
-(first-delivered, first-replied); it was rejected because that's exactly
-backwards in the overlapping-turn case that motivated this feature, and a
-fix that only narrows a bug without resolving the case that prompted it is
-worse than an honestly absent field. `office send --reply-to` is exact
-because the replying agent (or OpenShell's automatic reply path) states
-which envelope it means, rather than something else guessing.
+Auto-correlation: when an agent sends a `Message` to an API participant without
+an `in_reply_to`, `deliver_api` links it to the **newest delivered, still
+unanswered** prompt that this same participant sent that agent, and only that
+one. The newest prompt is kept as a small pointer per (replying agent,
+incarnation, API participant) that every opener writes when it delivers (the
+same `record_delivered` that backs the provenance check); it is claimed in one
+atomic step, so the answer takes it exactly once: a second, proactive message
+sent afterwards carries **no** `in_reply_to`, and two concurrent answers cannot
+both claim it. An explicit, validated `in_reply_to` also marks the prompt it
+names answered. Two clients never cross (the pointer is per participant), a stop
+and rehire of the agent invalidates it, it expires with the provenance (1 h), and
+any storage error simply leaves the field off. An explicit `in_reply_to` that does
+not validate is dropped, never replaced by an inferred one, and only `Message`
+envelopes are inferred.
+
+The earlier design note rejected inference from delivery order
+(first-delivered, first-replied) because it is backwards in an overlapping-turn
+case. This one is *newest*-first and single-use, `--reply-to` stays the exact
+override that decides the overlap, and an agent that answers an older prompt
+first should still pass `--reply-to`: a client must keep treating the field as
+"present means trustworthy, absent means unknown", never as proof that no other
+prompt is pending.
 
 ## AG-UI 1.0 streaming endpoint (`POST /agents/{agent}/ag-ui`)
 

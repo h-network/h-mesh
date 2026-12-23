@@ -28,13 +28,24 @@ Two channels, deliberately different:
 - **`alerts` stream** (`_alert`): stalls, blocked deliveries, credential
   status changes. Passive -- a stream a human or client may or may not be
   watching.
-- **Lead's pane directly** (`_notify_lead`): doing/todo/hold/unreplied/
+- **Lead directly** (`_notify_lead`): doing/todo/hold/unreplied/
   ack-loop nags. The watchdog is not a roster member with an egress queue
   anyone drains, so it cannot use `core.channels.send`. Instead it builds the
-  same v4 envelope `send` would, admits it onto the lead's ingress with the
-  same `core.queues.admit_ingress` bound every other forward uses, and
-  delivers it with `modules.tmux.deliver_tmux` -- the same in-process call the
-  switch's own `kick` callback uses after a normal forward. See
+  same v4 envelope `send` would and admits it onto the lead's ingress with the
+  same `core.queues.admit_ingress` bound every other forward uses. A `tmux`
+  lead is then pasted into with `modules.tmux.deliver_tmux` -- the same
+  in-process call the switch's own `kick` callback uses after a normal forward.
+  A `headless` or `openshell` lead takes the alert as a real turn, which can run
+  for minutes, so the watchdog starts the lead's own port process
+  (`modules.<port_type>.port <lead>`, `Watchdog._kick_port`) and a thread reaps it;
+  the child drains the ingress itself under its delivery lock. At most one such
+  process runs per (port type, lead): alerts that arrive while it runs are coalesced
+  into a single re-kick after it exits, made only if the lead's ingress is not
+  empty. On shutdown (`stop_port_kicks`, in `main()`'s `finally`) none is started or re-kicked, and every live child gets SIGTERM, a 5 s grace and then SIGKILL, and is reaped. That turn is run
+  like any other message (the lead may message colleagues, update tickets or notify
+  `api`) but is **never answered**: `watchdog` is not an enrolled mailbox, so the
+  headless/openshell ports send no reply to it. A lead that is not a colleague
+  (`api`, `host`, ...) is still logged as `lead_alert_no_lead`. See
   `Watchdog._notify_lead`'s docstring for the full reasoning, including why a
   full lead ingress drops the alert instead of dead-lettering or retrying it.
 
@@ -134,6 +145,14 @@ deliberately rather than by accident (2026-09-02):
   goal is fewer *false* alerts, not fewer alerts. Silencing a held ticket
   because it has a reason would make the watchdog quieter by being blind,
   which is the one failure mode explicitly rejected here.
+- **Stalls are judged for every colleague, by port type.** A `tmux` agent needs
+  an old `doing` ticket, a non-`working` presence and a silent window
+  (`window_missing: true` when it has none). A `headless` or `openshell` colleague
+  has no window: it needs an old `doing` ticket, a non-`working` presence and
+  `last_activity` at least `WATCHDOG_SILENCE_SEC` old (or no readable activity at
+  all, reported as `unchecked: ["activity"]`). Its alert has `no_output_s: null`
+  and **never** `window_missing`. The blocked, doing/todo/hold-duration and
+  ack-loop checks stay `tmux`-only.
 - **`stalled` alerts carry `last_activity_kind`** (and `last_activity_tool`
   for a tool call) as honest extra context, never as a suppression signal.
   The three-signal stall check cannot tell "genuinely stuck" from "idle

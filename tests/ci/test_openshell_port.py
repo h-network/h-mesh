@@ -106,6 +106,65 @@ def _json_result(
     return ExecResult(exit_code, stdout, stderr)
 
 
+class OfficeContextRoutingTests(unittest.TestCase):
+    """The OpenShell port's choice of context, prompt tag and reply, with no Redis and no sandbox."""
+
+    SID = "d" * 32
+
+    def deliver_text(self, payload, *, source="alice", stream_id=SID, is_message=True):
+        captured = {}
+        envelope = {"l2": {"source": source}, "payload": payload, "stream_id": stream_id, "correlation_id": "c" * 32}
+        result = SimpleNamespace(ok=True, status="completed", response="done")
+
+        def run_turn(*args, **kwargs):
+            captured["stdin"], captured["kwargs"] = args[8], kwargs
+            return result
+
+        with patch.object(port_module, "_run_turn", side_effect=run_turn), \
+                patch.object(port_module, "_finish_delivery", side_effect=lambda *a, **kw: captured.update(finish=kw)), \
+                patch.object(port_module, "ChatMemory", return_value=MagicMock(read_turns=MagicMock(return_value=[]))), \
+                patch.object(port_module, "recall_for_turn", return_value=(None, "")), \
+                patch.object(port_module, "build_json_stdin", side_effect=lambda prompt, history: json.dumps({"prompt": prompt, "history": history})), \
+                patch.object(port_module, "log_record"):
+            port_module._deliver_text(
+                MagicMock(), "pod", "tenant", "bob", envelope, MagicMock(), "sbx", {"cli": "claude"}, is_message=is_message,
+            )
+        return captured
+
+    def test_a_message_that_names_no_context_runs_in_the_office_context_with_the_minimal_tag(self):
+        turn = self.deliver_text({"text": "hi"})
+        self.assertEqual(turn["kwargs"]["context"], "office")
+        self.assertEqual(turn["kwargs"]["input_format"], "json")
+        self.assertEqual(json.loads(turn["stdin"])["prompt"], "[from alice] hi")
+        self.assertEqual(turn["finish"]["context"], "office")
+
+    def test_an_explicit_context_is_never_replaced(self):
+        for context in ("ctx-a", "42"):
+            self.assertEqual(self.deliver_text({"text": "hi", "context": context})["kwargs"]["context"], context)
+
+    def test_without_a_usable_stream_id_a_contextless_message_stays_plain_text(self):
+        for bad in (None, "", "a.b", "UPPER", 5):
+            turn = self.deliver_text({"text": "hi"}, stream_id=bad)
+            self.assertIsNone(turn["kwargs"]["context"], bad)
+            self.assertEqual(turn["stdin"], "[from alice] hi")
+
+    def test_a_command_is_never_given_a_context_or_a_tag(self):
+        turn = self.deliver_text({"text": "git status"}, is_message=False)
+        self.assertEqual((turn["kwargs"]["context"], turn["stdin"]), (None, "git status"))
+
+    def test_the_reply_goes_to_the_sender_but_never_to_the_watchdog(self):
+        envelope = {"stream_id": self.SID, "l2": {"source": "alice"}}
+        with patch.object(port_module, "record_delivered"), patch.object(port_module, "send") as send:
+            port_module._reply(MagicMock(), "pod", "tenant", "bob", "alice", envelope, "answer")
+            send.assert_called_once()
+            self.assertEqual((send.call_args.kwargs["destination"], send.call_args.kwargs["in_reply_to"]), ("alice", self.SID))
+        with patch.object(port_module, "record_delivered"), patch.object(port_module, "send") as send, \
+                patch.object(port_module, "log_record") as log:
+            port_module._reply(MagicMock(), "pod", "tenant", "bob", "watchdog", envelope, "answer")
+            send.assert_not_called()
+            self.assertIn("watchdog_alert_handled", [c.args[1] for c in log.call_args_list])
+
+
 class _FakeStream:
     """An ExecStream double: replays an ExecResult's stdout as chunks, then the result."""
 
@@ -242,9 +301,11 @@ class OpenShellPortTests(unittest.TestCase):
         )
         self.assertEqual(
             calls[1].args,
-            ("sbx-1", ["h-agent", "run", "claude", "--stream", "-"]),
+            ("sbx-1", ["h-agent", "run", "claude", "--input-format", "json", "--stream", "-"]),
         )
-        self.assertEqual(calls[1].kwargs["stdin"], b"[message from alice] hello")
+        self.assertEqual(
+            json.loads(calls[1].kwargs["stdin"]), {"prompt": "[from alice] hello", "history": []}
+        )
         self.assertEqual(
             calls[1].kwargs["env"],
             {
@@ -511,6 +572,8 @@ class OpenShellPortTests(unittest.TestCase):
                     "h-agent",
                     "run",
                     "claude",
+                    "--input-format",
+                    "json",
                     "--model",
                     "claude-sonnet-4-5",
                     "--effort",
@@ -520,7 +583,9 @@ class OpenShellPortTests(unittest.TestCase):
                 ],
             ),
         )
-        self.assertEqual(calls[1].kwargs["stdin"], b"[message from alice] hello")
+        self.assertEqual(
+            json.loads(calls[1].kwargs["stdin"]), {"prompt": "[from alice] hello", "history": []}
+        )
         self.assertEqual(
             calls[1].kwargs["env"],
             {
@@ -559,7 +624,8 @@ class OpenShellPortTests(unittest.TestCase):
 
         call = self.client.exec_sandbox.call_args
         self.assertEqual(
-            call.args[1], ["h-agent", "run", "claude", "--effort", "medium", "--stream", "-"]
+            call.args[1],
+            ["h-agent", "run", "claude", "--input-format", "json", "--effort", "medium", "--stream", "-"],
         )
         self.assertNotIn("--model", call.args[1])
         self.assertEqual(
@@ -907,11 +973,11 @@ class OpenShellChatMemoryTests(unittest.TestCase):
             first_req = json.loads(first_call.kwargs["stdin"].decode("utf-8"))
             self.assertEqual(
                 first_req,
-                {"prompt": "[message from alice] turn one", "history": []},
+                {"prompt": "[from alice] turn one", "history": []},
             )
 
             second_req = json.loads(second_call.kwargs["stdin"].decode("utf-8"))
-            self.assertEqual(second_req["prompt"], "[message from alice] turn two")
+            self.assertEqual(second_req["prompt"], "[from alice] turn two")
             self.assertEqual(len(second_req["history"]), 2)
             # Stored history carries raw text (sender prefix stays in current prompt only,
             # matching modules/headless/port.py).
@@ -935,7 +1001,7 @@ class OpenShellChatMemoryTests(unittest.TestCase):
             self.assertEqual(turns[2]["content"], "turn two")
             self.assertEqual(turns[3]["content"], "second answer")
 
-    def test_message_without_context_uses_plain_stdin_and_touches_no_memory(self):
+    def test_message_without_context_runs_in_the_office_context(self):
         self.client.exec_sandbox.return_value = _json_result("plain reply")
         self._queue("Message", {"text": "stateless"})
         deliver_openshell(
@@ -943,10 +1009,57 @@ class OpenShellChatMemoryTests(unittest.TestCase):
         )
 
         call = self.client.exec_sandbox.call_args
-        self.assertEqual(call.args[1], ["h-agent", "run", "claude", "--stream", "-"])
-        self.assertEqual(call.kwargs["stdin"], b"[message from alice] stateless")
+        self.assertEqual(
+            call.args[1], ["h-agent", "run", "claude", "--input-format", "json", "--stream", "-"]
+        )
+        self.assertEqual(
+            json.loads(call.kwargs["stdin"]), {"prompt": "[from alice] stateless", "history": []}
+        )
         memory = ChatMemory(self.r, POD, self.tenant, "bob", ttl_seconds_max=86400)
-        self.assertEqual(memory.list_chat_ids(), [])
+        self.assertEqual(memory.list_chat_ids(), ["office"])
+        self.assertEqual(
+            [t["content"] for t in memory.read_turns("office")], ["stateless", "plain reply"]
+        )
+
+    def test_office_context_rolls_and_stays_apart_from_an_explicit_context(self):
+        self.client.exec_sandbox.side_effect = [
+            ExecResult(0, "", ""), _json_result("r1"),
+            ExecResult(0, "", ""), _json_result("r2"),
+            ExecResult(0, "", ""), _json_result("r3"),
+        ]
+        for text, context in (("one", None), ("mine", "ctx-a"), ("two", None)):
+            payload = {"text": text} if context is None else {"text": text, "context": context}
+            self._queue("Message", payload)
+            deliver_openshell(
+                self.r, pod=POD, tenant=self.tenant, agent="bob", client=self.client
+            )
+
+        runs = [c for c in self.client.exec_sandbox.call_args_list if c.args[1][:2] == ["h-agent", "run"]]
+        self.assertEqual(len(runs), 3)
+        self.assertEqual(json.loads(runs[1].kwargs["stdin"]), {"prompt": "[from alice] mine", "history": []})
+        history = json.loads(runs[2].kwargs["stdin"])["history"]
+        self.assertEqual([m["content"] for m in history], ["one", "r1"])
+        memory = ChatMemory(self.r, POD, self.tenant, "bob", ttl_seconds_max=86400)
+        self.assertEqual(memory.list_chat_ids(), ["ctx-a", "office"])
+
+    def test_a_watchdog_alert_runs_a_turn_and_is_never_answered(self):
+        from core.envelope import build, encode
+
+        self.client.exec_sandbox.return_value = _json_result("handled")
+        envelope = build("Message", "watchdog", "bob", {"text": "[alert from watchdog] look"}, pod=POD, tenant=self.tenant)
+        self.r.rpush(prefix(POD, self.tenant, "bob", "ingress"), encode(envelope))
+        deliver_openshell(
+            self.r, pod=POD, tenant=self.tenant, agent="bob", client=self.client
+        )
+
+        call = self.client.exec_sandbox.call_args
+        self.assertEqual(
+            json.loads(call.kwargs["stdin"])["prompt"], "[from watchdog] [alert from watchdog] look"
+        )
+        self.assertEqual(self.r.llen(prefix(POD, self.tenant, "bob", "egress")), 0)
+        self.assertEqual(self.r.llen(prefix(POD, self.tenant, "bob", "dead")), 0)
+        memory = ChatMemory(self.r, POD, self.tenant, "bob", ttl_seconds_max=86400)
+        self.assertEqual([t["content"] for t in memory.read_turns("office")], ["[alert from watchdog] look", "handled"])
 
     def test_failed_and_cancelled_runs_do_not_commit_to_chat_memory(self):
         self.client.exec_sandbox.side_effect = [

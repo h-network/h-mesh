@@ -68,6 +68,19 @@ correlation that should have worked doesn't. That is a deliberate choice,
 not an accidental consequence: it fails toward absent, the same direction
 every version of this file has chosen throughout every generation above,
 and it is the same failure a too-small count-based cap already produced.
+
+AUTO-CORRELATION (Sprint 5). Opt-in `--reply-to` stays the exact path, but an agent that simply answers an
+API participant (`send -a telegram "..."`) no longer leaves the client guessing: besides the delivery claim
+above, `record_delivered` keeps ONE small "newest unanswered" pointer per (recipient agent, incarnation,
+originating source): `SET pointer stream_id EX DELIVERED_TTL_SECONDS`, so the newest delivery from that
+source overwrites an older one. `claim_unanswered` reads and deletes it in ONE Lua script (also re-checking
+the incarnation, as `was_delivered` does), so a reply takes the pointer exactly once: a second, proactive
+message sent afterwards finds nothing and stays uncorrelated, and two concurrent replies cannot both claim
+it. `mark_answered` clears the pointer when an EXPLICIT, validated `in_reply_to` answers that very delivery.
+Everything here is best effort and fails toward "no correlation": a storage error, a stale incarnation or an
+unrepresentable source name returns None and never blocks or fails the message being delivered. The pointer
+is only ever read for an api-type destination (`modules/api/port.py`); for any other source it is simply a
+key that expires.
 """
 
 import re
@@ -100,6 +113,34 @@ if not current or current ~= ARGV[1] then
     return false
 end
 return redis.call('GET', KEYS[2])
+"""
+
+# Atomically: still the incarnation the caller captured? then take (GET + DEL) the newest-unanswered pointer.
+_CLAIM_UNANSWERED_LUA = """
+-- reply_correlation claim unanswered v1
+local current = redis.call('GET', KEYS[1])
+if not current or current ~= ARGV[1] then
+    return false
+end
+local value = redis.call('GET', KEYS[2])
+if not value then
+    return false
+end
+redis.call('DEL', KEYS[2])
+return value
+"""
+
+# Same guard; deletes the pointer only if it still names the delivery that was just answered explicitly.
+_MARK_ANSWERED_LUA = """
+-- reply_correlation mark answered v1
+local current = redis.call('GET', KEYS[1])
+if not current or current ~= ARGV[1] then
+    return 0
+end
+if redis.call('GET', KEYS[2]) == ARGV[2] then
+    return redis.call('DEL', KEYS[2])
+end
+return 0
 """
 
 # Generous relative to any realistic reply latency; small enough that a
@@ -146,6 +187,25 @@ def _incarnation(r, pod: str, tenant: str, agent: str) -> str | None:
     return value.decode() if isinstance(value, bytes) else value
 
 
+def _decoded(value: object) -> str | None:
+    """A stored Redis value as text, or None when it is not valid UTF-8 or not text at all.
+
+    Whatever is stored under a key is not ours to trust: corrupt bytes must read as "does not match" (the
+    fail-closed direction of every function here), never raise out of a delivery."""
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return value if isinstance(value, str) else None
+
+
+def _unanswered_key(pod: str, tenant: str, agent: str, source: str, incarnation: str) -> str:
+    # "i" keeps the incarnation segment from ever being all digits (see _key); `source` is validated as a
+    # segment by prefix(), so a name that is not a valid agent name raises KeyError and the caller skips it.
+    return prefix(pod, tenant, agent=agent, resource=f"unanswered.i{incarnation}.{source}")
+
+
 def record_delivered(r, *, pod: str, tenant: str, agent: str, stream_id: str, source: str) -> None:
     """Remember that `stream_id` was delivered to `agent`'s CURRENT
     incarnation, originating from `source`, for DELIVERED_TTL_SECONDS.
@@ -189,6 +249,19 @@ def record_delivered(r, *, pod: str, tenant: str, agent: str, stream_id: str, so
         if incarnation is None:
             return
         r.set(_key(pod, tenant, agent, stream_id, incarnation), source, ex=DELIVERED_TTL_SECONDS)
+    except Exception as exc:
+        try:
+            log_record(
+                "reply_correlation", "record_delivered_failed",
+                stream_id=stream_id, destination=agent, reason=str(exc),
+            )
+        except Exception:
+            pass
+        return
+    # The newest-unanswered pointer is a second, independent best effort: losing it only means a reply
+    # to this delivery is not auto-correlated (an explicit `--reply-to` still works).
+    try:
+        r.set(_unanswered_key(pod, tenant, agent, source, incarnation), stream_id, ex=DELIVERED_TTL_SECONDS)
     except Exception as exc:
         try:
             log_record(
@@ -269,5 +342,56 @@ def was_delivered(r, *, pod: str, tenant: str, agent: str, stream_id: str, sourc
         return None
     if stored is None:
         return False
-    stored = stored.decode() if isinstance(stored, bytes) else stored
-    return stored == source
+    stored = _decoded(stored)
+    return stored == source  # an undecodable stored value is None here: a verified mismatch, never an error
+
+
+def claim_unanswered(r, *, pod: str, tenant: str, agent: str, source: str) -> str | None:
+    """The newest delivery from `source` to `agent`'s CURRENT incarnation that no reply has answered yet,
+    claimed exactly once, or None.
+
+    One atomic Lua step re-checks the incarnation and takes (GET + DEL) the pointer `record_delivered` keeps,
+    so two concurrent replies cannot both claim it and a later proactive message finds nothing. None for
+    anything else: no pointer, expired, a stale incarnation, a malformed stored value, an unrepresentable
+    name or a storage error. The caller still validates the id with `was_delivered`, so a pointer can never
+    make a correlation the claim key would not also back.
+    """
+    try:
+        incarnation = _incarnation(r, pod, tenant, agent)
+        if incarnation is None:
+            return None
+        stored = r.eval(
+            _CLAIM_UNANSWERED_LUA,
+            2,
+            incarnation_key(pod, tenant, agent),
+            _unanswered_key(pod, tenant, agent, source, incarnation),
+            incarnation,
+        )
+    except Exception:
+        return None
+    if stored is None or stored is False:
+        return None
+    stored = _decoded(stored)
+    return stored if is_valid_reply_id(stored) else None
+
+
+def mark_answered(r, *, pod: str, tenant: str, agent: str, source: str, stream_id: str) -> None:
+    """An explicit, validated reply answered `stream_id`: if it is still the newest-unanswered pointer for
+    (`agent`, `source`), clear it, so the NEXT message from `agent` is not correlated to an answered prompt.
+    Best effort and silent: a failure only leaves a pointer that expires on its own."""
+    if not is_valid_reply_id(stream_id):
+        return
+    try:
+        incarnation = _incarnation(r, pod, tenant, agent)
+        if incarnation is None:
+            return
+        r.eval(
+            _MARK_ANSWERED_LUA,
+            2,
+            incarnation_key(pod, tenant, agent),
+            _unanswered_key(pod, tenant, agent, source, incarnation),
+            incarnation,
+            stream_id,
+        )
+    except Exception:
+        return
