@@ -1115,7 +1115,8 @@ class _StreamGuard:
                 ok = False  # storage failure fails closed
             if not ok:
                 self._dead = True
-            return ok
+            # A local revocation that landed while Redis was being asked must not be outvoted by a stale "valid".
+            return ok and not self.dead()
         return True
 
 

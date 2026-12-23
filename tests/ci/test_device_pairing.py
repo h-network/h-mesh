@@ -988,6 +988,45 @@ class DeviceStoreTests(RealRedisCase):
             self.store.add("Phone")
         self.assertEqual(self.store.list_devices(), [])
 
+    def test_a_retry_that_outlives_its_budget_never_writes_again(self):
+        real = redis.client.Pipeline.execute
+        calls, now = [], [1000.0]
+        key = prefix(self.pod, self.tenant, "api", "devices")
+
+        def landed_revoked_tombstone_gone_then_lost(pipe, *args, **kwargs):
+            result = real(pipe, *args, **kwargs)  # the write LANDED...
+            if not calls:
+                calls.append(1)
+                (device_id,) = [f.decode() for f in self.r.hkeys(key)]
+                self.assertTrue(self.store.revoke(device_id))
+                self.r.delete(self.store._tombstone_key(device_id))  # ...it was revoked and the tombstone has since expired...
+                now[0] += dp.ADD_RETRY_BUDGET_SECONDS + 1  # ...after a stall longer than the retry budget...
+                raise redis.ConnectionError("the reply was lost")  # ...and only now is the lost reply reported
+            return result
+
+        with patch.object(dp, "_monotonic", lambda: now[0]), \
+                patch.object(redis.client.Pipeline, "execute", landed_revoked_tombstone_gone_then_lost), \
+                self.assertRaises(redis.RedisError):
+            self.store.add("Phone")
+        self.assertEqual(self.store.list_devices(), [])  # without the budget the retry would have written it back
+        self.assertEqual(self.r.hlen(key), 0)
+
+    def test_a_retry_inside_its_budget_still_succeeds(self):
+        real = redis.client.Pipeline.execute
+        calls, now = [], [1000.0]
+
+        def lost_once(pipe, *args, **kwargs):
+            result = real(pipe, *args, **kwargs)
+            if not calls:
+                calls.append(1)
+                now[0] += dp.ADD_RETRY_BUDGET_SECONDS - 1
+                raise redis.ConnectionError("the reply was lost")
+            return result
+
+        with patch.object(dp, "_monotonic", lambda: now[0]), patch.object(redis.client.Pipeline, "execute", lost_once):
+            device, token = self.store.add("Phone")
+        self.assertEqual(self.store.authenticate(token), device)
+
     def test_a_revocation_leaves_a_short_lived_tombstone_and_blocks_no_other_registration(self):
         a, token_a = self.store.add("A")
         self.assertTrue(self.store.revoke(a.device_id))
@@ -1485,6 +1524,30 @@ class DeviceScopeTests(ApiCase):
         self.assertNotEqual(operator[2]["stream_id"], first[2]["stream_id"])  # another principal: not a replay of the device's
 
 
+class StreamGuardTests(unittest.TestCase):
+    def test_a_local_revocation_during_the_redis_recheck_is_not_outvoted_by_a_valid_answer(self):
+        revoked = []
+
+        def recheck():
+            revoked.append(True)  # the device is revoked locally while Redis is being asked...
+            return True  # ...and Redis (read just before) still says valid
+
+        guard = server_module._StreamGuard(lambda: bool(revoked), recheck, interval=0.0)
+        self.assertFalse(asyncio.run(guard.still_valid()))
+        self.assertTrue(guard.dead())
+
+    def test_a_valid_recheck_without_a_local_revocation_stays_valid(self):
+        guard = server_module._StreamGuard(lambda: False, lambda: True, interval=0.0)
+        self.assertTrue(asyncio.run(guard.still_valid()))
+        self.assertFalse(guard.dead())
+
+    def test_a_failed_or_negative_recheck_closes_the_guard(self):
+        for recheck in (lambda: False, MagicMock(side_effect=RuntimeError("redis is down"))):
+            guard = server_module._StreamGuard(lambda: False, recheck, interval=0.0)
+            self.assertFalse(asyncio.run(guard.still_valid()))
+            self.assertTrue(guard.dead())
+
+
 class StreamRevocationTests(ApiCase):
     """Revoking a device closes ITS streams at once; other devices' and the operator's keep running."""
 
@@ -1637,7 +1700,7 @@ class StreamRevocationTests(ApiCase):
                 self.push_run_event(sid, {"type": "assistant.message", "text": "Hello", "sequence": 2})
                 self.push_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 3})
                 self.push_reply(sid, "Hello")
-            elif b"TEXT_MESSAGE_CONTENT" in chunk:  # the translator has produced RUN_FINISHED by now; it is withheld
+            elif b"TEXT_MESSAGE_END" in chunk:  # the translator has already produced RUN_FINISHED (finished); it is withheld
                 self.manager.revoke(device["device_id"])
 
         chunks, closed, frames, types_ = self.run_ag_ui(device["token"], on_body=produce, chunks=chunks)
@@ -1647,6 +1710,7 @@ class StreamRevocationTests(ApiCase):
         self.assertEqual(types_[-1], "RUN_ERROR")
         self.assertIn("token_revoked", frames)
         self.assertFalse(self.cancelled(chunks))
+        self.assertEqual(frames.count("token_revoked"), 1)
 
     def test_ag_ui_revoked_after_the_terminal_frame_was_delivered_adds_nothing(self):
         device, chunks = self.device(), {}

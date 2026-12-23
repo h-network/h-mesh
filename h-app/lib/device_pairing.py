@@ -65,7 +65,9 @@ MAX_NAME_LENGTH = 64
 FAILURE_LIMIT = 5
 FAILURE_WINDOW_SECONDS = 60
 COOLDOWN_SECONDS = 60
-REVOCATION_TOMBSTONE_SECONDS = 300  # outlives any retry of a registration
+REVOCATION_TOMBSTONE_SECONDS = 300
+ADD_RETRY_BUDGET_SECONDS = 30.0  # well inside the tombstone: a retry that outlives it could resurrect a revoked device
+_monotonic = time.monotonic  # indirection so a test can move the clock
 SPENT_CACHE_SIZE = 32
 MAX_CERT_BYTES = 256 * 1024
 SOCKET_NAME = "api-pair.sock"
@@ -361,6 +363,7 @@ class DeviceStore:
         digest = _digest(token)
         device_id = secrets.token_hex(8)
         maybe_committed = False  # an EXEC was sent and its outcome is not known
+        started = _monotonic()
         with self._r.pipeline() as pipe:
             for attempt in range(20):
                 try:
@@ -388,6 +391,10 @@ class DeviceStore:
                     records = self._records(raw)
                     final = unique_name(name, [r["name"] for r in records.values()])
                     record = {"device_id": device_id, "name": final, "token_sha256": digest, "created_at": _now_iso()}
+                    if _monotonic() - started > ADD_RETRY_BUDGET_SECONDS:
+                        # A stall this long (after the blocking reads, before any write) may have outlived the
+                        # revocation tombstone, whose absence would then prove nothing: never write again.
+                        raise redis.RedisError("device store is too slow to register a device safely")
                     pipe.multi()
                     pipe.hset(self._key, device_id, json.dumps(record, separators=(",", ":")))
                     maybe_committed = True

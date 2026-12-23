@@ -40,9 +40,10 @@ Exactly four keys, in this order, compact JSON, no `backend` key:
   refused.
 * `cert_sha256`: the SHA-256 of the DER of the first certificate in `API_TLS_CERT`, 64 lowercase hex characters.
   A symlink (Let's Encrypt's `live/` links) is followed; a file that is not a regular file (a FIFO is refused
-  without blocking), is over 256 KiB or holds no PEM certificate disables pairing rather than pinning a hash nobody
-  can check. The private key is not copied: if the original pair is rotated between the copy and the bind, uvicorn
-  refuses the mismatched pair and the API stops, rather than serving anything that differs from the pin.
+  without blocking), is over 256 KiB or holds no PEM certificate is never pinned. **Such an unusable or unsafe
+  certificate does not silently disable pairing: `services/api.py` exits `1` (fail closed) and serves nothing.** The private key is not copied: if the original pair is rotated between the copy
+  and the bind, uvicorn refuses the mismatched pair and the API stops, rather than serving anything that differs from
+  the pin.
 * `code`: ten characters of `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `I`, `O`, `0`, `1`), drawn with `secrets`.
   Shown for manual entry as `XXXXX-XXXXX`. The API accepts upper or ASCII lower case, with or without that one
   middle hyphen.
@@ -85,8 +86,8 @@ Every refusal has the same shape and also carries `Cache-Control: no-store`:
 * A spent (used, replaced, expired or retired) code is remembered for one invitation lifetime (120 s) from the moment
   it was spent; after that it is just an unknown code again (`401`). An invitation that expired unclaimed is retired
   when it is first claimed, so two claims at 241 s are both `410`, and `401` only 120 s after that.
-* **Throttle**: five wrong codes (`401`) within a sliding 60 s (a miss ages out at exactly 60 s) retire the active
-  invitation and start a 60 s **listener-wide** cooldown. The fifth miss is itself the `429`, and every request until
+* **Throttle**: wrong codes 1-4 within a sliding 60 s (a miss ages out at exactly 60 s) are each `401`; the **fifth**
+  retires the active invitation, starts a 60 s **listener-wide** cooldown and is itself the `429`, not a `401`. Every request until
   the cooldown ends is `429` (even with the right code, which by then answers `410` once the cooldown is over).
   **No invitation can be issued during the cooldown** (the control socket answers `error: "pairing_throttled"`, see
   section 5). Malformed requests (`400`) and spent codes (`410`) are not guesses.
@@ -108,7 +109,8 @@ pairing response and nowhere else, so a Redis dump cannot be replayed.
 * Revoking deletes the record: the token is `401` on the next request, and that device's open SSE streams end
   (section 6). It also leaves a short-lived (5 minute) **tombstone** for that `device_id`, so a pairing whose reply
   was lost after its write landed cannot be retried back into existence once the operator has revoked it: the
-  retry fails (`503`) and the token never works again.
+  retry fails (`503`) and the token never works again. A registration also gives up (`503`) once a retry has been
+  going for more than 30 s, safely inside the tombstone's life, rather than risk a write after it expired.
 
 ## 5. The local control socket
 
@@ -123,7 +125,8 @@ Newline-delimited JSON; `PairingControlClient` is the helper:
 | `devices` | | `[{device_id, name, created_at}]`, oldest first; never a token or digest |
 | `revoke` | `device_id` | `{revoked: bool, device_id}`; also closes that device's open streams at once |
 
-Every reply is `{"ok": true, "result": ...}` or `{"ok": false, "error": "<code>", "message": "..."}`. The `error` is the
+Every reply is `{"ok": true, "result": ...}` or `{"ok": false, "error": "<code>", "message": "..."}`; the `message` is
+optional (`url_required` and `unknown_method`, for one, omit it). The `error` is the
 **control socket's own code**, not an HTTP status: `pairing_throttled` (the cooldown), `pairing_unavailable` (the device
 store failed), `url_required` (a wildcard bind and no `url`), `invalid_request`, `unknown_method`. `PairingControlClient`
 raises `PairingControlError(code, message)`. The numbers in section 3 belong to `POST /api/v1/pair` only.
