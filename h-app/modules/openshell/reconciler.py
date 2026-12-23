@@ -116,6 +116,10 @@ HEAL_BACKOFF_MAX_SECONDS = 300.0
 DELETE_WAIT_SECONDS = 5.0
 DELETE_POLL_SECONDS = 0.25
 STUCK_DELETING_GRACE_SECONDS = 10.0
+# A sandbox seen failed is only observed for this long before it is deleted: right after a gateway restart the
+# gateway is still starting up, and a DeleteSandbox that lands before its driver watch is subscribed is lost
+# (openshell-gateway 0.1.12 then leaves the sandbox in DELETING until its own 5-minute reaper).
+FAILED_GRACE_SECONDS = 10.0
 _STOPPED_PHASE_STRINGS = frozenset(
     {
         "stopped",
@@ -260,6 +264,8 @@ class OpenShellReconciler:
         self._heal_backoff: dict[tuple[str | None, str], tuple[int, float]] = {}
         # (cluster, agent) -> (sandbox id, monotonic time its deletion was started or first seen)
         self._deleting_since: dict[tuple[str | None, str], tuple[str | None, float]] = {}
+        # (cluster, agent) -> (sandbox id, monotonic time it was first seen failed)
+        self._failed_since: dict[tuple[str | None, str], tuple[str | None, float]] = {}
         self._clients: dict[str | None, tuple[ClusterConfig | None, OpenShellClient]] = {}
         self._stop_event = threading.Event()
         # sleeps between delete polls; True means a stop was requested. Injectable so tests never really sleep.
@@ -371,6 +377,7 @@ class OpenShellReconciler:
             log_record("openshell_reconciler", "sandbox_recreate_failed", destination=agent, reason=f"delete: {exc}")
             summary["errors"].append(f"recreate {agent}: delete: {exc}")
             return
+        self._failed_since.pop((cluster, agent), None)  # a sandbox that fails next time gets a fresh grace
         if old_id is not None:
             self._git_seeded.discard(old_id)
         # DeleteSandbox may only accept the request (the sandbox goes to DELETING): creating now would be
@@ -456,6 +463,7 @@ class OpenShellReconciler:
                 ref = client.get_sandbox(sbx_name)
             except OpenShellNotFound:
                 self._deleting_since.pop((cluster, agent), None)
+                self._failed_since.pop((cluster, agent), None)
                 if (cluster, agent) in self._heal_backoff:
                     # a recreate that deleted the failed sandbox and then failed to create it: the backoff it earned
                     # still governs, and each failed create here escalates it like any other recreate attempt
@@ -521,11 +529,21 @@ class OpenShellReconciler:
 
             if not _is_deleting_sandbox(ref):
                 self._deleting_since.pop((cluster, agent), None)
+            if not _is_failed_sandbox(ref):
+                self._failed_since.pop((cluster, agent), None)
 
             if _is_failed_sandbox(ref):
                 # e.g. a gateway killed uncleanly: its restart cannot reattach and leaves the sandbox in ERROR for good
                 if self._is_paused(r, agent):
                     continue  # never spin up compute for a paused agent
+                ref_id = getattr(ref, "id", None)
+                ref_id = ref_id if isinstance(ref_id, str) and ref_id else None
+                seen = self._failed_since.get((cluster, agent))
+                if seen is None or seen[0] != ref_id:
+                    self._failed_since[(cluster, agent)] = (ref_id, self._clock())  # first sight: just watch
+                    continue
+                if self._clock() - seen[1] < FAILED_GRACE_SECONDS:
+                    continue
                 if self._heal_due(cluster, agent):
                     self._recreate_failed(client, cluster, agent, ref, sbx_name, image, policy, summary)
                 continue
@@ -577,7 +595,7 @@ class OpenShellReconciler:
                     self._heal_settled(cluster, agent)
                     self._seed_git_identity(client, ref, agent)
 
-        for state in (self._heal_backoff, self._deleting_since):
+        for state in (self._heal_backoff, self._deleting_since, self._failed_since):
             for key in [key for key in state if key[0] == cluster and key[1] not in desired_set]:
                 del state[key]  # retired or moved: never leak state across churn
 
@@ -743,7 +761,7 @@ class OpenShellReconciler:
         live = {label for label, _ in targets}
         for label in [label for label in self._clients if label not in live]:
             self._drop_client(label)  # unregistered since the last pass
-        for state in (self._heal_backoff, self._deleting_since):
+        for state in (self._heal_backoff, self._deleting_since, self._failed_since):
             for key in [key for key in state if key[0] not in live]:
                 del state[key]
         for label, config in targets:

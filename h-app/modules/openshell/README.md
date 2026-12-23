@@ -243,6 +243,18 @@ the Redis registry (`core.registry.member_types`):
   after the backoff. If the create fails after the delete, the sandbox is absent and
   the ordinary missing-sandbox create takes over, but it obeys the same backoff:
   it waits until the wait is over and each failed create there doubles it.
+- **Watches a failed sandbox for 10 s before deleting it** (`FAILED_GRACE_SECONDS`,
+  per `(cluster, agent)` and sandbox id). Right after a gateway restart the gateway is
+  still starting and its sandboxes read `ERROR` at once; on v0.1.12 a `DeleteSandbox`
+  that lands before the gateway's driver watch is subscribed is lost and wedges the
+  sandbox in `DELETING` until the gateway's own 5-minute reaper (measured: a delete
+  339 ms after the restart took 319 s to heal, one 2 s after startup took 22 s). So the
+  first pass that sees a failed sandbox only records it; a pass at least 10 s later
+  deletes it (and the backoff above applies from then on). A different sandbox id
+  restarts the grace; the record is dropped when the sandbox is no longer failed, is
+  gone, or its delete was sent (the next failure gets a fresh grace), and for retired
+  agents and unregistered clusters. A paused agent's failed sandbox is left alone and
+  starts no timer. Healing therefore takes about 10 s longer than the poll interval.
 - **Waits for an asynchronous delete before it creates.** `DeleteSandbox` on
   openshell-gateway v0.1.12 can merely accept the request (`reason: accepted`) and
   move the sandbox to `SANDBOX_PHASE_DELETING`; creating the same name at once is
