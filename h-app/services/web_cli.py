@@ -41,6 +41,7 @@ _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_DIR_WALK = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | _O_CLOEXEC
 _O_REG_OPEN = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | _O_CLOEXEC
 _MAX_LINK_BYTES = 1024
+_MAX_FUTURE_MTIME_SKEW_SECONDS = 5.0
 REISSUE_WAIT_SECONDS = 30.0
 REISSUE_POLL_SECONDS = 0.1
 
@@ -206,11 +207,14 @@ def read_link_file_safe(
             )
         if st.st_size > _MAX_LINK_BYTES:
             raise WebLinkError("link file exceeds maximum allowed size")
-        if max_age_seconds is not None and (time.time() - st.st_mtime) >= max_age_seconds:
-            raise WebLinkExpiredError(
-                "launch link has expired (120 s lifetime); existing browser sessions remain active — "
-                "run 'h-mesh web --reissue' to restart web_hui with a fresh 120 s link (ends existing sessions)"
-            )
+        if max_age_seconds is not None:
+            age = time.time() - st.st_mtime
+            if age < -_MAX_FUTURE_MTIME_SKEW_SECONDS or age >= max_age_seconds:
+                raise WebLinkExpiredError(
+                    "launch link has expired or has an invalid timestamp (120 s lifetime); "
+                    "existing browser sessions remain active — "
+                    "run 'h-mesh web --reissue' to restart web_hui with a fresh 120 s link (ends existing sessions)"
+                )
 
         raw_bytes = os.read(leaf_fd, _MAX_LINK_BYTES + 1)
         if len(raw_bytes) > _MAX_LINK_BYTES:

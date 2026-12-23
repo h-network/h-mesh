@@ -72,6 +72,10 @@ def _configured_web_bind_port(environ: Mapping[str, str]) -> int | None:
     return None
 
 
+def _norm_path(raw: str) -> str:
+    return "/" + posixpath.normpath("/" + raw.lstrip("/")).lstrip("/").rstrip("/").lower()
+
+
 def _is_pair_path(scope: Mapping[str, object]) -> bool:
     candidates: list[str] = []
     path = scope.get("path")
@@ -80,21 +84,46 @@ def _is_pair_path(scope: Mapping[str, object]) -> bool:
     raw_path = scope.get("raw_path")
     if isinstance(raw_path, (bytes, bytearray)):
         candidates.append(raw_path.decode("latin-1", errors="ignore"))
+
+    root_path = scope.get("root_path")
+    root_variants: list[str] = []
+    if isinstance(root_path, str) and root_path:
+        root_variants.append(root_path)
+        norm_root = _norm_path(root_path)
+        if norm_root != "/":
+            root_variants.append(norm_root)
+
+    expanded: list[str] = []
     for candidate in candidates:
         base = candidate.split("?", 1)[0]
         for variant in (base, unquote(base)):
-            norm = "/" + posixpath.normpath("/" + variant.lstrip("/")).lstrip("/").rstrip("/").lower()
-            if norm == "/api/v1/pair" or norm.startswith("/api/v1/pair/"):
-                return True
+            expanded.append(variant)
+            norm_v = _norm_path(variant)
+            expanded.append(norm_v)
+            for rp in root_variants:
+                if variant.startswith(rp):
+                    stripped = variant[len(rp):]
+                    if not stripped or stripped.startswith("/") or rp.endswith("/"):
+                        expanded.append(stripped or "/")
+                if norm_v.startswith(rp):
+                    stripped_n = norm_v[len(rp):]
+                    if not stripped_n or stripped_n.startswith("/") or rp.endswith("/"):
+                        expanded.append(stripped_n or "/")
+
+    for item in expanded:
+        norm = _norm_path(item)
+        if norm == "/api/v1/pair" or norm.startswith("/api/v1/pair/"):
+            return True
     return False
 
 
 class _InternalHttpApp:
     """ASGI wrapper for the internal loopback plain-HTTP listener.
 
-    Forwards all API routes (with the same FastAPI app and auth) EXCEPT
-    ``/api/v1/pair``, which stays strictly HTTPS-only and returns
-    ``503 pairing_unavailable`` on plain HTTP.
+    Forwards all API routes (with the same FastAPI app and auth, pinning
+    ``scope["scheme"]`` to plain ``http``/``ws``) EXCEPT ``/api/v1/pair``,
+    which stays strictly HTTPS-only and returns ``503 pairing_unavailable``
+    on plain HTTP.
     """
 
     def __init__(self, app) -> None:
@@ -102,23 +131,33 @@ class _InternalHttpApp:
 
     async def __call__(self, scope, receive, send) -> None:
         scope_type = scope.get("type")
-        if scope_type == "http" and _is_pair_path(scope):
-            await send({
-                "type": "http.response.start",
-                "status": 503,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(_PAIR_UNAVAILABLE_BODY)).encode("ascii")),
-                ],
-            })
-            await send({
-                "type": "http.response.body",
-                "body": _PAIR_UNAVAILABLE_BODY,
-                "more_body": False,
-            })
+        if scope_type == "http":
+            if _is_pair_path(scope):
+                await send({
+                    "type": "http.response.start",
+                    "status": 503,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(_PAIR_UNAVAILABLE_BODY)).encode("ascii")),
+                    ],
+                })
+                await send({
+                    "type": "http.response.body",
+                    "body": _PAIR_UNAVAILABLE_BODY,
+                    "more_body": False,
+                })
+                return
+            forwarded_scope = dict(scope)
+            forwarded_scope["scheme"] = "http"
+            await self._app(forwarded_scope, receive, send)
             return
-        if scope_type == "websocket" and _is_pair_path(scope):
-            await send({"type": "websocket.close", "code": 1008})
+        if scope_type == "websocket":
+            if _is_pair_path(scope):
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            forwarded_scope = dict(scope)
+            forwarded_scope["scheme"] = "ws"
+            await self._app(forwarded_scope, receive, send)
             return
         await self._app(scope, receive, send)
 
@@ -241,6 +280,7 @@ def main() -> None:
                 host="127.0.0.1",
                 port=internal_http_port,
                 lifespan="off",
+                proxy_headers=False,
             )
             asyncio.run(_serve_dual(uvicorn.Server(primary_cfg), uvicorn.Server(internal_cfg)))
     finally:

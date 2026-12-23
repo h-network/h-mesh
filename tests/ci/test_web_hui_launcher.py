@@ -543,7 +543,7 @@ class WebCliAndDaemonWiringTests(unittest.TestCase):
             self.assertEqual(rc_bad, 2)
             self.assertIn("invalid H_MESH_RUN_DIR", err.getvalue())
 
-            # Expired link (>120 s mtime) is refused cleanly by h-mesh web --link.
+            # Expired link (>120 s mtime) and future-dated link (>5 s future mtime) are refused cleanly.
             fresh_path, _ = web_hui.write_link_file_atomic(run_dir, expected_link)
             stale_ts = time.time() - (web_hui.LINK_TTL_SECONDS + 5.0)
             os.utime(fresh_path, (stale_ts, stale_ts))
@@ -554,6 +554,16 @@ class WebCliAndDaemonWiringTests(unittest.TestCase):
             self.assertEqual(out_exp.getvalue(), "")
             self.assertIn("expired", err_exp.getvalue().lower())
             self.assertNotIn(tok, err_exp.getvalue())
+
+            future_ts = time.time() + 60.0
+            os.utime(fresh_path, (future_ts, future_ts))
+            out_fut, err_fut = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_fut), redirect_stderr(err_fut):
+                rc_fut = web_cli.run(["--link", "--json"], environ=env)
+            self.assertEqual(rc_fut, 1)
+            self.assertEqual(out_fut.getvalue(), "")
+            self.assertIn("invalid timestamp", err_fut.getvalue().lower())
+            self.assertNotIn(tok, err_fut.getvalue())
 
     def test_reissue_refuses_non_tty_human_and_rotates_token_in_json_mode(self):
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -689,16 +699,16 @@ class WebCliAndDaemonWiringTests(unittest.TestCase):
             api_svc.validate_internal_http_port("8787", api_port=8080, web_bind_port=8787)
 
         # 2. _InternalHttpApp refuses /api/v1/pair with 503 pairing_unavailable and forwards other routes.
-        forwarded_paths: list[str] = []
+        forwarded_scopes: list[dict] = []
 
         async def _inner_app(scope, receive, send):
-            forwarded_paths.append(scope["path"])
+            forwarded_scopes.append(dict(scope))
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
         wrapped = api_svc._InternalHttpApp(_inner_app)
 
-        async def _call(path: str, raw_path: bytes | None = None):
+        async def _call(path: str, raw_path: bytes | None = None, root_path: str = "", scheme: str = "http"):
             events: list[dict] = []
 
             async def _receive():
@@ -707,9 +717,11 @@ class WebCliAndDaemonWiringTests(unittest.TestCase):
             async def _send(msg):
                 events.append(msg)
 
-            scope = {"type": "http", "method": "POST", "path": path, "scheme": "http"}
+            scope = {"type": "http", "method": "POST", "path": path, "scheme": scheme}
             if raw_path is not None:
                 scope["raw_path"] = raw_path
+            if root_path:
+                scope["root_path"] = root_path
             await wrapped(scope, _receive, _send)
             return events
 
@@ -717,11 +729,18 @@ class WebCliAndDaemonWiringTests(unittest.TestCase):
             events = asyncio.run(_call(blocked_path))
             self.assertEqual(events[0]["status"], 503, blocked_path)
             self.assertEqual(json.loads(events[1]["body"].decode()), {"detail": "pairing_unavailable"})
-        self.assertEqual(forwarded_paths, [])
 
-        ok_events = asyncio.run(_call("/agents"))
+        # Starlette strips root_path before route matching; _InternalHttpApp must block it too.
+        root_events = asyncio.run(_call("/proxy/api/v1/pair", root_path="/proxy", scheme="https"))
+        self.assertEqual(root_events[0]["status"], 503)
+        self.assertEqual(json.loads(root_events[1]["body"].decode()), {"detail": "pairing_unavailable"})
+        self.assertEqual(forwarded_scopes, [])
+
+        # Non-pair routes pass through with scheme pinned to plain http (never https).
+        ok_events = asyncio.run(_call("/agents", scheme="https"))
         self.assertEqual(ok_events[0]["status"], 200)
-        self.assertEqual(forwarded_paths, ["/agents"])
+        self.assertEqual([s["path"] for s in forwarded_scopes], ["/agents"])
+        self.assertEqual(forwarded_scopes[0]["scheme"], "http")
 
         # 3. services.api.main binds internal listener strictly to 127.0.0.1 (no TLS, lifespan="off")
         #    and coordinates dual shutdown via _serve_dual.
@@ -793,6 +812,7 @@ class WebCliAndDaemonWiringTests(unittest.TestCase):
         self.assertEqual(configs[1][1]["host"], "127.0.0.1")
         self.assertEqual(configs[1][1]["port"], 8082)
         self.assertEqual(configs[1][1]["lifespan"], "off")
+        self.assertIs(configs[1][1]["proxy_headers"], False)
         self.assertNotIn("ssl_certfile", configs[1][1])
         self.assertTrue(servers_created[0].served and servers_created[1].served)
         self.assertTrue(servers_created[1].should_exit)
