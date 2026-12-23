@@ -1,6 +1,8 @@
 """OpenShellReconciler self-heals sandboxes stuck in SANDBOX_PHASE_ERROR (bounded backoff), and
 `modules.openshell` loads its port lazily so `python -m modules.openshell.port` starts without a runpy warning."""
 
+import contextlib
+import io
 import subprocess
 import sys
 import unittest
@@ -33,9 +35,16 @@ PB = openshell_pb2
 class Clock:
     def __init__(self):
         self.now = 1000.0
+        self.sleeps = []
 
     def __call__(self):
         return self.now
+
+    def sleep(self, seconds):
+        """The reconciler's injected wait: time passes, nothing really sleeps, no stop was requested."""
+        self.sleeps.append(seconds)
+        self.now += seconds
+        return False
 
 
 def ref(agent, phase, *, name=None, pod=POD, tenant=TENANT, sandbox_id=None):
@@ -56,6 +65,8 @@ class HealClient(_FakeOpenShellClient):
     def delete_sandbox(self, name):
         self.order.append("delete")
         if self.delete_error is not None:
+            if isinstance(self.delete_error, OpenShellNotFound):
+                self.sandboxes.pop(name, None)  # it really was gone already
             raise self.delete_error
         return super().delete_sandbox(name)
 
@@ -68,6 +79,57 @@ class HealClient(_FakeOpenShellClient):
     def exec_sandbox(self, sandbox_id, command, *, stdin=b"", env=None):
         self.exec_calls.append(sandbox_id)
         return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+
+class AsyncDeleteClient(HealClient):
+    """A gateway whose DeleteSandbox may only accept the request (v0.1.12): the sandbox goes to DELETING.
+
+    mode "sync": deleted at once; "polls": gone after `polls_needed` get_sandbox calls; "stuck": stays DELETING
+    until DeleteSandbox is sent a second time. Like the real one it refuses a create over an existing name
+    (ALREADY_EXISTS) and an exec into a sandbox that is not READY (FAILED_PRECONDITION).
+    """
+
+    def __init__(self, mode="sync", polls_needed=2):
+        super().__init__()
+        self.mode, self.polls_needed, self.polls = mode, polls_needed, 0
+        self.delete_calls = 0
+        self.already_exists = 0
+        self.exec_not_ready = 0
+
+    def delete_sandbox(self, name):
+        self.order.append("delete")
+        self.delete_calls += 1
+        sandbox = self.sandboxes.get(name)
+        if sandbox is None:
+            raise OpenShellNotFound(name)
+        if self.mode == "sync" or (self.mode == "stuck" and self.delete_calls >= 2):
+            self.deleted.append(name)
+            del self.sandboxes[name]
+        else:
+            sandbox.status = SimpleNamespace(phase=PB.SANDBOX_PHASE_DELETING)
+            self.polls = 0
+        return True
+
+    def get_sandbox(self, name):
+        sandbox = self.sandboxes.get(name)
+        if self.mode == "polls" and sandbox is not None and sandbox.status.phase == PB.SANDBOX_PHASE_DELETING:
+            self.polls += 1
+            if self.polls >= self.polls_needed:
+                del self.sandboxes[name]
+        return super().get_sandbox(name)
+
+    def create_sandbox(self, name, **kwargs):
+        if name in self.sandboxes:
+            self.already_exists += 1
+            raise OpenShellUnavailable(f"ALREADY_EXISTS: {name}")
+        return super().create_sandbox(name, **kwargs)
+
+    def exec_sandbox(self, sandbox_id, command, *, stdin=b"", env=None):
+        sandbox = next((s for s in self.sandboxes.values() if s.id == sandbox_id), None)
+        if sandbox is None or sandbox.status.phase != PB.SANDBOX_PHASE_READY:
+            self.exec_not_ready += 1
+            raise OpenShellUnavailable("FAILED_PRECONDITION: sandbox is not ready")
+        return super().exec_sandbox(sandbox_id, command, stdin=stdin, env=env)
 
 
 class FailedPhaseTests(unittest.TestCase):
@@ -113,7 +175,8 @@ class SelfHealTests(unittest.TestCase):
         self.client = HealClient()
         self.clock = Clock()
         self.rec = OpenShellReconciler(
-            pod=POD, tenant=TENANT, redis_url="redis://unused", image="img:1", policy={"run_as_user": "sandbox"}, clock=self.clock,
+            pod=POD, tenant=TENANT, redis_url="redis://unused", image="img:1", policy={"run_as_user": "sandbox"},
+            clock=self.clock, wait=self.clock.sleep,
         )
 
     def enrol(self, agent="bob"):
@@ -392,6 +455,274 @@ class SelfHealTests(unittest.TestCase):
         result = self.rec.reconcile_all(self.redis, environ={"OPENSHELL_GATEWAY_ENDPOINT": "127.0.0.1:1"})
         self.assertEqual(result["clusters"]["default"]["recreated"], ["bob"])
         self.assertEqual(result["errors"], [])
+
+
+class AsyncDeleteTests(unittest.TestCase):
+    def setUp(self):
+        self.redis = _RegistryFakeRedis()
+        self.registry = prefix(POD, TENANT, resource="registry")
+        self.clock = Clock()
+        self.rec = OpenShellReconciler(
+            pod=POD, tenant=TENANT, redis_url="redis://unused", image="img:1", clock=self.clock, wait=self.clock.sleep,
+        )
+        self.redis.hset(self.registry, "bob", "openshell")
+
+    def use(self, client):
+        self.client = client
+        return client
+
+    def put(self, phase, agent="bob", **kwargs):
+        self.client.sandboxes[sandbox_name(agent)] = ref(agent, phase, **kwargs)
+        return self.client.sandboxes[sandbox_name(agent)]
+
+    def run_pass(self, **kwargs):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.summary = self.rec.reconcile_once(self.redis, self.client, **kwargs)
+        self.log = out.getvalue()
+        return self.summary
+
+    # -- the delete is awaited before the create --------------------------------------------------------------
+
+    def test_a_synchronous_delete_recreates_at_once_without_sleeping(self):
+        self.use(AsyncDeleteClient("sync"))
+        self.put(PB.SANDBOX_PHASE_ERROR)
+        self.assertEqual(self.run_pass()["recreated"], ["bob"])
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertEqual((self.client.already_exists, self.rec._deleting_since), (0, {}))
+
+    def test_an_async_delete_that_finishes_on_the_second_poll_recreates_in_the_same_pass(self):
+        self.use(AsyncDeleteClient("polls", polls_needed=2))
+        self.put(PB.SANDBOX_PHASE_ERROR)
+        summary = self.run_pass()
+        self.assertEqual((summary["recreated"], summary["errors"]), (["bob"], []))
+        self.assertEqual(self.client.already_exists, 0)  # no doomed create
+        self.assertEqual(self.client.order, ["delete", "create"])
+        self.assertEqual(self.clock.sleeps, [0.25])  # one poll interval, nowhere near the 5 s
+        self.assertEqual(self.client.sandboxes[sandbox_name("bob")].status.phase, PB.SANDBOX_PHASE_READY)
+        self.assertEqual(self.rec._deleting_since, {})
+        self.assertEqual(self.client.exec_not_ready, 0)
+
+    def test_an_async_delete_that_stays_deleting_is_not_created_over_and_recovers_after_the_grace(self):
+        self.use(AsyncDeleteClient("stuck"))
+        self.put(PB.SANDBOX_PHASE_ERROR)
+        summary = self.run_pass()
+        self.assertEqual(summary["recreated"], [])
+        self.assertTrue(any("recreate bob: delete pending" in e for e in summary["errors"]), summary["errors"])
+        self.assertIn("sandbox_recreate_delete_pending", self.log)
+        self.assertEqual(self.client.order, ["delete"])  # create_sandbox was never called
+        self.assertEqual((self.client.already_exists, round(sum(self.clock.sleeps), 2)), (0, 5.0))
+        self.assertEqual(self.clock.sleeps[0], 0.25)
+        self.assertEqual(self.rec._deleting_since[(None, "bob")][1], 1000.0)  # the grace counts from the delete
+        for _ in range(3):  # polls inside the 10 s grace: nothing is sent, nothing is exec'd
+            self.clock.now += 1
+            self.assertEqual(self.run_pass()["errors"], [])
+        self.assertEqual((self.client.order, self.client.exec_not_ready, self.client.exec_calls), (["delete"], 0, []))
+        self.clock.now = 1010.0  # past the grace and the earned 10 s backoff: delete again, which clears it
+        summary = self.run_pass()
+        self.assertEqual((summary["recreated"], summary["errors"]), (["bob"], []))
+        self.assertEqual((self.client.delete_calls, self.client.already_exists), (2, 0))
+        self.assertEqual(self.client.sandboxes[sandbox_name("bob")].status.phase, PB.SANDBOX_PHASE_READY)
+        self.assertEqual(self.rec._deleting_since, {})
+        self.assertEqual(self.client.exec_not_ready, 0)
+
+    def test_a_delete_that_is_still_pending_after_the_wait_is_never_followed_by_a_create_even_if_stuck_for_good(self):
+        self.use(AsyncDeleteClient("polls", polls_needed=10**9))
+        self.put(PB.SANDBOX_PHASE_ERROR)
+        for tick in range(30):
+            self.run_pass()
+            self.clock.now += 5
+        self.assertEqual((self.client.already_exists, "create" in self.client.order), (0, False))
+        self.assertGreater(self.client.delete_calls, 1)  # re-issued, but only on the backoff schedule
+        self.assertLessEqual(self.client.delete_calls, 5)
+
+    # -- _wait_until_deleted ----------------------------------------------------------------------------------
+
+    def wait_until_deleted(self, old_id="id-" + sandbox_name("bob")):
+        return self.rec._wait_until_deleted(self.client, "bob", sandbox_name("bob"), old_id, self.clock.now)
+
+    def test_waiting_aborts_on_an_unreachable_gateway(self):
+        self.use(AsyncDeleteClient("polls"))
+        self.put(PB.SANDBOX_PHASE_DELETING)
+        self.client.lookup_errors[sandbox_name("bob")] = OpenShellUnavailable("gateway down")
+        self.assertEqual(self.wait_until_deleted(), ("unavailable", "gateway down"))
+        summary = {"errors": [], "recreated": []}
+        self.client.sandboxes[sandbox_name("bob")].status.phase = PB.SANDBOX_PHASE_ERROR
+        self.rec._recreate_failed(self.client, None, "bob", self.client.sandboxes[sandbox_name("bob")], sandbox_name("bob"), "img", {}, summary)
+        self.assertEqual(summary["recreated"], [])
+        self.assertTrue(any("delete: gateway down" in e for e in summary["errors"]))
+        self.assertNotIn("create", self.client.order)
+        self.assertEqual(self.rec._deleting_since, {})
+
+    def test_waiting_never_clobbers_a_different_sandbox(self):
+        self.use(AsyncDeleteClient("polls", polls_needed=10**9))
+        self.put(PB.SANDBOX_PHASE_READY, sandbox_id="a-new-incarnation")
+        outcome, detail = self.wait_until_deleted()
+        self.assertEqual(outcome, "replaced")
+        self.put(PB.SANDBOX_PHASE_DELETING, tenant="elsewhere")  # same id, someone else's labels
+        self.assertEqual(self.wait_until_deleted()[0], "replaced")
+        summary = {"errors": [], "recreated": []}
+        self.put(PB.SANDBOX_PHASE_ERROR, sandbox_id="old")
+        old = self.client.sandboxes[sandbox_name("bob")]
+        self.client.delete_sandbox = lambda name: self.put(PB.SANDBOX_PHASE_READY, sandbox_id="replacement")  # swapped meanwhile
+        self.rec._recreate_failed(self.client, None, "bob", old, sandbox_name("bob"), "img", {}, summary)
+        self.assertEqual(summary["recreated"], [])
+        self.assertTrue(any("no longer the sandbox that was deleted" in e for e in summary["errors"]))
+        self.assertEqual(self.client.created_calls, [])
+
+    def test_waiting_stops_at_once_when_a_stop_is_requested(self):
+        self.use(AsyncDeleteClient("polls", polls_needed=10**9))
+        self.put(PB.SANDBOX_PHASE_DELETING)
+        self.rec.request_stop()
+        self.assertEqual(self.wait_until_deleted(), ("pending", "stopping"))
+        self.assertEqual(self.clock.sleeps, [])
+        self.rec._stop_event.clear()
+        self.rec._wait = lambda seconds: True  # the stop arrives during the sleep (Event.wait returns True)
+        self.assertEqual(self.wait_until_deleted(), ("pending", "stopping"))
+
+    def test_waiting_never_sleeps_past_the_deadline(self):
+        self.use(AsyncDeleteClient("polls", polls_needed=10**9))
+        self.put(PB.SANDBOX_PHASE_DELETING)
+        outcome, detail = self.wait_until_deleted()
+        self.assertEqual(outcome, "pending")
+        self.assertIn("5s", detail)
+        self.assertEqual(len(self.clock.sleeps), 20)
+        self.assertEqual(self.clock.now, 1005.0)
+
+    def test_the_production_wait_is_the_stop_event_so_sigterm_ends_a_poll_immediately(self):
+        rec = OpenShellReconciler(pod=POD, tenant=TENANT, redis_url="redis://unused")
+        self.assertEqual(rec._wait, rec._stop_event.wait)
+        rec.request_stop()
+        self.assertTrue(rec._wait(30))  # returns at once, True: a stop was requested
+
+    # -- a sandbox seen in DELETING ----------------------------------------------------------------------------
+
+    def test_an_externally_deleting_sandbox_waits_through_the_grace_then_is_replaced(self):
+        self.use(AsyncDeleteClient("sync"))
+        self.put(PB.SANDBOX_PHASE_DELETING)
+        self.assertEqual(self.run_pass()["errors"], [])  # first sight: the grace starts now
+        self.assertEqual(self.rec._deleting_since[(None, "bob")], ("id-" + sandbox_name("bob"), 1000.0))
+        self.clock.now = 1009.9
+        self.run_pass()
+        self.assertEqual((self.client.delete_calls, self.client.exec_calls, self.client.exec_not_ready), (0, [], 0))
+        self.clock.now = 1010.0
+        summary = self.run_pass()
+        self.assertEqual((summary["recreated"], summary["errors"]), (["bob"], []))
+        self.assertEqual(self.client.sandboxes[sandbox_name("bob")].status.phase, PB.SANDBOX_PHASE_READY)
+
+    def test_a_new_sandbox_in_deleting_restarts_the_grace(self):
+        self.use(AsyncDeleteClient("sync"))
+        self.put(PB.SANDBOX_PHASE_DELETING, sandbox_id="first")
+        self.run_pass()
+        self.clock.now = 1008.0
+        self.put(PB.SANDBOX_PHASE_DELETING, sandbox_id="second")  # not the one we have been watching
+        self.run_pass()
+        self.assertEqual(self.rec._deleting_since[(None, "bob")], ("second", 1008.0))
+        self.clock.now = 1012.0
+        self.assertEqual(self.run_pass()["recreated"], [])
+        self.assertEqual(self.client.delete_calls, 0)
+
+    def test_a_paused_agents_stuck_deleting_sandbox_is_left_alone(self):
+        self.use(AsyncDeleteClient("sync"))
+        self.put(PB.SANDBOX_PHASE_DELETING)
+        self.redis.set(prefix(POD, TENANT, agent="bob", resource="paused"), 1)
+        self.run_pass()
+        self.clock.now += 60
+        summary = self.run_pass()
+        self.assertEqual((summary["recreated"], summary["errors"], self.client.delete_calls), ([], [], 0))
+        self.redis.kv.pop(prefix(POD, TENANT, agent="bob", resource="paused"))
+        self.assertEqual(self.run_pass()["recreated"], ["bob"])
+
+    def test_a_deleting_sandbox_that_is_not_ours_is_never_touched(self):
+        self.use(AsyncDeleteClient("sync"))
+        for kwargs in ({"tenant": "elsewhere"}, {"pod": "elsewhere"}, {"name": "renamed"}):
+            self.put(PB.SANDBOX_PHASE_DELETING, **kwargs)
+            self.run_pass()
+            self.clock.now += 60
+            summary = self.run_pass()
+            self.assertEqual((summary["recreated"], self.client.delete_calls, self.rec._deleting_since), ([], 0, {}), kwargs)
+            self.assertTrue(any("ownership mismatch" in e for e in summary["errors"]))
+
+    def test_recovery_from_stuck_deleting_obeys_the_same_backoff(self):
+        self.use(AsyncDeleteClient("polls", polls_needed=10**9))
+        self.put(PB.SANDBOX_PHASE_DELETING)
+        self.run_pass()
+        self.clock.now = 1010.0
+        self.run_pass()  # attempt 1 (delete re-issued, still deleting after 5 s)
+        self.assertEqual(self.rec._heal_backoff[(None, "bob")][0], 1)
+        calls = self.client.delete_calls
+        self.clock.now += 11  # the grace is long over, but attempt 1 earned a 10 s wait that began before the 5 s wait
+        self.run_pass()
+        self.assertEqual(self.client.delete_calls, calls + 1)
+        self.assertEqual(self.rec._heal_backoff[(None, "bob")][0], 2)
+        self.clock.now += 1
+        self.run_pass()
+        self.assertEqual(self.client.delete_calls, calls + 1)  # now 20 s: not due
+
+    # -- only READY is exec'd into ----------------------------------------------------------------------------
+
+    def test_git_identity_is_seeded_only_into_a_ready_sandbox(self):
+        self.use(AsyncDeleteClient("sync"))
+        for phase in (PB.SANDBOX_PHASE_PROVISIONING, PB.SANDBOX_PHASE_STARTING, PB.SANDBOX_PHASE_DELETING, PB.SANDBOX_PHASE_UNKNOWN,
+                      PB.SANDBOX_PHASE_UNSPECIFIED, PB.SANDBOX_PHASE_STOPPING, None):
+            with self.subTest(phase=phase):
+                self.put(phase)
+                for _ in range(3):
+                    self.run_pass()
+                    self.clock.now += 1
+                self.assertEqual((self.client.exec_calls, self.client.exec_not_ready), ([], 0))
+        self.client.sandboxes[sandbox_name("bob")].status.phase = PB.SANDBOX_PHASE_READY
+        self.run_pass()
+        self.run_pass()
+        self.assertEqual(self.client.exec_calls, ["id-" + sandbox_name("bob")])  # once, then remembered
+        self.assertEqual(self.client.exec_not_ready, 0)
+
+    def test_a_sandbox_that_becomes_ready_later_is_seeded_then(self):
+        self.use(AsyncDeleteClient("sync"))
+        sandbox = self.put(PB.SANDBOX_PHASE_PROVISIONING)
+        self.run_pass()
+        self.assertEqual(self.client.exec_calls, [])
+        sandbox.status.phase = PB.SANDBOX_PHASE_READY
+        self.run_pass()
+        self.assertEqual(self.client.exec_calls, [sandbox.id])
+
+    # -- the stuck-deleting state does not leak ----------------------------------------------------------------
+
+    def test_the_deleting_state_is_cleared_when_the_sandbox_is_ready_stopped_failed_or_gone(self):
+        self.use(AsyncDeleteClient("sync"))
+        for phase in (PB.SANDBOX_PHASE_READY, PB.SANDBOX_PHASE_STOPPED, PB.SANDBOX_PHASE_PROVISIONING, PB.SANDBOX_PHASE_ERROR):
+            with self.subTest(phase=phase):
+                self.setUp()
+                self.use(AsyncDeleteClient("sync"))
+                self.put(PB.SANDBOX_PHASE_DELETING)
+                self.run_pass()
+                self.assertIn((None, "bob"), self.rec._deleting_since)
+                self.put(phase)
+                self.run_pass()
+                self.assertNotIn((None, "bob"), self.rec._deleting_since)
+        self.setUp()
+        self.use(AsyncDeleteClient("sync"))
+        self.put(PB.SANDBOX_PHASE_DELETING)
+        self.run_pass()
+        del self.client.sandboxes[sandbox_name("bob")]  # gone: the missing-sandbox path creates it
+        self.run_pass()
+        self.assertNotIn((None, "bob"), self.rec._deleting_since)
+
+    def test_the_deleting_state_is_pruned_for_a_retired_agent_and_an_unregistered_cluster(self):
+        self.use(AsyncDeleteClient("sync"))
+        self.put(PB.SANDBOX_PHASE_DELETING)
+        self.run_pass()
+        self.rec._deleting_since[("dc-a", "bob")] = ("x", 1.0)
+        self.rec._deleting_since[("dc-a", "carol")] = ("y", 999.0)  # inside the grace
+        self.redis.hdel(self.registry, "bob")
+        self.run_pass()  # the default gateway's pass: bob retired
+        self.assertEqual(set(self.rec._deleting_since), {("dc-a", "bob"), ("dc-a", "carol")})  # another cluster's is not its business
+        self.put(PB.SANDBOX_PHASE_DELETING, agent="carol", sandbox_id="y")
+        self.rec.reconcile_once(self.redis, self.client, cluster="dc-a", assignments={"carol": "dc-a"})
+        self.assertEqual(set(self.rec._deleting_since), {("dc-a", "carol")})
+        self.rec._clients[None] = (None, self.client)
+        self.rec.reconcile_all(self.redis, environ={"OPENSHELL_GATEWAY_ENDPOINT": "127.0.0.1:1"})  # dc-a is not registered
+        self.assertEqual(self.rec._deleting_since, {})
 
 
 class LazyPackageTests(unittest.TestCase):
