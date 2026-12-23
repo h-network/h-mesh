@@ -12,9 +12,13 @@ settled `lib.agentlifecycle` API. Same domain, both sides, one module.
 | `pricing.py` | model token pricing and cost calculation, used only by `usage` |
 | `port.py` | the receiving half -- one-envelope lifecycle dispatch plus its runnable kick entrypoint. `ResumeAgent` clears `paused` and then kicks one delivery per queued ingress envelope on the agent's own registered port module (`modules.<port_type>.port`: `tmux`, `headless` or `openshell`; tmux when the type is unknown) |
 
-The installed commands are `h-mesh-office` (this CLI, `modules.office.cli:main`)
-and `h-mesh COMMAND` (`dispatcher.py`, which also routes the service entry
-points); `h-mesh-clone-to-all` is the standalone `clone-to-all`.
+The installed commands split operator and agent surfaces:
+
+- `h-mesh COMMAND` (`dispatcher.py`) — the **operator** CLI, exposing all 13 service entry points (`start`, `upgrade`, `pair`, `switch`, `api`, `watchdog`, ...) and all 47 office commands (including the 17 operator-only admin commands: `office-add`, `office-rm`, `coops`, `coop-grant`, `coop-revoke`, `providers`, `provider-add`, `provider-rm`, `purge`, `clone-to-all`, `audit`, `usage`, `memory-stats`, `contexts`, `unresolved`, `undeliverable`, `retired-inbox`).
+- `h-mesh-agent COMMAND` (`modules.office.cli:agent_main`) — the role-gated **agent** CLI set as `$OFFICE_TOOLS` inside agent windows. Colleagues see and may run 17 everyday commands (`send`, `send-file`, `doc`, `peers`, `delivery`, `list`, `take`/`unhold`, `done`, `return`, `show`, `note`, `retitle`, `hold`, `cancel`, `reopen`, `recall`, `remember`). When `$AGENT_NAME` matches the office's registered Redis lead, `h-mesh-agent` additionally exposes 12 lead commands (`broadcast`, `add`, `delete`, `forget-memory`, `status`, `hire`, `let-go`, `pause`, `resume`, `run`, `run-rm`, `offices` — 29 total). Any non-lead invoking a lead-only command, or any agent invoking an operator-only command, fails closed with exit `2` (the legacy `h-mesh-office` console script is retired).
+- `h-mesh-clone-to-all` — standalone `clone-to-all` compatibility entry point.
+
+`send` accepts `-a <office>/<agent> "..."` as shorthand for `--office <office> -a <agent>` (validating both segments and rejecting `--office`/`--reply-to`/`--context` combinations). Common flag mistakes (`send --body`, `add --body`, `show` without an id) print actionable `hint:` lines on stderr alongside the exit `2` usage error.
 
 Local model providers are managed at runtime, with no restart:
 `provider-add NAME --url URL --model MODEL [--small-model M]
@@ -647,7 +651,7 @@ stripped for the check), it seeds repo-local `user.name=<agent>` and
 `user.email=116771890+h-network@users.noreply.github.com` (`lib/git_identity.py`) so commits run
 outside `window_env` never fall back to guessing `@users.noreply.github.com`,
 while preserving any explicitly configured human `~/.gitconfig`.
-When invoked as `root` (for example via `sudo h-mesh-office clone-to-all` or
+When invoked as `root` (for example via `sudo h-mesh clone-to-all` or
 `docker exec -u 0`), it hands ownership of the cloned tree and any newly
 created workspace parent back to the unprivileged workspace user
 (`lib.paths.ensure_workdir_ownership`, using `os.lchown` without following

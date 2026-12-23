@@ -26,4 +26,5 @@ def test_written_guide_uses_configured_office_command(home, tmp_path, monkeypatc
     agents, _ = _write(tmp_path)
     assert "custom-office send -a <name>" in agents
     assert "custom-office done --outcome completed|passed|failed" in agents
+    assert "h-mesh-agent" not in agents
     assert "h-mesh-office" not in agents

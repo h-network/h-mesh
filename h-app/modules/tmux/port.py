@@ -41,6 +41,18 @@ RELAY_SOURCE = "relay"
 _RELAY_HEADER = re.compile(r"\[from ([^/\]\s]+)/([^/\]\s]+)\] ")
 
 
+def _parse_relay_header(text: str) -> tuple[str, str, str] | None:
+    """Return ``(office, agent, body)`` if ``text`` starts with a valid ``[from office/agent] `` header."""
+    match = _RELAY_HEADER.match(text)
+    if not match:
+        return None
+    try:
+        office, agent = (validate_segment(name) for name in match.groups())
+    except KeyError:
+        return None
+    return office, agent, text[match.end():]
+
+
 def relayed_reply_hint(text: str) -> str | None:
     """The working reply command for a relayed message, from its `[from office/agent]` header.
 
@@ -54,13 +66,10 @@ def relayed_reply_hint(text: str) -> str | None:
     ⚠ No `--reply-to`: `send --office` rejects it (the office-sent record
     already routes the remote's answer back to whoever sent).
     """
-    match = _RELAY_HEADER.match(text)
-    if not match:
+    parsed = _parse_relay_header(text)
+    if parsed is None:
         return None
-    try:
-        office, agent = (validate_segment(name) for name in match.groups())
-    except KeyError:
-        return None
+    office, agent, _ = parsed
     return f"[reply to {office}/{agent}: {OFFICE_TOOLS_CMD} send --office {office} -a {agent} \"...\"]"
 
 
@@ -166,29 +175,25 @@ def message_opener(
     payload = envelope.get("payload", {})
     text = payload.get("text", "") if isinstance(payload, dict) else str(payload)
     stream_id = envelope.get("stream_id", "")
-    blocks = [f"{message_stamp(envelope)}[message from {source}] {text}\n"]
-    try:
-        pt = port_type(r, pod=pod, tenant=tenant, agent=source)
-    except Exception:
-        pt = None
-    if pt == "api":
-        # The id only goes here, not on the primary line above: in_reply_to
-        # is only ever validated by modules/api/port.py's deliver_api, which
-        # only ever runs for an api-type destination -- exactly the
-        # condition that already gates this hint line. Exposing it on every
-        # message (tmux-to-tmux included, where nothing would ever read it)
-        # would be a permanent width tax on the line every agent actually
-        # reads, for a benefit that only exists here. See lib/reply_correlation.py.
-        if source == RELAY_SOURCE:
-            # Not the generic hint below: it would send the answer to the local
-            # relay's inbox, not back to the remote agent. No usable header, no hint.
-            relayed = relayed_reply_hint(text)
-            if relayed:
-                blocks.append(relayed + "\n")
-        else:
-            blocks.append(f"[reply to {source}: {OFFICE_TOOLS_CMD} send -a {source} --reply-to {stream_id} \"...\"]\n")
 
-    msg = "".join(blocks)
+    # Minimal single-line `[from <who>]` framing: no UTC timestamp prefix, no
+    # `#id`, and no second `[reply to ...]` hint line. Full `ts`, 32-hex
+    # `stream_id`, delivery markers, and `record_delivered` stay intact in Redis.
+    # Only the registered `api`-type `relay` participant is trusted to unwrap
+    # `[from <office>/<agent>]` headers; any other source or malformed header
+    # fails closed to `[from {source}] {text}`.
+    msg = f"[from {source}] {text}\n"
+    if source == RELAY_SOURCE:
+        try:
+            pt = port_type(r, pod=pod, tenant=tenant, agent=source)
+        except Exception:
+            pt = None
+        if pt == "api":
+            parsed = _parse_relay_header(text)
+            if parsed is not None:
+                office, remote_agent, body = parsed
+                msg = f"[from {office}/{remote_agent}] {body}\n"
+
     corr_id = envelope.get("correlation_id")
     mark_delivery_pending(r, pod, tenant, agent, stream_id, correlation_id=corr_id)
     submit_text(session_name, agent, msg, stream_id=stream_id, socket=socket)

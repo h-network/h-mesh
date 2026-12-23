@@ -1237,7 +1237,7 @@ if [ "${#PROVIDER_MAP[@]}" -gt 0 ] && [ -z "$LOCAL_URL" ]; then
     exit 1
 fi
 # A configured endpoint is persisted even when no agent is bound to it yet
-# (register-only): the lead can bind agents later, and `h-mesh-office
+# (register-only): an operator can bind agents later, and `h-mesh
 # provider-add` adds more. AGENT_PROVIDERS is written only with real bindings.
 if [ -n "$LOCAL_URL" ]; then
     [ "${#PROVIDER_MAP[@]}" -gt 0 ] && persist_line AGENT_PROVIDERS "$(IFS=,; echo "${PROVIDER_MAP[*]}")"

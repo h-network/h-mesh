@@ -2,7 +2,7 @@
 
 This guide walks a new operator through setting up, pairing, verifying, and troubleshooting inter-office communication between two `h-mesh` offices on a clean machine.
 
-Every command in this guide uses the supported operator workflow (`./container/bootstrap.sh` and `h-mesh-office`) and has been verified end-to-end on fresh containerized offices over both HTTPS (with a private CA) and plaintext lab HTTP.
+Every command in this guide uses the supported operator workflow (`./container/bootstrap.sh` and `h-mesh`; inside agent windows, colleagues and leads use `h-mesh-agent` for messaging) and has been verified end-to-end on fresh containerized offices over both HTTPS (with a private CA) and plaintext lab HTTP.
 
 ---
 
@@ -12,17 +12,16 @@ Each `h-mesh` office is an isolated pod/tenant with its own Redis bus, switch, a
 
 1. **Cooperation Grant (`coop-grant`):** The receiving office's lead grants a scoped bearer token (`coop.<16-hex-id>.<43-char-secret>`) bound to one local `api`-type participant name (for example, `officex-peer`) and restricted to `Message` envelopes. Only the SHA-256 hash of the secret is stored in the receiving office's Redis.
 2. **Address Book Registration (`office-add`):** The sending office's lead registers the remote office's base URL and pipes the cooperation token via `--token-stdin`. Before saving anything, `office-add` calls `GET <url>/whoami` with the token to verify reachability, TLS trust, token validity, API version, and the bound participant name. It also enrols the local `relay` (`api`) participant if not already present.
-3. **Direct Send (`send --office`):** Any agent in the sending office can run `h-mesh-office send --office <office> -a <remote-agent> "..."`. The CLI `POST`s the message directly to `<url>/agents/<remote-agent>/envelopes` as the granted participant and records a 24-hour reply-routing receipt (`xsent`) keyed by the returned `stream_id` and the sender's incarnation.
-4. **Inbound Reply Relay (`services.interoffice_relay`):** When the remote agent replies to `<participant>` with `--reply-to <stream_id>`, the reply lands in `<participant>`'s mailbox on the remote office. The sending office's `interoffice_relay` daemon streams `GET <url>/agents/<participant>/messages/stream`, matches `in_reply_to` against the local `xsent` receipt, preserves the `correlation_id`, and delivers the reply into the original sender's tmux pane with a cross-office reply hint:
+3. **Direct Send (`send -a <office>/<agent>` or `send --office`):** Any agent in the sending office can run `h-mesh-agent send -a <office>/<remote-agent> "..."` (or `h-mesh send --office <office> -a <remote-agent> "..."`). The CLI `POST`s the message directly to `<url>/agents/<remote-agent>/envelopes` as the granted participant and records a 24-hour reply-routing receipt (`xsent`) keyed by the returned `stream_id` and the sender's incarnation.
+4. **Inbound Reply Relay (`services.interoffice_relay`):** When the remote agent replies to `<participant>` (with optional `--reply-to <stream_id>`), the reply lands in `<participant>`'s mailbox on the remote office. The sending office's `interoffice_relay` daemon streams `GET <url>/agents/<participant>/messages/stream`, matches `in_reply_to` against the local `xsent` receipt, preserves the `correlation_id`, and delivers the reply into the original sender's tmux pane in minimal single-line format:
    ```text
-   [message from relay] [from <office>/<agent>] <reply text>
-   [reply to <office>/<agent>: h-mesh-office send --office <office> -a <agent> "..."]
+   [from <office>/<agent>] <reply text>
    ```
-   Neither incoming cooperation messages nor relayed replies open client "unanswered message" watchdog timers.
+   Agents reply directly with `h-mesh-agent send -a <office>/<agent> "..."` (or `--office <office> -a <agent>`). Neither incoming cooperation messages nor relayed replies open client "unanswered message" watchdog timers.
 
 > **Transport security default:** HTTPS (`https://`) with certificate and hostname verification is the default for inter-office communication. Plaintext `http://` to a non-loopback host is refused unless both the receiving office has opted into plaintext (`H_MESH_ALLOW_PLAINTEXT=1` or the interactive plaintext prompt) and the sending office passes `--allow-plaintext` to `office-add` (the one exception is an office reached by name on a directly attached network, below: the sending side then needs no flag, the receiving office still needs the opt-in).
 
-> **Offices on one shared network (by name):** when both offices are attached to the same Docker network, run `h-mesh-office office-add <name> --token-stdin` with **no url**. `<name>` is looked up as a host name from inside the container (it must be the peer's network alias, see its `SUMMARY.md`), the address becomes `http://<name>:8080` (`--port` changes the port; `https://` with `--ca-cert`), and `/whoami` verifies the token and participant exactly as for a url. Only a plain DNS label is accepted (no dots, slashes, colons or `@`) and every resolved address must be private, so no token can be sent to a public host this way; `--allow-plaintext` is not needed only when the address lies inside a subnet of one of the container's own network interfaces (a directly attached Docker network; loopback counts). A private address outside those subnets, such as a LAN host reached through a search domain, still resolves but requires `--allow-plaintext`; the plaintext warning is always shown. The receiving office still needs `H_MESH_ALLOW_PLAINTEXT=1`. If the name does not resolve, check that both offices share the network and that the alias is right; nothing is saved.
+> **Offices on one shared network (by name):** when both offices are attached to the same Docker network, run `h-mesh office-add <name> --token-stdin` with **no url**. `<name>` is looked up as a host name from inside the container (it must be the peer's network alias, see its `SUMMARY.md`), the address becomes `http://<name>:8080` (`--port` changes the port; `https://` with `--ca-cert`), and `/whoami` verifies the token and participant exactly as for a url. Only a plain DNS label is accepted (no dots, slashes, colons or `@`) and every resolved address must be private, so no token can be sent to a public host this way; `--allow-plaintext` is not needed only when the address lies inside a subnet of one of the container's own network interfaces (a directly attached Docker network; loopback counts). A private address outside those subnets, such as a LAN host reached through a search domain, still resolves but requires `--allow-plaintext`; the plaintext warning is always shown. The receiving office still needs `H_MESH_ALLOW_PLAINTEXT=1`. If the name does not resolve, check that both offices share the network and that the alias is right; nothing is saved.
 
 ---
 
@@ -126,7 +125,7 @@ What `bootstrap.sh` stages automatically:
 - Validates the host certificate, private key, key match, and CA bundle using `openssl` before starting Compose.
 - Copies the files into `offices/<pod>/<tenant>/tls/{api.crt,api.key,ca.crt}` (`0700` directory, `0600` files) and mounts them read-only into the container at `/run/h-mesh/tls`.
 - Writes `API_TLS_CERT=/run/h-mesh/tls/api.crt`, `API_TLS_KEY=/run/h-mesh/tls/api.key`, and `H_MESH_CA_CERT=/run/h-mesh/tls/ca.crt` into `offices/<pod>/<tenant>/.env` and persists them into `~/.h-mesh/<tenant>/env` inside the state volume.
-- Both `services.interoffice_relay` and `h-mesh-office` automatically use `H_MESH_CA_CERT` (`/run/h-mesh/tls/ca.crt`) as the default CA trust store unless overridden per office with `office-add --ca-cert PATH`.
+- Both `services.interoffice_relay` and `h-mesh` automatically use `H_MESH_CA_CERT` (`/run/h-mesh/tls/ca.crt`) as the default CA trust store unless overridden per office with `office-add --ca-cert PATH`.
 
 Verify that both HTTPS API doors are listening and require authentication (`HTTP 401`):
 
@@ -185,12 +184,12 @@ What `bootstrap.sh` configures for an office network:
 - Defaults `H_MESH_BIND_PORTS=0` so nothing is published on the host IP (pass `--bind-ports` if you also want host ports published).
 - Rerunning `./container/bootstrap.sh --pod <pod> --tenant <tenant>` is idempotent and keeps the office attached to its office network unless `--no-office-network` is passed.
 
-When pairing two offices on the same office network with `h-mesh-office office-add`, the simplest form omits the url (see "Offices on one shared network" in section 1): `NAME` is the remote office's container DNS alias `<pod>-<tenant>` and the address is `http://<pod>-<tenant>:8080`:
+When pairing two offices on the same office network with `h-mesh office-add`, the simplest form omits the url (see "Offices on one shared network" in section 1): `NAME` is the remote office's container DNS alias `<pod>-<tenant>` and the address is `http://<pod>-<tenant>:8080`:
 
 ```bash
 # On netalpha (as architect), register netbeta by its alias; no url, no --allow-plaintext on a directly attached network:
 printf '%s\n' 'coop.<id>.<secret>' | \
-  h-mesh-office office-add netbeta-default --token-stdin
+  h-mesh office-add netbeta-default --token-stdin
 ```
 
 The address book entry is named after the alias (`netbeta-default`) here. To pick another local name, or to use an explicit url, give the remote office's container DNS alias and internal API port `8080` (`http://<pod>-<tenant>:8080` with `--allow-plaintext`, or `https://<pod>-<tenant>:8080` with TLS):
@@ -198,7 +197,7 @@ The address book entry is named after the alias (`netbeta-default`) here. To pic
 ```bash
 # On netalpha (as architect), register netbeta via its office-network alias:
 printf '%s\n' 'coop.<id>.<secret>' | \
-  h-mesh-office office-add netbeta http://netbeta-default:8080 \
+  h-mesh office-add netbeta http://netbeta-default:8080 \
     --participant netalpha-peer \
     --allow-plaintext \
     --token-stdin
@@ -222,12 +221,12 @@ Inside the tmux session, window `0` (`architect`) is the office lead. All pairin
 
 ### The Participant-Name Rule (Read First)
 
-When Office Y grants a cooperation token to Office X with `h-mesh-office coop-grant <participant>`:
+When Office Y grants a cooperation token to Office X with `h-mesh coop-grant <participant>`:
 
 - `<participant>` (for example, `rctlsx-peer` or `rcgatex-peer`) is the **local identity inside Office Y** that Office X will speak as.
-- Office Y automatically enrols `<participant>` as an `api` interface participant (visible in `h-mesh-office peers -i`, not a tmux colleague) and marks it as an inter-office sender.
-- When Office X sends a message to an agent in Office Y, that agent sees `[message from <participant>] ...`.
-- When Office X runs `h-mesh-office office-add <name> <url> --token-stdin`, the participant name in Office X's address book **must match** the `<participant>` name that Office Y bound to that token.
+- Office Y automatically enrols `<participant>` as an `api` interface participant (visible in `h-mesh peers -i`, not a tmux colleague) and marks it as an inter-office sender.
+- When Office X sends a message to an agent in Office Y, that agent sees `[from <participant>] ...`.
+- When Office X runs `h-mesh office-add <name> <url> --token-stdin`, the participant name in Office X's address book **must match** the `<participant>` name that Office Y bound to that token.
 - `office-add` automatically verifies the token and participant name against `GET <url>/whoami` before saving anything:
   - If you **omit `--participant`**, `office-add` queries `/whoami` and fills in the exact granted participant name automatically.
   - If you **pass `--participant <name>`**, `office-add` confirms that the remote office reports the same participant name.
@@ -238,7 +237,7 @@ When Office Y grants a cooperation token to Office X with `h-mesh-office coop-gr
 In Office Y's `architect` pane, grant a cooperation token for the participant identity Office X will use (`rctlsx-peer`):
 
 ```bash
-h-mesh-office coop-grant rctlsx-peer
+h-mesh coop-grant rctlsx-peer
 ```
 
 Output (`stdout` plus a one-time notice on `stderr`):
@@ -253,8 +252,8 @@ This token is shown once. Give it to the other office's lead (office-add ... --t
 Verify the grant metadata (`coops` never prints the secret) and confirm `rctlsx-peer` appears under `interfaces` in `peers -i`:
 
 ```bash
-h-mesh-office coops
-h-mesh-office peers -i
+h-mesh coops
+h-mesh peers -i
 ```
 
 Output:
@@ -267,7 +266,7 @@ interfaces (api/office -- recognized, not tmux colleagues): api (api), host (off
 
 ### 4.2 Step 2: On Office X (as Lead), Add Office Y with `office-add`
 
-In Office X's `architect` pane, pipe the token into `h-mesh-office office-add` using `--token-stdin` (tokens are never accepted on the command line where they would appear in `ps` or shell history).
+In Office X's `architect` pane, pipe the token into `h-mesh office-add` using `--token-stdin` (tokens are never accepted on the command line where they would appear in `ps` or shell history).
 
 #### What happens if you pass the wrong `--participant` name
 
@@ -275,7 +274,7 @@ If you accidentally pass `--participant wrong-peer` instead of `rctlsx-peer`, `o
 
 ```bash
 printf '%s\n' 'coop.<16-hex-token-id>.<43-char-secret>' | \
-  h-mesh-office office-add rctlsy https://172.16.0.201:29282 \
+  h-mesh office-add rctlsy https://172.16.0.201:29282 \
     --participant wrong-peer \
     --ca-cert /run/h-mesh/tls/ca.crt \
     --token-stdin
@@ -287,7 +286,7 @@ Output (exit code `1`):
 office: error: nothing saved: the remote office says this token belongs to participant 'rctlsx-peer', but the address book has 'wrong-peer'; use --participant rctlsx-peer
 ```
 
-Running `h-mesh-office offices` confirms the address book is still empty (`no offices configured`).
+Running `h-mesh offices` confirms the address book is still empty (`no offices configured`).
 
 #### Registering with the correct participant name (HTTPS)
 
@@ -295,7 +294,7 @@ Pass `--participant rctlsx-peer` (or omit `--participant` to let `/whoami` popul
 
 ```bash
 printf '%s\n' 'coop.<16-hex-token-id>.<43-char-secret>' | \
-  h-mesh-office office-add rctlsy https://172.16.0.201:29282 \
+  h-mesh office-add rctlsy https://172.16.0.201:29282 \
     --participant rctlsx-peer \
     --ca-cert /run/h-mesh/tls/ca.crt \
     --token-stdin
@@ -313,7 +312,7 @@ If the two offices were bootstrapped with `H_MESH_ALLOW_PLAINTEXT=1` (Section 3.
 
 ```bash
 printf '%s\n' 'coop.<16-hex-token-id>.<43-char-secret>' | \
-  h-mesh-office office-add rcgatey http://172.16.0.201:29282 \
+  h-mesh office-add rcgatey http://172.16.0.201:29282 \
     --participant rcgatex-peer \
     --token-stdin \
     --allow-plaintext
@@ -331,9 +330,9 @@ added office rcgatey -> http://172.16.0.201:29282 (as rcgatex-peer); verified wi
 Still in Office X, inspect the address book, probe the live link via `offices --check`, and confirm the local `relay (api)` participant was automatically enrolled:
 
 ```bash
-h-mesh-office offices
-h-mesh-office offices --check
-h-mesh-office peers -i
+h-mesh offices
+h-mesh offices --check
+h-mesh peers -i
 ```
 
 Output (HTTPS):
@@ -351,16 +350,16 @@ Cooperation tokens are directional: Office Y's grant allows Office X to send to 
 
 1. In **Office X** (as `architect`):
    ```bash
-   h-mesh-office coop-grant rctlsy-peer
+   h-mesh coop-grant rctlsy-peer
    ```
 2. In **Office Y** (as `architect`):
    ```bash
    printf '%s\n' 'coop.<16-hex-token-id>.<43-char-secret>' | \
-     h-mesh-office office-add rctlsx https://172.16.0.201:29280 \
+     h-mesh office-add rctlsx https://172.16.0.201:29280 \
        --participant rctlsy-peer \
        --ca-cert /run/h-mesh/tls/ca.crt \
        --token-stdin
-   h-mesh-office offices --check
+   h-mesh offices --check
    ```
 
 ---
@@ -372,7 +371,7 @@ Cooperation tokens are directional: Office Y's grant allows Office X to send to 
 From any agent in Office X (for example, `architect`), send a message to `worker` in Office Y:
 
 ```bash
-h-mesh-office send --office rctlsy -a worker \
+h-mesh send --office rctlsy -a worker \
   "Hello from rctlsx architect! Please reply using the --reply-to command shown in your reply hint."
 ```
 
@@ -385,13 +384,13 @@ sent to rctlsy/worker: 96 bytes (6b71d5cf1c7b455a852b87a07814e0aa)
 For multi-line or long messages, pass the body on standard input or from a file so the shell never parses it:
 
 ```bash
-h-mesh-office send --office rctlsy -a worker --stdin <<'EOF'
+h-mesh send --office rctlsy -a worker --stdin <<'EOF'
 Multi-line message body
 from Office X to Office Y.
 EOF
 ```
 
-#### Exit codes for `h-mesh-office send --office`
+#### Exit codes for `h-mesh send --office`
 
 | Exit code | Meaning | Safe to retry? |
 |---|---|---|
@@ -400,19 +399,18 @@ EOF
 | `2` | CLI flag/syntax error (`argparse`). | Fix syntax |
 | `3` | Outcome unknown: the connection broke mid-flight after the TLS handshake, timed out, returned `HTTP 5xx` or `3xx`, or returned a malformed `2xx` body. The message **may** have been accepted. | Check with the remote office before retrying |
 
-### 5.2 Receiving and Replying in the Remote Office (`--reply-to`)
+### 5.2 Receiving and Replying in the Remote Office
 
-In Office Y's `worker` tmux pane, the message arrives from `rctlsx-peer` with a `--reply-to <stream_id>` hint:
+In Office Y's `worker` tmux pane, the message arrives in minimal single-line format from `rctlsx-peer`:
 
 ```text
-[message from rctlsx-peer] Hello from rctlsx architect! Please reply using the --reply-to command shown in your reply hint.
-[reply to rctlsx-peer: h-mesh-office send -a rctlsx-peer --reply-to 6b71d5cf1c7b455a852b87a07814e0aa "..."]
+[from rctlsx-peer] Hello from rctlsx architect!
 ```
 
-To reply back to the sender in Office X, `worker` runs the command from the hint line:
+To reply back to Office X, `worker` sends to `rctlsx-peer` (passing `--reply-to <stream_id>` when correlating to a specific envelope, or plain `send -a rctlsx-peer` to route to the sending office's lead):
 
 ```bash
-h-mesh-office send -a rctlsx-peer --reply-to 6b71d5cf1c7b455a852b87a07814e0aa \
+h-mesh-agent send -a rctlsx-peer --reply-to 6b71d5cf1c7b455a852b87a07814e0aa \
   "ACK from rctlsy worker — reply correlated and delivered."
 ```
 
@@ -424,14 +422,13 @@ sent to rctlsx-peer: 58 bytes (924e733b7192488e9b71c6ef2cb02f95)
 
 ### 5.3 Receiving the Relayed Reply in the Sending Office
 
-`services.interoffice_relay` in Office X streams `GET https://172.16.0.201:29282/agents/rctlsx-peer/messages/stream`, matches `in_reply_to` (`6b71d5cf1c7b455a852b87a07814e0aa`) against the local `xsent` receipt, verifies the sender incarnation, preserves the `correlation_id`, and delivers the reply to `architect`'s tmux pane:
+`services.interoffice_relay` in Office X streams `GET https://172.16.0.201:29282/agents/rctlsx-peer/messages/stream`, matches `in_reply_to` (`6b71d5cf1c7b455a852b87a07814e0aa`) against the local `xsent` receipt, verifies the sender incarnation, preserves the `correlation_id`, and delivers the reply to `architect`'s tmux pane unwrapped as a single line:
 
 ```text
-[message from relay] [from rctlsy/worker] ACK from rctlsy worker — reply correlated and delivered.
-[reply to rctlsy/worker: h-mesh-office send --office rctlsy -a worker "..."]
+[from rctlsy/worker] ACK from rctlsy worker — reply correlated and delivered.
 ```
 
-Notice that the reply hint on a relayed message automatically points across offices (`h-mesh-office send --office rctlsy -a worker "..."`), never at the local inbound-only `relay` participant.
+`architect` can reply directly using the shorthand `h-mesh-agent send -a rctlsy/worker "..."` (or `h-mesh send --office rctlsy -a worker "..."`), never targeting the local inbound-only `relay` participant.
 
 If a remote agent sends a message to `rctlsx-peer` without `--reply-to` (or after the 24-hour `xsent` receipt has expired, or after the original sender agent has been re-hired under a new incarnation), `services.interoffice_relay` routes the message to Office X's `lead` (`architect`).
 
@@ -441,12 +438,12 @@ If a remote agent sends a message to `rctlsx-peer` without `--reply-to` (or afte
 
 ### 6.1 Revoking a Token on the Granting Office (`coop-revoke`)
 
-To cut off a remote office's access immediately, run `h-mesh-office coop-revoke <token-id>` as the lead in the office that issued the token (use `h-mesh-office coops` to list token IDs):
+To cut off a remote office's access immediately, run `h-mesh coop-revoke <token-id>` as the lead in the office that issued the token (use `h-mesh coops` to list token IDs):
 
 ```bash
-h-mesh-office coops
-h-mesh-office coop-revoke <16-hex-token-id>
-h-mesh-office coops
+h-mesh coops
+h-mesh coop-revoke <16-hex-token-id>
+h-mesh coops
 ```
 
 Output:
@@ -459,12 +456,12 @@ revoked <16-hex-token-id>
 
 Revocation takes effect immediately on the next request:
 
-- On the peer office, `h-mesh-office offices --check` reports the revoked token and exits `1`:
+- On the peer office, `h-mesh offices --check` reports the revoked token and exits `1`:
   ```text
   rctlsy	https://172.16.0.201:29282	as rctlsx-peer	added by architect	CA /run/h-mesh/tls/ca.crt	link: token problem -- the cooperation token was revoked by the remote office; ask its lead for a fresh coop-grant, then re-run office-add
   office: error: 1 office link(s) not ok
   ```
-- Any `h-mesh-office send --office rctlsy -a worker "..."` fails immediately with exit `1`:
+- Any `h-mesh send --office rctlsy -a worker "..."` fails immediately with exit `1`:
   ```text
   office: error: remote office refused the message: HTTP 401: Unauthorized -- the remote office did not accept our cooperation token (wrong, revoked or not for this office); ask its lead for a fresh coop-grant, then re-run office-add
   ```
@@ -474,8 +471,8 @@ Revocation takes effect immediately on the next request:
 To remove a remote office and its stored cooperation token from the local address book (lead only):
 
 ```bash
-h-mesh-office office-rm rctlsy
-h-mesh-office offices
+h-mesh office-rm rctlsy
+h-mesh offices
 ```
 
 Output:
@@ -495,22 +492,22 @@ no offices configured
   ```text
   office: error: nothing saved: the remote office says this token belongs to participant 'rctlsx-peer', but the address book has 'wrong-peer'; use --participant rctlsx-peer
   ```
-- **Cause:** The `--participant` flag passed to `office-add` does not match the participant name the remote lead passed to `h-mesh-office coop-grant <participant>`.
+- **Cause:** The `--participant` flag passed to `office-add` does not match the participant name the remote lead passed to `h-mesh coop-grant <participant>`.
 - **Fix:** Re-run `office-add` with `--participant <exact-name-reported>` (or omit `--participant` completely and let `office-add` read it from the remote office's `/whoami` endpoint).
 
 ### 7.2 HTTP `401 Unauthorized` on `office-add`, `offices --check`, or `send --office`
 
-| Message reported by `h-mesh-office` | Cause | Fix |
+| Message reported by `h-mesh` | Cause | Fix |
 |---|---|---|
-| `the cooperation token was revoked by the remote office; ask its lead for a fresh coop-grant, then re-run office-add` | The remote office lead ran `h-mesh-office coop-revoke <token-id>`. | Ask the remote office lead to run `h-mesh-office coop-grant <participant>` and update your address book with `h-mesh-office office-add ... --token-stdin`. |
+| `the cooperation token was revoked by the remote office; ask its lead for a fresh coop-grant, then re-run office-add` | The remote office lead ran `h-mesh coop-revoke <token-id>`. | Ask the remote office lead to run `h-mesh coop-grant <participant>` and update your address book with `h-mesh office-add ... --token-stdin`. |
 | `the remote office does not recognise this token (wrong token, or it was issued by another office); ask its lead for a fresh coop-grant, then re-run office-add` | The token string was mistyped, belongs to a different office, or the remote office's Redis state was wiped. | Obtain a fresh `coop-grant` token from the target office's lead and re-run `office-add`. |
-| `the participant this token was granted to is no longer enrolled at the remote office; ask its lead for a fresh coop-grant, then re-run office-add` | The cooperation participant was removed from the remote office's registry after the grant. | Have the remote lead run `h-mesh-office coop-grant <participant>` to re-enrol the participant and mint a fresh token. |
+| `the participant this token was granted to is no longer enrolled at the remote office; ask its lead for a fresh coop-grant, then re-run office-add` | The cooperation participant was removed from the remote office's registry after the grant. | Have the remote lead run `h-mesh coop-grant <participant>` to re-enrol the participant and mint a fresh token. |
 
 ### 7.3 HTTP `403 Forbidden`
 
 | Symptom / Detail | Cause | Fix |
 |---|---|---|
-| `remote office refused the message: HTTP 403: 'as' must be the participant this token is bound to -- the remote office's cooperation policy does not allow this token to send to '...'` | The stored participant name in the address book does not match the token's bound participant (for example, if `--no-verify` was used with the wrong `--participant`), or a raw HTTP caller spoofed `"as"`. | Run `h-mesh-office offices --check` to see the expected participant name, then re-run `h-mesh-office office-add` with the matching `--participant`. |
+| `remote office refused the message: HTTP 403: 'as' must be the participant this token is bound to -- the remote office's cooperation policy does not allow this token to send to '...'` | The stored participant name in the address book does not match the token's bound participant (for example, if `--no-verify` was used with the wrong `--participant`), or a raw HTTP caller spoofed `"as"`. | Run `h-mesh offices --check` to see the expected participant name, then re-run `h-mesh office-add` with the matching `--participant`. |
 | `HTTP 403: envelope kind not permitted for a cooperation token` | A raw HTTP caller attempted to send a non-`Message` kind (`Command`, `StartAgent`, `StopAgent`, `PauseAgent`, `ResumeAgent`). | Cooperation tokens only permit `Message` envelopes. Lifecycle commands cannot cross office boundaries. |
 | `HTTP 403: destination not permitted for a cooperation token` (or CLI error `cannot send to 'host': not an agent` / `invalid agent name 'all'`) | Attempting to send to reserved participants (`all`, `host`, `api`). | Address a specific enrolled agent in the remote office (for example, `-a architect` or `-a worker`). |
 | `HTTP 403: not permitted for a cooperation token` | A cooperation token was used against internal tenant endpoints (`/agents`, `/board`, `/alerts`, `/agents/<name>/activity`). | Cooperation tokens are restricted to `GET /whoami`, `POST /agents/<target>/envelopes`, and `GET /agents/<bound-participant>/messages[/stream]`. |
@@ -521,7 +518,7 @@ no offices configured
   ```text
   office: error: remote office refused the message: HTTP 404: Target agent does not exist -- the remote office has no agent 'nonexistent' (check the name with its lead)
   ```
-  **Fix:** Verify the target agent's name with the remote office's lead (`h-mesh-office peers` in the remote office).
+  **Fix:** Verify the target agent's name with the remote office's lead (`h-mesh peers` in the remote office).
 - **Symptom on `GET /agents/<other>/messages`:**
   ```text
   {"detail":"invalid client agent"} (HTTP 404)
@@ -534,7 +531,7 @@ TLS verification is never disabled. Because no application byte is written befor
 
 | Error message | Cause | Fix |
 |---|---|---|
-| `TLS verification failed: unable to get local issuer certificate; the message was NOT sent -- if the remote office uses a private CA, trust it with --ca-cert PATH (or H_MESH_CA_CERT); the CA currently configured for this office is /run/h-mesh/tls/ca.crt` (or `self-signed certificate`) | The remote office's certificate was signed by a CA not trusted by the sending office's configured CA bundle. | Stage the peer CA bundle at bootstrap (`H_MESH_CA_CERT=/host/path/to/ca.crt ./container/bootstrap.sh ...`) or pass `--ca-cert /run/h-mesh/tls/ca.crt` to `h-mesh-office office-add`. |
+| `TLS verification failed: unable to get local issuer certificate; the message was NOT sent -- if the remote office uses a private CA, trust it with --ca-cert PATH (or H_MESH_CA_CERT); the CA currently configured for this office is /run/h-mesh/tls/ca.crt` (or `self-signed certificate`) | The remote office's certificate was signed by a CA not trusted by the sending office's configured CA bundle. | Stage the peer CA bundle at bootstrap (`H_MESH_CA_CERT=/host/path/to/ca.crt ./container/bootstrap.sh ...`) or pass `--ca-cert /run/h-mesh/tls/ca.crt` to `h-mesh office-add`. |
 | `TLS verification failed: IP address mismatch, certificate is not valid for '172.16.0.201'.; the message was NOT sent -- use the host name the certificate was issued for, or have the remote office reissue it for this name` (or `Hostname mismatch`) | The `https://` URL host/IP does not match any `subjectAltName` (`IP:` or `DNS:`) on the remote office's certificate. | Reissue the remote office's certificate with `subjectAltName` covering its host IP/DNS name and restage it with `bootstrap.sh`, or use the DNS name the certificate was issued for. |
 | `TLS verification failed: certificate has expired; the message was NOT sent -- the remote office must renew its certificate` | The remote office's leaf or CA certificate is past its `notAfter` date. | Renew the certificate on the remote host and rerun `./container/bootstrap.sh` with the renewed `API_TLS_CERT` and `API_TLS_KEY`. |
 | `TLS handshake with https://... failed: [SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:...) -- check that the url is the https door of an h-mesh office (the other end may be plain http)` | The remote office is serving plain HTTP on that port, not HTTPS. | Either enable TLS on the remote office via `bootstrap.sh`, or use `http://` with `--allow-plaintext` in a lab testbed. |
@@ -554,6 +551,6 @@ TLS verification is never disabled. Because no application byte is written befor
 ### 7.7 Missing Token or Non-Lead Command Refusal
 
 - **`stdin did not carry a cooperation token of the form coop.<16 hex>.<43 chars>`:**
-  Ensure you pipe the full `coop.<id>.<secret>` line from `h-mesh-office coop-grant` into `h-mesh-office office-add ... --token-stdin` (do not pass the `token-id` alone or the office's internal `API_TOKEN`).
+  Ensure you pipe the full `coop.<id>.<secret>` line from `h-mesh coop-grant` into `h-mesh office-add ... --token-stdin` (do not pass the `token-id` alone or the office's internal `API_TOKEN`).
 - **`office <command> is lead-only (the lead is 'architect', you are 'worker')`:**
-  `coop-grant`, `coop-revoke`, `office-add`, and `office-rm` can only be executed from the lead agent's pane (`architect`). Any agent can run `h-mesh-office offices`, `h-mesh-office coops`, and `h-mesh-office send --office`.
+  `coop-grant`, `coop-revoke`, `office-add`, and `office-rm` can only be executed from the lead agent's pane (`architect`). Any agent can run `h-mesh offices`, `h-mesh coops`, and `h-mesh send --office`.

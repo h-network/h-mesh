@@ -763,8 +763,8 @@ build_agent_providers_map() {
     local raw="$1" roster_csv="$2" item agent prov
     local -a roster=() pairs=() seen=()
     IFS=',' read -r -a roster <<< "$roster_csv"
-    # 'none' registers the provider without binding any agent; a lead binds
-    # agents later (or `h-mesh-office provider-add` adds more providers).
+    # 'none' registers the provider without binding any agent; an operator binds
+    # agents later (or `h-mesh provider-add` adds more providers).
     if [ "$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')" = "none" ]; then
         return 0
     fi

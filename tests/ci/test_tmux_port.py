@@ -199,7 +199,7 @@ class TmuxPortTests(unittest.TestCase):
         deliver_tmux(self.redis, pod=POD, tenant=TENANT, agent="bob", session_name="testtenant")
 
         mock_submit.assert_called_once_with(
-            "testtenant", "bob", f"{message_stamp(parse(raw))}[message from alice] hello bob\n",
+            "testtenant", "bob", "[from alice] hello bob\n",
             stream_id=stream_id, socket=None,
         )
 
@@ -252,10 +252,7 @@ class TmuxPortTests(unittest.TestCase):
 
         deliver_tmux(self.redis, pod=POD, tenant=TENANT, agent="bob", session_name="testtenant")
 
-        expected_msg = (
-            f"{message_stamp(parse(raw))}[message from telegram] ping\n"
-            f'[reply to telegram: h-mesh-office send -a telegram --reply-to {stream_id} "..."]\n'
-        )
+        expected_msg = "[from telegram] ping\n"
         mock_submit.assert_called_once_with(
             "testtenant", "bob", expected_msg,
             stream_id=stream_id, socket=None,
@@ -496,8 +493,8 @@ class TmuxPortTests(unittest.TestCase):
         self.assertEqual(
             [(call.args[2], call.kwargs["stream_id"]) for call in mock_submit.call_args_list],
             [
-                (f"{message_stamp(parse(raw1))}[message from alice] msg 1\n", id1),
-                (f"{message_stamp(parse(raw2))}[message from alice] msg 2\n", id2),
+                ("[from alice] msg 1\n", id1),
+                ("[from alice] msg 2\n", id2),
             ],
         )
         self.assertIsNone(self.redis.lpop(prefix(POD, TENANT, "bob", "ingress")))

@@ -63,19 +63,19 @@ def test_dry_run_commands_are_real_and_in_the_four_step_order():
     def first(prefix):
         return next(i for i, c in enumerate(cmds) if c.startswith(prefix))
     setup = first("env AGENTS=pm DEFAULT_PORT=tmux DEFAULT_CLI=claude ./setup.sh --host --non-interactive --require-fresh-office --pod demo --tenant showcase")
-    tmux_hire = [i for i, c in enumerate(cmds) if c.startswith("h-mesh-office hire tmux-") and "--port tmux" in c]
-    head_hire = [i for i, c in enumerate(cmds) if c.startswith("h-mesh-office hire hl-") and "--headless" in c]
-    sends = [i for i, c in enumerate(cmds) if c.startswith("h-mesh-office send -a hl-") and "--context sprint-review" in c]
-    contexts = [i for i, c in enumerate(cmds) if c.startswith("h-mesh-office contexts -a hl-")]
-    let_go = [i for i, c in enumerate(cmds) if c.startswith("h-mesh-office let-go ")]
+    tmux_hire = [i for i, c in enumerate(cmds) if c.startswith("h-mesh hire tmux-") and "--port tmux" in c]
+    head_hire = [i for i, c in enumerate(cmds) if c.startswith("h-mesh hire hl-") and "--headless" in c]
+    sends = [i for i, c in enumerate(cmds) if c.startswith("h-mesh send -a hl-") and "--context sprint-review" in c]
+    contexts = [i for i, c in enumerate(cmds) if c.startswith("h-mesh contexts -a hl-")]
+    let_go = [i for i, c in enumerate(cmds) if c.startswith("h-mesh let-go ")]
     assert len(tmux_hire) == 2 and len(head_hire) == 3
     assert {cmds[i].split("--cli ")[1].split()[0] for i in tmux_hire} == {"codex", "grok"}
     assert {cmds[i].split("--cli ")[1].split()[0] for i in head_hire} == {"claude", "codex", "grok"}
     assert len(sends) == 6 and len(contexts) == 3 and len(let_go) == 5
     assert setup < min(tmux_hire) < max(tmux_hire) < min(head_hire) < max(head_hire) < min(sends) \
         < max(sends) < min(contexts) < max(contexts) < min(let_go)
-    peers_status = [c for c in cmds if c in ("h-mesh-office peers", "h-mesh-office status")]
-    assert len(peers_status) >= 4 and cmds[-2:] == ["h-mesh-office peers", "h-mesh-office status"]
+    peers_status = [c for c in cmds if c in ("h-mesh peers", "h-mesh status")]
+    assert len(peers_status) >= 4 and cmds[-2:] == ["h-mesh peers", "h-mesh status"]
 
 
 class _ParsedOk(Exception):
@@ -92,7 +92,7 @@ def test_every_printed_office_command_parses_with_the_real_cli():
     checked = set()
     for command in _commands(_dry_run(**PROVIDER)):
         words = shlex.split(command)
-        if words[0] != "h-mesh-office":
+        if words[0] != "h-mesh":
             continue
         name = words[1]
         assert name in cli._DISPATCH, command
@@ -109,11 +109,11 @@ def test_every_printed_office_command_parses_with_the_real_cli():
 def test_provider_context_and_cli_settings_reach_the_commands():
     cmds = _commands(_dry_run(**PROVIDER, DEMO_CONTEXT="standup", DEMO_POD="p1", DEMO_TENANT="t1",
                                DEMO_PM_CLI="codex", DEMO_TMUX_CLIS="grok", DEMO_HEADLESS_CLIS="agy"))
-    hires = [c for c in cmds if c.startswith("h-mesh-office hire")]
+    hires = [c for c in cmds if c.startswith("h-mesh hire")]
     assert hires and all(c.endswith("--provider gpu") for c in hires)
     assert any("DEFAULT_CLI=codex" in c and "--pod p1 --tenant t1" in c for c in cmds)
-    assert any(c.startswith("h-mesh-office hire tmux-grok --port tmux --cli grok") for c in cmds)
-    assert any(c.startswith("h-mesh-office hire hl-agy --headless --cli agy") for c in cmds)
+    assert any(c.startswith("h-mesh hire tmux-grok --port tmux --cli grok") for c in cmds)
+    assert any(c.startswith("h-mesh hire hl-agy --headless --cli agy") for c in cmds)
     assert any("send -a hl-agy --context standup" in c for c in cmds)
 
 
@@ -267,7 +267,7 @@ def test_a_local_provider_binds_pm_too_and_keeps_its_token_out_of_the_recording(
     cmds = _commands(out)
     setup = next(c for c in cmds if "./setup.sh" in c)
     assert "PROVIDER_NAME=gpu" in setup and "AGENT_PROVIDERS=pm=gpu" in setup
-    assert all(c.endswith("--provider gpu") for c in cmds if c.startswith("h-mesh-office hire"))
+    assert all(c.endswith("--provider gpu") for c in cmds if c.startswith("h-mesh hire"))
 
 
 @pytest.mark.parametrize("env", [
@@ -427,7 +427,7 @@ def test_every_command_runs_with_stdin_from_dev_null_so_daemons_cannot_hold_the_
     setup.chmod(0o755)
     venv_bin = tmp_path / "venv" / "bin"
     venv_bin.mkdir(parents=True)
-    office = venv_bin / "h-mesh-office"
+    office = venv_bin / "h-mesh"
     office.write_text(probe)
     office.chmod(0o755)
     proc = subprocess.run([str(script)], input="a terminal would be here\n", text=True, capture_output=True,

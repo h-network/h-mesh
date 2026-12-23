@@ -165,7 +165,7 @@ run() {
     pause
 }
 
-office() { run h-mesh-office "$@"; }
+office() { run h-mesh "$@"; }
 
 cd "$ROOT"
 banner

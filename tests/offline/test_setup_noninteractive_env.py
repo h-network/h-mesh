@@ -531,7 +531,7 @@ def test_non_interactive_registers_a_provider_with_no_agent_bindings(noninteract
     assert persisted.get("PROVIDER_LOCAL_TOKEN") == "register-only-token"
     assert "AGENT_PROVIDERS" not in persisted      # nobody is bound to it yet
 
-    # visible to `h-mesh-office providers` through the tenant config, no daemon env needed
+    # visible to `h-mesh providers` through the tenant config, no daemon env needed
     from lib import provider_config
     monkeypatch.delenv("PROVIDER_LOCAL_URL", raising=False)
     assert [p["name"] for p in provider_config.list_providers(ctx["tenant"])] == ["local"]

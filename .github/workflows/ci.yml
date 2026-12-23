@@ -74,6 +74,8 @@ jobs:
           import services.watchdog
 
           expected = {
+              "h-mesh",
+              "h-mesh-agent",
               "h-mesh-api",
               "h-mesh-headless-port",
               "h-mesh-openshell-port",
@@ -84,7 +86,6 @@ jobs:
               "h-mesh-tmux-reconciler",
               "h-mesh-watchdog",
               "h-mesh-memory-indexer",
-              "h-mesh-office",
               "h-mesh-pair",
               "h-mesh-clone-to-all",
           }

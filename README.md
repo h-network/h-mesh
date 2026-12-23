@@ -48,14 +48,14 @@ cd h-mesh
 ./setup.sh --container  # Docker Compose interactive wizard
 ```
 
-**Everyday office commands** (from an office shell, or with `AGENT_NAME`/`POD`/`TENANT` set):
+**Everyday operator commands** (from an operator shell, with `AGENT_NAME`/`POD`/`TENANT` set; inside agent windows, colleagues and leads use the role-gated `h-mesh-agent` CLI):
 
 ```bash
-h-mesh-office hire coder --cli codex                   # interactive tmux colleague
-h-mesh-office hire reviewer --cli claude --headless    # headless worker
-h-mesh-office send -a reviewer --context pr-42 "Review the diff"
-h-mesh-office contexts -a reviewer                     # list live contexts
-h-mesh-office let-go coder                             # retire colleague
+h-mesh hire coder --cli codex                   # interactive tmux colleague
+h-mesh hire reviewer --cli claude --headless    # headless worker
+h-mesh send -a reviewer --context pr-42 "Review the diff"
+h-mesh contexts -a reviewer                     # list live contexts
+h-mesh let-go coder                             # retire colleague
 ```
 
 See the [h-mesh Wiki](https://github.com/h-network/h-mesh/wiki) for the step-by-step Quickstart, agent modes, local providers, and API walkthroughs.
