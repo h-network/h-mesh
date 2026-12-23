@@ -1275,11 +1275,18 @@ if [ "${TELEGRAM_MODE:-}" = "hui" ] && [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n 
     fi
 fi
 # Whole-config rewrites also preserve validated WEB_MODE=hui and H_UI_* settings
-# (WEB_MODE, H_UI_WEB_BIND, H_UI_PATH, H_UI_WEB_OFFICE_LEAD); invalid values are
-# dropped with a warning rather than persisted, and WEB_MODE=off disables web_hui.
+# (WEB_MODE, H_UI_WEB_BIND, H_UI_PATH, H_UI_WEB_OFFICE_LEAD, WEB_BACKEND_URL,
+# API_INTERNAL_HTTP_PORT); invalid values are dropped with a warning rather than
+# persisted, and WEB_MODE=off clears persisted WEB_MODE, H_UI_WEB_BIND,
+# H_UI_WEB_OFFICE_LEAD, and WEB_BACKEND_URL (clearing H_UI_PATH too unless
+# TELEGRAM_MODE=hui is active).
 WEB_HUI_OPT_KEYS=()
 WEB_HUI_OPT_VALS=()
-if _web_hui_filtered="$("$PYTHON" -m services.web_hui --filter-optional-env --tenant "$TENANT")"; then
+_web_tg_hui_flag="--no-telegram-hui"
+if [ "${TELEGRAM_MODE:-}" = "hui" ] && [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
+    _web_tg_hui_flag="--telegram-hui"
+fi
+if _web_hui_filtered="$("$PYTHON" -m services.web_hui --filter-optional-env --tenant "$TENANT" "$_web_tg_hui_flag")"; then
     while IFS= read -r _web_line; do
         [ -n "$_web_line" ] || continue
         _web_k="${_web_line%%=*}"
@@ -1369,7 +1376,7 @@ else
         [ -n "$_tg_var" ] && unset "$_tg_var"
     done < <(compgen -v TELEGRAM_ || true)
 fi
-unset WEB_MODE H_UI_WEB_BIND H_UI_PATH H_UI_WEB_OFFICE_LEAD API_INTERNAL_HTTP_PORT
+unset WEB_MODE H_UI_WEB_BIND H_UI_PATH H_UI_WEB_OFFICE_LEAD WEB_BACKEND_URL API_INTERNAL_HTTP_PORT
 if [ "${WEB_HUI_OPT_KEYS+set}" = "set" ] && [ "${#WEB_HUI_OPT_KEYS[@]}" -gt 0 ]; then
     for _web_idx in "${!WEB_HUI_OPT_KEYS[@]}"; do
         export "${WEB_HUI_OPT_KEYS[$_web_idx]}=${WEB_HUI_OPT_VALS[$_web_idx]}"

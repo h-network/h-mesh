@@ -633,6 +633,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                     "TELEGRAM_CHAT_ID": "1001",
                     "TELEGRAM_VOICE_HELPER": str(t_helper),
                     "TELEGRAM_VOICE_DIR": str(t_dir),
+                    "H_UI_BACKEND_WAIT_SECONDS": "0",
                 }
                 fds_before = set(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
                 with (
@@ -987,6 +988,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                     "TENANT": "office",
                     "API_URL": "http://127.0.0.1:8080",
                     "API_TOKEN": "tok-exec-123",
+                    "H_UI_BACKEND_WAIT_SECONDS": "0",
                     "TELEGRAM_BOT_TOKEN": "123456:EXEC_BOT_TOKEN",
                     "TELEGRAM_CHAT_ID": "424242",
                     "TELEGRAM_ALERT_CHAT_IDS": "424242",

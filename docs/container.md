@@ -154,4 +154,6 @@ The stock container image intentionally does **not** bake `h-ui` into the image.
    docker exec -it h-mesh-POD-TENANT h-mesh web --reissue --tenant TENANT
    ```
 
+5. To disable `WEB_MODE=hui` cleanly on a container restart or `setup.sh` rerun, set `WEB_MODE=off` in `offices/<pod>/<tenant>/.env` (or pass `WEB_MODE=off` into `setup.sh`): this stops `web_hui` and clears persisted `WEB_MODE`, `H_UI_WEB_BIND`, `H_UI_WEB_OFFICE_LEAD`, and `WEB_BACKEND_URL` from the tenant state env (keeping `H_UI_PATH` if `TELEGRAM_MODE=hui` is active, and clearing `H_UI_PATH` otherwise). Both `web_hui` and `telegram_hui` wait up to `H_UI_BACKEND_WAIT_SECONDS` (default `30 s`) for the API door to bind before spawning `h-ui`, and optional UI surfaces are non-fatal on startup so a misconfigured `h-ui` surface degrades cleanly without crash-looping the container.
+
 See [`h-app/services/README.md`](../h-app/services/README.md) for the full `WEB_MODE=hui` environment contract and security guarantees.

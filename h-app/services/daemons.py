@@ -108,6 +108,16 @@ OPTIONAL_DAEMON_MODULES = {
 # gets stopped, not orphaned.
 ALL_DAEMON_MODULES = {**DAEMON_MODULES, **OPTIONAL_DAEMON_MODULES}
 
+# Optional UI surfaces are non-fatal during office startup: if one fails to
+# start, log a degraded warning and keep all core office daemons running rather
+# than tearing down the office and crash-looping the container.
+OPTIONAL_UI_DAEMONS: frozenset[str] = frozenset({
+    "web_hui",
+    "telegram_hui",
+    "telegram_bot",
+    "telegram_headless",
+})
+
 
 class DaemonError(RuntimeError):
     """A daemon failed to start cleanly."""
@@ -743,15 +753,36 @@ def start_daemons(
                         f"(stale pid {existing_pid} belongs to another process)"
                     )
                 _remove_pidfiles(pidfile)
-            pid = _start_one(name, module, python, run_dir, env)
+            try:
+                pid = _start_one(name, module, python, run_dir, env)
+            except Exception as exc:
+                if name in OPTIONAL_UI_DAEMONS:
+                    log(
+                        f"  • degraded: optional UI surface {name} failed to start "
+                        f"({type(exc).__name__}); keeping office daemons running "
+                        f"(check {run_dir / f'{name}.log'})"
+                    )
+                    continue
+                raise
             pids[name] = pid
             started[name] = pid
             log(f"  • {name}: starting (pid: {pid})")
 
         deadline = time.monotonic() + HEALTH_CHECK_SECONDS
         while True:
-            for name, pid in started.items():
+            for name, pid in list(started.items()):
                 if not pid_alive(pid):
+                    if name in OPTIONAL_UI_DAEMONS:
+                        started.pop(name, None)
+                        pids.pop(name, None)
+                        pidfile = run_dir / f"{name}.pid"
+                        if _read_pid(pidfile).pid == pid:
+                            _remove_pidfiles(pidfile)
+                        log(
+                            f"  • degraded: optional UI surface {name} failed to start; "
+                            f"keeping office daemons running (check {run_dir / f'{name}.log'})"
+                        )
+                        continue
                     raise DaemonError(
                         f"{name} failed to start. Check {run_dir / f'{name}.log'}"
                     )
