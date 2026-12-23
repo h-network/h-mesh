@@ -987,6 +987,66 @@ class LeadPortKickTests(unittest.TestCase):
         time.sleep(0.1)
         self.assertEqual(len(self.started), 1)
 
+    def test_a_kick_that_lands_while_the_ingress_is_being_checked_is_not_lost(self):
+        """The lost-wakeup race: `again` is cleared, the ingress is looked at OUTSIDE the lock, and a new alert
+        arrives in that window. The slot must not be released over it."""
+        looks = []
+
+        def pending(agent):
+            looks.append(agent)
+            if len(looks) == 1:
+                self.watchdog._kick_port("boss", "headless")  # arrives mid-check: sets `again` on the live slot
+                return False  # ...while this look still saw an empty ingress
+            return len(looks) == 2  # the next look, after that kick, sees the new envelope; the port then drains it
+
+        self.watchdog._ingress_pending = pending
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the first process")
+        self.watchdog._kick_port("boss", "headless")  # an alert while it runs: one outstanding request
+        self.gates[0].set()
+        self.until(lambda: len(self.started) == 2, "the kick that landed mid-check must start a process")
+        self.assertEqual(len(looks), 2)
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        self.assertEqual(len(self.started), 2)
+
+    def test_the_slot_is_released_only_when_no_kick_is_outstanding(self):
+        """Release and the last look at `again` are one step under the lock: a kick after it gets a fresh slot."""
+        self.watchdog._ingress_pending = lambda agent: False
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the first process")
+        self.gates[0].set()
+        self.until(self.idle, "the slot is freed")
+        self.watchdog._kick_port("boss", "headless")  # after release: a brand-new slot, a brand-new process
+        self.until(lambda: len(self.started) == 2, "a fresh slot after release")
+
+    def test_an_envelope_that_arrives_after_a_waved_off_kick_re_arms_one_clean_kick(self):
+        looks = []
+
+        def pending(agent):
+            looks.append(agent)
+            return len(looks) >= 2  # empty when the kick was considered, non-empty on the look after release
+
+        self.watchdog._ingress_pending = pending
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the first process")
+        self.watchdog._kick_port("boss", "headless")  # outstanding request, ingress looks empty -> waved off
+        self.gates[0].set()
+        self.until(lambda: len(self.started) == 2, "one re-armed process")
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        time.sleep(0.1)
+        self.assertEqual(len(self.started), 2)
+
+    def test_a_port_that_never_drains_is_not_respawned_forever(self):
+        self.pending = 9  # a paused lead / a port that cannot drain: the ingress stays non-empty
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the first process")
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        time.sleep(0.2)
+        self.assertEqual(len(self.started), 1)  # no kick was requested meanwhile: no re-arm, no loop
+
     def test_shutdown_terminates_and_reaps_every_live_child_and_refuses_new_ones(self):
         self.pending = 5
         self.watchdog._kick_port("boss", "headless")

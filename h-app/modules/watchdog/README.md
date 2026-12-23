@@ -41,7 +41,8 @@ Two channels, deliberately different:
   the child drains the ingress itself under its delivery lock. At most one such
   process runs per (port type, lead): alerts that arrive while it runs are coalesced
   into a single re-kick after it exits, made only if the lead's ingress is not
-  empty. On shutdown (`stop_port_kicks`, in `main()`'s `finally`) none is started or re-kicked, and every live child gets SIGTERM, a 5 s grace and then SIGKILL, and is reaped. That turn is run
+  empty; the slot is released under the same lock that last looks at that request,
+  so an alert landing during the ingress check is never lost. On shutdown (`stop_port_kicks`, in `main()`'s `finally`) none is started or re-kicked, and every live child gets SIGTERM, a 5 s grace and then SIGKILL, and is reaped. That turn is run
   like any other message (the lead may message colleagues, update tickets or notify
   `api`) but is **never answered**: `watchdog` is not an enrolled mailbox, so the
   headless/openshell ports send no reply to it. A lead that is not a colleague
