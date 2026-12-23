@@ -688,34 +688,41 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             if fds_before_pin is not None:
                 self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before_pin)
                 # Error path when helper pins succeed and dir validation fails must also leak zero FDs
-                # even while a reference to the raised exception (and its traceback frames) is kept alive.
-                with self.assertRaises(telegram_hui.HuiLaunchConfigError) as dir_fail_ctx:
+                # while the live traceback (and its frame locals) is still active.
+                try:
                     telegram_hui.inspect_voice_env(
                         {"TELEGRAM_VOICE_HELPER": str(pin_helper), "TELEGRAM_VOICE_DIR": str(pin_root / "missing")}
                     )
-                saved_dir_exc = dir_fail_ctx.exception
-                self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before_pin)
-                self.assertIsNotNone(saved_dir_exc)
+                except telegram_hui.HuiLaunchConfigError as exc:
+                    self.assertIsNotNone(exc.__traceback__)
+                    self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before_pin)
+                else:
+                    self.fail("expected HuiLaunchConfigError on missing TELEGRAM_VOICE_DIR")
 
                 # Unexpandable H_MESH_STATE_DIR (~nonexistent-user/path) fails closed with static
-                # HuiLaunchConfigError BEFORE acquiring pins, leaking zero FDs even while keeping a
-                # reference to the exception.
-                with self.assertRaisesRegex(
-                    telegram_hui.HuiLaunchConfigError, "H_MESH_STATE_DIR could not be resolved"
-                ) as state_exc_ctx:
-                    telegram_hui._build_hui_env_with_identities(
-                        {
-                            **source,
-                            "H_MESH_STATE_DIR": "~nonexistent-hmesh-user-xyz/state",
-                            "TELEGRAM_VOICE_HELPER": str(pin_helper),
-                            "TELEGRAM_VOICE_DIR": str(pin_dir),
-                        },
-                        pod="acme",
-                        tenant="hq",
-                    )
-                saved_state_exc = state_exc_ctx.exception
-                self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before_pin)
-                self.assertIsNotNone(saved_state_exc)
+                # HuiLaunchConfigError BEFORE acquiring pins, leaking zero FDs while the live
+                # traceback is still active.
+                with patch.object(
+                    telegram_hui, "inspect_voice_env", wraps=telegram_hui.inspect_voice_env
+                ) as spy_voice:
+                    try:
+                        telegram_hui._build_hui_env_with_identities(
+                            {
+                                **source,
+                                "H_MESH_STATE_DIR": "~nonexistent-hmesh-user-xyz/state",
+                                "TELEGRAM_VOICE_HELPER": str(pin_helper),
+                                "TELEGRAM_VOICE_DIR": str(pin_dir),
+                            },
+                            pod="acme",
+                            tenant="hq",
+                        )
+                    except telegram_hui.HuiLaunchConfigError as exc:
+                        self.assertIn("H_MESH_STATE_DIR could not be resolved", str(exc))
+                        self.assertIsNotNone(exc.__traceback__)
+                        spy_voice.assert_not_called()
+                        self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before_pin)
+                    else:
+                        self.fail("expected HuiLaunchConfigError on unexpandable H_MESH_STATE_DIR")
 
             # H_UI_OFFICE_PARTICIPANT: omitted when unset/empty; accepts api or valid non-reserved segment;
             # refuses reserved/fixed participants other than api and invalid segment names
