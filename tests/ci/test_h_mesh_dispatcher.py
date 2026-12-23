@@ -1,10 +1,13 @@
 import inspect
+import json
 import tomllib
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
+from core.keys import prefix
+from lib import port_switch
 from modules.office import cli as office_cli
 from modules.office import dispatcher
 
@@ -120,10 +123,11 @@ def test_service_modules_are_loaded_only_when_dispatched(monkeypatch):
 
 
 def test_h_mesh_agent_role_gating_help_counts_and_operator_refusal(monkeypatch, capsys):
-    # Exact partition of _COMMANDS: 17 colleague (+unhold alias), 12 lead-only, 17 operator-only
+    # Exact partition of _COMMANDS: 17 colleague (+unhold alias), 13 lead-only, 17 operator-only
     assert len(office_cli.COLLEAGUE_PRIMARY_COMMANDS) == 17
-    assert len(office_cli.LEAD_ONLY_COMMANDS) == 12
-    assert len(office_cli.LEAD_PRIMARY_COMMANDS) == 29
+    assert len(office_cli.LEAD_ONLY_COMMANDS) == 13
+    assert len(office_cli.LEAD_PRIMARY_COMMANDS) == 30
+    assert "switch-port" in office_cli.LEAD_ONLY_COMMANDS
     assert office_cli.COLLEAGUE_COMMANDS.isdisjoint(office_cli.LEAD_ONLY_COMMANDS)
     assert office_cli.LEAD_COMMANDS.isdisjoint(office_cli.OPERATOR_ONLY_COMMANDS)
     assert (office_cli.LEAD_COMMANDS | office_cli.OPERATOR_ONLY_COMMANDS) == frozenset(office_cli._COMMANDS)
@@ -201,7 +205,7 @@ def test_h_mesh_agent_role_gating_help_counts_and_operator_refusal(monkeypatch, 
     for forbidden in (*office_cli.LEAD_ONLY_COMMANDS, *sorted(office_cli.OPERATOR_ONLY_COMMANDS)):
         assert f"\n    {forbidden} " not in colleague_help
 
-    # Lead --help lists all 29 colleague + lead commands and zero operator-only commands
+    # Lead --help lists all 30 colleague + lead commands and zero operator-only commands
     monkeypatch.setattr(office_cli, "_caller_is_lead", lambda: True)
     with pytest.raises(SystemExit) as exc:
         office_cli.agent_main(["--help"])
@@ -284,3 +288,187 @@ def test_send_office_shorthand_and_helpful_usage_hints(monkeypatch, capsys):
         office_cli.main(["send", "-a", "bob", "--body", "hi"])
     assert exc.value.code == 2
     assert "--stdin" in capsys.readouterr().err
+
+
+def test_switch_port_cli_validation_and_dispatch(monkeypatch, capsys):
+    class _FakeSwitchRedis:
+        def __init__(self, registry, kv=None, fail_on=None):
+            self.registry = dict(registry)
+            self.kv = dict(kv or {})
+            self.fail_on = fail_on
+
+        def hexists(self, key, field):
+            if self.fail_on == "hexists":
+                raise office_cli.redis.RedisError("down")
+            return field in self.registry
+
+        def hget(self, key, field):
+            if self.fail_on == "hget":
+                raise office_cli.redis.RedisError("down")
+            return self.registry.get(field)
+
+        def exists(self, key):
+            if self.fail_on == "exists":
+                raise office_cli.redis.RedisError("down")
+            return 1 if key in self.kv else 0
+
+        def get(self, key):
+            if self.fail_on == "get":
+                raise office_cli.redis.RedisError("down")
+            return self.kv.get(key)
+
+    pod, tenant = "default", "default"
+    fake_r = _FakeSwitchRedis(
+        registry={
+            "alice": b"tmux",
+            "bob": b"headless",
+            "shell": b"openshell",
+            "custom": b"headless",
+            "badcli": b"tmux",
+            "badutf8": b"tmux",
+            "busy": b"tmux",
+        },
+        kv={
+            prefix(pod, tenant, agent="alice", resource="launch"): b"claude",
+            prefix(pod, tenant, agent="bob", resource="launch"): b"codex",
+            prefix(pod, tenant, agent="custom", resource="launch"): b"claude",
+            prefix(pod, tenant, agent="custom", resource="cwd"): b"/tmp/custom-work",
+            prefix(pod, tenant, agent="badcli", resource="launch"): b"unknown-cli",
+            prefix(pod, tenant, agent="badutf8", resource="launch"): b"\xff\xfe",
+            prefix(pod, tenant, agent="busy", resource="launch"): b"claude",
+            port_switch.marker_key(pod, tenant, "busy"): b'{"from":"tmux","to":"headless"}',
+        },
+    )
+    sent = []
+
+    def fake_send(r, **kwargs):
+        sent.append(kwargs)
+        return "a" * 32
+
+    monkeypatch.setattr(office_cli, "_context", lambda: (fake_r, pod, tenant, "pm"))
+    monkeypatch.setattr(office_cli, "send", fake_send)
+
+    # 1. Operator `h-mesh switch-port` to headless with explicit model & effort
+    dispatcher.main(
+        ["switch-port", "alice", "--port", "headless", "--model", "claude-sonnet-4-6", "--effort", "high"]
+    )
+    out = capsys.readouterr().out
+    assert "a" * 32 in out
+    assert f"h-mesh delivery {'a' * 32}" in out
+    assert sent[-1] == {
+        "pod": pod,
+        "tenant": tenant,
+        "source": "pm",
+        "destination": "host",
+        "payload": {
+            "agent": "alice",
+            "port_type": "headless",
+            "model": "claude-sonnet-4-6",
+            "effort": "high",
+        },
+        "kind": "SwitchPort",
+        "module": "office",
+    }
+
+    # 2. Lead `h-mesh-agent switch-port` to headless omitting model/effort (provider default)
+    monkeypatch.setattr(office_cli, "_caller_is_lead", lambda: True)
+    office_cli.agent_main(["switch-port", "alice", "--port", "headless"])
+    out = capsys.readouterr().out
+    assert f"h-mesh-agent delivery {'a' * 32}" in out
+    assert sent[-1]["payload"] == {"agent": "alice", "port_type": "headless"}
+    assert "model" not in sent[-1]["payload"]
+    assert "effort" not in sent[-1]["payload"]
+
+    # 3. Lead `h-mesh-agent switch-port` to tmux with --json
+    office_cli.agent_main(["switch-port", "bob", "--port", "tmux", "--json"])
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed == {
+        "agent": "bob",
+        "from_port_type": "headless",
+        "port_type": "tmux",
+        "stream_id": "a" * 32,
+    }
+    assert sent[-1]["payload"] == {"agent": "bob", "port_type": "tmux"}
+
+    # 4. Non-lead colleague calling `h-mesh-agent switch-port` exits 2 before touching Redis or send
+    count_before = len(sent)
+    monkeypatch.setattr(office_cli, "_caller_is_lead", lambda: False)
+    with pytest.raises(SystemExit) as exc:
+        office_cli.agent_main(["switch-port", "alice", "--port", "headless"])
+    assert exc.value.code == 2
+    assert "restricted to the office lead" in capsys.readouterr().err
+    assert len(sent) == count_before
+
+    # 5. Argument/payload validation exits 2 before touching Redis or send
+    monkeypatch.setattr(office_cli, "_caller_is_lead", lambda: True)
+    monkeypatch.setattr(
+        office_cli, "_context", lambda: (_ for _ in ()).throw(AssertionError("_context must not run"))
+    )
+    bad_argvs = (
+        ["switch-port", "bob", "--port", "tmux", "--model", "claude-sonnet-4-6"],
+        ["switch-port", "bob", "--port", "tmux", "--effort", "low"],
+        ["switch-port", "alice", "--port", "openshell"],
+        ["switch-port", "alice", "--port", "headless", "--effort", "ultra"],
+        ["switch-port", "alice", "--port", "headless", "--model", "   "],
+        ["switch-port", "alice", "--port", "headless", "--model", "m\nnext"],
+        ["switch-port", "alice", "--port", "headless", "--model", "m\x85next"],
+        ["switch-port", "alice", "--port", "headless", "--model", "m\ud800"],
+        ["switch-port", "Bad Name", "--port", "headless"],
+        ["switch-port", "12345", "--port", "headless"],
+        ["switch-port", "api", "--port", "headless"],
+        ["switch-port", "host", "--port", "headless"],
+        ["switch-port", "relay", "--port", "headless"],
+        ["switch-port", "all", "--port", "headless"],
+        ["switch-port", "switch", "--port", "headless"],
+        ["switch-port", "watchdog", "--port", "headless"],
+        ["switch-port", "office", "--port", "headless"],
+    )
+    for bad_argv in bad_argvs:
+        with pytest.raises(SystemExit) as exc:
+            office_cli.main(bad_argv)
+        assert exc.value.code == 2, bad_argv
+        capsys.readouterr()
+    assert len(sent) == count_before
+
+    # 6. Redis state pre-flight refusals exit 1 before enqueueing
+    monkeypatch.setattr(office_cli, "_context", lambda: (fake_r, pod, tenant, "pm"))
+    for bad_state_argv, needle in (
+        (["switch-port", "ghost", "--port", "headless"], "unknown agent"),
+        (["switch-port", "shell", "--port", "headless"], "only a tmux or headless"),
+        (["switch-port", "alice", "--port", "tmux"], "already on port_type"),
+        (["switch-port", "busy", "--port", "headless"], "swap_in_progress"),
+        (["switch-port", "custom", "--port", "tmux"], "custom workspace"),
+        (["switch-port", "badcli", "--port", "headless"], "cannot run headless"),
+        (["switch-port", "badutf8", "--port", "headless"], "cannot validate port switch"),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            office_cli.main(bad_state_argv)
+        assert exc.value.code == 1, bad_state_argv
+        assert needle in capsys.readouterr().err, bad_state_argv
+    assert len(sent) == count_before
+
+    # Redis error during pre-flight fails closed (exit 1, zero enqueue)
+    broken_r = _FakeSwitchRedis({"alice": b"tmux"}, fail_on="exists")
+    monkeypatch.setattr(office_cli, "_context", lambda: (broken_r, pod, tenant, "pm"))
+    with pytest.raises(SystemExit) as exc:
+        office_cli.main(["switch-port", "alice", "--port", "headless"])
+    assert exc.value.code == 1
+    assert "cannot validate port switch" in capsys.readouterr().err
+    assert len(sent) == count_before
+
+    # 7. `delivery <stream_id>` surfaces SwitchPort failure reason matching GET /deliveries/{stream_id}
+    sid = "b" * 32
+    outcome_r = _FakeSwitchRedis(
+        {},
+        kv={port_switch.outcome_key(pod, tenant, sid): b'{"state":"failed","reason":"drain_timeout"}'},
+    )
+    monkeypatch.setattr(office_cli, "_context", lambda: (outcome_r, pod, tenant, "pm"))
+    monkeypatch.setattr(
+        office_cli,
+        "trace_delivery",
+        lambda *a, **kw: {"stream_id": sid, "state": "failed", "locations": [{"agent": "host", "stage": "dead"}]},
+    )
+    office_cli.main(["delivery", sid])
+    delivery_out = json.loads(capsys.readouterr().out)
+    assert delivery_out["state"] == "failed"
+    assert delivery_out["reason"] == "drain_timeout"

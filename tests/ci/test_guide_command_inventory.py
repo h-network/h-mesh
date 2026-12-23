@@ -41,6 +41,7 @@ LEAD_GUIDE_COMMANDS = (
     "let-go",
     "pause",
     "resume",
+    "switch-port",
     "run",
     "run-rm",
     "forget-memory",
@@ -81,6 +82,7 @@ def test_guide_lead_gets_lead_commands_and_ordinary_agent_does_not():
         assert "You are the lead of this office." in lead_guide
         assert f"{CMD} status [AGENT]" in lead_guide
         assert f"{CMD} hire NAME" in lead_guide
+        assert f"{CMD} switch-port NAME" in lead_guide
         assert f"{CMD} add -a AGENT" in lead_guide
         assert f"{CMD} offices" in lead_guide
         assert "architect is the lead of this office." in worker_guide
@@ -88,6 +90,7 @@ def test_guide_lead_gets_lead_commands_and_ordinary_agent_does_not():
             f"{CMD} status",
             f"{CMD} hire",
             f"{CMD} let-go",
+            f"{CMD} switch-port",
             f"{CMD} broadcast",
             f"{CMD} add ",
             f"{CMD} delete",

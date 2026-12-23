@@ -15,8 +15,8 @@ settled `lib.agentlifecycle` API. Same domain, both sides, one module.
 
 The installed commands split operator and agent surfaces:
 
-- `h-mesh COMMAND` (`dispatcher.py`) — the **operator** CLI, exposing all 13 service entry points (`start`, `upgrade`, `pair`, `switch`, `api`, `watchdog`, ...) and all 47 office commands (including the 17 operator-only admin commands: `office-add`, `office-rm`, `coops`, `coop-grant`, `coop-revoke`, `providers`, `provider-add`, `provider-rm`, `purge`, `clone-to-all`, `audit`, `usage`, `memory-stats`, `contexts`, `unresolved`, `undeliverable`, `retired-inbox`).
-- `h-mesh-agent COMMAND` (`modules.office.cli:agent_main`) — the role-gated **agent** CLI set as `$OFFICE_TOOLS` inside agent windows. Colleagues see and may run 17 everyday commands (`send`, `send-file`, `doc`, `peers`, `delivery`, `list`, `take`/`unhold`, `done`, `return`, `show`, `note`, `retitle`, `hold`, `cancel`, `reopen`, `recall`, `remember`). When `$AGENT_NAME` matches the office's registered Redis lead, `h-mesh-agent` additionally exposes 12 lead commands (`broadcast`, `add`, `delete`, `forget-memory`, `status`, `hire`, `let-go`, `pause`, `resume`, `run`, `run-rm`, `offices` — 29 total). Any non-lead invoking a lead-only command, or any agent invoking an operator-only command (including the 13 `h-mesh` service routes), fails closed with exit `2` (the legacy combined office console script is retired).
+- `h-mesh COMMAND` (`dispatcher.py`) — the **operator** CLI, exposing all 14 service entry points (`start`, `upgrade`, `pair`, `web`, `switch`, `api`, `watchdog`, ...) and all 48 office commands (including the 17 operator-only admin commands: `office-add`, `office-rm`, `coops`, `coop-grant`, `coop-revoke`, `providers`, `provider-add`, `provider-rm`, `purge`, `clone-to-all`, `audit`, `usage`, `memory-stats`, `contexts`, `unresolved`, `undeliverable`, `retired-inbox`).
+- `h-mesh-agent COMMAND` (`modules.office.cli:agent_main`) — the role-gated **agent** CLI set as `$OFFICE_TOOLS` inside agent windows. Colleagues see and may run 17 everyday commands (`send`, `send-file`, `doc`, `peers`, `delivery`, `list`, `take`/`unhold`, `done`, `return`, `show`, `note`, `retitle`, `hold`, `cancel`, `reopen`, `recall`, `remember`). When `$AGENT_NAME` matches the office's registered Redis lead, `h-mesh-agent` additionally exposes 13 lead commands (`broadcast`, `add`, `delete`, `forget-memory`, `status`, `hire`, `let-go`, `pause`, `resume`, `switch-port`, `run`, `run-rm`, `offices` — 30 total). Any non-lead invoking a lead-only command, or any agent invoking an operator-only command (including the 14 `h-mesh` service routes), fails closed with exit `2` (the legacy combined office console script is retired).
 - `h-mesh-clone-to-all` — standalone `clone-to-all` compatibility entry point.
 
 `send` accepts `-a <office>/<agent> "..."` as shorthand for `--office <office> -a <agent>` (validating both segments and rejecting `--office`/`--reply-to`/`--context` combinations). Common flag mistakes (`send --body`, `add --body`, `show` without an id) print actionable `hint:` lines on stderr alongside the exit `2` usage error.
@@ -61,6 +61,21 @@ The first tmux hire becomes lead when the registry is empty; later hires
 preserve the incumbent. Headless and OpenShell hires do not claim lead and do
 not create a tmux window. Registry membership and the lead selection are
 published atomically before tmuxhost creates panes and their guides.
+
+`switch-port NAME --port {tmux,headless} [--model MODEL] [--effort {low,medium,high}] [--json]`
+(available to operators via `h-mesh switch-port` and to the office lead via
+`h-mesh-agent switch-port`; refused with exit `2` for non-lead colleagues)
+live-swaps an enrolled `tmux` or `headless` colleague between those two ports
+without retiring it. Pre-flight validation matches `POST /agents/{agent}/port`
+and `lib/port_switch.py`: it rejects invalid or fixed/reserved names (`host`,
+`api`, `relay`, `all`, `switch`, `watchdog`, `office`), rejects `--model` and
+`--effort` on `--port tmux` (exit `2`), and refuses unknown agents, non-switchable
+ports (`openshell`), in-flight swaps, no-op swaps, custom `cwd` on `--port tmux`,
+and non-headless CLIs on `--port headless`. Omitting `--model` or `--effort` on
+`--port headless` clears the override to the provider default. On acceptance it
+queues a `SwitchPort` envelope to `host`, prints the `stream_id` (or compact JSON
+with `--json`), and hints `delivery <stream_id>` (`delivered`, or `failed` with
+`reason`: `drain_timeout`, `invalid_state`, or `host_error`).
 
 `office peers` lists every colleague agent (`core.registry.COLLEAGUE_PORT_TYPES`:
 `tmux`, `headless`, `openshell`) other than the caller, labeling
