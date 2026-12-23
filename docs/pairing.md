@@ -153,16 +153,25 @@ h-mesh pair --devices --tenant mytenant --json
 h-mesh pair --revoke 0123456789abcdef --tenant mytenant
 ```
 
-* **Socket resolution:** `--socket PATH` overrides `--tenant` / `$TENANT` (`$H_MESH_RUN_DIR/api-pair.sock`, defaulting
-  to `~/.h-mesh/run/<tenant>/api-pair.sock`). Symlinked socket paths are refused before connecting.
+* **Socket resolution & verification:** `--socket PATH` and `--tenant` are mutually exclusive (passing both exits `2`).
+  `--socket PATH` overrides `$TENANT` and `$H_MESH_RUN_DIR`. Without `--socket`, `$H_MESH_RUN_DIR/api-pair.sock` takes
+  precedence over the tenant-derived path (`~/.h-mesh/run/<tenant>/api-pair.sock`) even when `--tenant` is given.
+  Before sending any command, `PairingControlClient` refuses missing, non-socket, symlinked, or wrong-UID paths, pins
+  the socket inode across `connect()`, and verifies the connected peer's effective UID via `SO_PEERCRED` (failing
+  closed if unavailable or mismatched).
 * **Mutual exclusion:** `--url`, `--devices`, and `--revoke` are mutually exclusive. `--url` (HTTPS origin) and
   `--revoke` (16 lowercase hex) are validated before any IPC call.
-* **QR rendering & privacy:** human mode prints a private-display warning, pipes the compact QR v1 JSON to
-  `qrencode -t ANSIUTF8` via **stdin** (never in argv, no shell) when `qrencode` is on `PATH` (falling back gracefully
-  with a hint when absent), and always prints `URL`, `SHA-256`, grouped `Code` (`XXXXX-XXXXX`), and `Expires in 120s`.
-  No pairing codes or secrets are ever written to files or logs.
-* **Exit codes:** `0` on success, `2` on invalid CLI arguments/flags, `1` on control-socket errors (`url_required`,
-  `pairing_throttled`, `pairing_unavailable`, socket unreachable) or when `--revoke` does not find the device.
+* **TTY guard, QR rendering & privacy:** human issue mode refuses to run when stdout is not a TTY (before contacting
+  the API, so a redirected invocation neither leaks a pairing code into logs/pipes nor replaces an active invitation).
+  Pass `--json` explicitly for non-TTY automation; treat its stdout as sensitive (it carries the live one-time `code`
+  and `qr_json` and must never be written to logs or shared output). In interactive human mode, `h-mesh pair` prints a
+  private-display warning, pipes the compact QR v1 JSON to `qrencode -t ANSIUTF8` via **stdin** (never in argv, no
+  shell) when `qrencode` is on `PATH` (falling back gracefully with a hint when absent), and always prints `URL`,
+  `SHA-256`, grouped `Code` (`XXXXX-XXXXX`), and `Expires in 120s`. No pairing codes or secrets are ever written to
+  files or logs.
+* **Exit codes:** `0` on success, `2` on invalid CLI arguments/flags, `1` on non-TTY human issue refusal,
+  control-socket errors (`url_required`, `pairing_throttled`, `pairing_unavailable`, socket unreachable/unverified), or
+  when `--revoke` does not find the device.
 
 ## 6. What a paired device may call
 

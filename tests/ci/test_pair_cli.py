@@ -8,9 +8,12 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
+import struct
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path
@@ -24,6 +27,8 @@ if str(H_APP) not in sys.path:
 from lib.device_pairing import (  # noqa: E402
     CODE_TTL_SECONDS,
     PairedDevice,
+    PairingControlClient,
+    PairingControlError,
     PairingControlServer,
     PairingManager,
     SOCKET_NAME,
@@ -61,8 +66,14 @@ class _InMemoryDeviceStore:
         return self._devices.pop(device_id, None) is not None
 
 
-def _run_cli(argv: list[str]) -> tuple[int, str, str]:
-    out, err = io.StringIO(), io.StringIO()
+class _TTYStringIO(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def _run_cli(argv: list[str], *, tty: bool = True) -> tuple[int, str, str]:
+    out = _TTYStringIO() if tty else io.StringIO()
+    err = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = pair_cli.run(argv)
     return rc, out.getvalue(), err.getvalue()
@@ -155,9 +166,25 @@ class PairCliTests(unittest.TestCase):
         self.assertIn("qrencode failed", out3)
         self.assertIn("URL:     https://127.0.0.1:8443", out3)
 
-        # 4. --json mode outputs clean structured JSON and never runs qrencode.
+        # 4. Non-TTY human issue refuses BEFORE IPC and leaves an existing invitation intact.
+        existing_inv = _manager.issue("https://127.0.0.1:8443")
+        with patch("services.pair_cli.PairingControlClient") as mock_client:
+            rc_notty, out_notty, err_notty = _run_cli(
+                ["--socket", str(sock), "--url", "https://office.example.com:8443"], tty=False,
+            )
+        self.assertEqual(rc_notty, 1)
+        self.assertEqual(out_notty, "")
+        self.assertIn("non-tty", err_notty.lower())
+        mock_client.assert_not_called()
+        # Existing invitation is still live and claimable (not replaced or invalidated).
+        claimed_existing = _manager.claim(existing_inv["code"], "Existing Phone")
+        self.assertEqual(claimed_existing["name"], "Existing Phone")
+
+        # 5. --json mode works cleanly on non-TTY stdout and never runs qrencode.
         with patch("services.pair_cli.subprocess.run") as mock_sub:
-            rc4, out4, err4 = _run_cli(["--socket", str(sock), "--url", "https://office.example.com:8443", "--json"])
+            rc4, out4, err4 = _run_cli(
+                ["--socket", str(sock), "--url", "https://office.example.com:8443", "--json"], tty=False,
+            )
         self.assertEqual(rc4, 0, err4)
         self.assertEqual(err4, "")
         mock_sub.assert_not_called()
@@ -262,7 +289,7 @@ class PairCliTests(unittest.TestCase):
             self.assertIn("invalid tenant", err_e)
             rc_both, _out_b, err_b = _run_cli(["--tenant", "acme", "--socket", str(self.tmp / "s.sock")])
             self.assertEqual(rc_both, 2)
-            self.assertIn("not both", err_b)
+            self.assertIn("not allowed with argument", err_b)
             mock_client.assert_not_called()
 
         real_target = self.tmp / "real.sock"
@@ -301,10 +328,162 @@ class PairCliTests(unittest.TestCase):
         self.assertEqual(rc_off, 1)
         self.assertIn("unavailable", err_off.lower())
 
-        # Absent socket -> exit 1 with clean error
-        rc_abs, _out_abs, err_abs = _run_cli(["--socket", str(self.tmp / "missing.sock")])
+        # Absent socket -> exit 1 with clean error before connecting
+        with patch("services.pair_cli.PairingControlClient") as mock_client:
+            rc_abs, _out_abs, err_abs = _run_cli(["--socket", str(self.tmp / "missing.sock")])
         self.assertEqual(rc_abs, 1)
         self.assertIn("could not reach", err_abs.lower())
+        mock_client.assert_not_called()
+
+        # 4b. Connected peer UID mismatch refuses BEFORE sending any command bytes
+        def _start_sink_socket(path: Path) -> tuple[socket.socket, list[bytes], threading.Event]:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(path))
+            srv.listen(4)
+            srv.settimeout(2.0)
+            self.addCleanup(srv.close)
+            received: list[bytes] = []
+            done = threading.Event()
+
+            def _accept_once() -> None:
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(1.0)
+                        data = conn.recv(4096)
+                        if data:
+                            received.append(data)
+                except OSError:
+                    pass
+                finally:
+                    done.set()
+
+            t = threading.Thread(target=_accept_once, daemon=True)
+            t.start()
+            return srv, received, done
+
+        uid_sock = self.tmp / "wrong-uid.sock"
+        _srv_uid, uid_rx, uid_done = _start_sink_socket(uid_sock)
+        real_getsockopt = socket.socket.getsockopt
+
+        def _wrong_peercred(self_sock, level, optname, buflen=0):
+            if hasattr(socket, "SO_PEERCRED") and level == socket.SOL_SOCKET and optname == socket.SO_PEERCRED:
+                return struct.pack("3i", os.getpid(), os.geteuid() + 1, os.getegid())
+            return real_getsockopt(self_sock, level, optname, buflen)
+
+        with patch.object(socket.socket, "getsockopt", _wrong_peercred):
+            with self.assertRaises(PairingControlError) as raised_uid:
+                PairingControlClient(uid_sock).issue("https://office.example.com:8443")
+        uid_done.wait(timeout=2.0)
+        self.assertEqual(raised_uid.exception.code, "unavailable")
+        self.assertIn("peer uid", raised_uid.exception.message.lower())
+        self.assertEqual(uid_rx, [])
+
+        # 4c. Socket replaced across connect refuses BEFORE sending any command bytes
+        swap_sock = self.tmp / "swap.sock"
+        alt_sock = self.tmp / "alt.sock"
+        _srv_swap, swap_rx, swap_done = _start_sink_socket(swap_sock)
+        _srv_alt = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        _srv_alt.bind(str(alt_sock))
+        _srv_alt.listen(1)
+        self.addCleanup(_srv_alt.close)
+        real_connect = socket.socket.connect
+
+        def _connect_then_replace(self_sock, address):
+            real_connect(self_sock, address)
+            if str(address) == str(swap_sock):
+                os.replace(alt_sock, swap_sock)
+
+        with patch.object(socket.socket, "connect", _connect_then_replace):
+            with self.assertRaises(PairingControlError) as raised_swap:
+                PairingControlClient(swap_sock).issue("https://office.example.com:8443")
+        swap_done.wait(timeout=2.0)
+        self.assertEqual(raised_swap.exception.code, "unavailable")
+        self.assertIn("changed", raised_swap.exception.message.lower())
+        self.assertEqual(swap_rx, [])
+
+        # 4d. Strict reply validation: non-bool ok, mismatched/missing revoke device_id,
+        # mismatched issue url, and non-echoing control error messages
+        def _start_canned_reply_socket(path: Path, reply_obj: dict) -> None:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(path))
+            srv.listen(4)
+            srv.settimeout(2.0)
+            self.addCleanup(srv.close)
+
+            def _serve_one() -> None:
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(1.0)
+                        conn.recv(4096)
+                        conn.sendall(json.dumps(reply_obj, separators=(",", ":")).encode("utf-8") + b"\n")
+                except OSError:
+                    pass
+
+            threading.Thread(target=_serve_one, daemon=True).start()
+
+        # Non-bool ok ("false") must be rejected by PairingControlClient
+        nonbool_sock = self.tmp / "nonbool-ok.sock"
+        _start_canned_reply_socket(nonbool_sock, {"ok": "false", "result": []})
+        with self.assertRaises(PairingControlError) as raised_nb:
+            PairingControlClient(nonbool_sock).devices()
+        self.assertEqual(raised_nb.exception.code, "unavailable")
+
+        # Unknown error code/message must NOT echo raw socket strings to stderr
+        leak_sock = self.tmp / "leak-err.sock"
+        _start_canned_reply_socket(
+            leak_sock,
+            {"ok": False, "error": "secret_code_xyz", "message": "tok-secret-99999"},
+        )
+        rc_leak, out_leak, err_leak = _run_cli(["--socket", str(leak_sock), "--devices"])
+        self.assertEqual(rc_leak, 1)
+        self.assertEqual(out_leak, "")
+        self.assertNotIn("secret_code_xyz", err_leak)
+        self.assertNotIn("tok-secret-99999", err_leak)
+        self.assertIn("pairing request failed", err_leak)
+
+        # Revoke reply missing or mismatching requested device_id -> fail closed
+        bad_rev_sock1 = self.tmp / "bad-rev1.sock"
+        _start_canned_reply_socket(bad_rev_sock1, {"ok": True, "result": {"revoked": True}})
+        rc_br1, _o1, err_br1 = _run_cli(["--socket", str(bad_rev_sock1), "--revoke", "0123456789abcdef"])
+        self.assertEqual(rc_br1, 1)
+        self.assertIn("malformed revoke reply", err_br1)
+
+        bad_rev_sock2 = self.tmp / "bad-rev2.sock"
+        _start_canned_reply_socket(
+            bad_rev_sock2,
+            {"ok": True, "result": {"revoked": True, "device_id": "fedcba9876543210"}},
+        )
+        rc_br2, _o2, err_br2 = _run_cli(["--socket", str(bad_rev_sock2), "--revoke", "0123456789abcdef"])
+        self.assertEqual(rc_br2, 1)
+        self.assertIn("malformed revoke reply", err_br2)
+
+        # Issue reply whose URL differs from requested --url -> fail closed
+        wrong_url_sock = self.tmp / "wrong-url.sock"
+        wrong_code = "ABCD2345EF"
+        wrong_url = "https://other.example.com:8443"
+        _start_canned_reply_socket(
+            wrong_url_sock,
+            {
+                "ok": True,
+                "result": {
+                    "url": wrong_url,
+                    "cert_sha256": _CERT_SHA,
+                    "code": wrong_code,
+                    "grouped_code": group_code(wrong_code),
+                    "expires_in": CODE_TTL_SECONDS,
+                    "qr_json": build_qr_payload(wrong_url, _CERT_SHA, wrong_code),
+                },
+            },
+        )
+        rc_wu, out_wu, err_wu = _run_cli(
+            ["--socket", str(wrong_url_sock), "--url", "https://office.example.com:8443", "--json"],
+            tty=False,
+        )
+        self.assertEqual(rc_wu, 1)
+        self.assertEqual(out_wu, "")
+        self.assertIn("did not match requested --url", err_wu)
 
         # 5. Tenant + H_MESH_RUN_DIR resolution reaches api-pair.sock cleanly
         run_dir = self.tmp / "run"

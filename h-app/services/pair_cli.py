@@ -59,11 +59,6 @@ def _valid_utf8(value: str) -> bool:
         return False
 
 
-def _sanitize_error_text(value: str) -> str:
-    cleaned = "".join(c if (0x20 <= ord(c) <= 0x7E) else " " for c in value)
-    return " ".join(cleaned.split())[:240]
-
-
 def _resolve_socket_path(tenant_arg: str | None, socket_arg: str | None) -> Path:
     """Resolve and symlink-check the local ``api-pair.sock`` path; raises ValueError on invalid input."""
     if tenant_arg is not None and socket_arg is not None:
@@ -112,12 +107,25 @@ def _resolve_socket_path(tenant_arg: str | None, socket_arg: str | None) -> Path
     return check_path
 
 
+def _stdout_is_tty() -> bool:
+    isatty = getattr(sys.stdout, "isatty", None)
+    if not callable(isatty):
+        return False
+    try:
+        return bool(isatty())
+    except Exception:
+        return False
+
+
 def _check_existing_socket(socket_path: Path) -> str | None:
-    """If `socket_path` exists, verify it is a Unix socket owned by our UID; returns error message or None."""
+    """Verify `socket_path` exists, is not a symlink, is a Unix socket, and is owned by our UID."""
     try:
         st = os.lstat(socket_path)
     except FileNotFoundError:
-        return None
+        return (
+            f"error: could not reach the API pairing socket at {socket_path} (not found) "
+            "— is the API running with TLS enabled?"
+        )
     except OSError as exc:
         return f"error: could not inspect pairing socket at {socket_path} ({type(exc).__name__})"
     if stat.S_ISLNK(st.st_mode):
@@ -223,23 +231,24 @@ def _render_qr_terminal(qr_json: str) -> tuple[str | None, str | None]:
 
 
 def _format_control_error(exc: PairingControlError, socket_path: Path) -> str:
-    code = _sanitize_error_text(str(exc.code or "error"))
-    msg = _sanitize_error_text(str(exc.message or ""))
+    """Map control-socket errors to fixed static messages (never echoing arbitrary socket text)."""
+    code = exc.code if isinstance(exc.code, str) else ""
     if code == "url_required":
         return "error: API binds a wildcard address; pass --url https://<host>[:<port>]"
     if code == "pairing_throttled":
         return "error: pairing is temporarily throttled after too many wrong codes; try again later"
     if code == "pairing_unavailable":
-        detail = msg or "ensure API_TLS_CERT/API_TLS_KEY are configured and Redis is reachable"
-        return f"error: pairing is unavailable ({detail})"
+        return "error: pairing is unavailable (ensure API_TLS_CERT/API_TLS_KEY are configured and Redis is reachable)"
     if code == "unavailable":
-        suffix = f" ({msg})" if msg else ""
-        return f"error: could not reach the API pairing socket at {socket_path}{suffix} — is the API running with TLS enabled?"
+        return (
+            f"error: could not reach or verify the API pairing socket at {socket_path} "
+            "— is the API running with TLS enabled?"
+        )
     if code == "invalid_request":
-        suffix = f": {msg}" if msg else ""
-        return f"error: invalid pairing request{suffix}"
-    suffix = f": {msg}" if msg else ""
-    return f"error: pairing request failed ({code}){suffix}"
+        return "error: invalid pairing request"
+    if code == "unknown_method":
+        return "error: pairing control socket does not support this operation"
+    return "error: pairing request failed"
 
 
 def _format_devices_table(devices: Sequence[dict[str, str]]) -> str:
@@ -258,15 +267,20 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="h-mesh pair",
         description="Issue a one-time QR pairing invitation or manage paired devices on this host.",
     )
-    parser.add_argument(
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument(
         "--tenant",
         default=None,
-        help="Tenant name used to locate api-pair.sock (default: $TENANT).",
+        help=(
+            "Tenant name used to locate ~/.h-mesh/run/<tenant>/api-pair.sock "
+            "(default: $TENANT; mutually exclusive with --socket; "
+            "$H_MESH_RUN_DIR takes precedence over the tenant-derived directory even when --tenant is given)."
+        ),
     )
-    parser.add_argument(
+    target.add_argument(
         "--socket",
         default=None,
-        help="Explicit path to api-pair.sock (overrides --tenant / $TENANT / $H_MESH_RUN_DIR).",
+        help="Explicit path to api-pair.sock (mutually exclusive with --tenant; overrides $TENANT and $H_MESH_RUN_DIR).",
     )
     parser.add_argument(
         "--json",
@@ -314,6 +328,15 @@ def run(argv: Sequence[str] | None = None) -> int:
             print("error: invalid device_id: must be 16 lowercase hex characters", file=sys.stderr)
             return 2
 
+    is_human_issue = (not args.devices) and (args.revoke is None) and (not args.json)
+    if is_human_issue and not _stdout_is_tty():
+        print(
+            "error: refusing to print a pairing QR/code to a non-TTY stdout; "
+            "run in an interactive terminal or pass --json explicitly for automation",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         socket_path = _resolve_socket_path(args.tenant, args.socket)
     except ValueError as exc:
@@ -350,7 +373,11 @@ def run(argv: Sequence[str] | None = None) -> int:
         except PairingControlError as exc:
             print(_format_control_error(exc, socket_path), file=sys.stderr)
             return 1
-        if not isinstance(raw_revoke, dict) or type(raw_revoke.get("revoked")) is not bool:
+        if (
+            not isinstance(raw_revoke, dict)
+            or type(raw_revoke.get("revoked")) is not bool
+            or raw_revoke.get("device_id") != args.revoke
+        ):
             print("error: malformed revoke reply", file=sys.stderr)
             return 1
         revoked = raw_revoke["revoked"]
@@ -372,6 +399,9 @@ def run(argv: Sequence[str] | None = None) -> int:
         issue = _validate_issue_result(raw_issue)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if canonical_url is not None and issue["url"] != canonical_url:
+        print("error: pairing reply url did not match requested --url", file=sys.stderr)
         return 1
 
     if args.json:
