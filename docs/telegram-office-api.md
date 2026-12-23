@@ -135,6 +135,39 @@ skipped and the cursor still advances. A stream the server must end sends
 `presence` is carried only by `/events/stream`. `activity` is carried only by
 `/agents/{agent}/activity/stream`.
 
+### Alert record shapes
+
+Every alert is one JSON object the watchdog writes once (`_alert` in `h-app/modules/watchdog/service.py`), in
+the alerts stream (`maxlen` about 1000) and, best effort, in the office event stream. Where it is read:
+
+| route | the object is | `cursor` is |
+|---|---|---|
+| `GET /alerts` (`alerts[]`), `/alerts/stream` (`data:`) | the stored record plus `cursor` | the id in the alerts stream |
+| `/events/stream` (`event: alert`) | the same record plus `"event": "alert"` and `cursor` | the id in the events stream (not the alerts one) |
+
+The `alert_id` is identical across the routes: dedup on it. Common fields: `v` (`1`), `ts` (UTC ISO-8601 with
+milliseconds, `...Z`; one scan stamps several alerts with the same `ts`), `kind` (`blocked`, `stalled` or
+`credential`), `writer` (`"watchdog"`), `alert_id` (32 lowercase hex; absent on an entry stored before it was
+added) and `cursor`. There is **no** `severity` and no `text` / `message` field, and `delivery_unverified` is an agent
+status field, not an alert kind.
+
+| `kind` | fields beyond the common ones |
+|---|---|
+| `blocked` | `agent` (str), `since` (UTC ISO, the time the delivery was recorded unverified), `stream_id` (str, `""` when unknown), `unconsumed_s` (int, 0 or more) |
+| `stalled` | `agent` (str), `ticket` (str, the ticket title), `doing_age_s` (int), `no_activity_s` (int or `null`), `no_output_s` (int or `null`), `unchecked` (list of str, `[]` or `["activity"]`). Present only when they apply: `window_missing` (`true`), `blocked` (`{since, stream_id, unconsumed_s}`), `last_activity_kind` (`input`, `tool` or `output`), `last_activity_tool` (str, only when the kind is `tool`) |
+| `credential` | **no** `agent`; `account` (str), `cli` (str), `status` (`absent`, `unknown`, `expired`, `expiring` or `present`), `expires_ts` (UTC ISO or `null`) |
+
+```json
+{"v":1,"ts":"2026-12-23T00:10:00.000Z","kind":"blocked","agent":"bob","since":"2026-12-23T00:08:30.000Z","stream_id":"9f2c...","unconsumed_s":90,"writer":"watchdog","alert_id":"0123456789abcdef0123456789abcdef","cursor":"1766448600000-0"}
+{"v":1,"ts":"2026-12-23T00:10:00.000Z","kind":"stalled","agent":"alice","ticket":"Fix the build","doing_age_s":2400,"no_activity_s":900,"no_output_s":1200,"unchecked":[],"last_activity_kind":"tool","last_activity_tool":"Bash","writer":"watchdog","alert_id":"fedcba9876543210fedcba9876543210","cursor":"1766448600001-0"}
+{"v":1,"ts":"2026-12-23T00:10:00.000Z","kind":"credential","account":"work","cli":"claude","status":"expiring","expires_ts":"2026-12-24T00:00:00.000Z","writer":"watchdog","alert_id":"00112233445566778899aabbccddeeff","event":"alert","cursor":"1766448600002-0"}
+```
+
+The last line is the shape on `/events/stream`; the first two are as `GET /alerts` returns them (`stream_id` shortened
+here). **Nothing says an alert is cleared.** `blocked` and `stalled` have no resolved event (stream entries are
+immutable and trimmed): read the live state on `GET /agents` / `GET /agents/{agent}` (`delivery_unverified`, `presence`).
+A `credential` alert is followed by another with `status: "present"` when the login recovers.
+
 ### Ordering and duplicates
 
 - Ids are Redis stream ids: strictly increasing within one stream, so frames of
