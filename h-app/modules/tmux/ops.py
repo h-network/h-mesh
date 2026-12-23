@@ -225,6 +225,8 @@ def generate_agents_md(
                    [--model M --effort low|medium|high]  (headless/openshell only; --cwd PATH headless only)
     {cmd} let-go NAME                          retire an agent
     {cmd} pause NAME | resume NAME             pause or resume an agent
+    {cmd} switch-port NAME --port tmux|headless [--model M --effort low|medium|high]
+                                               live-swap an agent between tmux and headless
     {cmd} run ... | run-rm ...                 open or remove a non-addressable shell window
     {cmd} forget-memory [--scope agent|office] [--context CTX] [--yes]
                                                delete private or shared office vector memory

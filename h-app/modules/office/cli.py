@@ -57,7 +57,7 @@ from lib.chat_memory import TTL_SECONDS_MAX as _CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib.git_identity import configure_repo_git_identity_if_unset
 from lib.paths import ensure_workdir_ownership, get_workdir_root
-from lib import doc_store, provider_config
+from lib import doc_store, port_switch, provider_config
 from lib.paths import get_workdir_root
 from lib.tls_context import TlsConfigError, build_context, check_ca_file, resolve_ca_file
 from lib.reply_correlation import is_valid_reply_id
@@ -1279,6 +1279,141 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
     print(stream_id)
 
 
+_SWITCH_PORT_RESERVED_PARTICIPANTS: frozenset[str] = frozenset(
+    {"host", "api", "relay", "all", "switch", "watchdog", "office"}
+)
+_SWITCH_PORT_HEADLESS_CLIS: tuple[str, ...] = ("claude", "codex", "agy", "grok")
+
+
+def _switch_port_command(argv: list[str]) -> None:
+    parser = _operation_parser(
+        "switch-port",
+        "Live-swap an agent between the tmux and headless ports without retiring it.",
+    )
+    parser.add_argument("agent", help="target colleague agent")
+    parser.add_argument(
+        "--port",
+        required=True,
+        choices=port_switch.PORT_TYPES,
+        help="target port type (tmux or headless)",
+    )
+    parser.add_argument(
+        "--model",
+        metavar="MODEL",
+        default=None,
+        help="model override for --port headless (omitted clears override to provider default)",
+    )
+    parser.add_argument(
+        "--effort",
+        choices=port_switch.EFFORTS,
+        default=None,
+        help="reasoning effort for --port headless (omitted clears override to provider default)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="print the queued swap summary as compact JSON",
+    )
+    args = parser.parse_args(argv)
+
+    if args.port == "tmux" and (args.model is not None or args.effort is not None):
+        parser.error("--model and --effort only apply to --port headless")
+    try:
+        agent = validate_segment(args.agent)
+    except KeyError:
+        parser.error(
+            f"invalid agent {args.agent!r}: lowercase alphanumeric/hyphens, 1-63 chars, "
+            "starting with a letter or digit, not all-digits, not a reserved word"
+        )
+    if agent in _SWITCH_PORT_RESERVED_PARTICIPANTS:
+        parser.error(f"{agent!r} is a fixed/reserved participant and cannot switch port")
+    if args.model is not None:
+        try:
+            args.model.encode("utf-8")
+        except UnicodeEncodeError:
+            parser.error("--model must be valid UTF-8")
+        if (
+            not args.model.strip()
+            or any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in args.model)
+        ):
+            parser.error("--model must be a non-empty single-line string without control characters")
+
+    payload: dict[str, object] = {"agent": agent, "port_type": args.port}
+    if args.model is not None:
+        payload["model"] = args.model
+    if args.effort is not None:
+        payload["effort"] = args.effort
+    try:
+        port_switch.parse_request(payload)
+    except port_switch.SwitchPortError as exc:
+        parser.error(exc.detail)
+
+    r, pod, tenant, source = _context()
+    try:
+        prefix(pod, tenant, agent=agent)
+        if not is_member(r, pod=pod, tenant=tenant, agent=agent):
+            raise OfficeError(f"unknown agent {agent!r}")
+        current = port_type(r, pod=pod, tenant=tenant, agent=agent)
+        if current not in port_switch.PORT_TYPES:
+            raise OfficeError("only a tmux or headless agent can switch port")
+        if r.exists(port_switch.marker_key(pod, tenant, agent)):
+            raise OfficeError(f"swap_in_progress: a port swap is already in progress for {agent!r}")
+        if current == args.port:
+            raise OfficeError(f"agent {agent!r} is already on port_type {args.port!r}")
+        if args.port == "tmux":
+            if r.get(prefix(pod, tenant, agent=agent, resource="cwd")):
+                raise OfficeError(
+                    "the agent has a custom workspace (cwd); a tmux window always uses the default one"
+                )
+        else:
+            raw_launch = r.get(prefix(pod, tenant, agent=agent, resource="launch"))
+            if isinstance(raw_launch, bytes):
+                launch = raw_launch.decode("utf-8")
+            elif isinstance(raw_launch, str):
+                launch = raw_launch
+            else:
+                launch = None
+            if launch not in _SWITCH_PORT_HEADLESS_CLIS:
+                raise OfficeError(
+                    f"agent {agent!r}'s cli cannot run headless "
+                    f"(must be one of: {', '.join(_SWITCH_PORT_HEADLESS_CLIS)})"
+                )
+    except OfficeError:
+        raise
+    except (KeyError, redis.RedisError, UnicodeDecodeError) as exc:
+        raise OfficeError(f"cannot validate port switch for {agent!r}: {exc}") from exc
+
+    try:
+        stream_id = send(
+            r,
+            pod=pod,
+            tenant=tenant,
+            source=source,
+            destination="host",
+            payload=payload,
+            kind="SwitchPort",
+            module="office",
+        )
+    except (EnvelopeError, KeyError, redis.RedisError) as exc:
+        raise OfficeError(f"cannot queue switch-port for {agent!r}: {exc}") from exc
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "agent": agent,
+                    "from_port_type": current,
+                    "port_type": args.port,
+                    "stream_id": stream_id,
+                },
+                separators=(",", ":"),
+            )
+        )
+        return
+    print(f"queued switch-port for {agent} ({current} -> {args.port}): {stream_id}")
+    print(f"check outcome: {_ACTIVE_CLI} delivery {stream_id}")
+
+
 # ⚠ Not a magic number picked here -- the operator's own value, restoring
 # --wait after removing it entirely once: a bare hire waits this long,
 # silently, for the same proven-rejection check --wait itself runs. Keep
@@ -1729,6 +1864,9 @@ def _delivery_command(argv: list[str]) -> None:
         if result["state"] in _DELIVERY_TERMINAL or time.monotonic() >= deadline:
             break
         time.sleep(0.5)
+    outcome = port_switch.read_outcome(r, pod, tenant, args.stream_id)
+    if outcome is not None and outcome["state"] == "failed":
+        result["reason"] = outcome["reason"]
     print(json.dumps(result, separators=(",", ":")))
 
 
@@ -4197,6 +4335,7 @@ _COMMAND_TABLE: tuple[tuple[tuple[str, ...], str, "callable"], ...] = (
     (("let-go",), "retire an agent and wipe its private vector memory", lambda argv: _lifecycle_command("letGo", argv)),
     (("pause",), "pause an agent's CLI", lambda argv: _lifecycle_command("pause", argv)),
     (("resume",), "resume an agent's CLI and inbox", lambda argv: _lifecycle_command("resume", argv)),
+    (("switch-port",), "live-swap an agent between tmux and headless ports", _switch_port_command),
     (("list",), "show a task board", _list_command),
     (("delivery",), "show where a sent message is (queued / delivered / failed)", _delivery_command),
     (("unresolved",), "show unresolved delivery outcomes", _unresolved_command),
@@ -4238,7 +4377,7 @@ _DISPATCH: dict[str, "callable"] = {name: handler for names, _, handler in _COMM
 
 # Role-based command sets for `h-mesh-agent`:
 # - Colleague (17 primary commands + `unhold` alias of `take`)
-# - Lead (those 17 + 12 lead-only commands = 29 primary commands)
+# - Lead (those 17 + 13 lead-only commands = 30 primary commands)
 # - Operator-only (remaining 17 commands, available ONLY on `h-mesh`)
 COLLEAGUE_PRIMARY_COMMANDS: tuple[str, ...] = (
     "send",
@@ -4272,6 +4411,7 @@ LEAD_ONLY_COMMANDS: tuple[str, ...] = (
     "let-go",
     "pause",
     "resume",
+    "switch-port",
     "run",
     "run-rm",
     "offices",
@@ -4361,7 +4501,11 @@ def _agent_parser(*, is_lead: bool) -> argparse.ArgumentParser:
     return parser
 
 
+_ACTIVE_CLI = "h-mesh"
+
+
 def _dispatch(args: list[str]) -> None:
+    global _ACTIVE_CLI
     parser = _root_parser()
     if not args:
         parser.print_help()
@@ -4374,14 +4518,19 @@ def _dispatch(args: list[str]) -> None:
     if command not in _DISPATCH:
         parser.error(f"unknown command: {command}")
         return
+    prev_cli = _ACTIVE_CLI
+    _ACTIVE_CLI = "h-mesh"
     try:
         _DISPATCH[command](remainder)
     except OfficeError as exc:
         print(f"office: error: {exc}", file=sys.stderr)
         raise SystemExit(exc.exit_code) from exc
+    finally:
+        _ACTIVE_CLI = prev_cli
 
 
 def _agent_dispatch(args: list[str]) -> None:
+    global _ACTIVE_CLI
     if not args or args[0] in ("-h", "--help"):
         parser = _agent_parser(is_lead=_caller_is_lead())
         if not args:
@@ -4409,11 +4558,15 @@ def _agent_dispatch(args: list[str]) -> None:
         parser.error(f"unknown command: {command}")
         return
 
+    prev_cli = _ACTIVE_CLI
+    _ACTIVE_CLI = "h-mesh-agent"
     try:
         _DISPATCH[command](remainder)
     except OfficeError as exc:
         print(f"h-mesh-agent: error: {exc}", file=sys.stderr)
         raise SystemExit(exc.exit_code) from exc
+    finally:
+        _ACTIVE_CLI = prev_cli
 
 
 def _run_with_quiet_log(runner: Callable[[list[str]], None], argv: Sequence[str] | None) -> None:
@@ -4454,7 +4607,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 
 def agent_main(argv: Sequence[str] | None = None) -> None:
-    """Role-gated ``h-mesh-agent`` entry point (17 colleague / 29 lead commands)."""
+    """Role-gated ``h-mesh-agent`` entry point (17 colleague / 30 lead commands)."""
     _run_with_quiet_log(_agent_dispatch, argv)
 
 

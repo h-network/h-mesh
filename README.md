@@ -53,6 +53,7 @@ cd h-mesh
 ```bash
 h-mesh hire coder --cli codex                   # interactive tmux colleague
 h-mesh hire reviewer --cli claude --headless    # headless worker
+h-mesh switch-port coder --port headless        # live-swap tmux <-> headless
 h-mesh send -a reviewer --context pr-42 "Review the diff"
 h-mesh contexts -a reviewer                     # list live contexts
 h-mesh let-go coder                             # retire colleague
