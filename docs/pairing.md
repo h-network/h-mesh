@@ -14,7 +14,10 @@ A disposable client fixture is `h-app/tools/pair_mock.py`.
    prints the bound origin and `cert_sha256` (public values, never a secret). It reads the certificate **once** into a
    private `0600` copy (in a `0700` temp directory, removed on shutdown) and both hashes and serves that copy, so the
    pinned hash and the served certificate are the same bytes even if certbot rotates the original in between. Without
-   TLS, or with an unusable certificate, pairing is off: `POST /api/v1/pair` answers `503 pairing_unavailable`.
+   TLS, pairing is off: `POST /api/v1/pair` answers `503 pairing_unavailable`. With `API_TLS_CERT` set but **unusable**
+   (unreadable, not a regular file, too large, not PEM, or a symlink to any of those) the API **refuses to start**
+   (exit status 1, `refusing to start: API_TLS_CERT is not usable` in the log): it never serves the original path
+   unpinned, and never pairs without the validated copy.
 2. An operator on the host asks the running API for an **invitation** over its local control socket
    (`$H_MESH_RUN_DIR/api-pair.sock`, `PairingControlClient.issue()`; the `h-mesh pair` command of the next change
    wraps it). The reply carries the QR payload and the code for manual entry.
@@ -66,10 +69,10 @@ Every refusal has the same shape and also carries `Cache-Control: no-store`:
 | status | `code` | when |
 |---|---|---|
 | 400 | `invalid_request` | wrong `Content-Type`, not JSON, over 1024 bytes, not exactly `{code, name}`, a malformed code or name. Never spends or counts against a code |
-| 401 | `invalid_code` | the code matches nothing (including a spent code remembered for longer than 120 s). **Identical** whether or not an invitation is pending, so a probe learns nothing |
-| 410 | `code_spent` | the code was used, was replaced by a newer invitation, expired, or was retired by the throttle, within the last 120 s |
-| 429 | `pairing_throttled` | the fifth wrong code in a minute, and every request during the 60 s cooldown after it (below), whatever code is sent |
-| 503 | `pairing_unavailable` | no TLS / unusable certificate, the 128-device limit is reached, or device storage is unavailable or failed ambiguously. The code is **consumed first**, so after any such 503 it answers `410`: ask for a new invitation |
+| 401 | `invalid_code` | the code matches nothing: wrong, or a spent code remembered for longer than 120 s. Only wrong codes **number 1-4** in a minute are `401`; the fifth is `429`. **Identical** whether or not an invitation is pending, so a probe learns nothing |
+| 410 | `code_spent` | the code was used, was replaced by a newer invitation, expired, or was retired by the throttle, within the last 120 s (counted from that event; for an invitation nobody claimed before it expired, from the first claim after it) |
+| 429 | `pairing_throttled` | miss **#5** in a minute (itself the `429`, not a `401`), and every request during the 60 s cooldown after it (below), whatever code is sent |
+| 503 | `pairing_unavailable` | **TLS is not enabled** (no `API_TLS_CERT` / `API_TLS_KEY`: nothing was consumed, there is no invitation), **or** the 128-device limit is reached, **or** device storage is unavailable or failed ambiguously. In the last two the code **was consumed first**, so the next request with it answers `410`: ask for a new invitation |
 
 ### The invitation
 
@@ -79,13 +82,14 @@ Every refusal has the same shape and also carries `Cache-Control: no-store`:
 * Redeeming is **single-winner**: of any number of simultaneous requests carrying the live code exactly one pairs;
   the rest get `410`. The matching invitation is retired **before** the device is stored, so a full store, a Redis
   outage or a lost reply can never leave the same code usable a second time.
-* A spent (used, replaced, expired or retired) code is remembered for one invitation lifetime (120 s); after that it
-  is just an unknown code again (`401`).
+* A spent (used, replaced, expired or retired) code is remembered for one invitation lifetime (120 s) from the moment
+  it was spent; after that it is just an unknown code again (`401`). An invitation that expired unclaimed is retired
+  when it is first claimed, so two claims at 241 s are both `410`, and `401` only 120 s after that.
 * **Throttle**: five wrong codes (`401`) within a sliding 60 s (a miss ages out at exactly 60 s) retire the active
   invitation and start a 60 s **listener-wide** cooldown. The fifth miss is itself the `429`, and every request until
-  the cooldown ends is `429` (even with the right code, which by then answers `410`). **No invitation can be issued
-  during the cooldown** (`429` on the control socket too). Malformed requests (`400`) and spent codes (`410`) are
-  not guesses.
+  the cooldown ends is `429` (even with the right code, which by then answers `410` once the cooldown is over).
+  **No invitation can be issued during the cooldown** (the control socket answers `error: "pairing_throttled"`, see
+  section 5). Malformed requests (`400`) and spent codes (`410`) are not guesses.
 
 ## 4. Devices and tokens
 
@@ -96,11 +100,15 @@ pairing response and nowhere else, so a Redis dump cannot be replayed.
 * At most **128** devices. A row in Redis that is corrupt (bad key, JSON, name or digest, non-ASCII bytes) is skipped
   on its own: it is never listed, never authenticates and never stops another device working (it still counts toward
   the 128). A pairing writes one row under one `device_id` chosen together with the token, so even a lost reply can
-  never leave two rows for one token.
+  never leave two rows for one token. A row's name must pass the same check as a new one (1-64 printable ASCII
+  characters, no leading or trailing space), so a valid digest on a row with a padded or blank name does not
+  authenticate either.
 * Rotating or changing `API_TOKEN` does **not** revoke a paired device, and revoking a device does not touch
   `API_TOKEN` or another device.
 * Revoking deletes the record: the token is `401` on the next request, and that device's open SSE streams end
-  (section 6).
+  (section 6). It also leaves a short-lived (5 minute) **tombstone** for that `device_id`, so a pairing whose reply
+  was lost after its write landed cannot be retried back into existence once the operator has revoked it: the
+  retry fails (`503`) and the token never works again.
 
 ## 5. The local control socket
 
@@ -114,6 +122,11 @@ Newline-delimited JSON; `PairingControlClient` is the helper:
 | `issue` | `url` (optional when the API binds one specific host, required for a wildcard bind) | `{url, cert_sha256, code, grouped_code, expires_in, qr_json}` |
 | `devices` | | `[{device_id, name, created_at}]`, oldest first; never a token or digest |
 | `revoke` | `device_id` | `{revoked: bool, device_id}`; also closes that device's open streams at once |
+
+Every reply is `{"ok": true, "result": ...}` or `{"ok": false, "error": "<code>", "message": "..."}`. The `error` is the
+**control socket's own code**, not an HTTP status: `pairing_throttled` (the cooldown), `pairing_unavailable` (the device
+store failed), `url_required` (a wildcard bind and no `url`), `invalid_request`, `unknown_method`. `PairingControlClient`
+raises `PairingControlError(code, message)`. The numbers in section 3 belong to `POST /api/v1/pair` only.
 
 ## 6. What a paired device may call
 
@@ -149,6 +162,13 @@ with one `RUN_ERROR`, code `token_revoked`) within a second, and **only** that d
 operator's streams continue, and **no running job is cancelled** (a revoked device loses its stream, not the work
 behind it; a client that merely disconnects from an `ag-ui` stream still cancels its run, as before). The revocation
 is checked after every read and before every frame, so nothing that was already read or buffered is sent after it.
+A revocation made by another process (straight in Redis) is noticed at the next recheck (about a second), also in the
+middle of a long batch, a final drain or the wait for an `ag-ui` run's authoritative reply, and a check is always made
+immediately before a read error or a timeout would cancel a job.
+
+An `ag-ui` stream ends with **exactly one** terminal frame: if the device is revoked before `RUN_FINISHED` or
+`RUN_ERROR` reached the client (even if the server had already produced it), the client gets one `RUN_ERROR` with
+code `token_revoked`; if it had already received a terminal frame, nothing more is sent.
 
 ## 7. Discovery
 

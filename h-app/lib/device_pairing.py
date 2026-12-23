@@ -65,6 +65,7 @@ MAX_NAME_LENGTH = 64
 FAILURE_LIMIT = 5
 FAILURE_WINDOW_SECONDS = 60
 COOLDOWN_SECONDS = 60
+REVOCATION_TOMBSTONE_SECONDS = 300  # outlives any retry of a registration
 SPENT_CACHE_SIZE = 32
 MAX_CERT_BYTES = 256 * 1024
 SOCKET_NAME = "api-pair.sock"
@@ -311,7 +312,11 @@ class DeviceStore:
 
     def __init__(self, client: Any, pod: str, tenant: str) -> None:
         self._r = client
+        self._pod, self._tenant = pod, tenant
         self._key = prefix(pod, tenant, "api", "devices")
+
+    def _tombstone_key(self, device_id: str) -> str:
+        return prefix(self._pod, self._tenant, "api", f"revoked-{device_id}")
 
     @staticmethod
     def _record(field: Any, value: Any) -> dict[str, Any] | None:
@@ -326,6 +331,7 @@ class DeviceStore:
             name, digest, created = record.get("name"), record.get("token_sha256"), record.get("created_at")
             if (
                 not isinstance(name, str) or not 1 <= len(name) <= MAX_NAME_LENGTH or not _printable(name)
+                or name != name.strip()  # exactly validate_device_name: no space-only, no leading or trailing space
                 or not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest)
                 or not isinstance(created, str) or len(created) > 40 or not _printable(created)
             ):
@@ -354,13 +360,20 @@ class DeviceStore:
         token = secrets.token_urlsafe(32)
         digest = _digest(token)
         device_id = secrets.token_hex(8)
+        maybe_committed = False  # an EXEC was sent and its outcome is not known
         with self._r.pipeline() as pipe:
-            for _ in range(20):
+            for attempt in range(20):
                 try:
-                    pipe.watch(self._key)
+                    tombstone = self._tombstone_key(device_id)
+                    pipe.watch(self._key, tombstone)
                     raw = pipe.hgetall(self._key)
                     keys = {k if isinstance(k, bytes) else str(k).encode("utf-8", "replace") for k in raw}
                     ours = next((v for k, v in raw.items() if _text_or_none(k) == device_id), None)
+                    revoked = bool(pipe.exists(tombstone))
+                    if maybe_committed and revoked:
+                        # The earlier EXEC may have landed and the operator has since revoked that very
+                        # device: whatever happened to the reply, it must not come back.
+                        raise redis.RedisError("the device was revoked while it was being registered")
                     if ours is not None:
                         landed = self._record(device_id, ours)
                         if landed is not None and landed["token_sha256"] == digest:
@@ -368,6 +381,8 @@ class DeviceStore:
                         device_id = secrets.token_hex(8)  # that id is another device's (or garbage): take a fresh one
                         while device_id.encode() in keys:
                             device_id = secrets.token_hex(8)
+                        maybe_committed = False
+                        continue
                     if len(raw) >= MAX_DEVICES:
                         raise DeviceLimitReached
                     records = self._records(raw)
@@ -375,9 +390,15 @@ class DeviceStore:
                     record = {"device_id": device_id, "name": final, "token_sha256": digest, "created_at": _now_iso()}
                     pipe.multi()
                     pipe.hset(self._key, device_id, json.dumps(record, separators=(",", ":")))
+                    maybe_committed = True
                     pipe.execute()
                     return PairedDevice(device_id, final, record["created_at"]), token
-                except redis.WatchError:
+                except (redis.WatchError, redis.ConnectionError, redis.TimeoutError):
+                    # Either the write never happened (a watched key changed) or it did and the reply was lost.
+                    # The next pass tells them apart by looking for THIS id with THIS digest, and by the
+                    # revocation tombstone, and never writes a row it may already have written.
+                    if attempt:
+                        time.sleep(0.01)
                     continue
         raise redis.RedisError("device store is busy")
 
@@ -404,7 +425,13 @@ class DeviceStore:
     def revoke(self, device_id: object) -> bool:
         if not isinstance(device_id, str) or not _DEVICE_ID_RE.fullmatch(device_id):
             return False
-        return bool(self._r.hdel(self._key, device_id))
+        # One transaction: the row goes and a short-lived tombstone says so, so a registration whose reply was
+        # lost and is being retried (`add`) can tell "never landed" from "landed and was revoked".
+        with self._r.pipeline() as pipe:
+            pipe.hdel(self._key, device_id)
+            pipe.set(self._tombstone_key(device_id), "1", ex=REVOCATION_TOMBSTONE_SECONDS)
+            removed = pipe.execute()[0]
+        return bool(removed)
 
 
 def _text_or_none(value: Any) -> str | None:
@@ -514,7 +541,7 @@ class PairingManager:
             if now < self._cooldown_until:
                 raise _throttled()
             if self._active is not None and now >= self._active.expires_at:
-                self._retire_active(self._active.expires_at)  # expired: its code now answers code_spent
+                self._retire_active(now)  # expired: its code now answers code_spent, for one lifetime from NOW
             active = self._active
             live = active is not None and hmac.compare_digest(normalized, active.code)
             spent = any([hmac.compare_digest(normalized, old) for old, _ in self._spent])

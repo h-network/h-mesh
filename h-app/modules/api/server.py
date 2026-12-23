@@ -1101,11 +1101,13 @@ class _StreamGuard:
             self._dead = True
         return self._dead
 
-    async def still_valid(self) -> bool:
+    async def still_valid(self, force: bool = False) -> bool:
+        """False once revoked. Asks Redis at most every `interval` seconds; `force` asks now (used before
+        any irreversible step, like cancelling a job)."""
         if self.dead():
             return False
         now = time.monotonic()
-        if now - self._last >= self._interval:
+        if force or now - self._last >= self._interval:
             self._last = now
             try:
                 ok = bool(await asyncio.to_thread(self._recheck))
@@ -1117,23 +1119,30 @@ class _StreamGuard:
         return True
 
 
-async def _guarded_frames(inner: Any, guard: "_StreamGuard", closing_frames: Any) -> Any:
+async def _guarded_frames(inner: Any, guard: "_StreamGuard", closing_frames: Any, on_frame: Any = None) -> Any:
     """`inner`'s frames for a paired device, and NONE once it is revoked.
 
-    The check sits between producing a frame and delivering it, so nothing read, buffered or drained
-    before the revocation is sent after it. `inner` is then closed (its own cleanup runs: a revocation
-    ends a STREAM, never the work behind it) and `closing_frames()` says why.
+    The check (the in-memory flag at once, Redis every recheck interval) sits between producing a frame and
+    delivering it, so nothing read, buffered or drained before the revocation is sent after it. `on_frame`
+    sees every frame that IS handed on. `inner` is then closed (its own cleanup runs: a revocation ends a
+    STREAM, never the work behind it) and `closing_frames()` says why.
     """
     try:
         async for frame in inner:
-            if guard.dead():
+            if not await guard.still_valid():
                 break
+            if on_frame is not None:
+                on_frame(frame)
             yield frame
     finally:
         await inner.aclose()
     if guard.dead():
         for frame in closing_frames():
             yield frame
+
+
+class _DeviceRevoked(Exception):
+    """Raised inside a device's AG-UI generator when its token is gone: end the stream, leave the run alone."""
 
 
 async def _stream_response(
@@ -1182,7 +1191,7 @@ async def _stream_response(
                 err_payload = json.dumps({"error": err_detail})
                 yield f"event: error\ndata: {err_payload}\n\n"
                 break
-            if guard is not None and guard.dead():
+            if guard is not None and not await guard.still_valid():
                 break  # revoked while the read was in flight: nothing it returned is sent
             if last_id is not None:
                 cursor = last_id  # past skipped entries too
@@ -2190,11 +2199,18 @@ def create_app(
                     return entry
                 return None
 
+            async def check(force: bool = False) -> None:
+                """End this stream (never the run) if the device was revoked: before frames, after awaits and,
+                `force`d, before anything irreversible."""
+                if guard is not None and not await guard.still_valid(force):
+                    raise _DeviceRevoked
+
             async def _wait_for_correlated_reply(wait_until: float) -> tuple[str | None, str | None]:
                 nonlocal inbox_cursor
                 while True:
                     if await request.is_disconnected():
                         return None, None
+                    await check()
                     try:
                         reply_entries, last_inbox_id = await asyncio.to_thread(
                             _read_stream_page,
@@ -2207,6 +2223,7 @@ def create_app(
                         )
                     except Exception:
                         return None, "stream_read_error"
+                    await check()
                     if last_inbox_id is not None:
                         inbox_cursor = last_inbox_id
                     if reply_entries:
@@ -2240,8 +2257,7 @@ def create_app(
                 while not translator.finished:
                     if await request.is_disconnected():
                         break
-                    if guard is not None and not await guard.still_valid():
-                        break  # a revoked device loses its STREAM: the run keeps going (see `finally`)
+                    await check()  # a revoked device loses its STREAM: the run keeps going (see `finally`)
                     try:
                         entries, last_id = await asyncio.to_thread(
                             _read_stream_page,
@@ -2253,16 +2269,19 @@ def create_app(
                             only_this_run,
                         )
                     except Exception:
+                        await check(force=True)  # revoked during the read: no cancel, the job is not ours to stop
                         await asyncio.to_thread(_request_cancel)
                         for ev in translator.error_events("stream read failed", "stream_read_error"):
                             yield format_agui_sse(ev)
                         break
+                    await check()
 
                     if last_id is not None:
                         cursor = last_id
 
                     if entries:
                         for entry in entries:
+                            await check()
                             if entry.get("type") == "run.completed":
                                 for ev in await _finish_completed():
                                     yield format_agui_sse(ev)
@@ -2275,6 +2294,7 @@ def create_app(
                         if translator.finished or run_completed_seen:
                             break
                         if last_sent >= deadline:
+                            await check(force=True)
                             await asyncio.to_thread(_request_cancel)
                             for ev in translator.error_events("agent run timed out", "run_timeout"):
                                 yield format_agui_sse(ev)
@@ -2283,6 +2303,7 @@ def create_app(
 
                     now = time.monotonic()
                     if now >= deadline:
+                        await check(force=True)
                         await asyncio.to_thread(_request_cancel)
                         for ev in translator.error_events("agent run timed out", "run_timeout"):
                             yield format_agui_sse(ev)
@@ -2298,6 +2319,7 @@ def create_app(
                             agent,
                             stream_id,
                         )
+                        await check()
                         if failure is not None:
                             # Final drain of runs.stream first so a real run.failed / run.cancelled
                             # terminal event wins over a generic dead-letter notice.
@@ -2316,10 +2338,12 @@ def create_app(
                                     )
                                 except Exception:
                                     break
+                                await check()
                                 if tail_id is None:
                                     break
                                 cursor = tail_id
                                 for entry in tail_entries:
+                                    await check()
                                     if entry.get("type") == "run.completed":
                                         for ev in await _finish_completed():
                                             yield format_agui_sse(ev)
@@ -2344,17 +2368,33 @@ def create_app(
                         continue
 
                     await asyncio.sleep(SSE_POLL_INTERVAL_S)
+            except _DeviceRevoked:
+                return  # the closing frame (if the client has not had a terminal one) comes from _guarded_frames
             finally:
                 # A client that goes away cancels its run; a device that is REVOKED does not: only its
                 # stream ends, the headless or openshell job behind it is untouched.
                 if not translator.finished and not run_completed_seen and not (guard is not None and guard.dead()):
                     _request_cancel()
 
+        # Whether a terminal frame (RUN_FINISHED / RUN_ERROR) was actually handed to the client: the translator
+        # being `finished` only says one was PRODUCED, and a revoked device may have had it withheld.
+        delivered_terminal = False
+
+        def note_frame(frame: str) -> None:
+            nonlocal delivered_terminal
+            if '"type":"RUN_FINISHED"' in frame or '"type":"RUN_ERROR"' in frame:
+                delivered_terminal = True
+
         def revoked_frames() -> list[str]:
-            return [] if translator.finished else [format_agui_sse(ev) for ev in translator.error_events("token revoked", "token_revoked")]
+            if delivered_terminal:
+                return []
+            events = translator.error_events("token revoked", "token_revoked") or [
+                {"type": "RUN_ERROR", "message": "token revoked", "code": "token_revoked"}  # finished but never delivered
+            ]
+            return [format_agui_sse(ev) for ev in events]
 
         return StreamingResponse(
-            event_generator() if guard is None else _guarded_frames(event_generator(), guard, revoked_frames),
+            event_generator() if guard is None else _guarded_frames(event_generator(), guard, revoked_frames, note_frame),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

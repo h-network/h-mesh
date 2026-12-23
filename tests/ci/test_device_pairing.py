@@ -384,6 +384,16 @@ class InvitationTests(unittest.TestCase):
         self.clock.now += 120  # a further invitation lifetime after it expired
         self.assertEqual(self.refused(code), (401, "invalid_code"))
 
+    def test_an_expired_code_first_claimed_late_stays_spent_for_a_full_lifetime_from_that_claim(self):
+        code = self.manager.issue(self.url)["code"]
+        self.clock.now += 241  # it expired long ago and nobody tried it until now
+        self.assertEqual(self.refused(code), (410, "code_spent"))
+        self.assertEqual(self.refused(code), (410, "code_spent"))  # a second claim at the same instant: still 410, not 401
+        self.clock.now += 119
+        self.assertEqual(self.refused(code), (410, "code_spent"))
+        self.clock.now += 1  # 120 s after that first claim
+        self.assertEqual(self.refused(code), (401, "invalid_code"))
+
     def test_a_wrong_code_is_the_same_401_with_or_without_an_invitation(self):
         without = self.refused("ABCD2345EF")
         self.manager.issue(self.url)
@@ -896,6 +906,20 @@ class DeviceStoreTests(RealRedisCase):
         self.assertTrue(self.store.revoke(second.device_id))
         self.assertEqual(len(self.r.hgetall(key)), len(corrupt) + 1)  # corrupt rows are left for an operator, not deleted
 
+    def test_a_name_that_validate_device_name_rejects_is_corrupt_even_with_a_valid_digest(self):
+        key = prefix(self.pod, self.tenant, "api", "devices")
+        bad = {}
+        for n, name in enumerate((" padded", "padded ", "   ", " ", "tab\there", "x" * 65, "new\nline")):
+            device_id, token = f"{n + 1:016x}", f"token-for-{n}"
+            bad[token] = name
+            record = {"device_id": device_id, "name": name, "token_sha256": hashlib.sha256(token.encode()).hexdigest(), "created_at": "2026"}
+            self.r.hset(key, device_id, json.dumps(record))
+        good, good_token = self.store.add("Good")
+        for token, name in bad.items():
+            self.assertIsNone(self.store.authenticate(token), repr(name))
+        self.assertEqual([d.device_id for d in self.store.list_devices()], [good.device_id])
+        self.assertEqual(self.store.authenticate(good_token), good)
+
     def test_corrupt_rows_still_count_towards_the_cap_and_never_collide_with_a_new_id(self):
         key = prefix(self.pod, self.tenant, "api", "devices")
         for n in range(dp.MAX_DEVICES):
@@ -925,6 +949,54 @@ class DeviceStoreTests(RealRedisCase):
         self.assertEqual(self.store.authenticate(token), device)
         self.assertTrue(self.store.revoke(device.device_id))
         self.assertIsNone(self.store.authenticate(token))  # revoking the returned id ends the token for good
+
+    def test_a_revocation_between_a_landed_write_and_its_lost_reply_is_never_undone(self):
+        real = redis.client.Pipeline.execute
+        calls = []
+        key = prefix(self.pod, self.tenant, "api", "devices")
+
+        def landed_revoked_then_lost(pipe, *args, **kwargs):
+            result = real(pipe, *args, **kwargs)  # the write LANDED...
+            if not calls:
+                calls.append(1)
+                (device_id,) = [f.decode() for f in self.r.hkeys(key)]
+                self.assertTrue(self.store.revoke(device_id))  # ...the operator revokes that very device...
+                raise redis.ConnectionError("the reply was lost")  # ...and only then does add() learn its reply is gone
+            return result
+
+        with patch.object(redis.client.Pipeline, "execute", landed_revoked_then_lost), self.assertRaises(redis.RedisError):
+            self.store.add("Phone")
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.store.list_devices(), [])  # the token did NOT come back
+        self.assertEqual(self.r.hlen(key), 0)
+
+    def test_the_same_race_through_a_watch_error_reply_is_never_undone_either(self):
+        real = redis.client.Pipeline.execute
+        calls = []
+        key = prefix(self.pod, self.tenant, "api", "devices")
+
+        def landed_revoked_then_lost(pipe, *args, **kwargs):
+            result = real(pipe, *args, **kwargs)
+            if not calls:
+                calls.append(1)
+                (device_id,) = [f.decode() for f in self.r.hkeys(key)]
+                self.store.revoke(device_id)
+                raise redis.WatchError("the reply was lost")
+            return result
+
+        with patch.object(redis.client.Pipeline, "execute", landed_revoked_then_lost), self.assertRaises(redis.RedisError):
+            self.store.add("Phone")
+        self.assertEqual(self.store.list_devices(), [])
+
+    def test_a_revocation_leaves_a_short_lived_tombstone_and_blocks_no_other_registration(self):
+        a, token_a = self.store.add("A")
+        self.assertTrue(self.store.revoke(a.device_id))
+        ttl = self.r.ttl(self.store._tombstone_key(a.device_id))
+        self.assertTrue(0 < ttl <= dp.REVOCATION_TOMBSTONE_SECONDS, ttl)
+        self.assertFalse(self.store.revoke(a.device_id))
+        b, token_b = self.store.add("B")
+        self.assertEqual(self.store.authenticate(token_b), b)
+        self.assertIsNone(self.store.authenticate(token_a))
 
     def test_a_real_watch_conflict_retries_with_the_same_id(self):
         key = prefix(self.pod, self.tenant, "api", "devices")
@@ -1000,6 +1072,74 @@ def asgi(app, method, path, *, token=None, body=None, headers=None):
     except ValueError:
         parsed = payload
     return start["status"], {k.decode().lower(): v.decode() for k, v in start["headers"]}, parsed
+
+
+class MainFailClosedTests(CertCase):
+    """`services.api.main()` never serves a certificate it did not validate, and never pairs without one."""
+
+    def run_main(self, cert, key, *, run_dir=None):
+        from services import api as service
+
+        run_dir = run_dir or self.dir / "run"
+        run_dir.mkdir(exist_ok=True)
+        settings = ApiSettings(pod="p", tenant="t", api_token="operator-secret", api_bind="127.0.0.1", api_port=8443,
+                               api_tls_cert=str(cert), api_tls_key=str(key))
+        served = {}
+
+        def fake_run(app, **kwargs):
+            served["kwargs"] = kwargs
+            served["cert_mode"] = os.stat(kwargs["ssl_certfile"]).st_mode & 0o777
+            served["socket_exists"] = (run_dir / "api-pair.sock").exists()
+            served["pairing"] = getattr(app.state, "pairing", None)
+
+        with patch.dict(os.environ, {"H_MESH_RUN_DIR": str(run_dir)}), \
+                patch.object(service.ApiSettings, "from_env", return_value=settings), \
+                patch.object(service.uvicorn, "run", side_effect=fake_run) as run, \
+                patch.object(redis.Redis, "from_url", return_value=MagicMock()):
+            try:
+                service.main()
+                code = None
+            except SystemExit as exc:
+                code = exc.code
+        return code, served, run, run_dir
+
+    def leaked(self):
+        return sorted(p.name for p in Path(tempfile.gettempdir()).glob("h-mesh-cert-*"))
+
+    def test_an_unusable_certificate_exits_without_serving_or_leaking(self):
+        junk = self.dir / "junk.pem"
+        junk.write_text("not a certificate")
+        before = self.leaked()
+        with self.assertLogs("api", "ERROR"):
+            code, served, run, _ = self.run_main(junk, self.key)
+        self.assertEqual(code, 1)
+        run.assert_not_called()
+        self.assertEqual(served, {})
+        self.assertEqual(self.leaked(), before)
+
+    def test_a_fifo_certificate_exits_without_blocking(self):
+        fifo = self.dir / "cert.fifo"
+        os.mkfifo(fifo)
+        before = self.leaked()
+        with self.assertLogs("api", "ERROR"):
+            code, _, run, _ = self.run_main(fifo, self.key)
+        self.assertEqual(code, 1)
+        run.assert_not_called()
+        self.assertEqual(self.leaked(), before)
+
+    def test_a_valid_certificate_is_served_from_its_private_snapshot_with_the_control_socket_up(self):
+        before = self.leaked()
+        code, served, run, run_dir = self.run_main(self.cert, self.key)
+        run.assert_called_once()
+        self.assertIsNone(code)
+        ssl_cert = served["kwargs"]["ssl_certfile"]
+        self.assertNotEqual(ssl_cert, str(self.cert))  # the listener serves the snapshot the hash was taken from
+        self.assertEqual(served["kwargs"]["ssl_keyfile"], str(self.key))
+        self.assertEqual(served["cert_mode"], 0o600)
+        self.assertTrue(served["socket_exists"])
+        self.assertEqual(served["pairing"].cert_sha256, self.der_sha)
+        self.assertEqual(self.leaked(), before)  # snapshot removed on exit
+        self.assertFalse((run_dir / "api-pair.sock").exists())  # and so is the control socket
 
 
 class ApiCase(RealRedisCase):
@@ -1421,9 +1561,10 @@ class StreamRevocationTests(ApiCase):
             with self.subTest(path=path):
                 self.check(self.run_scenario(lambda device: self.manager.revoke(device["device_id"]), path=path))
 
-    def run_until_closed(self, path, token, on_started, *, method="GET", body=None, wait=3.0, on_body=None):
+    def run_until_closed(self, path, token, on_started, *, method="GET", body=None, wait=3.0, on_body=None, chunks=None, recheck=0.2):
         """Open one stream, call `on_started()` once it is flowing, return (chunks, closed_in_time)."""
-        chunks, result = {}, {}
+        chunks = {} if chunks is None else chunks
+        result = {}
 
         async def scenario():
             task = self.open_stream(path, token, chunks, method, body, on_body)
@@ -1436,7 +1577,7 @@ class StreamRevocationTests(ApiCase):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-        with patch.object(server_module, "COOP_STREAM_RECHECK_INTERVAL_S", 0.2), patch.object(server_module, "SSE_POLL_INTERVAL_S", 0.05):
+        with patch.object(server_module, "COOP_STREAM_RECHECK_INTERVAL_S", recheck), patch.object(server_module, "SSE_POLL_INTERVAL_S", 0.05):
             asyncio.run(scenario())
         return chunks, result["closed"]
 
@@ -1456,6 +1597,197 @@ class StreamRevocationTests(ApiCase):
         self.assertEqual(frames.count("RUN_ERROR"), 1)
         stream_id = chunks["headers"]["x-h-mesh-stream-id"]
         self.assertEqual(self.r.exists(cancel_key(self.pod, self.tenant, "bob", stream_id)), 0)  # the job was not cancelled
+
+    # -- AG-UI: terminal delivery, the correlated-reply wait, interval-gated rechecks, no cancel on revocation
+
+    AGUI_BODY = {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": "hello"}]}
+
+    def push_run_event(self, stream_id, event):
+        from lib.h_agent_contract import live_event
+
+        record = {"ts": "2026-12-18T10:00:00.000Z", "agent": "bob", "stream_id": stream_id, **live_event({"run_id": "be-1", "provider": "claude", **event})}
+        self.r.xadd(prefix(self.pod, self.tenant, agent="bob", resource="runs.stream"), {"event": json.dumps(record, separators=(",", ":"))})
+
+    def push_reply(self, stream_id, text):
+        envelope = {"kind": "Message", "in_reply_to": stream_id, "l2": {"source": "bob", "destination": "api"}, "payload": {"text": text}}
+        self.r.xadd(prefix(self.pod, self.tenant, agent="api", resource="inbox"), {"envelope": json.dumps(envelope)})
+
+    def run_ag_ui(self, token, *, on_body=None, on_started=lambda: None, chunks=None, **kwargs):
+        chunks = {} if chunks is None else chunks
+        chunks, closed = self.run_until_closed(
+            "/agents/bob/ag-ui", token, on_started, method="POST", body=self.AGUI_BODY, chunks=chunks, on_body=on_body, **kwargs)
+        frames = b"".join(chunks.get("body", [])).decode()
+        types_ = [json.loads(line[6:])["type"] for line in frames.splitlines() if line.startswith("data: ")]
+        return chunks, closed, frames, types_
+
+    def cancelled(self, chunks):
+        from lib.run_control import cancel_key
+
+        return self.r.exists(cancel_key(self.pod, self.tenant, "bob", chunks["headers"]["x-h-mesh-stream-id"])) == 1
+
+    def test_ag_ui_revoked_before_the_terminal_frame_is_delivered_gets_exactly_one_token_revoked_error(self):
+        device, chunks = self.device(), {}
+        state = {}
+
+        def produce(chunk):
+            if b"RUN_STARTED" in chunk and not state:
+                state["go"] = True
+                sid = chunks["headers"]["x-h-mesh-stream-id"]
+                self.push_run_event(sid, {"type": "run.started", "sequence": 1})
+                self.push_run_event(sid, {"type": "assistant.message", "text": "Hello", "sequence": 2})
+                self.push_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 3})
+                self.push_reply(sid, "Hello")
+            elif b"TEXT_MESSAGE_CONTENT" in chunk:  # the translator has produced RUN_FINISHED by now; it is withheld
+                self.manager.revoke(device["device_id"])
+
+        chunks, closed, frames, types_ = self.run_ag_ui(device["token"], on_body=produce, chunks=chunks)
+        self.assertTrue(closed)
+        self.assertNotIn("RUN_FINISHED", types_)
+        self.assertEqual(types_.count("RUN_ERROR"), 1)
+        self.assertEqual(types_[-1], "RUN_ERROR")
+        self.assertIn("token_revoked", frames)
+        self.assertFalse(self.cancelled(chunks))
+
+    def test_ag_ui_revoked_after_the_terminal_frame_was_delivered_adds_nothing(self):
+        device, chunks = self.device(), {}
+        started = []
+
+        def produce(chunk):
+            if b"RUN_STARTED" in chunk and not started:
+                started.append(1)
+                sid = chunks["headers"]["x-h-mesh-stream-id"]
+                self.push_run_event(sid, {"type": "run.started", "sequence": 1})
+                self.push_run_event(sid, {"type": "assistant.message", "text": "Hello", "sequence": 2})
+                self.push_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 3})
+                self.push_reply(sid, "Hello")
+            elif b"RUN_FINISHED" in chunk:
+                self.manager.revoke(device["device_id"])  # the client already has its terminal frame
+
+        chunks, closed, frames, types_ = self.run_ag_ui(device["token"], on_body=produce, chunks=chunks)
+        self.assertTrue(closed)
+        self.assertEqual(types_[-1], "RUN_FINISHED")
+        self.assertNotIn("RUN_ERROR", types_)
+        self.assertNotIn("token_revoked", frames)
+
+    def test_ag_ui_revoked_during_the_correlated_reply_wait_ends_the_stream_at_once(self):
+        device, chunks = self.device(), {}
+        real = server_module._read_stream_page
+        inbox = prefix(self.pod, self.tenant, agent="api", resource="inbox")
+        waiting = []
+
+        def produce(chunk):
+            if b"RUN_STARTED" in chunk and not waiting:
+                waiting.append(1)
+                sid = chunks["headers"]["x-h-mesh-stream-id"]
+                self.push_run_event(sid, {"type": "run.started", "sequence": 1})
+                self.push_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 2})  # the reply never comes
+
+        def revoke_on_the_first_inbox_read(client, key, *args, **kwargs):
+            result = real(client, key, *args, **kwargs)
+            if key == inbox:
+                self.manager.revoke(device["device_id"])  # revoked while the wait is reading
+            return result
+
+        started = time.monotonic()
+        with patch.object(server_module, "_read_stream_page", revoke_on_the_first_inbox_read), patch.object(server_module, "AGUI_REPLY_WAIT_S", 30.0):
+            chunks, closed, frames, types_ = self.run_ag_ui(device["token"], on_body=produce, chunks=chunks, wait=6.0)
+        self.assertTrue(closed)
+        self.assertLess(time.monotonic() - started, 6.0)  # it did not sit out the 30 s reply wait
+        self.assertEqual(types_.count("RUN_ERROR"), 1)
+        self.assertIn("token_revoked", frames)
+        self.assertNotIn("reply_unavailable", frames)
+        self.assertNotIn("RUN_FINISHED", types_)
+        self.assertFalse(self.cancelled(chunks))
+
+    def test_ag_ui_a_redis_only_revocation_ends_the_correlated_reply_wait(self):
+        device, chunks = self.device(), {}
+        waiting = []
+
+        def produce(chunk):
+            if b"RUN_STARTED" in chunk and not waiting:
+                waiting.append(1)
+                sid = chunks["headers"]["x-h-mesh-stream-id"]
+                self.push_run_event(sid, {"type": "run.started", "sequence": 1})
+                self.push_run_event(sid, {"type": "run.completed", "status": "completed", "sequence": 2})
+
+        with patch.object(server_module, "AGUI_REPLY_WAIT_S", 30.0):
+            chunks, closed, frames, types_ = self.run_ag_ui(
+                device["token"], on_body=produce, chunks=chunks, on_started=lambda: self.store.revoke(device["device_id"]), wait=6.0)
+        self.assertTrue(closed)
+        self.assertIn("token_revoked", frames)
+        self.assertEqual(types_.count("RUN_ERROR"), 1)
+        self.assertFalse(self.cancelled(chunks))
+
+    def test_ag_ui_revoked_while_a_read_fails_does_not_cancel_the_job(self):
+        device = self.device()
+        runs = prefix(self.pod, self.tenant, agent="bob", resource="runs.stream")
+        real = server_module._read_stream_page
+
+        def revoke_then_fail(client, key, *args, **kwargs):
+            if key == runs:
+                self.store.revoke(device["device_id"])  # Redis-only: no in-memory flag, only a forced recheck sees it
+                raise RuntimeError("the read failed")
+            return real(client, key, *args, **kwargs)
+
+        with patch.object(server_module, "_read_stream_page", revoke_then_fail):
+            chunks, closed, frames, types_ = self.run_ag_ui(device["token"], recheck=60.0)
+        self.assertTrue(closed)
+        self.assertIn("token_revoked", frames)
+        self.assertNotIn("stream_read_error", frames)
+        self.assertEqual(types_.count("RUN_ERROR"), 1)
+        self.assertFalse(self.cancelled(chunks))
+
+    def test_ag_ui_a_failed_read_with_a_valid_device_still_cancels(self):
+        device = self.device()
+        runs = prefix(self.pod, self.tenant, agent="bob", resource="runs.stream")
+        real = server_module._read_stream_page
+
+        def fail(client, key, *args, **kwargs):
+            if key == runs:
+                raise RuntimeError("the read failed")
+            return real(client, key, *args, **kwargs)
+
+        with patch.object(server_module, "_read_stream_page", fail):
+            chunks, closed, frames, _ = self.run_ag_ui(device["token"])
+        self.assertTrue(closed)
+        self.assertIn("stream_read_error", frames)
+        self.assertTrue(self.cancelled(chunks))
+
+    def test_ag_ui_revoked_at_the_run_timeout_does_not_cancel_the_job(self):
+        device = self.device()
+        with patch.object(server_module, "AGUI_RUN_TIMEOUT_S", 1.0):
+            chunks, closed, frames, types_ = self.run_ag_ui(
+                device["token"], recheck=60.0, on_started=lambda: self.store.revoke(device["device_id"]), wait=6.0)
+        self.assertTrue(closed)
+        self.assertIn("token_revoked", frames)  # only the forced check before the cancel can have seen a Redis-only revocation
+        self.assertNotIn("run_timeout", frames)
+        self.assertFalse(self.cancelled(chunks))
+
+    def test_ag_ui_a_valid_device_that_times_out_still_cancels(self):
+        device = self.device()
+        with patch.object(server_module, "AGUI_RUN_TIMEOUT_S", 1.0):
+            chunks, closed, frames, _ = self.run_ag_ui(device["token"], wait=6.0)
+        self.assertTrue(closed)
+        self.assertIn("run_timeout", frames)
+        self.assertTrue(self.cancelled(chunks))
+
+    def test_a_redis_only_revocation_cuts_a_long_batch_at_the_next_interval(self):
+        device = self.device()
+        self.fill_alerts(60)
+        seen = []
+
+        def slow(chunk):
+            if b"event: alert" in chunk:
+                seen.append(1)
+                if len(seen) == 1:
+                    self.store.revoke(device["device_id"])  # from "another process": no in-memory flag
+                time.sleep(0.05)  # a slow client: the batch outlasts several recheck intervals
+
+        chunks, closed = self.run_until_closed("/alerts/stream", device["token"], lambda: None, on_body=slow, wait=6.0)
+        frames = b"".join(chunks["body"]).decode()
+        self.assertTrue(closed)
+        self.assertLess(frames.count("event: alert"), 30)  # 60 were buffered; the recheck (0.2 s) stopped it early
+        self.assertTrue(frames.rstrip().endswith('{"error": "token revoked"}'))
 
     def test_a_client_that_disconnects_still_cancels_its_run(self):
         from lib.run_control import cancel_key

@@ -328,7 +328,8 @@ activity, contexts, `/alerts`, `/restdoc`, `/docs`, `/redoc`, `/openapi.json`,
 local `api-pair.sock`) is the credential. It answers `201` + `Cache-Control: no-store` with `{device_id, name,
 token}` or the `{"error": {"code", "message"}}` shapes `400 invalid_request`, `401 invalid_code`,
 `410 code_spent`, `429 pairing_throttled`, `503 pairing_unavailable`. Pairing needs TLS (`API_TLS_CERT` /
-`API_TLS_KEY`); without it the route is `503`. The full contract (QR payload, invitation rules, throttle,
+`API_TLS_KEY`); without it the route is `503`, and an unusable `API_TLS_CERT` stops the API from starting. A revoked
+device's streams end without cancelling any job (an `ag-ui` stream gets exactly one terminal frame). The full contract (QR payload, invitation rules, throttle,
 control socket) is `docs/pairing.md`.
 
 A device token may call the routes in `_DEVICE_ROUTES` (server.py) and, on `POST /agents/{agent}/envelopes`, only

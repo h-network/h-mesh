@@ -42,19 +42,28 @@ def main() -> None:
     snapshot: CertificateSnapshot | None = None
     if settings.api_tls_cert and settings.api_tls_key:
         # One private copy of the certificate, made once: the hash a client pins and the certificate uvicorn
-        # serves are the same bytes, whatever certbot does to the original in between. An unusable
-        # certificate is left to uvicorn (which refuses it) and just disables pairing.
+        # serves are the same bytes, whatever certbot does to the original in between. A certificate that
+        # cannot be copied safely (unreadable, not a regular file, too large, not PEM) is NOT served from its
+        # original path with pairing quietly off: the API refuses to start.
         try:
             snapshot = snapshot_certificate(settings.api_tls_cert)
-            settings = dataclasses.replace(settings, api_tls_cert=str(snapshot.path))
         except ValueError as exc:
-            logger.error("device pairing disabled: %s", exc)
+            logger.error("refusing to start: API_TLS_CERT is not usable: %s", exc)
+            raise SystemExit(1) from None
+        settings = dataclasses.replace(settings, api_tls_cert=str(snapshot.path))
         kwargs["ssl_certfile"] = settings.api_tls_cert
         kwargs["ssl_keyfile"] = settings.api_tls_key
     control = None
     try:
         app = create_app(settings=settings)
         pairing = app.state.pairing
+        if snapshot is not None and pairing.cert_sha256 != snapshot.sha256:
+            # Pairing is only ever on for the validated snapshot: anything else is a bug, never a fallback.
+            logger.error("refusing to start: the pairing certificate hash differs from the served snapshot")
+            raise SystemExit(1)
+        if snapshot is None and pairing.enabled:
+            logger.error("refusing to start: pairing is on without a validated certificate snapshot")
+            raise SystemExit(1)
         if pairing.enabled:
             # Never a secret: the origin and the certificate hash a client pins are public.
             origin = pairing_url(settings) or f"https://<host>:{settings.api_port}"
