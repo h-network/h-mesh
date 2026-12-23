@@ -197,6 +197,11 @@ class SelfHealTests(unittest.TestCase):
         self.assertEqual(waits, [10, 20, 40, 80, 160, 300, 300, 300])
         self.assertEqual(len(self.client.created_calls), 8)
 
+    def test_a_permanently_broken_sandbox_never_overflows_the_backoff(self):
+        self.rec._heal_backoff[(None, "bob")] = (5000, 0.0)
+        self.rec._heal_attempted(None, "bob")
+        self.assertEqual(self.rec._heal_backoff[(None, "bob")], (5001, self.clock.now + 300))
+
     def test_a_failed_sandbox_is_not_touched_every_poll(self):
         self.enrol()
         self.fail()

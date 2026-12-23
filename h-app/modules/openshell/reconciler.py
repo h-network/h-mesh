@@ -264,7 +264,7 @@ class OpenShellReconciler:
     def _heal_attempted(self, cluster: str | None, agent: str) -> None:
         """Record a recreate attempt: the next one waits 10 s, then 20 s, 40 s ... at most 300 s."""
         attempts = self._heal_backoff.get((cluster, agent), (0, 0.0))[0] + 1
-        delay = min(HEAL_BACKOFF_BASE_SECONDS * 2 ** (attempts - 1), HEAL_BACKOFF_MAX_SECONDS)
+        delay = min(HEAL_BACKOFF_BASE_SECONDS * 2 ** min(attempts - 1, 16), HEAL_BACKOFF_MAX_SECONDS)  # the cap keeps 2 ** n a float
         self._heal_backoff[(cluster, agent)] = (attempts, self._clock() + delay)
 
     def _heal_settled(self, cluster: str | None, agent: str) -> None:
