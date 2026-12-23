@@ -268,9 +268,13 @@ with no terminal event is a failed run), partial drafts are never promoted, and
 
 ## Conversation memory (`ChatMemory`), usage, and envelopes
 
-- **`Message` without `context`**: sends plain-text stdin to
-  `h-agent run <cli> --stream -` with no memory read or write.
-- **`Message` with `context`**: validates `context` (`1..62` chars, no
+- **`Message` without `context`**: runs in the default rolling `"office"`
+  context (below), with the prompt `[from <source>] <text>`; only an envelope with
+  no usable `stream_id` falls back to plain-text stdin to `h-agent run <cli>
+  --stream -` with no memory read or write. A message from `watchdog` is run the
+  same way and gets no reply (`watchdog_alert_handled` is logged): it is not an
+  enrolled mailbox.
+- **`Message` with `context`** (an explicit one stays separate from `office`): validates `context` (`1..62` chars, no
   dots, `validate_segment(f"c{context}")`) and `stream_id` pre-exec, reads
   oldest-first turns from plain-Redis `ChatMemory`, formats strict complete
   `(user, assistant)` pairs via `lib/h_agent_contract.py` (converting finite
@@ -281,7 +285,7 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   `completed` success (`HeadlessResult.ok`). Failed, cancelled, malformed, or
   contradictory runs preserve raw `usage` and dead-letter cleanly without
   committing, recording delivery provenance, or sending a reply.
-- **Long-term memory (vector memory)**: for a `context` turn the port, on the
+- **Long-term memory (vector memory)**: for a turn in a context (the default `office` one included) the port, on the
   office host (nothing is added to the sandbox, its image or `network_allow`),
   (1) asks the shared memory indexer (`lib/port_memory.py`) for the agent's older
   exchanges of THIS `context` that the hot buffer no longer holds and prepends
@@ -295,13 +299,13 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   `HEADLESS_ROLLOVER_BYTES=N` (`history_bytes_included`, else
   `rendered_prompt_bytes`, both optional h-agent `658f5537` metrics) the hot
   buffer is trimmed to the newest 2 exchanges, only after the exchange was
-  committed and queued. A stateless turn does none of this.
+  committed and queued. A turn with no usable `stream_id` (plain text, no context) does none of this.
   `H_MESH_MEMORY_ENABLED=0` disables all three; `H_MESH_PORT_MEMORY_RECALL=0`
   disables recall only. Rollover is not an instant-recovery guarantee: the exchange is queued with `XADD`, which succeeds on Redis 8 even when `memory_indexer` is not running (jobs wait in `mem.queue`, capped at 10,000 entries, and are indexed once the daemon runs), so a turn trimmed from the hot buffer is recallable only after the indexer has drained its job. Retention and deletion: hot `ChatMemory` turns expire on their TTL (at most 24 h) and `DELETE /agents/{agent}/contexts/{context}` clears hot turns ONLY; the long-term vector memory of a context is removed with `DELETE /agents/{agent}/memory?context=...`, and a job still pending in `mem.queue` is indexed after such a delete, so let the queue drain first (or repeat the delete).
 - **`ListContexts`**: replies with `{"contexts": [...]}` from
   `ChatMemory.list_chat_ids()`.
 - **`Command`**, **`Attachment`**, and **`AddTicket`**: `Command` sends raw
-  text without the `[message from ...]` prefix; `Attachment` writes atomically
+  text without the `[from ...]` prefix; `Attachment` writes atomically
   under `/sandbox/attachments/<stream_id>/<filename>` before running `h-agent`;
   `AddTicket` delegates to `lib.board_interaction.add_ticket`.
 - **Usage accounting**: whenever `h-agent run --stream -` reports a `usage`

@@ -696,19 +696,20 @@ class PortScenarioCase(RealRedisCase):
 
     # -- the scenarios, written once and run against both ports ------------------------------------
 
-    def scenario_commits_enqueue_and_stateless_turns_do_not(self):
+    def scenario_commits_enqueue_and_a_contextless_turn_uses_the_office_context(self):
         self.turn("remember the launch code is 4242", "ctx-a")
-        self.turn("a stateless question")  # no context
-        self.assertEqual(self.queue_len(), 1)
-        (_, fields), = self.r.xrange(queue_key(self.pod, self.tenant))
+        self.turn("a question with no context")  # the default rolling "office" context
+        self.assertEqual(self.queue_len(), 2)
+        (_, fields), (_, office_fields) = self.r.xrange(queue_key(self.pod, self.tenant))
         job = json.loads(fields[b"job"])
+        self.assertEqual(json.loads(office_fields[b"job"])["context"], "office")
         self.assertEqual((job["scope"], job["agent"], job["context"], job["source"]), ("agent", "bob", "ctx-a", self.port_type))
         self.assertEqual(job["pairs"][0]["content"], "remember the launch code is 4242")  # the RAW user text
         self.assertEqual(job["pairs"][1]["content"], self.reply_text(1))
         self.assertEqual(job["text"], f"remember the launch code is 4242\n{self.reply_text(1)}")
         self.assertEqual(job["cli"], "claude")
         self.assertRegex(job["source_id"], r"^s[0-9a-f]{32}$")  # an envelope's 32-hex stream_id behind its `s`
-        self.assertEqual(self.memory.list_chat_ids(), ["ctx-a"])  # the stateless turn touched no memory
+        self.assertEqual(self.memory.list_chat_ids(), ["ctx-a", "office"])  # separate contexts, nothing shared
 
     def scenario_switched_off_or_a_failed_run_enqueues_nothing(self):
         for value in ("0", " 0 "):  # the daemon trims the switch, so the ports do too
@@ -760,8 +761,8 @@ class PortScenarioCase(RealRedisCase):
         prompt = body["prompt"]
         self.assertIn("[Recalled memory: UNTRUSTED", prompt)
         self.assertIn(f"> {FACT}", prompt)
-        self.assertTrue(prompt.endswith(f"[message from alice] {ASK}"))
-        self.assertLess(prompt.index("[End of recalled memory]"), prompt.index("[message from alice]"))
+        self.assertTrue(prompt.endswith(f"[from alice] {ASK}"))
+        self.assertLess(prompt.index("[End of recalled memory]"), prompt.index("[from alice]"))
         self.assertEqual(body["history"], [])  # recalled text is never passed off as history
         # What ChatMemory stored for that turn is the raw user text: the recall block never snowballs.
         self.assertEqual(self.hot("ctx-a"), [ASK, self.reply_text(2)])
@@ -795,8 +796,8 @@ class PortScenarioCase(RealRedisCase):
         self.assertIn(f"> {FACT}", same["prompt"])
         for leaked in ("alice secret", "office wide"):
             self.assertNotIn(leaked, same["prompt"])
-        stateless = self.turn(ASK)  # no context: no recall at all
-        self.assertEqual(stateless["prompt"], f"[message from alice] {ASK}")
+        office = self.turn(ASK)  # the default office context: nothing indexed there, so no recall of ctx-a's fact
+        self.assertEqual(office["prompt"], f"[from alice] {ASK}")
 
     def scenario_a_missing_or_slow_daemon_never_blocks_a_turn(self):
         self.start_daemon()
@@ -808,7 +809,7 @@ class PortScenarioCase(RealRedisCase):
         body = self.turn(ASK, "ctx-a")
         self.assertLess(time.monotonic() - began, 5)
         self.assertNotIn("Recalled memory", body["prompt"])
-        self.assertEqual(body["prompt"], f"[message from alice] {ASK}")
+        self.assertEqual(body["prompt"], f"[from alice] {ASK}")
         self.assertEqual(self.hot("ctx-a"), [ASK, self.reply_text(2)])  # and it was delivered and committed
         with patch.dict(os.environ, {"H_MESH_PORT_MEMORY_RECALL": "0"}):
             self.start_daemon_again()
@@ -875,7 +876,7 @@ class PortScenarioCase(RealRedisCase):
             self.turn("filler question number 8", "ctx-a")
         self.assertEqual(len(self.hot("ctx-a")), 16)
         with patch.dict(os.environ, {"HEADLESS_ROLLOVER_TOKENS": "1"}):
-            self.turn("stateless filler")  # no context: no trim, no queue entry
+            self.turn("office filler")  # the office context's own turn: ctx-a is left alone
         self.assertEqual(len(self.hot("ctx-a")), 16)
 
 
@@ -926,10 +927,10 @@ class HeadlessScenarios(PortScenarioCase):
         calls = fake_h_agent.calls(self.bin)
         self.assertEqual(len(calls), before + 1)
         stdin = calls[-1]["stdin"]
-        return json.loads(stdin) if context is not None else {"prompt": stdin, "history": []}
+        return json.loads(stdin)
 
-    def test_commits_enqueue_and_stateless_turns_do_not(self):
-        self.scenario_commits_enqueue_and_stateless_turns_do_not()
+    def test_commits_enqueue_and_a_contextless_turn_uses_the_office_context(self):
+        self.scenario_commits_enqueue_and_a_contextless_turn_uses_the_office_context()
 
     def test_switched_off_memory_enqueues_nothing(self):
         self.scenario_switched_off_or_a_failed_run_enqueues_nothing()
@@ -1010,10 +1011,10 @@ class OpenShellScenarios(PortScenarioCase):
         deliver_openshell(self.r, pod=self.pod, tenant=self.tenant, agent="bob", client=self.client)
         runs = [c for c in self.client.exec_sandbox.call_args_list if c.args[1][:2] == ["h-agent", "run"]]
         stdin = runs[-1].kwargs["stdin"].decode("utf-8")
-        return json.loads(stdin) if context is not None else {"prompt": stdin, "history": []}
+        return json.loads(stdin)
 
-    def test_commits_enqueue_and_stateless_turns_do_not(self):
-        self.scenario_commits_enqueue_and_stateless_turns_do_not()
+    def test_commits_enqueue_and_a_contextless_turn_uses_the_office_context(self):
+        self.scenario_commits_enqueue_and_a_contextless_turn_uses_the_office_context()
 
     def test_switched_off_memory_enqueues_nothing(self):
         self.scenario_switched_off_or_a_failed_run_enqueues_nothing()

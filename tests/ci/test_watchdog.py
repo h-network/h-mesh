@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 import uuid
 from collections import defaultdict
@@ -1002,6 +1003,74 @@ class WatchdogTests(_IsolatedWatchdogCase):
         self.assertIsNone(alert["no_output_s"])
         self.assertTrue(alert["window_missing"])
 
+    def _alerts(self, r):
+        return [json.loads(fields["alert"]) for _, fields in r.streams.get(prefix(POD, TENANT, resource="alerts"), [])]
+
+    def _port_agent(self, r, name, port_type, *, state="idle", last_activity="2026-08-09T13:51:00Z", started="2026-08-09T13:46:00Z"):
+        r.hashes[prefix(POD, TENANT, resource="registry")][name] = port_type
+        _doing_agent(r, name, started=started)
+        presence = {"state": state}
+        if last_activity is not None:
+            presence["last_activity"] = last_activity
+        r.hashes[_key(name, "presence")] = presence
+
+    def test_a_headless_or_openshell_stall_is_judged_by_presence_with_no_window_fields(self):
+        for port_type in ("headless", "openshell"):
+            with self.subTest(port_type=port_type):
+                r = RealTestRedis(agents=("architect",))
+                self._port_agent(r, "research", port_type)
+                self._set(service, "run_tmux", _quiet_windows())
+
+                _watchdog(r).poll(now=NOW)
+
+                (alert,) = self._alerts(r)
+                alert.pop("alert_id")
+                self.assertEqual(alert, {
+                    "v": 1, "ts": "2026-08-09T14:00:00.000Z", "kind": "stalled", "writer": "watchdog",
+                    "agent": "research", "ticket": "review the auth change", "doing_age_s": 840,
+                    "no_activity_s": 540, "no_output_s": None, "unchecked": [],
+                })
+                self.assertNotIn("window_missing", alert)
+
+    def test_a_headless_stall_needs_old_activity_and_a_non_working_state(self):
+        for label, kwargs in (
+            ("working", {"state": "working"}),
+            ("recent activity", {"last_activity": "2026-08-09T13:58:00Z"}),
+            ("young ticket", {"started": "2026-08-09T13:58:00Z"}),
+        ):
+            with self.subTest(label):
+                r = RealTestRedis(agents=("architect",))
+                self._port_agent(r, "research", "headless", **kwargs)
+                self._set(service, "run_tmux", _quiet_windows())
+
+                _watchdog(r).poll(now=NOW)
+
+                self.assertEqual(self._alerts(r), [])
+
+    def test_a_headless_stall_with_unreadable_presence_is_reported_as_unchecked(self):
+        r = RealTestRedis(agents=("architect",))
+        self._port_agent(r, "research", "headless", state="unknown", last_activity=None)
+        self._set(service, "run_tmux", _quiet_windows())
+
+        _watchdog(r).poll(now=NOW)
+
+        (alert,) = self._alerts(r)
+        self.assertEqual((alert["agent"], alert["no_activity_s"], alert["no_output_s"], alert["unchecked"]), ("research", None, None, ["activity"]))
+        self.assertNotIn("window_missing", alert)
+
+    def test_a_tmux_stall_keeps_its_window_rule_next_to_a_headless_one(self):
+        r = RealTestRedis()
+        _stalled_agent(r)  # tmux sme-2: silent window
+        self._port_agent(r, "research", "headless")
+        self._set(service, "run_tmux", lambda *args, socket=None: (0, "architect\t1786283999\nsme-2\t1786283580", ""))
+
+        _watchdog(r).poll(now=NOW)
+
+        by_agent = {alert["agent"]: alert for alert in self._alerts(r)}
+        self.assertEqual(set(by_agent), {"sme-2", "research"})
+        self.assertEqual(by_agent["sme-2"]["no_output_s"], 420)
+        self.assertIsNone(by_agent["research"]["no_output_s"])
+
     # -- blocked ------------------------------------------------------------
 
     def test_blocked_alert_reads_router_verdict_without_scraping(self):
@@ -1257,7 +1326,7 @@ class WatchdogTests(_IsolatedWatchdogCase):
         no_lead = [e for e in events if e.get("event") == "lead_alert_no_lead"]
         self.assertEqual(len(no_lead), 1)
         self.assertEqual(no_lead[0]["destination"], "api")
-        self.assertIn("port_type is not tmux", no_lead[0]["reason"])
+        self.assertIn("port_type is not a colleague type", no_lead[0]["reason"])
         _assert_admission_only_evidence(self, _watchdog_records(out, destination="api"))
 
     def test_lead_window_missing_dead_letters_with_a_real_record_not_replayed(self):
@@ -1893,6 +1962,62 @@ class WatchdogTests(_IsolatedWatchdogCase):
         watchdog.poll(now=NOW)
         self.assertEqual(r.hashes[_key("sme-2", "unreplied.alerted")], {})
 
+    def test_a_headless_or_openshell_lead_is_admitted_and_its_port_is_started(self):
+        for port_type in ("headless", "openshell"):
+            with self.subTest(port_type=port_type):
+                r = RealTestRedis(agents=("sme-2",))
+                r.hashes[prefix(POD, TENANT, resource="registry")]["boss"] = port_type
+                _doing_agent(r)
+                _lead(r, name="boss")
+                self._set(service, "run_tmux", _quiet_windows())
+                self._set(service, "deliver_tmux", _no_kick())
+                started = []
+                self._set(service.Watchdog, "_kick_port", lambda self_, agent, kind: started.append((agent, kind)))
+
+                out = _capture(lambda: _watchdog(r).poll(now=NOW))
+
+                envelopes = [parse(raw) for raw in r.lists[_key("boss", "ingress")]]
+                self.assertEqual(len(envelopes), 1)
+                self.assertEqual((envelopes[0]["l2"]["source"], envelopes[0]["kind"]), ("watchdog", "Message"))
+                self.assertIn("[alert from watchdog]", envelopes[0]["payload"]["text"])
+                self.assertEqual(started, [("boss", port_type)])
+                _assert_admission_only_evidence(self, _watchdog_records(out, destination="boss"))
+
+    def test_the_lead_port_kick_runs_the_leads_own_port_module_and_never_waits_for_it(self):
+        r = RealTestRedis()
+        calls = []
+
+        class Child:
+            def wait(self):
+                calls.append("waited")
+
+        def popen(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return Child()
+
+        with patch.object(service.subprocess, "Popen", popen):
+            _watchdog(r)._kick_port("boss", "headless")
+            deadline = time.time() + 5
+            while "waited" not in calls and time.time() < deadline:
+                time.sleep(0.01)
+        argv, kwargs = calls[0]
+        self.assertEqual(argv, [sys.executable, "-m", "modules.headless.port", "boss"])
+        self.assertEqual((kwargs["env"]["POD"], kwargs["env"]["TENANT"]), (POD, TENANT))
+        self.assertIn("waited", calls)  # reaped by a thread, never by the poll
+
+    def test_a_tmux_lead_still_gets_the_in_process_paste_and_no_port_process(self):
+        r = RealTestRedis()
+        _doing_agent(r)
+        _lead(r)
+        self._set(service, "run_tmux", _quiet_windows())
+        kicks, fake = _kicks()
+        self._set(service, "deliver_tmux", fake)
+        self._set(service.Watchdog, "_kick_port", lambda *a: self.fail("a tmux lead is pasted, not started"))
+
+        _watchdog(r).poll(now=NOW)
+
+        self.assertEqual(kicks, ["architect"])
+
     def test_unreplied_duration_does_nothing_without_a_configured_lead(self):
         r = RealTestRedis()
         _unreplied_agent(r)
@@ -1910,7 +2035,8 @@ class WatchdogTests(_IsolatedWatchdogCase):
         r.hashes[registry]["sandbox"] = "openshell"
         _lead(r)
         # Seed a stale doing ticket + blocked marker on the headless agent to prove
-        # pane/board checks stay strictly scoped to TUI_PORT_TYPES.
+        # pane/board checks (blocked, doing/todo/hold duration, ack loop) stay scoped to TUI_PORT_TYPES. Only
+        # the stall check looks at every colleague (see the stalled alert below).
         r.lists[_key("research", "tasks.doing")].append(json.dumps({
             "id": "t1", "title": "Should be ignored",
             "started_ts": "2026-08-09T12:00:00Z",
@@ -1927,8 +2053,11 @@ class WatchdogTests(_IsolatedWatchdogCase):
 
         watchdog.poll(now=NOW)
 
-        # No stalled/window_missing/blocked alerts on the alerts stream for headless/openshell.
-        self.assertEqual(r.streams.get(prefix(POD, TENANT, resource="alerts"), []), [])
+        # No blocked or window_missing alert for headless/openshell; the stale ticket on a headless colleague with
+        # no readable presence IS a stalled alert, with no window fields.
+        alerts = [json.loads(fields["alert"]) for _, fields in r.streams.get(prefix(POD, TENANT, resource="alerts"), [])]
+        self.assertEqual([(a["kind"], a["agent"], a["no_output_s"], "window_missing" in a) for a in alerts],
+                         [("stalled", "research", None, False)])
         # Unreplied client traffic to headless DOES still notify the lead.
         texts = [parse(raw)["payload"]["text"] for raw in r.lists[_key("architect", "ingress")]]
         self.assertEqual(texts, [

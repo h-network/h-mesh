@@ -45,9 +45,16 @@ drained through `core.channels.receive`. Hire with `office hire --headless`.
 
 ## Memory
 
-A `Message` without `context` is a genuine one-off: plain-text stdin, no memory
-read or write. With `context` (validated before anything runs; invalid ->
-dead letter), the port reads `ChatMemory.read_turns`, sends them as strict
+A `Message` that names no `context` runs in the agent's default rolling
+**`"office"` context**: the same memory handling as an explicit one (hot turns,
+vector recall, opt-in rollover), so the agent keeps one continuing conversation
+with whoever writes to it (colleagues, the lead, the watchdog, a client that sets
+no context). Only an envelope with no usable `stream_id` (nothing to key the
+exchange's dedup on) runs as plain-text stdin with no memory. An explicit
+`context` (validated before anything runs; invalid -> dead letter) stays a
+separate context, never mixed with `office` (a client that names `"office"`
+itself joins the default one). The prompt is `[from <source>] <text>`. The port
+reads `ChatMemory.read_turns`, sends them as strict
 user/assistant pairs with `--input-format json` (no `ts`, `completed_at` in UTC,
 orphan turns dropped), and after a run that exits 0 with `status: completed`
 and a string `response` commits the raw `(text, response)` with
@@ -56,9 +63,14 @@ and a string `response` commits the raw `(text, response)` with
 dead-letters the envelope. `--session` is never used. `ListContexts` replies
 with the agent's live contexts.
 
+A message whose source is `watchdog` (an escalation to a headless lead) runs a turn
+exactly like any other, is remembered, and gets **no reply** (`watchdog_alert_handled`
+is logged instead): `watchdog` is not an enrolled mailbox, so a reply would only
+dead-letter.
+
 ### Long-term memory (vector memory)
 
-For a `context` turn the port also uses the office's shared memory indexer
+For a turn in a context (including the default `office` one) the port also uses the office's shared memory indexer
 (`services/memory_indexer.py`, see `lib/port_memory.py`), best effort and
 silent when it is not running (`H_MESH_MEMORY_ENABLED=0`, no Vector Sets, or
 no daemon):
@@ -72,8 +84,8 @@ no daemon):
   block never snowballs. `H_MESH_PORT_MEMORY_RECALL=0` turns recall off alone.
 - **Index, after the commit**: the committed `(text, response)` is queued on
   `mem.queue` (`source_id` = `s<stream_id>`, so a redelivery is a no-op) only when
-  the commit was new and the job is one the indexer can index. A stateless turn
-  queues nothing.
+  the commit was new and the job is one the indexer can index. A turn with no usable
+  `stream_id` (no context) queues nothing.
 - **Opt-in rollover**: with `HEADLESS_ROLLOVER_TOKENS=N` the hot buffer is
   trimmed to the newest 2 exchanges once a run reports `context_tokens >= N`;
   `HEADLESS_ROLLOVER_BYTES=N` does the same for `history_bytes_included`

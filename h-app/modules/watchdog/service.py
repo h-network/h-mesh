@@ -2,6 +2,8 @@
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -432,8 +434,19 @@ class Watchdog:
             return result
         return None
 
+    def _port_type_of(self, agent: str) -> str:
+        """The agent's port type for the stall check; anything unreadable counts as `tmux` (the original rule)."""
+        try:
+            return port_type(self.r, pod=self.pod, tenant=self.tenant, agent=agent) or "tmux"
+        except Exception:
+            return "tmux"
+
     def _check_stalls(self, agents: list[str], windows: dict[str, int], now: datetime) -> None:
-        """Report an old, non-working, silent-window ticket as `stalled`.
+        """Report an old, non-working, silent ticket as `stalled`; `agents` are colleagues of any port type.
+
+        A `tmux` agent is judged by its window's silence as before. A `headless` / `openshell` one has no
+        window: it is judged by `doing_age_s` and presence alone (see the port-type branch below), reports
+        `no_output_s: null` and never `window_missing`.
 
         ⚠ This three-signal check cannot tell "genuinely stuck" from "idle
         because it's waiting on a reply" -- an agent that asked the lead a
@@ -484,15 +497,26 @@ class Watchdog:
             else:
                 no_activity = max(0, int((now - last_activity).total_seconds()))
 
-            window_activity = windows.get(agent)
-            if window_activity is None:
+            if self._port_type_of(agent) != "tmux":
+                # A headless or openshell colleague has no terminal window, so there is no window-silence
+                # signal: `no_output_s` is null and `window_missing` is never set. What it has is presence
+                # (its port writes `working` / `idle` and `last_activity` around every run): an `idle`
+                # agent whose last activity is at least `silence_seconds` old, or one with no readable
+                # activity at all (`unchecked: ["activity"]`), is the same "old ticket, nothing happening".
                 no_output = None
-                window_missing = True
-            else:
-                no_output = max(0, int(now_s - window_activity))
                 window_missing = False
-                if no_output < self.silence_seconds:
+                if no_activity is not None and no_activity < self.silence_seconds:
                     continue
+            else:
+                window_activity = windows.get(agent)
+                if window_activity is None:
+                    no_output = None
+                    window_missing = True
+                else:
+                    no_output = max(0, int(now_s - window_activity))
+                    window_missing = False
+                    if no_output < self.silence_seconds:
+                        continue
 
             ticket_id = ticket.get("id")
             if not isinstance(ticket_id, str) or not ticket_id:
@@ -575,7 +599,7 @@ class Watchdog:
             "lead_alert_no_lead", "no_lead", "lead {lead!r} is not a registered agent",
         ),
         "no_lead_wrong_port_type": (
-            "lead_alert_no_lead", "no_lead", "lead {lead!r} port_type is not tmux",
+            "lead_alert_no_lead", "no_lead", "lead {lead!r} port_type is not a colleague type (tmux, headless or openshell)",
         ),
         "unknown": (
             "lead_alert_unknown", "unknown",
@@ -641,7 +665,9 @@ class Watchdog:
         )
 
     def _notify_lead(self, lead: str, text: str) -> None:
-        """Paste one message directly into the lead's pane.
+        """Deliver one message directly to the lead: a paste into a `tmux` lead's pane, or a started port process
+        (`_kick_port`) for a `headless` / `openshell` lead, whose port runs it as a turn that is never answered.
+        Everything below describes the `tmux` paste unless it says otherwise.
 
         ⚠ This is the one place the watchdog addresses a participant instead of
         the alerts stream. `core.channels.send` cannot be reused as-is: it
@@ -713,7 +739,8 @@ class Watchdog:
         if not is_member(self.r, pod=self.pod, tenant=self.tenant, agent=lead):
             self._log_lead_alert("no_lead_unregistered", lead, envelope["stream_id"])
             return
-        if port_type(self.r, pod=self.pod, tenant=self.tenant, agent=lead) not in TUI_PORT_TYPES:
+        lead_type = port_type(self.r, pod=self.pod, tenant=self.tenant, agent=lead)
+        if lead_type not in COLLEAGUE_PORT_TYPES:
             self._log_lead_alert("no_lead_wrong_port_type", lead, envelope["stream_id"])
             return
         try:
@@ -764,12 +791,34 @@ class Watchdog:
         # exception.
         self._log_lead_alert("admitted", lead, envelope["stream_id"])
         try:
-            deliver_tmux(
-                self.r, self.pod, self.tenant, lead,
-                session_name=self.session_name, socket=self.socket,
-            )
+            if lead_type in TUI_PORT_TYPES:
+                deliver_tmux(
+                    self.r, self.pod, self.tenant, lead,
+                    session_name=self.session_name, socket=self.socket,
+                )
+            else:
+                self._kick_port(lead, lead_type)
         except Exception as exc:
             self._error("lead_alert_kick", exc)
+
+    def _kick_port(self, agent: str, port_type_name: str) -> None:
+        """Start the lead's own port process (`modules.<port_type>.port <agent>`), the way the switch's kick does.
+
+        A headless or openshell lead takes the alert as a real turn, which can run for minutes, so it is NEVER
+        run in this process (unlike `deliver_tmux`, a paste): the child drains the lead's ingress itself, under
+        its delivery lock, and a thread reaps it. The child inherits this process's environment (Redis URL,
+        provider and profile roots) with the pod and tenant stated explicitly, and its structured log lines go
+        to the same stdout the watchdog's do. Nothing is awaited: the alert is already durably admitted, and a
+        child that fails leaves it queued for the next kick or the switch's ingress recovery.
+        """
+        env = dict(os.environ)
+        env.update({"POD": self.pod, "TENANT": self.tenant})
+        proc = subprocess.Popen(
+            [sys.executable, "-m", f"modules.{port_type_name}.port", agent],
+            env=env,
+            stdin=subprocess.DEVNULL,
+        )
+        threading.Thread(target=proc.wait, name=f"lead-alert-{agent}", daemon=True).start()
 
     def _check_doing_duration(self, agents: list[str], now: datetime) -> None:
         """Tell the lead directly when a ticket has sat in `doing` too long.
@@ -1169,7 +1218,7 @@ class Watchdog:
             self._error("window_activity", exc)
             windows = {}
         try:
-            self._check_stalls(agents, windows, now)
+            self._check_stalls(colleagues, windows, now)
         except Exception as exc:
             self._error("stalls", exc)
         try:
