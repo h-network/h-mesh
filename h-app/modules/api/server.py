@@ -554,7 +554,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages/stream"',
         },
         "/agents/{agent}": {
-            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, any separate unverified-delivery marker, optional interactive tmux `context` telemetry (`{session_id, context_tokens, estimated, observed_at, step_index?}` or null) for an agent, and `events_cursor` (the newest `/events/stream` id read before the snapshot; null if empty or unreadable: omit `after`, never send it blank). DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
+            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, `lead` (boolean: true only when this agent is the office lead, an enrolled colleague), any separate unverified-delivery marker, optional interactive tmux `context` telemetry (`{session_id, context_tokens, estimated, observed_at, step_index?}` or null) for an agent, and `events_cursor` (the newest `/events/stream` id read before the snapshot; null if empty or unreadable: omit `after`, never send it blank). DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
@@ -1744,22 +1744,24 @@ def create_app(
         except Exception:
             return False
 
-    def _office_lead() -> str | None:
-        """The office lead's name, or None.
+    def _stored_lead() -> str | None:
+        """The name in the office's `lead` key, or None for a missing, non-UTF-8, malformed or reserved value
+        (`api`, `host`, `relay`), a WRONGTYPE key or a Redis error: one bad key never fails `/agents`.
 
-        Only an enrolled colleague can be the lead: a missing, non-UTF-8, malformed or stale (not in the
-        registry, or a non-colleague participant such as `api` or `host`) value, a WRONGTYPE key or a Redis
-        error all read as None, so one bad key never fails `/agents`.
-        """
+        Whether that name IS the lead is decided by the caller from the `port_type` it already read for its own
+        response (`_is_lead`), so a response never contradicts itself when the registry changes mid-read."""
         try:
             name = _clean_text(client.get(prefix(settings.pod, settings.tenant, resource="lead")))
             if not name:
                 return None
             name = validate_segment(name)
-            kind = _clean_text(client.hget(prefix(settings.pod, settings.tenant, resource="registry"), name))
-            return name if kind in COLLEAGUE_PORT_TYPES else None
         except Exception:
             return None
+        return None if name in FIXED_PARTICIPANTS else name
+
+    def _is_lead(name: str, kind: str | None, stored: str | None) -> bool:
+        """Only an enrolled colleague (`tmux`, `headless`, `openshell`) can be the lead, whatever the registry says about a fixed participant."""
+        return stored is not None and name == stored and kind in COLLEAGUE_PORT_TYPES and name not in FIXED_PARTICIPANTS
 
     def _provider_models() -> dict[str, str]:
         """Provider NAME -> its non-secret model name. Addresses and tokens are never read out of here."""
@@ -1796,7 +1798,7 @@ def create_app(
         # One unreadable registry entry is left out; it never fails the roster.
         names = sorted({name for name in map(_clean_text, client.hkeys(registry_key)) if name})
         provider_models = _provider_models()
-        lead = _office_lead()
+        stored_lead = _stored_lead()
         accounts: dict[str, list[str]] = {}  # per CLI, read once for the whole roster
         details = []
         for name in names:
@@ -1810,7 +1812,7 @@ def create_app(
             details.append({
                 "agent": name,
                 "port_type": kind,
-                "lead": name == lead,
+                "lead": _is_lead(name, kind, stored_lead),
                 # The provider's NAME only: its address and token never leave the host.
                 "cli": cli,
                 "provider": provider,
@@ -1831,6 +1833,8 @@ def create_app(
                     if kind == "tmux" else None
                 ),
             })
+        # From the very rows above: the top-level name exists in `agents` and is the one row marked `lead`.
+        lead = next((item["agent"] for item in details if item["lead"]), None)
         return {"agents": names, "lead": lead, "agent_details": details, "events_cursor": events_cursor}
 
     def _hire_error(detail: str) -> HTTPException:
@@ -2469,7 +2473,8 @@ def create_app(
                 "since": _decode(raw_blocked.get(b"since") or raw_blocked.get("since")) or "",
                 "stream_id": _decode(raw_blocked.get(b"stream_id") or raw_blocked.get("stream_id")) or "",
             }
-        agent_port_type = port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent)
+        # Cleaned like the roster's `port_type`: non-UTF-8 registry bytes read as None, never an error.
+        agent_port_type = _clean_text(client.hget(prefix(settings.pod, settings.tenant, resource="registry"), agent))
         # Written by the switch's stall monitor (core/ingress_health.py); absent
         # means draining or empty. A read failure must not fail the whole status.
         ingress_stalled = None
@@ -2497,7 +2502,7 @@ def create_app(
             "paused": _paused(agent),
             "delivery_unverified": delivery_unverified,
             "ingress_stalled": ingress_stalled,
-            "lead": _office_lead() == agent,
+            "lead": _is_lead(agent, agent_port_type, _stored_lead()),
             "context": (
                 read_agent_context(client, settings.pod, settings.tenant, agent)
                 if agent_port_type == "tmux" else None
