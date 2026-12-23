@@ -857,7 +857,23 @@ def _build_hui_env_with_identities(
         raise HuiLaunchConfigError("API_URL must be a valid single-line URL")
     if isinstance(raw_legacy_api_url, str) and _has_control_or_newline(raw_legacy_api_url):
         raise HuiLaunchConfigError("H_MESH_API_URL must be a valid single-line URL")
-    backend_url, is_https = validate_backend_url(derive_api_url(env))
+
+    raw_internal_port = env.get("API_INTERNAL_HTTP_PORT")
+    if (
+        raw_internal_port is not None
+        and raw_internal_port != ""
+        and not (isinstance(raw_legacy_api_url, str) and raw_legacy_api_url.strip())
+    ):
+        from services.web_hui import WebHuiConfigError, _parse_optional_internal_http_port
+
+        try:
+            internal_port = _parse_optional_internal_http_port(env)
+        except WebHuiConfigError as exc:
+            raise HuiLaunchConfigError(str(exc)) from None
+        candidate_backend_url = f"http://127.0.0.1:{internal_port}"
+    else:
+        candidate_backend_url = derive_api_url(env)
+    backend_url, is_https = validate_backend_url(candidate_backend_url)
 
     raw_api_token = env.get("API_TOKEN")
     raw_legacy_token = env.get("H_MESH_API_TOKEN")

@@ -61,7 +61,7 @@ itself at import from the same variable.
 
 | file | service |
 |---|---|
-| `api.py` | Loads API settings and runs the module's FastAPI application with uvicorn. With TLS it also prints the bound origin and the leaf certificate's `cert_sha256` (public values only) and serves the certificate from a private `0600` snapshot (so the pinned hash is the served certificate; an unusable `API_TLS_CERT` makes it exit 1 instead of serving unpinned) and the local `0600` `api-pair.sock` control socket for device pairing (see `docs/pairing.md`), removing it on shutdown. |
+| `api.py` | Loads API settings and runs the module's FastAPI application with uvicorn. With TLS it also prints the bound origin and the leaf certificate's `cert_sha256` (public values only) and serves the certificate from a private `0600` snapshot (so the pinned hash is the served certificate; an unusable `API_TLS_CERT` makes it exit 1 instead of serving unpinned) and the local `0600` `api-pair.sock` control socket for device pairing (see `docs/pairing.md`), removing it on shutdown. When optional `API_INTERNAL_HTTP_PORT` is set (`1-65535`, distinct from `API_PORT` and `H_UI_WEB_BIND`), runs a second loopback-only (`127.0.0.1` only) plain-HTTP listener serving the same app and auth with `/api/v1/pair` strictly disabled (`503 pairing_unavailable`) and coordinated SIGTERM/SIGINT shutdown. |
 | `pair_cli.py` | Host-side `h-mesh pair` (`h-mesh-pair`) operator CLI for QR device pairing: talks to `$H_MESH_RUN_DIR/api-pair.sock` via `PairingControlClient` to issue 120 s invitations (rendering QR via `qrencode -t ANSIUTF8` on stdin with manual-entry fallback), list `--devices`, and `--revoke <device_id>` (see `docs/pairing.md`). |
 | `tmux_reconciler.py` | Loads tmux configuration and runs `TmuxReconciler.run_forever()`. |
 | `telegram_bot.py` | `clients.telegram.bot.TelegramBot` classic polling client (`TELEGRAM_MODE=classic`/unset) |
@@ -172,11 +172,17 @@ itself at import from the same variable.
   package, or an absolute, printable, symlink-free `H_UI_PATH` checkout
   containing `h_ui/surfaces/web/__main__.py`):
   - `H_UI_WEB_BIND`: loopback-only `<host>:<port>` (`127.0.0.1`, `localhost`,
-    or `[::1]`, port `1-65535`, default `127.0.0.1:8787`).
+    or `[::1]`, port `1-65535`, default `127.0.0.1:8787`; port must differ from
+    `BACKEND_URL` port).
   - `BACKEND_URL`: literal loopback `http://` only (`http://127.0.0.1:<port>`,
     `http://localhost:<port>`, `http://[::1]:<port>`, port `1-65535`, no
-    credentials, query, fragment, or path; derived from `API_URL` /
-    `H_MESH_API_URL` / `API_HOST` / `API_BIND` + `API_PORT`).
+    credentials, query, fragment, or path). Precedence: explicit
+    `WEB_BACKEND_URL` > `H_MESH_API_URL` > `API_INTERNAL_HTTP_PORT`
+    (`http://127.0.0.1:<port>`, preferred over TLS `API_URL` for both
+    `web_hui` and `telegram_hui` with no `BACKEND_CA_FILE` needed) > `API_URL`
+    > `API_HOST`/`API_BIND` + `API_PORT`. Fails closed with exit `2` if the
+    resolved URL is `https://` without `API_INTERNAL_HTTP_PORT` or an explicit
+    loopback `http://` override, or if its port collides with `H_UI_WEB_BIND`.
   - `BACKEND_TOKEN`: validated `API_TOKEN` / `H_MESH_API_TOKEN` (non-empty
     ASCII without whitespace or control chars; never printed/logged).
   - `H_UI_WEB_LAUNCH_TOKEN`: fresh per-launch `secrets.token_urlsafe(32)`
@@ -186,28 +192,49 @@ itself at import from the same variable.
   - Optional `H_UI_WEB_OFFICE_LEAD`: fallback only, validated
     `^[a-z0-9][a-z0-9-]{0,62}$` not all digits; omitted when unset.
   - Minimal `PATH`, `HOME`, `LANG` passthrough.
-- **Readiness handshake & `0600` launch link:** the supervisor spawns the child
-  with `stdin=DEVNULL` and waits up to 30 s for exact `READY\n` on stdout
-  (terminating the child and exiting non-zero on early exit, non-`READY`
-  output, or timeout). Only after `READY\n` does it atomically publish
+- **Readiness handshake, 120 s launch-link lifetime & restart semantics:** the
+  supervisor spawns the child with `stdin=DEVNULL` and waits up to 30 s for
+  exact `READY\n` on stdout (terminating the child and exiting non-zero on
+  early exit, non-`READY` output, or timeout; child exit `2` exits `2` cleanly
+  without respawning, child exit `1` exits `1` cleanly without auto-changing
+  ports). Strictly after `READY\n`, it atomically publishes
   `http://<bind>/#launch=<launch_token>` to `<run_dir>/web-hui.link` (mode
   `0600`, temp file + `O_NOFOLLOW` + `os.replace` inside a caller-owned `0700`
-  run dir; never written to logs). On `SIGTERM`/`SIGINT` or child exit, the
-  supervisor removes only its owned link file (verified by `(st_dev, st_ino)`),
-  forwards `SIGTERM` (escalating to `SIGKILL` after 10 s), and reaps cleanly.
+  run dir; never written to logs). The launch token is single-use and valid for
+  **120 s** after `READY\n`: the supervisor removes `web-hui.link`
+  automatically after 120 s, and `h-mesh web --link` also checks file `mtime`
+  so it never hands out a dead >120 s link. The running `web_hui` gateway
+  continues serving open browser sessions indefinitely even after the 120 s
+  link expires; running `h-mesh web --reissue` (or restarting `web_hui`)
+  SIGTERMs the gateway and starts a fresh process with a new 120 s launch link,
+  which ends existing browser sessions. On `SIGTERM`/`SIGINT` or child exit,
+  the supervisor removes only its owned link file (verified by `(st_dev,
+  st_ino)`), forwards `SIGTERM` (escalating to `SIGKILL` after 10 s), and reaps
+  cleanly.
+- **Dual TLS + loopback HTTP API listener (`API_INTERNAL_HTTP_PORT`):** when
+  an office serves public HTTPS/TLS (for QR device pairing and native clients),
+  set `API_INTERNAL_HTTP_PORT=<port>` (`1-65535`, distinct from `API_PORT` and
+  `H_UI_WEB_BIND`) so `services.api` runs a second loopback-only
+  (`127.0.0.1` only, never externally published) plain-HTTP listener alongside
+  the primary listener, serving the same FastAPI app and auth while keeping
+  `POST /api/v1/pair` strictly HTTPS-only (`503 pairing_unavailable` on the
+  internal HTTP listener). Both `services.web_hui` and `services.telegram_hui`
+  automatically prefer `http://127.0.0.1:<API_INTERNAL_HTTP_PORT>` over a TLS
+  `API_URL` (no `BACKEND_CA_FILE` needed on the loopback hop).
 - **Operator CLI (`h-mesh web` / `h-mesh-web`):** operator-only (refused with
   exit `2` on `h-mesh-agent web`):
   - `h-mesh web --link [--tenant T] [--json]` reads `<run_dir>/web-hui.link`
     via a component-by-component no-follow walk (`O_NOFOLLOW | O_NONBLOCK`,
-    regular file, UID match, mode `0600`, strict link validation). Human output
-    refuses non-TTY stdout so launch tokens cannot leak into redirected logs;
-    pass `--json` explicitly for automation.
+    regular file, UID match, mode `0600`, `mtime` within 120 s, strict link
+    validation). Human output refuses non-TTY stdout so launch tokens cannot
+    leak into redirected logs; pass `--json` explicitly for automation.
   - `h-mesh web --reissue [--tenant T] [--pod P] [--venv V] [--json]` cleanly
-    restarts `web_hui` via `services.daemons`, waits for a fresh link with a
-    distinct token, and prints it under the same TTY/`--json` guard.
+    restarts `web_hui` via `services.daemons` (ending existing browser
+    sessions), waits for a fresh 120 s link with a distinct token, and prints
+    it under the same TTY/`--json` guard.
 - **Preservation across `setup.sh` reruns:** `setup.sh` preserves validated
-  `WEB_MODE`, `H_UI_WEB_BIND`, `H_UI_PATH`, and `H_UI_WEB_OFFICE_LEAD` across
-  tenant-env rewrites via `python -m services.web_hui --filter-optional-env
-  --tenant <tenant>` (dropping invalid values with a warning). For mounting a
-  local `h-ui` checkout into a container via `H_UI_PATH`, see
-  [`docs/container.md`](../../docs/container.md).
+  `WEB_MODE`, `H_UI_WEB_BIND`, `H_UI_PATH`, `H_UI_WEB_OFFICE_LEAD`, and
+  `API_INTERNAL_HTTP_PORT` across tenant-env rewrites via `python -m
+  services.web_hui --filter-optional-env --tenant <tenant>` (dropping invalid
+  values with a warning). For mounting a local `h-ui` checkout into a container
+  via `H_UI_PATH`, see [`docs/container.md`](../../docs/container.md).

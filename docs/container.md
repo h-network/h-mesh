@@ -132,6 +132,9 @@ The stock container image intentionally does **not** bake `h-ui` into the image.
    WEB_MODE=hui
    H_UI_PATH=/opt/h-ui
    H_UI_WEB_BIND=127.0.0.1:8787
+   # If the container API uses HTTPS/TLS (for QR device pairing), also add a
+   # private loopback-only plain-HTTP port for h-ui web/telegram (never published):
+   # API_INTERNAL_HTTP_PORT=8082
    # Optional fallback lead name (validated ^[a-z0-9][a-z0-9-]{0,62}$, not all digits):
    # H_UI_WEB_OFFICE_LEAD=pm
    ```
@@ -144,7 +147,7 @@ The stock container image intentionally does **not** bake `h-ui` into the image.
      --env-file offices/POD/TENANT/.env up -d
    ```
 
-4. Read or rotate the private `0600` one-time browser launch link from an interactive terminal (or pass `--json` for scripted consumers):
+4. Read or rotate the private `0600` single-use 120 s browser launch link from an interactive terminal (or pass `--json` for scripted consumers). Existing browser sessions keep running indefinitely after the 120 s launch link expires; `--reissue` restarts `web_hui` to mint a fresh 120 s link (ending existing browser sessions):
 
    ```bash
    docker exec -it h-mesh-POD-TENANT h-mesh web --link --tenant TENANT

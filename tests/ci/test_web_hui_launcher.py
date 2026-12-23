@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -24,8 +25,9 @@ if str(H_APP) not in sys.path:
 
 from modules.office import cli as office_cli
 from modules.office import dispatcher
+from services import api as api_svc
 from services import daemons as daemon_svc
-from services import web_cli, web_hui
+from services import telegram_hui, web_cli, web_hui
 
 
 def _make_fake_hui_checkout(root: Path, *, script_body: str | None = None) -> Path:
@@ -105,8 +107,33 @@ class WebHuiValidationAndEnvTests(unittest.TestCase):
         )
         self.assertEqual(
             web_hui.derive_web_backend_url({"API_URL": "http://127.0.0.1:8123", "H_MESH_API_URL": "http://localhost:9999"}),
-            "http://127.0.0.1:8123",
+            "http://localhost:9999",
         )
+        # WEB_BACKEND_URL wins over H_MESH_API_URL and API_INTERNAL_HTTP_PORT;
+        # API_INTERNAL_HTTP_PORT wins over TLS API_URL.
+        self.assertEqual(
+            web_hui.derive_web_backend_url({
+                "WEB_BACKEND_URL": "http://127.0.0.1:8200",
+                "H_MESH_API_URL": "http://localhost:9999",
+                "API_INTERNAL_HTTP_PORT": "8082",
+                "API_URL": "https://127.0.0.1:8080",
+            }),
+            "http://127.0.0.1:8200",
+        )
+        self.assertEqual(
+            web_hui.derive_web_backend_url({
+                "API_INTERNAL_HTTP_PORT": "8082",
+                "API_URL": "https://127.0.0.1:8080",
+                "API_TLS_CERT": "/etc/tls/cert.pem",
+                "API_TLS_KEY": "/etc/tls/key.pem",
+            }),
+            "http://127.0.0.1:8082",
+        )
+        # Explicit https:// without API_INTERNAL_HTTP_PORT / WEB_BACKEND_URL fails closed with clear hint.
+        with self.assertRaises(web_hui.WebHuiConfigError) as https_ctx:
+            web_hui.validate_loopback_backend_url("https://127.0.0.1:8080")
+        self.assertIn("API_INTERNAL_HTTP_PORT", str(https_ctx.exception))
+        self.assertIn("WEB_BACKEND_URL", str(https_ctx.exception))
 
         for bad in (
             "https://127.0.0.1:8080",
@@ -227,6 +254,31 @@ class WebHuiValidationAndEnvTests(unittest.TestCase):
             with self.assertRaises(web_hui.WebHuiConfigError) as ctx:
                 web_hui.build_web_hui_env(bad_token_env, pod="lab", tenant="ops")
             self.assertNotIn("bad secret", str(ctx.exception))
+
+            # H_UI_WEB_BIND port colliding with BACKEND_URL port fails closed.
+            collide_env = dict(host_env, H_UI_WEB_BIND="127.0.0.1:8090", API_PORT="8090")
+            with self.assertRaises(web_hui.WebHuiConfigError) as collide_ctx:
+                web_hui.build_web_hui_env(collide_env, pod="lab", tenant="ops")
+            self.assertIn("must differ", str(collide_ctx.exception))
+
+            # Both web_hui and telegram_hui prefer API_INTERNAL_HTTP_PORT over TLS API_URL (no BACKEND_CA_FILE).
+            tls_plus_internal = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": tmp,
+                "H_MESH_STATE_DIR": f"{tmp}/state",
+                "API_TOKEN": "tok-super-secret-1234",
+                "API_URL": "https://127.0.0.1:8080",
+                "API_PORT": "8080",
+                "API_INTERNAL_HTTP_PORT": "8082",
+                "API_CA_CERT": f"{tmp}/nonexistent-ca.pem",
+                "TELEGRAM_BOT_TOKEN": "123456:abcdef1234567890",
+                "TELEGRAM_CHAT_ID": "987654321",
+            }
+            web_env_int = web_hui.build_web_hui_env(tls_plus_internal, pod="lab", tenant="ops")
+            self.assertEqual(web_env_int["BACKEND_URL"], "http://127.0.0.1:8082")
+            tg_env_int = telegram_hui.build_hui_env(tls_plus_internal, pod="lab", tenant="ops")
+            self.assertEqual(tg_env_int["BACKEND_URL"], "http://127.0.0.1:8082")
+            self.assertNotIn("BACKEND_CA_FILE", tg_env_int)
 
 
 class WebHuiSupervisorLifecycleTests(unittest.TestCase):
@@ -369,6 +421,43 @@ class WebHuiSupervisorLifecycleTests(unittest.TestCase):
             self.assertTrue(link_path.exists())
             self.assertEqual(web_cli.read_link_file_safe(tmp / "run")[2], tok_b)
 
+            # Child exit code 2 (bad config/auth) and 1 (fatal) propagate cleanly without respawning.
+            for expected_rc in (2, 1):
+                exit_checkout = _make_fake_hui_checkout(
+                    tmp / f"exit-{expected_rc}",
+                    script_body=f"import sys\nsys.stdout.write('READY\\n'); sys.stdout.flush()\nsys.exit({expected_rc})\n",
+                )
+                rc_exit = web_hui.run_supervisor(
+                    dict(env, H_UI_PATH=str(exit_checkout)),
+                    pod="lab",
+                    tenant="ops",
+                    ready_timeout=5.0,
+                    install_signals=False,
+                )
+                self.assertEqual(rc_exit, expected_rc)
+
+            # 120 s link TTL auto-removal: link disappears after link_ttl while gateway keeps running.
+            ttl_checkout = _make_fake_hui_checkout(
+                tmp / "ttl",
+                script_body=(
+                    "import sys, time\n"
+                    "sys.stdout.write('READY\\n'); sys.stdout.flush()\n"
+                    "time.sleep(0.5)\n"
+                    "sys.exit(3)\n"
+                ),
+            )
+            ttl_run = tmp / "ttl-run"
+            rc_ttl = web_hui.run_supervisor(
+                dict(env, H_MESH_RUN_DIR=str(ttl_run), H_UI_PATH=str(ttl_checkout)),
+                pod="lab",
+                tenant="ops",
+                ready_timeout=5.0,
+                link_ttl=0.15,
+                install_signals=False,
+            )
+            self.assertEqual(rc_ttl, 3)
+            self.assertFalse((ttl_run / web_hui.LINK_FILENAME).exists())
+
 
 class WebCliAndDaemonWiringTests(unittest.TestCase):
     def test_link_tty_refusal_json_output_and_security_checks(self):
@@ -453,6 +542,18 @@ class WebCliAndDaemonWiringTests(unittest.TestCase):
                 rc_bad = web_cli.run(["--link", "--json"], environ={"H_MESH_RUN_DIR": "~no-such-user-hmesh/run"})
             self.assertEqual(rc_bad, 2)
             self.assertIn("invalid H_MESH_RUN_DIR", err.getvalue())
+
+            # Expired link (>120 s mtime) is refused cleanly by h-mesh web --link.
+            fresh_path, _ = web_hui.write_link_file_atomic(run_dir, expected_link)
+            stale_ts = time.time() - (web_hui.LINK_TTL_SECONDS + 5.0)
+            os.utime(fresh_path, (stale_ts, stale_ts))
+            out_exp, err_exp = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_exp), redirect_stderr(err_exp):
+                rc_exp = web_cli.run(["--link", "--json"], environ=env)
+            self.assertEqual(rc_exp, 1)
+            self.assertEqual(out_exp.getvalue(), "")
+            self.assertIn("expired", err_exp.getvalue().lower())
+            self.assertNotIn(tok, err_exp.getvalue())
 
     def test_reissue_refuses_non_tty_human_and_rotates_token_in_json_mode(self):
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -575,6 +676,126 @@ class WebCliAndDaemonWiringTests(unittest.TestCase):
         self.assertIn("import services.web_cli", ci_yml)
         self.assertIn("import services.web_hui", ci_yml)
         self.assertIn('"h-mesh-web"', ci_yml)
+
+    def test_api_internal_http_port_validation_loopback_bind_and_pair_refusal(self):
+        # 1. Port validation and collision checks.
+        self.assertIsNone(api_svc.validate_internal_http_port(None, api_port=8080))
+        self.assertIsNone(api_svc.validate_internal_http_port("", api_port=8080))
+        self.assertEqual(api_svc.validate_internal_http_port("8082", api_port=8080, web_bind_port=8787), 8082)
+        for bad in ("0", "65536", "08082", "-1", "abc", "8082 ", "8080"):
+            with self.assertRaises(ValueError, msg=bad):
+                api_svc.validate_internal_http_port(bad, api_port=8080, web_bind_port=8787)
+        with self.assertRaises(ValueError):
+            api_svc.validate_internal_http_port("8787", api_port=8080, web_bind_port=8787)
+
+        # 2. _InternalHttpApp refuses /api/v1/pair with 503 pairing_unavailable and forwards other routes.
+        forwarded_paths: list[str] = []
+
+        async def _inner_app(scope, receive, send):
+            forwarded_paths.append(scope["path"])
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+        wrapped = api_svc._InternalHttpApp(_inner_app)
+
+        async def _call(path: str, raw_path: bytes | None = None):
+            events: list[dict] = []
+
+            async def _receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def _send(msg):
+                events.append(msg)
+
+            scope = {"type": "http", "method": "POST", "path": path, "scheme": "http"}
+            if raw_path is not None:
+                scope["raw_path"] = raw_path
+            await wrapped(scope, _receive, _send)
+            return events
+
+        for blocked_path in ("/api/v1/pair", "/api/v1/pair/", "/api/v1/pair/extra", "//api/v1/pair", "/API/V1/PAIR"):
+            events = asyncio.run(_call(blocked_path))
+            self.assertEqual(events[0]["status"], 503, blocked_path)
+            self.assertEqual(json.loads(events[1]["body"].decode()), {"detail": "pairing_unavailable"})
+        self.assertEqual(forwarded_paths, [])
+
+        ok_events = asyncio.run(_call("/agents"))
+        self.assertEqual(ok_events[0]["status"], 200)
+        self.assertEqual(forwarded_paths, ["/agents"])
+
+        # 3. services.api.main binds internal listener strictly to 127.0.0.1 (no TLS, lifespan="off")
+        #    and coordinates dual shutdown via _serve_dual.
+        configs: list[tuple] = []
+
+        class _FakeConfig:
+            def __init__(self, app, **kwargs):
+                self.app = app
+                self.kwargs = kwargs
+                configs.append((app, kwargs))
+
+        class _FakeServer:
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self.should_exit = False
+                self.install_signal_handlers = lambda: None
+                self.served = False
+
+            async def serve(self):
+                self.served = True
+                while not self.should_exit:
+                    await asyncio.sleep(0.01)
+
+        fake_settings = type(
+            "FakeSettings",
+            (),
+            {
+                "api_bind": "0.0.0.0",
+                "api_port": 8080,
+                "api_tls_cert": None,
+                "api_tls_key": None,
+                "tenant": "ops",
+                "validate": lambda self: None,
+            },
+        )()
+        fake_app = type("FakeApp", (), {"state": type("S", (), {"pairing": type("P", (), {"enabled": False})()})()})()
+
+        servers_created: list[_FakeServer] = []
+
+        def _make_server(cfg):
+            srv = _FakeServer(cfg)
+            servers_created.append(srv)
+            return srv
+
+        real_serve_dual = api_svc._serve_dual
+
+        async def _fake_serve_dual(primary, internal):
+            # Trigger coordinated stop from primary finishing.
+            primary.should_exit = True
+            await real_serve_dual(primary, internal)
+
+        with (
+            patch.dict(os.environ, {"API_INTERNAL_HTTP_PORT": "8082", "H_UI_WEB_BIND": "127.0.0.1:8787"}, clear=False),
+            patch("services.api.configure_logging"),
+            patch("services.api.ApiSettings.from_env", return_value=fake_settings),
+            patch("services.api.create_app", return_value=fake_app),
+            patch("services.api.uvicorn.Config", side_effect=_FakeConfig),
+            patch("services.api.uvicorn.Server", side_effect=_make_server),
+            patch("services.api._serve_dual", side_effect=_fake_serve_dual),
+        ):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                api_svc.main()
+
+        self.assertEqual(len(configs), 2)
+        self.assertEqual(configs[0][1]["host"], "0.0.0.0")
+        self.assertEqual(configs[0][1]["port"], 8080)
+        self.assertIsInstance(configs[1][0], api_svc._InternalHttpApp)
+        self.assertEqual(configs[1][1]["host"], "127.0.0.1")
+        self.assertEqual(configs[1][1]["port"], 8082)
+        self.assertEqual(configs[1][1]["lifespan"], "off")
+        self.assertNotIn("ssl_certfile", configs[1][1])
+        self.assertTrue(servers_created[0].served and servers_created[1].served)
+        self.assertTrue(servers_created[1].should_exit)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ from services.tenant_config import tenant_env_path
 TARGET_MODULE = "h_ui.surfaces.web"
 DEFAULT_WEB_BIND = "127.0.0.1:8787"
 LINK_FILENAME = "web-hui.link"
+LINK_TTL_SECONDS = 120.0
 READY_TIMEOUT_SECONDS = 30.0
 CHILD_STOP_TIMEOUT_SECONDS = 10.0
 _READY_LINE = b"READY\n"
@@ -59,6 +60,7 @@ OPTIONAL_WEB_HUI_ENV_KEYS: tuple[str, ...] = (
     "H_UI_WEB_BIND",
     "H_UI_PATH",
     "H_UI_WEB_OFFICE_LEAD",
+    "API_INTERNAL_HTTP_PORT",
 )
 
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -147,16 +149,41 @@ def validate_web_bind(raw: str | None) -> tuple[str, str, int]:
     return f"{host}:{port}", host, port
 
 
+def _parse_optional_internal_http_port(env: Mapping[str, str]) -> int | None:
+    raw = env.get("API_INTERNAL_HTTP_PORT")
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise WebHuiConfigError("API_INTERNAL_HTTP_PORT must be an integer between 1 and 65535")
+    port = _parse_port(raw, label="API_INTERNAL_HTTP_PORT")
+    raw_api_port = env.get("API_PORT")
+    api_port_str = (raw_api_port or "").strip() if isinstance(raw_api_port, str) else ""
+    api_port = _parse_port(api_port_str or "8080", label="API_PORT")
+    if port == api_port:
+        raise WebHuiConfigError(
+            f"API_INTERNAL_HTTP_PORT ({port}) must differ from API_PORT ({api_port})"
+        )
+    return port
+
+
 def derive_web_backend_url(env: Mapping[str, str]) -> str:
-    """Resolve the candidate ``BACKEND_URL`` from ``API_URL`` / ``H_MESH_API_URL`` / ``API_HOST`` / ``API_BIND`` + ``API_PORT``."""
-    raw_api_url = env.get("API_URL")
-    if raw_api_url is not None and not isinstance(raw_api_url, str):
-        raise WebHuiConfigError("API_URL must be a string URL")
-    if isinstance(raw_api_url, str) and raw_api_url != "":
-        if _has_control_or_newline(raw_api_url):
-            raise WebHuiConfigError("API_URL must be a single-line loopback http:// URL")
-        if raw_api_url.strip():
-            return raw_api_url
+    """Resolve the candidate ``BACKEND_URL`` for ``web_hui``.
+
+    Precedence:
+    1. Explicit ``WEB_BACKEND_URL``
+    2. Explicit ``H_MESH_API_URL``
+    3. ``API_INTERNAL_HTTP_PORT`` -> ``http://127.0.0.1:<port>`` (preferred over TLS ``API_URL``)
+    4. Explicit ``API_URL``
+    5. ``API_HOST`` / ``API_BIND`` + ``API_PORT`` (with ``https://`` when TLS is configured)
+    """
+    raw_web_url = env.get("WEB_BACKEND_URL")
+    if raw_web_url is not None and not isinstance(raw_web_url, str):
+        raise WebHuiConfigError("WEB_BACKEND_URL must be a string URL")
+    if isinstance(raw_web_url, str) and raw_web_url != "":
+        if _has_control_or_newline(raw_web_url):
+            raise WebHuiConfigError("WEB_BACKEND_URL must be a single-line loopback http:// URL")
+        if raw_web_url.strip():
+            return raw_web_url
 
     raw_legacy_url = env.get("H_MESH_API_URL")
     if raw_legacy_url is not None and not isinstance(raw_legacy_url, str):
@@ -166,6 +193,19 @@ def derive_web_backend_url(env: Mapping[str, str]) -> str:
             raise WebHuiConfigError("H_MESH_API_URL must be a single-line loopback http:// URL")
         if raw_legacy_url.strip():
             return raw_legacy_url
+
+    internal_port = _parse_optional_internal_http_port(env)
+    if internal_port is not None:
+        return f"http://127.0.0.1:{internal_port}"
+
+    raw_api_url = env.get("API_URL")
+    if raw_api_url is not None and not isinstance(raw_api_url, str):
+        raise WebHuiConfigError("API_URL must be a string URL")
+    if isinstance(raw_api_url, str) and raw_api_url != "":
+        if _has_control_or_newline(raw_api_url):
+            raise WebHuiConfigError("API_URL must be a single-line loopback http:// URL")
+        if raw_api_url.strip():
+            return raw_api_url
 
     tls_cert = (env.get("API_TLS_CERT") or "").strip() if isinstance(env.get("API_TLS_CERT"), str) else ""
     tls_key = (env.get("API_TLS_KEY") or "").strip() if isinstance(env.get("API_TLS_KEY"), str) else ""
@@ -222,6 +262,11 @@ def validate_loopback_backend_url(raw: str) -> str:
         port = parsed.port
     except ValueError:
         raise WebHuiConfigError("BACKEND_URL is not a valid URL") from None
+    if parsed.scheme == "https":
+        raise WebHuiConfigError(
+            "BACKEND_URL must be a literal loopback http:// URL (h_ui.surfaces.web does not accept https://; "
+            "configure API_INTERNAL_HTTP_PORT or WEB_BACKEND_URL=http://127.0.0.1:<port>)"
+        )
     if parsed.scheme != "http" or not parsed.hostname:
         raise WebHuiConfigError("BACKEND_URL must be a literal loopback http:// URL")
     if parsed.username is not None or parsed.password is not None:
@@ -622,8 +667,13 @@ def build_web_hui_env(
     except KeyError:
         raise WebHuiConfigError("invalid POD or TENANT name") from None
 
-    canonical_bind, _host, _port = validate_web_bind(env.get("H_UI_WEB_BIND"))
+    canonical_bind, _host, web_port = validate_web_bind(env.get("H_UI_WEB_BIND"))
     backend_url = validate_loopback_backend_url(derive_web_backend_url(env))
+    backend_port = urlsplit(backend_url).port
+    if backend_port == web_port:
+        raise WebHuiConfigError(
+            f"H_UI_WEB_BIND port ({web_port}) must differ from BACKEND_URL port ({backend_port})"
+        )
 
     raw_api_token = env.get("API_TOKEN")
     raw_legacy_token = env.get("H_MESH_API_TOKEN")
@@ -758,6 +808,7 @@ def run_supervisor(
     python_executable: str | None = None,
     ready_timeout: float = READY_TIMEOUT_SECONDS,
     stop_timeout: float = CHILD_STOP_TIMEOUT_SECONDS,
+    link_ttl: float = LINK_TTL_SECONDS,
     install_signals: bool = True,
 ) -> int:
     """Validate config, spawn ``h_ui.surfaces.web``, publish ``web-hui.link`` on ``READY\\n``,
@@ -817,11 +868,17 @@ def run_supervisor(
 
         link = build_launch_link(child_env["H_UI_WEB_BIND"], child_env["H_UI_WEB_LAUNCH_TOKEN"])
         _link_path, link_id = write_link_file_atomic(run_dir, link)
+        link_deadline = time.monotonic() + link_ttl
 
         # Keep draining child stdout (discarded, never logged) while waiting for exit or signal.
+        # Automatically remove the one-time link file once its 120 s launch window elapses;
+        # the running web_hui gateway continues serving open browser sessions indefinitely.
         stdout_open = proc.stdout is not None
         stdout_fd = proc.stdout.fileno() if proc.stdout is not None else -1
         while True:
+            if link_id is not None and time.monotonic() >= link_deadline:
+                remove_owned_link_file(run_dir, link_id)
+                link_id = None
             if stop_flag[0]:
                 remove_owned_link_file(run_dir, link_id)
                 link_id = None
@@ -1029,6 +1086,25 @@ def filter_optional_web_env(
             else:
                 if valid_lead is not None:
                     kept["H_UI_WEB_OFFICE_LEAD"] = valid_lead
+
+    raw_internal_port = _pick("API_INTERNAL_HTTP_PORT")
+    if raw_internal_port is not None:
+        try:
+            internal_port = _parse_optional_internal_http_port({
+                "API_INTERNAL_HTTP_PORT": raw_internal_port,
+                "API_PORT": _pick("API_PORT") or "8080",
+            })
+            if internal_port is not None and "H_UI_WEB_BIND" in kept:
+                _, _, web_port = validate_web_bind(kept["H_UI_WEB_BIND"])
+                if internal_port == web_port:
+                    raise WebHuiConfigError(
+                        f"API_INTERNAL_HTTP_PORT ({internal_port}) must differ from H_UI_WEB_BIND port ({web_port})"
+                    )
+        except WebHuiConfigError as exc:
+            warnings.append(f"warning: dropping invalid API_INTERNAL_HTTP_PORT: {exc}")
+        else:
+            if internal_port is not None:
+                kept["API_INTERNAL_HTTP_PORT"] = str(internal_port)
 
     return kept, warnings
 

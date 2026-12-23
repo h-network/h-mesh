@@ -1369,7 +1369,7 @@ else
         [ -n "$_tg_var" ] && unset "$_tg_var"
     done < <(compgen -v TELEGRAM_ || true)
 fi
-unset WEB_MODE H_UI_WEB_BIND H_UI_PATH H_UI_WEB_OFFICE_LEAD
+unset WEB_MODE H_UI_WEB_BIND H_UI_PATH H_UI_WEB_OFFICE_LEAD API_INTERNAL_HTTP_PORT
 if [ "${WEB_HUI_OPT_KEYS+set}" = "set" ] && [ "${#WEB_HUI_OPT_KEYS[@]}" -gt 0 ]; then
     for _web_idx in "${!WEB_HUI_OPT_KEYS[@]}"; do
         export "${WEB_HUI_OPT_KEYS[$_web_idx]}=${WEB_HUI_OPT_VALS[$_web_idx]}"

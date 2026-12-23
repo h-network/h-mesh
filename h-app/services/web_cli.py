@@ -30,6 +30,7 @@ from core.keys import validate_segment
 from services import daemons as daemon_svc
 from services.web_hui import (
     LINK_FILENAME,
+    LINK_TTL_SECONDS,
     TARGET_MODULE,
     WebHuiConfigError,
     resolve_run_dir,
@@ -51,6 +52,10 @@ _PRIVATE_WARNING = (
 
 class WebLinkError(ValueError):
     """Secret-free error reading or reissuing ``web-hui.link``."""
+
+
+class WebLinkExpiredError(WebLinkError):
+    """Raised when ``web-hui.link`` is older than the 120 s launch-token lifetime."""
 
 
 def _close_fd(fd: int) -> None:
@@ -125,16 +130,21 @@ def _resolve_target_run_dir(tenant_arg: str | None, environ: Mapping[str, str]) 
     raise WebLinkError("tenant is required (pass --tenant, set $TENANT, or set $H_MESH_RUN_DIR)")
 
 
-def read_link_file_safe(run_dir: Path) -> tuple[str, str, str]:
+def read_link_file_safe(
+    run_dir: Path,
+    *,
+    max_age_seconds: float | None = LINK_TTL_SECONDS,
+) -> tuple[str, str, str]:
     """Read and validate ``<run_dir>/web-hui.link`` safely via no-follow walk.
 
     Verifies every ancestor is a real directory (no symlinks), the leaf is a
     regular file (not symlink/FIFO/socket/dir), owned by ``os.geteuid()``,
-    with mode ``0600`` (no group/other bits), bounded size, and valid
+    with mode ``0600`` (no group/other bits), bounded size, fresh within
+    ``max_age_seconds`` (default 120 s), and valid
     ``http://<loopback-bind>/#launch=<token>`` format.
 
-    Raises ``FileNotFoundError`` if absent, or ``WebLinkError`` on any unsafe
-    or malformed state.
+    Raises ``FileNotFoundError`` if absent, ``WebLinkExpiredError`` if older
+    than ``max_age_seconds``, or ``WebLinkError`` on any unsafe/malformed state.
     """
     if not run_dir.is_absolute():
         raise WebLinkError("run directory must be an absolute path")
@@ -196,6 +206,11 @@ def read_link_file_safe(run_dir: Path) -> tuple[str, str, str]:
             )
         if st.st_size > _MAX_LINK_BYTES:
             raise WebLinkError("link file exceeds maximum allowed size")
+        if max_age_seconds is not None and (time.time() - st.st_mtime) >= max_age_seconds:
+            raise WebLinkExpiredError(
+                "launch link has expired (120 s lifetime); existing browser sessions remain active — "
+                "run 'h-mesh web --reissue' to restart web_hui with a fresh 120 s link (ends existing sessions)"
+            )
 
         raw_bytes = os.read(leaf_fd, _MAX_LINK_BYTES + 1)
         if len(raw_bytes) > _MAX_LINK_BYTES:
@@ -293,8 +308,10 @@ def _handle_link(run_dir: Path, *, as_json: bool) -> int:
     except FileNotFoundError:
         if pid_state == "running":
             print(
-                f"error: web_hui is running but {run_dir / LINK_FILENAME} is not ready yet; "
-                "wait a moment and retry",
+                f"error: web_hui is running but {run_dir / LINK_FILENAME} is absent "
+                "(either still starting or its 120 s one-time launch link has expired; "
+                "open browser sessions stay active, or run 'h-mesh web --reissue' to restart "
+                "web_hui with a fresh 120 s link, ending existing sessions)",
                 file=sys.stderr,
             )
         else:
@@ -400,7 +417,7 @@ def _handle_reissue(
 
     prior_token: str | None = None
     try:
-        _prior_link, _prior_bind, prior_token = read_link_file_safe(run_dir)
+        _prior_link, _prior_bind, prior_token = read_link_file_safe(run_dir, max_age_seconds=None)
     except (FileNotFoundError, WebLinkError):
         prior_token = None
 
@@ -470,12 +487,18 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--link",
         action="store_true",
-        help="Read and print the current one-time launch link from <run_dir>/web-hui.link.",
+        help=(
+            "Read and print the current single-use 120 s launch link from <run_dir>/web-hui.link "
+            "(open browser sessions keep running after the link expires)."
+        ),
     )
     mode.add_argument(
         "--reissue",
         action="store_true",
-        help="Restart web_hui and print the freshly minted one-time launch link.",
+        help=(
+            "Restart web_hui (SIGTERM + fresh launch, ending existing browser sessions) "
+            "and print the newly minted 120 s launch link."
+        ),
     )
     parser.add_argument(
         "--tenant",
