@@ -24,8 +24,8 @@ enables the API and selects which Telegram client runs via `TELEGRAM_MODE`:
 empty or `classic` (default) starts `telegram_bot` and `session`; `headless`
 starts `telegram_headless` only (no `telegram_bot` or `session`); `hui` starts
 `telegram_hui` only (an isolated `python -I -u` launcher for
-`h_ui.surfaces.telegram_office` enforcing positive private chat IDs and a narrow
-allowlisted environment, with no `telegram_bot`, `telegram_headless`, or
+`h_ui.surfaces.telegram_office` enforcing a single positive private chat ID and
+a narrow allowlisted environment, with no `telegram_bot`, `telegram_headless`, or
 `session`); `off` explicitly disables all Telegram daemons even if credentials
 remain in a lower-precedence config layer; any other non-empty value fails
 closed with `DaemonError`. Both `setup.sh` and `h-mesh start`
@@ -66,7 +66,7 @@ itself at import from the same variable.
 | `tmux_reconciler.py` | Loads tmux configuration and runs `TmuxReconciler.run_forever()`. |
 | `telegram_bot.py` | `clients.telegram.bot.TelegramBot` classic polling client (`TELEGRAM_MODE=classic`/unset) |
 | `telegram_headless.py` | `clients.telegram_headless` AG-UI streaming polling client (`TELEGRAM_MODE=headless`) |
-| `telegram_hui.py` | Isolated `os.execve` launcher for `h_ui.surfaces.telegram_office` (`TELEGRAM_MODE=hui`, positive private chats only, allowlisted env) |
+| `telegram_hui.py` | Isolated `os.execve` launcher for `h_ui.surfaces.telegram_office` (`TELEGRAM_MODE=hui`, single positive private chat ID, allowlisted env) |
 | `telegram_pairing.py` | One-link `/start <nonce>` (or direct positive `--chat-id`) pairing helper for `TELEGRAM_MODE=hui`; refuses to run while any `telegram_*` poller is active and persists `0600` tenant env |
 | `web_console.py` | `clients.web.server.WebConsoleServer` HTTP/WS proxy server |
 | `interoffice_relay.py` | Always-on idle supervisor for recorded offices' reply SSE streams; see `modules/interoffice/README.md`. |
@@ -96,6 +96,15 @@ itself at import from the same variable.
   `--run-dir`) via `services.daemons._open_owned_pidfd` both before token input
   and immediately before contacting the Bot API, failing closed on any live or
   unverified `telegram_*` poller.
+- **Single private chat ID & bot token:** `services.telegram_hui` requires
+  **exactly one** positive private numeric chat ID (`^[1-9][0-9]{0,19}$`, no
+  commas, whitespace, `0`, or negative/group IDs) from
+  `TELEGRAM_ALLOWED_CHAT_IDS` (falling back to `TELEGRAM_CHAT_ID`). CSV/multi-ID
+  values fail closed with exit 2 in the launcher. `TELEGRAM_BOT_TOKEN` must
+  match `^[1-9][0-9]{0,19}:[A-Za-z0-9_-]{8,128}$`.
+- **Loopback `TELEGRAM_API_BASE`:** when set, `TELEGRAM_API_BASE` must be a
+  loopback `http://` URL (`127.0.0.1`, `::1`, or `localhost`); `https://` and
+  non-loopback URLs fail closed with exit 2 to match `telegram_office`.
 - **HTTPS / CA rules:** `BACKEND_URL` allows loopback `http://` (`127.0.0.1`,
   `[::1]`, `localhost`) without a CA file, or `https://`. Over `https://`,
   omitting `API_CA_CERT` (and `H_MESH_CA_CERT`) uses the system CA trust store
@@ -103,7 +112,20 @@ itself at import from the same variable.
   TLS requires `API_CA_CERT` (falling back to `H_MESH_CA_CERT`; validated as an
   absolute, non-symlink, existing readable regular file and passed as
   `BACKEND_CA_FILE`).
-- **Alert push controls:** `NO_ALERT_PUSH=1` omits `TELEGRAM_ALERT_CHAT_IDS`
-  from the launched environment. Otherwise `TELEGRAM_ALERT_CHAT_IDS` defaults to
-  `TELEGRAM_ALLOWED_CHAT_IDS` (or validates an explicit subset of positive
-  private chat IDs in `TELEGRAM_ALLOWED_CHAT_IDS`).
+- **Alert push controls:** `services.telegram_hui` does **not** pass
+  `TELEGRAM_ALERT_CHAT_IDS`. It always passes an explicit
+  `H_UI_OFFICE_ALERT_PUSH="0"` when `NO_ALERT_PUSH=1`, else `"1"`.
+- **Optional voice passthrough:** `TELEGRAM_VOICE_HELPER` (absolute,
+  symlink-free, existing regular executable file) and `TELEGRAM_VOICE_DIR`
+  (absolute, symlink-free, existing directory) are validated and passed through
+  only when **both** are set. Setting only one or an invalid path fails closed
+  with exit 2.
+- **Optional participant identity (`H_UI_OFFICE_PARTICIPANT`):** passed through
+  only when set in the tenant env, validated as a registry segment name
+  (`core.keys.validate_segment`) and rejecting reserved/fixed participants other
+  than `api` (`host`, `relay`, `switch`, `watchdog`, `office`, `pod`, `tenant`,
+  `agent`, `all`). When unset or empty, `H_UI_OFFICE_PARTICIPANT` is omitted so
+  `telegram_office` defaults to `api`.
+- **Backend scope:** `services.telegram_hui` passes `BACKEND_KIND=mesh` and
+  `H_UI_SCOPE=<pod>/<tenant>` alongside `BACKEND_URL`, `BACKEND_TOKEN`,
+  `XDG_STATE_HOME`, and minimal `PATH`/`HOME`/`LANG`.

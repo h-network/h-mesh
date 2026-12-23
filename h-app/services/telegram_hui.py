@@ -1,11 +1,13 @@
 """Thin isolated daemon launcher for ``h_ui.surfaces.telegram_office`` (``TELEGRAM_MODE=hui``).
 
-Validates daemon identity, positive private-chat allowlists, backend URL/TLS
-invariants, loopback-only ``TELEGRAM_API_BASE``, and optional ``H_UI_PATH``;
-constructs a narrow allowlisted child environment (never leaking ``REDIS_URL``,
-provider credentials, or unrelated host env); redirects stdin to ``/dev/null``;
-and replaces this process via ``os.execve`` so PID and Linux ``/proc/<pid>/stat``
-``starttime`` remain intact for ``services.daemons`` lifecycle management.
+Validates daemon identity, a single positive private chat ID, bot token shape,
+backend URL/TLS invariants, loopback-only ``http://`` ``TELEGRAM_API_BASE``,
+optional voice helper/directory pair, optional ``H_UI_OFFICE_PARTICIPANT``, and
+optional ``H_UI_PATH``; constructs a narrow allowlisted child environment
+(never leaking ``REDIS_URL``, provider credentials, or unrelated host env);
+redirects stdin to ``/dev/null``; and replaces this process via ``os.execve`` so
+PID and Linux ``/proc/<pid>/stat`` ``starttime`` remain intact for
+``services.daemons`` lifecycle management.
 """
 
 from __future__ import annotations
@@ -19,7 +21,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from core.keys import validate_segment
 from core.logging import configure_logging
+from core.registry import RELAY_PARTICIPANT
 from lib.profile_env import has_symlink_component
 from services.daemon_identity import require_daemon_identity
 from services.telegram_headless import derive_api_url
@@ -32,8 +36,12 @@ _H_UI_EXEC_SNIPPET = (
     "sys.argv = [mod]; "
     "runpy.run_module(mod, run_name='__main__', alter_sys=True)"
 )
-_POSITIVE_CHAT_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
-_BOT_TOKEN_RE = re.compile(r"^[1-9][0-9]{0,19}:[A-Za-z0-9_-]{4,}$")
+_POSITIVE_CHAT_ID_RE = re.compile(r"\A[1-9][0-9]{0,19}\Z")
+_BOT_TOKEN_RE = re.compile(r"\A[1-9][0-9]{0,19}:[A-Za-z0-9_-]{8,128}\Z")
+# Reserved/fixed participants other than "api" (which is explicitly allowed as
+# the default H_UI_OFFICE_PARTICIPANT). Core key segments ("pod", "tenant",
+# "agent", "all") and all-digit names are also refused by validate_segment().
+_FORBIDDEN_OFFICE_PARTICIPANTS = frozenset({"host", RELAY_PARTICIPANT, "switch", "watchdog", "office"})
 
 
 class HuiLaunchConfigError(ValueError):
@@ -42,6 +50,16 @@ class HuiLaunchConfigError(ValueError):
 
 def _has_control_or_newline(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _has_unsafe_chars(value: str) -> bool:
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
+        return True
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -55,44 +73,12 @@ def _is_loopback_host(host: str | None) -> bool:
         return False
 
 
-def parse_positive_chat_ids(raw: str | None, *, env_name: str) -> tuple[str, ...]:
-    """Parse comma-separated positive private Telegram chat IDs (``^[1-9][0-9]{0,19}$``).
-
-    Rejects newlines, tabs, and any ASCII control characters on the raw input
-    before trimming ASCII spaces around commas, matching ``setup.sh`` and
-    ``container/bootstrap.sh`` exactly.
-    """
-    if not isinstance(raw, str):
-        raise HuiLaunchConfigError(
-            f"{env_name} is required and must list one or more positive private chat IDs"
-        )
-    if "\n" in raw or "\r" in raw or _has_control_or_newline(raw):
-        raise HuiLaunchConfigError(f"{env_name} must be a single line without control characters or tabs")
-    if not raw.strip(" "):
-        raise HuiLaunchConfigError(
-            f"{env_name} is required and must list one or more positive private chat IDs"
-        )
-    parts = [part.strip(" ") for part in raw.split(",")]
-    if not parts or any(not part for part in parts):
-        raise HuiLaunchConfigError(f"{env_name} contains an empty chat ID entry")
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for part in parts:
-        if not _POSITIVE_CHAT_ID_RE.fullmatch(part):
-            raise HuiLaunchConfigError(
-                f"{env_name} must contain only positive private numeric chat IDs (negative/group IDs and 0 are refused)"
-            )
-        if part not in seen:
-            seen.add(part)
-            ordered.append(part)
-    return tuple(ordered)
-
-
 def validate_single_positive_chat_id(raw: str | None, *, env_name: str) -> str:
     """Validate one raw positive private chat ID (``^[1-9][0-9]{0,19}$``, no commas/whitespace)."""
-    if not isinstance(raw, str) or not _POSITIVE_CHAT_ID_RE.fullmatch(raw):
+    if not isinstance(raw, str) or _has_control_or_newline(raw) or not _POSITIVE_CHAT_ID_RE.fullmatch(raw):
         raise HuiLaunchConfigError(
-            f"{env_name} must be a single positive private numeric chat ID (no commas, whitespace, 0, or negative IDs)"
+            f"{env_name} must be a single positive private numeric chat ID "
+            "(no commas, multiple IDs, whitespace, 0, or negative IDs)"
         )
     return raw
 
@@ -108,7 +94,7 @@ def validate_bot_token(raw: str | None) -> str:
 
 
 def validate_loopback_telegram_api_base(raw: str | None) -> str | None:
-    """Validate optional ``TELEGRAM_API_BASE``; reject any non-loopback target."""
+    """Validate optional ``TELEGRAM_API_BASE``; require loopback ``http://`` only."""
     if raw is None:
         return None
     if not isinstance(raw, str):
@@ -125,8 +111,8 @@ def validate_loopback_telegram_api_base(raw: str | None) -> str | None:
         _ = parsed.port
     except ValueError:
         raise HuiLaunchConfigError("TELEGRAM_API_BASE is not a valid URL") from None
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise HuiLaunchConfigError("TELEGRAM_API_BASE must be an http:// or https:// URL")
+    if parsed.scheme != "http" or not parsed.hostname:
+        raise HuiLaunchConfigError("TELEGRAM_API_BASE must be a loopback http:// URL")
     if parsed.username is not None or parsed.password is not None:
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must not embed credentials")
     if parsed.query or parsed.fragment:
@@ -244,6 +230,109 @@ def validate_ca_file(raw: str | None, *, env_name: str = "API_CA_CERT") -> str |
     return str(path)
 
 
+def validate_voice_env(env: Mapping[str, str]) -> tuple[str | None, str | None]:
+    """Validate optional ``TELEGRAM_VOICE_HELPER`` and ``TELEGRAM_VOICE_DIR`` pair.
+
+    Both variables must be set together or both omitted/empty. The helper must
+    be an absolute, symlink-free, existing regular executable file; the voice
+    directory must be an absolute, symlink-free, existing directory.
+    """
+    raw_helper = env.get("TELEGRAM_VOICE_HELPER")
+    raw_dir = env.get("TELEGRAM_VOICE_DIR")
+
+    if raw_helper is not None and not isinstance(raw_helper, str):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a string path")
+    if raw_dir is not None and not isinstance(raw_dir, str):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be a string path")
+    if raw_helper is not None and _has_unsafe_chars(raw_helper):
+        raise HuiLaunchConfigError(
+            "TELEGRAM_VOICE_HELPER must be a single-line UTF-8 path without control characters"
+        )
+    if raw_dir is not None and _has_unsafe_chars(raw_dir):
+        raise HuiLaunchConfigError(
+            "TELEGRAM_VOICE_DIR must be a single-line UTF-8 path without control characters"
+        )
+
+    helper_set = bool(raw_helper)
+    dir_set = bool(raw_dir)
+    if not helper_set and not dir_set:
+        return None, None
+    if helper_set != dir_set:
+        raise HuiLaunchConfigError(
+            "TELEGRAM_VOICE_HELPER and TELEGRAM_VOICE_DIR must both be set or both be unset"
+        )
+
+    assert raw_helper is not None and raw_dir is not None
+    if not os.path.isabs(raw_helper):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be an absolute path")
+    if raw_helper.endswith("/"):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a regular file")
+    if ".." in raw_helper.split("/"):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not contain '..' segments")
+    helper_path = Path(raw_helper)
+    if ".." in helper_path.parts:
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not contain '..' segments")
+    if has_symlink_component(helper_path):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not be or traverse a symlink")
+    try:
+        helper_st = os.lstat(helper_path)
+    except OSError as exc:
+        raise HuiLaunchConfigError(
+            f"TELEGRAM_VOICE_HELPER does not exist or is unreadable ({exc.strerror or type(exc).__name__})"
+        ) from None
+    if not stat.S_ISREG(helper_st.st_mode):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a regular file")
+    if not (helper_st.st_mode & 0o111) or not os.access(helper_path, os.X_OK):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be an executable file")
+
+    if not os.path.isabs(raw_dir):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be an absolute path")
+    if ".." in raw_dir.split("/"):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not contain '..' segments")
+    dir_path = Path(raw_dir)
+    if ".." in dir_path.parts:
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not contain '..' segments")
+    if has_symlink_component(dir_path):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not be or traverse a symlink")
+    try:
+        dir_st = os.lstat(dir_path)
+    except OSError as exc:
+        raise HuiLaunchConfigError(
+            f"TELEGRAM_VOICE_DIR does not exist or is unreadable ({exc.strerror or type(exc).__name__})"
+        ) from None
+    if not stat.S_ISDIR(dir_st.st_mode):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be an existing directory")
+
+    return str(helper_path), str(dir_path)
+
+
+def validate_office_participant(raw: str | None) -> str | None:
+    """Validate optional ``H_UI_OFFICE_PARTICIPANT`` as a registry segment name.
+
+    Allows ``api`` or any valid non-reserved registry segment name; refuses
+    fixed/reserved participants other than ``api`` (``host``, ``relay``,
+    ``switch``, ``watchdog``, ``office``, plus key segments ``pod``, ``tenant``,
+    ``agent``, ``all`` and all-digit names). Unset or empty returns ``None``
+    so the child defaults to ``api``.
+    """
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or _has_unsafe_chars(raw):
+        raise HuiLaunchConfigError("H_UI_OFFICE_PARTICIPANT must be a valid registry segment name")
+    try:
+        segment = validate_segment(raw)
+    except KeyError:
+        raise HuiLaunchConfigError(
+            "H_UI_OFFICE_PARTICIPANT must be a valid registry segment name "
+            "(lowercase a-z/0-9/hyphen, not all digits, and not reserved)"
+        ) from None
+    if segment in _FORBIDDEN_OFFICE_PARTICIPANTS:
+        raise HuiLaunchConfigError(
+            f"H_UI_OFFICE_PARTICIPANT cannot be reserved/fixed participant {segment!r}"
+        )
+    return segment
+
+
 def _resolve_state_dir(env: Mapping[str, str]) -> Path:
     configured = (env.get("H_MESH_STATE_DIR") or "").strip()
     if configured:
@@ -264,25 +353,12 @@ def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str,
     raw_allowed_env = env.get("TELEGRAM_ALLOWED_CHAT_IDS")
     raw_chat_env = env.get("TELEGRAM_CHAT_ID")
     if raw_allowed_env is not None and raw_allowed_env != "":
-        allowed_ids = parse_positive_chat_ids(raw_allowed_env, env_name="TELEGRAM_ALLOWED_CHAT_IDS")
+        allowed_id = validate_single_positive_chat_id(raw_allowed_env, env_name="TELEGRAM_ALLOWED_CHAT_IDS")
     else:
-        allowed_ids = parse_positive_chat_ids(raw_chat_env, env_name="TELEGRAM_CHAT_ID")
-    allowed_set = set(allowed_ids)
-    allowed_csv = ",".join(allowed_ids)
+        allowed_id = validate_single_positive_chat_id(raw_chat_env, env_name="TELEGRAM_CHAT_ID")
 
-    no_alert_push = (env.get("NO_ALERT_PUSH") or "").strip() == "1"
-    alert_csv: str | None = None
-    if not no_alert_push:
-        raw_alerts = env.get("TELEGRAM_ALERT_CHAT_IDS")
-        if raw_alerts is not None and raw_alerts != "":
-            alert_ids = parse_positive_chat_ids(raw_alerts, env_name="TELEGRAM_ALERT_CHAT_IDS")
-            if not set(alert_ids).issubset(allowed_set):
-                raise HuiLaunchConfigError(
-                    "TELEGRAM_ALERT_CHAT_IDS entries must all be included in TELEGRAM_ALLOWED_CHAT_IDS"
-                )
-            alert_csv = ",".join(alert_ids)
-        else:
-            alert_csv = allowed_csv
+    raw_no_alert = env.get("NO_ALERT_PUSH")
+    no_alert_push = isinstance(raw_no_alert, str) and raw_no_alert.strip(" ") == "1"
 
     raw_api_url = env.get("API_URL")
     raw_legacy_api_url = env.get("H_MESH_API_URL")
@@ -312,6 +388,8 @@ def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str,
             ca_file = validate_ca_file(raw_legacy_ca, env_name="H_MESH_CA_CERT")
 
     api_base = validate_loopback_telegram_api_base(env.get("TELEGRAM_API_BASE"))
+    voice_helper, voice_dir = validate_voice_env(env)
+    office_participant = validate_office_participant(env.get("H_UI_OFFICE_PARTICIPANT"))
 
     xdg_state_home = _resolve_state_dir(env) / tenant / "h-ui-state"
 
@@ -328,11 +406,15 @@ def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str,
     if ca_file is not None:
         child["BACKEND_CA_FILE"] = ca_file
     child["TELEGRAM_BOT_TOKEN"] = bot_token
-    child["TELEGRAM_ALLOWED_CHAT_IDS"] = allowed_csv
-    if alert_csv is not None:
-        child["TELEGRAM_ALERT_CHAT_IDS"] = alert_csv
+    child["TELEGRAM_ALLOWED_CHAT_IDS"] = allowed_id
+    child["H_UI_OFFICE_ALERT_PUSH"] = "0" if no_alert_push else "1"
     if api_base is not None:
         child["TELEGRAM_API_BASE"] = api_base
+    if voice_helper is not None and voice_dir is not None:
+        child["TELEGRAM_VOICE_HELPER"] = voice_helper
+        child["TELEGRAM_VOICE_DIR"] = voice_dir
+    if office_participant is not None:
+        child["H_UI_OFFICE_PARTICIPANT"] = office_participant
     child["H_UI_SCOPE"] = f"{pod}/{tenant}"
     return child
 
