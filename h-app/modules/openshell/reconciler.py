@@ -37,7 +37,8 @@ import json
 import os
 import signal
 import threading
-from typing import Mapping
+import time
+from typing import Callable, Mapping
 
 import redis
 from openshell._proto import openshell_pb2
@@ -78,7 +79,22 @@ def _stopped_phase_ints(pb2=openshell_pb2) -> frozenset[int]:
     return frozenset(phase for phase in phases if phase is not None)
 
 
+def _failed_phase_ints(pb2=openshell_pb2) -> frozenset[int]:
+    """Phase numbers that mean "failed to start / crashed" (`SANDBOX_PHASE_ERROR`, `SANDBOX_PHASE_FAILED`).
+
+    Looked up by name like `_stopped_phase_ints`, so a name the installed proto lacks is skipped (0.0.116 and
+    0.1.x differ). Nothing transitional (provisioning, starting, stopping, deleting) or unknown is ever a failure.
+    """
+    phases = (getattr(pb2, name, None) for name in ("SANDBOX_PHASE_ERROR", "SANDBOX_PHASE_FAILED"))
+    return frozenset(phase for phase in phases if phase is not None)
+
+
 _STOPPED_PHASE_INTS = _stopped_phase_ints()
+_FAILED_PHASE_INTS = _failed_phase_ints()
+_FAILED_PHASE_STRINGS = frozenset({"error", "sandbox_phase_error", "failed", "sandbox_phase_failed"})
+# Self-heal backoff: the first recreate is immediate, then 10 s, 20 s, 40 s ... capped at 5 minutes.
+HEAL_BACKOFF_BASE_SECONDS = 10.0
+HEAL_BACKOFF_MAX_SECONDS = 300.0
 _STOPPED_PHASE_STRINGS = frozenset(
     {
         "stopped",
@@ -151,6 +167,22 @@ def _is_stopped_sandbox(sandbox: object) -> bool:
     return False
 
 
+def _phase_of(sandbox: object) -> object:
+    return getattr(getattr(sandbox, "status", None), "phase", None)
+
+
+def _is_failed_sandbox(sandbox: object) -> bool:
+    """True for a sandbox whose phase is `SANDBOX_PHASE_ERROR` / `SANDBOX_PHASE_FAILED` (int or string form)."""
+    phase = _phase_of(sandbox)
+    if phase is None:
+        return False
+    if isinstance(phase, int) and not isinstance(phase, bool):
+        return phase in _FAILED_PHASE_INTS
+    if isinstance(phase, str):
+        return phase.strip().lower() in _FAILED_PHASE_STRINGS
+    return False
+
+
 class OpenShellReconciler:
     """Periodic reconciler converging OpenShell sandboxes to Redis registry state."""
 
@@ -163,6 +195,7 @@ class OpenShellReconciler:
         poll_seconds: float = 5.0,
         image: str | None = None,
         policy: Mapping[str, object] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.pod = pod
         self.tenant = tenant
@@ -180,6 +213,9 @@ class OpenShellReconciler:
             self.policy = {}
         self._ensured: set[str | None] = set()  # clusters (None = the default gateway) whose workspace exists
         self._git_seeded: set[str] = set()
+        self._clock = clock
+        # (cluster, agent) -> (recreate attempts so far, earliest monotonic time of the next one)
+        self._heal_backoff: dict[tuple[str | None, str], tuple[int, float]] = {}
         self._clients: dict[str | None, tuple[ClusterConfig | None, OpenShellClient]] = {}
         self._stop_event = threading.Event()
 
@@ -221,6 +257,66 @@ class OpenShellReconciler:
             return
         self._git_seeded.add(sandbox_id)
 
+    def _heal_due(self, cluster: str | None, agent: str) -> bool:
+        entry = self._heal_backoff.get((cluster, agent))
+        return entry is None or self._clock() >= entry[1]
+
+    def _heal_attempted(self, cluster: str | None, agent: str) -> None:
+        """Record a recreate attempt: the next one waits 10 s, then 20 s, 40 s ... at most 300 s."""
+        attempts = self._heal_backoff.get((cluster, agent), (0, 0.0))[0] + 1
+        delay = min(HEAL_BACKOFF_BASE_SECONDS * 2 ** (attempts - 1), HEAL_BACKOFF_MAX_SECONDS)
+        self._heal_backoff[(cluster, agent)] = (attempts, self._clock() + delay)
+
+    def _heal_settled(self, cluster: str | None, agent: str) -> None:
+        """A healthy sandbox clears the backoff, but only once it has outlived the wait it earned.
+
+        A broken image can come up READY and die seconds later: a healthy reading inside the wait must not reset
+        it, or the next failure would be recreated at once and a bad image would thrash the gateway."""
+        entry = self._heal_backoff.get((cluster, agent))
+        if entry is not None and self._clock() >= entry[1]:
+            del self._heal_backoff[(cluster, agent)]
+
+    def _recreate_failed(
+        self, client: OpenShellClient, cluster: str | None, agent: str, ref: object, sbx_name: str,
+        image: str | None, policy: Mapping[str, object], summary: dict[str, list[str]],
+    ) -> None:
+        """Replace a failed sandbox: delete it, create it again from the same labels, image and policy.
+
+        Everything h-mesh keeps for the agent lives in Redis on the office host, so nothing is lost; the
+        sandbox's own filesystem is."""
+        self._heal_attempted(cluster, agent)
+        log_record(
+            "openshell_reconciler", "sandbox_failed_recreating", destination=agent,
+            reason=f"{sbx_name} is in phase {_phase_of(ref)!r}",
+        )
+        try:
+            client.delete_sandbox(sbx_name)
+        except OpenShellNotFound:
+            pass  # already gone
+        except OpenShellUnavailable as exc:
+            log_record("openshell_reconciler", "sandbox_recreate_failed", destination=agent, reason=f"delete: {exc}")
+            summary["errors"].append(f"recreate {agent}: delete: {exc}")
+            return
+        old_id = getattr(ref, "id", None)
+        if isinstance(old_id, str):
+            self._git_seeded.discard(old_id)
+        try:
+            created_ref = client.create_sandbox(
+                sbx_name, image=image, labels=ownership_labels(self.pod, self.tenant, agent), **policy,
+            )
+        except OpenShellNotFound as exc:
+            self._ensured.discard(cluster)
+            log_record("openshell_reconciler", "sandbox_recreate_failed", destination=agent, reason=f"create: {exc}")
+            summary["errors"].append(f"recreate {agent}: create: {exc}")
+            return
+        except (OpenShellUnavailable, ValueError) as exc:
+            log_record("openshell_reconciler", "sandbox_recreate_failed", destination=agent, reason=f"create: {exc}")
+            summary["errors"].append(f"recreate {agent}: create: {exc}")
+            return
+        self._seed_git_identity(client, created_ref, agent)
+        log_record("openshell_reconciler", "sandbox_recreated", destination=agent, reason=sbx_name)
+        summary["recreated"].append(agent)
+
     def reconcile_once(
         self,
         r,
@@ -245,6 +341,7 @@ class OpenShellReconciler:
             "created": [],
             "started": [],
             "deleted": [],
+            "recreated": [],
             "errors": [],
         }
 
@@ -328,6 +425,14 @@ class OpenShellReconciler:
                 summary["errors"].append(f"ownership mismatch {agent}: {sbx_name}")
                 continue
 
+            if _is_failed_sandbox(ref):
+                # e.g. a gateway killed uncleanly: its restart cannot reattach and leaves the sandbox in ERROR for good
+                if self._is_paused(r, agent):
+                    continue  # never spin up compute for a paused agent
+                if self._heal_due(cluster, agent):
+                    self._recreate_failed(client, cluster, agent, ref, sbx_name, image, policy, summary)
+                continue
+
             if _is_stopped_sandbox(ref):
                 if self._is_paused(r, agent):
                     continue
@@ -352,7 +457,11 @@ class OpenShellReconciler:
                     summary["started"].append(agent)
                     self._seed_git_identity(client, started_ref or ref, agent)
             else:
+                self._heal_settled(cluster, agent)
                 self._seed_git_identity(client, ref, agent)
+
+        for key in [key for key in self._heal_backoff if key[0] == cluster and key[1] not in desired_set]:
+            del self._heal_backoff[key]  # retired or moved: never leak state across churn
 
         try:
             sandboxes = client.list_sandboxes()
@@ -516,6 +625,8 @@ class OpenShellReconciler:
         live = {label for label, _ in targets}
         for label in [label for label in self._clients if label not in live]:
             self._drop_client(label)  # unregistered since the last pass
+        for key in [key for key in self._heal_backoff if key[0] not in live]:
+            del self._heal_backoff[key]
         for label, config in targets:
             name = openshell_clusters.DEFAULT_CLUSTER if label is None else label
             try:
@@ -528,7 +639,7 @@ class OpenShellReconciler:
                 )
             except Exception as exc:  # one cluster failing is its own summary, never the pass
                 log_record("openshell_reconciler", "cluster_reconcile_error", reason=f"{name}: {type(exc).__name__}: {exc}")
-                result["clusters"][name] = {"created": [], "started": [], "deleted": [], "errors": [f"{name}: {exc}"]}  # type: ignore[index]
+                result["clusters"][name] = {"created": [], "started": [], "deleted": [], "recreated": [], "errors": [f"{name}: {exc}"]}  # type: ignore[index]
                 if isinstance(exc, OpenShellUnavailable):
                     self._drop_client(label)  # rebuilt next pass: the files or the token may have been fixed
         return result
