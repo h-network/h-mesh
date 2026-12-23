@@ -278,7 +278,7 @@ class AgentDetailTests(unittest.TestCase):
         bob = details["bob"]
         self.assertEqual((bob["agent"], bob["port_type"], bob["cli"], bob["provider"]), ("bob", "headless", "claude", "local"))
         self.assertEqual(sorted(bob), sorted([
-            "agent", "port_type", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities", "context",
+            "agent", "port_type", "lead", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities", "context",
         ]))
         self.assertEqual(details["api"]["cli"], None)
         self.assertEqual(details["api"]["provider"], None)

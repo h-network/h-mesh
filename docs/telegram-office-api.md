@@ -36,20 +36,20 @@ Errors are `{"detail": "..."}` (a string, or a list for framework `422`).
 
 | endpoint | auth | answer |
 |---|---|---|
-| `GET /health` | operator | `{"status": "ok"}` |
-| `GET /whoami` | operator, coop | office, bound participant, allowed kinds |
-| `GET /capabilities` | operator, coop | what this token can do; `limits` carry the real byte caps; for the operator also `accounts` (section 9) and `memory: {available}` |
-| `GET /agents/{agent}/memory/search`, `GET /memory/search` | operator | `{agent or scope, available, hits[], untrusted_block}`; `available: false` (never an error) when the memory indexer is down |
+| `GET /health` | operator, paired device | `{"status": "ok"}` |
+| `GET /whoami` | operator, coop, paired device | office, bound participant, allowed kinds |
+| `GET /capabilities` | operator, coop, paired device | what this token can do; `limits` carry the real byte caps; for the operator also `accounts` (section 9) and `memory: {available}` |
+| `GET /agents/{agent}/memory/search`, `GET /memory/search` | operator, paired device (read only) | `{agent or scope, available, hits[], untrusted_block}`; `available: false` (never an error) when the memory indexer is down |
 | `POST /memory` | operator | write one record into the shared office memory: `201 {scope, source_id, indexed, record_id?, reason?}`; `400` for a bad body (control-only text, a `source_id` that breaks the key-segment rule: no leading hyphen, not all digits, not `pod`/`tenant`/`agent`/`all`), `422` for a body that is not a JSON object, `503` when the indexer is down, busy, times out or says to retry |
 | `DELETE /agents/{agent}/memory`, `DELETE /memory` | operator | forget an agent's (or the office's) long-term memory, `{..., deleted}`; direct Redis fallback only when the indexer's socket is absent or refuses connections, `503` for any ambiguous failure (timeout, busy, shutting down) |
-| `GET /agents` | operator | `{agents, agent_details[], events_cursor}`; `agent_details[].presence` is `{state, since, last_activity}` |
-| `GET /agents/{agent}` | operator | queue depths, `presence`, `paused`, `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
-| `POST /agents/{agent}/envelopes` | operator, coop (`Message` only) | `202 {stream_id, correlation_id}` |
-| `GET /agents/{agent}/messages?after=&limit=` | operator, coop (own mailbox) | `{agent, messages[], next_cursor}` |
-| `GET /messages?after=&limit=` | operator | the office feed `{messages[], next_cursor}` |
-| `GET /deliveries/{stream_id}` | operator | `{stream_id, state, locations[], confirmation}` (section 5) |
-| `GET /alerts?after=&limit=` | operator | `{alerts[], next_cursor, events_cursor}`; every newly emitted alert carries `alert_id` (an older stored one has none) |
-| `GET /agents/{agent}/activity?after=&limit=` | operator | stored activity events |
+| `GET /agents` | operator, paired device | `{agents, lead, agent_details[], events_cursor}`; `lead` is the office lead's name or `null`, `agent_details[].lead` is `true` for that agent only; `agent_details[].presence` is `{state, since, last_activity}` |
+| `GET /agents/{agent}` | operator, paired device | queue depths, `presence`, `paused`, `lead` (boolean), `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
+| `POST /agents/{agent}/envelopes` | operator, coop (`Message` only), paired device (`Message`, `AddTicket`, `Attachment` to an agent; `PauseAgent` / `ResumeAgent` to `host`) | `202 {stream_id, correlation_id}` |
+| `GET /agents/{agent}/messages?after=&limit=` | operator, coop (own mailbox), paired device | `{agent, messages[], next_cursor}` |
+| `GET /messages?after=&limit=` | operator, paired device | the office feed `{messages[], next_cursor}` |
+| `GET /deliveries/{stream_id}` | operator, paired device | `{stream_id, state, locations[], confirmation}` (section 5) |
+| `GET /alerts?after=&limit=` | operator, paired device | `{alerts[], next_cursor, events_cursor}`; every newly emitted alert carries `alert_id` (an older stored one has none) |
+| `GET /agents/{agent}/activity?after=&limit=` | operator, paired device | stored activity events |
 | SSE: see section 3 | | |
 
 ### `POST /agents/{agent}/envelopes`
@@ -107,7 +107,7 @@ Six routes stream Server-Sent Events: `/events/stream`, `/messages/stream`,
 `/alerts/stream`, `/agents/{agent}/messages/stream`,
 `/agents/{agent}/activity/stream` and `/agents/{agent}/runs/stream`. Auth is the
 same as the matching `GET` route (coop: only its own `…/messages/stream`; the
-rest are operator). A frame is
+rest are operator or paired device, `docs/pairing.md` section 6). A frame is
 
 ```
 id: 1723150000000-0
@@ -134,6 +134,42 @@ skipped and the cursor still advances. A stream the server must end sends
 
 `presence` is carried only by `/events/stream`. `activity` is carried only by
 `/agents/{agent}/activity/stream`.
+
+### Alert record shapes
+
+Every alert is one JSON object the watchdog writes once (`_alert` in `h-app/modules/watchdog/service.py`), in
+the alerts stream (`maxlen` about 1000) and, best effort, in the office event stream. Where it is read:
+
+| route | the object is | `cursor` is |
+|---|---|---|
+| `GET /alerts` (`alerts[]`), `/alerts/stream` (`data:`) | the stored record plus `cursor` | the id in the alerts stream |
+| `/events/stream` (`event: alert`) | the same record plus `"event": "alert"` and `cursor` | the id in the events stream (not the alerts one) |
+
+The `alert_id` is identical across the routes: dedup on it. Common fields: `v` (`1`), `ts` (UTC ISO-8601 with
+milliseconds, `...Z`; one scan stamps several alerts with the same `ts`), `kind` (`blocked`, `stalled` or
+`credential`), `writer` (`"watchdog"`), `alert_id` (32 lowercase hex; absent on an entry stored before it was
+added) and `cursor`. There is **no** `severity` and no `text` / `message` field, and `delivery_unverified` is an agent
+status field, not an alert kind.
+
+| `kind` | fields beyond the common ones |
+|---|---|
+| `blocked` | `agent` (str), `since` (UTC ISO: the original pending-delivery marker's timestamp, written when the delivery was **attempted**, before the text is submitted to the pane, so it marks the attempt and not a confirmed delivery; `ts` is the watchdog scan that emitted the alert, which can be later than the verification), `stream_id` (str, `""` when unknown), `unconsumed_s` (int, 0 or more) |
+| `stalled` | `agent` (str), `ticket` (str, the ticket title), `doing_age_s` (int), `no_activity_s` (int or `null`), `no_output_s` (int or `null`), `unchecked` (list of str, `[]` or `["activity"]`). Present only when they apply: `window_missing` (`true`), `blocked` (`{since, stream_id, unconsumed_s}`), `last_activity_kind` (`input`, `tool` or `output`), `last_activity_tool` (str, only when the kind is `tool`) |
+| `credential` | **no** `agent`; `account` (str), `cli` (str), `status` (`absent`, `unknown`, `expired`, `expiring` or `present`), `expires_ts` (UTC ISO or `null`) |
+
+```json
+{"v":1,"ts":"2026-12-23T00:10:00.000Z","kind":"blocked","agent":"bob","since":"2026-12-23T00:08:30.000Z","stream_id":"9f2c...","unconsumed_s":90,"writer":"watchdog","alert_id":"0123456789abcdef0123456789abcdef","cursor":"1797984600000-0"}
+{"v":1,"ts":"2026-12-23T00:10:00.000Z","kind":"stalled","agent":"alice","ticket":"Fix the build","doing_age_s":2400,"no_activity_s":900,"no_output_s":1200,"unchecked":[],"last_activity_kind":"tool","last_activity_tool":"Bash","writer":"watchdog","alert_id":"fedcba9876543210fedcba9876543210","cursor":"1797984600001-0"}
+{"v":1,"ts":"2026-12-23T00:10:00.000Z","kind":"credential","account":"work","cli":"claude","status":"expiring","expires_ts":"2026-12-24T00:00:00.000Z","writer":"watchdog","alert_id":"00112233445566778899aabbccddeeff","event":"alert","cursor":"1797984600002-0"}
+```
+
+The last line is the shape on `/events/stream`; the first two are as `GET /alerts` returns them (`stream_id` shortened
+here). **Nothing says an alert is cleared.** `blocked` and `stalled` have no resolved event (stream entries are
+immutable and trimmed): read the live state on `GET /agents` / `GET /agents/{agent}` (`delivery_unverified`, `presence`).
+A `credential` alert for a monitored Claude account is followed by another with `status: "present"` once its
+refresh-token expiry is known and beyond the warning threshold (only after an earlier alert for it). Codex and
+agy accounts cannot be checked: their recovery shows as `absent` then `unknown`, never `present`. An account that is
+no longer configured is dropped silently, with no alert.
 
 ### Ordering and duplicates
 
@@ -309,7 +345,7 @@ per-target actions and the office grants `overview`, `agents_read`, `board_read`
 `providers`, `broadcast`, `offices`, `coops` or `memory`, and no `accounts` / `memory` key).
 
 `events_stream` names `GET /events/stream`; `deliveries` names
-`GET /deliveries/{stream_id}`. Both are **operator-only today**. `/events/stream`
+`GET /deliveries/{stream_id}`. Both are for the operator and paired devices, **never a cooperation token**. `/events/stream`
 is one mixed feed of every agent's messages, runs, alerts and presence with no
 per-event filtering, so it is **not** safe to hand to a future token holding
 only some grants until the server filters events per grant.

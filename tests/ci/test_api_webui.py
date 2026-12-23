@@ -52,10 +52,140 @@ class WebUiApiTests(unittest.TestCase):
         self.assertEqual({k: bob[k] for k in ("agent", "port_type", "cli", "provider")},
                          {"agent": "bob", "port_type": "headless", "cli": "codex", "provider": "local"})
         # additive capability fields (see tests/test_api_capabilities.py for the full contract)
-        self.assertEqual(sorted(bob), ["agent", "capabilities", "cli", "context", "delivery_unverified", "effort", "model",
-                                       "paused", "port_type", "presence", "provider"])
+        self.assertEqual(sorted(bob), ["agent", "capabilities", "cli", "context", "delivery_unverified", "effort", "lead",
+                                       "model", "paused", "port_type", "presence", "provider"])
         self.assertEqual(details["api"]["cli"], None)
         self.assertEqual(set(details), set(body["agents"]))
+
+    # the office lead on GET /agents and GET /agents/{agent}
+    LEAD = prefix(POD, TENANT, resource="lead")
+
+    def roster(self):
+        for name, kind in {"alice": "tmux", "api": "api", "host": "office"}.items():
+            self.redis.registry.setdefault(name, kind)  # keep a row a test has deliberately made wrong
+        status, body = self.call("GET", "/agents")
+        self.assertEqual(status, 200)
+        return body, {item["agent"]: item["lead"] for item in body["agent_details"]}
+
+    def test_the_lead_is_reported_once_on_the_roster_and_on_each_agent(self):
+        self.redis.kv[self.LEAD] = b"alice"
+        body, flags = self.roster()
+        self.assertEqual(body["lead"], "alice")
+        self.assertEqual({name for name, flag in flags.items() if flag}, {"alice"})
+        self.assertTrue(all(isinstance(flag, bool) for flag in flags.values()))
+        self.assertIs(self.call("GET", "/agents/alice")[1]["lead"], True)
+        for other in ("bob", "shell", "api", "host"):
+            self.assertIs(self.call("GET", f"/agents/{other}")[1]["lead"], False, other)
+
+    def test_without_a_lead_nothing_is_the_lead(self):
+        body, flags = self.roster()
+        self.assertIsNone(body["lead"])
+        self.assertFalse(any(flags.values()))
+        self.assertIs(self.call("GET", "/agents/bob")[1]["lead"], False)
+
+    def test_a_stored_lead_that_is_not_an_enrolled_colleague_is_never_reported(self):
+        for stored in (b"api", b"host", b"ghost", b"BAD_NAME", b"", b"\xff\xfe", b"a" * 200, b"bob\n"):
+            with self.subTest(stored=stored):
+                self.redis.kv[self.LEAD] = stored
+                body, flags = self.roster()
+                self.assertIsNone(body["lead"])
+                self.assertFalse(any(flags.values()))
+                self.assertIs(self.call("GET", "/agents/bob")[1]["lead"], False)
+                self.assertEqual(self.call("GET", "/agents/api")[1]["lead"], False)
+
+    def test_a_fixed_participant_mislabelled_as_a_colleague_is_never_the_lead(self):
+        for name in ("api", "host", "relay"):
+            with self.subTest(name=name):
+                self.redis.kv[self.LEAD] = name.encode()
+                self.redis.registry.update({"alice": "tmux", name: "tmux"})  # a corrupt registry row
+                body, flags = self.roster()
+                self.assertEqual(self.redis.registry[name], "tmux")  # the row really is mislabelled while it is checked
+                row = next(item for item in body["agent_details"] if item["agent"] == name)
+                self.assertEqual(row["port_type"], "tmux")
+                self.assertIsNone(body["lead"])
+                self.assertFalse(any(flags.values()))
+                status = self.call("GET", f"/agents/{name}")[1]
+                self.assertEqual((status["port_type"], status["lead"]), ("tmux", False))
+                self.redis.registry.pop(name)
+                self.redis.registry.update({"api": "api", "host": "office"})
+
+    def test_a_lead_enrolled_after_the_roster_was_listed_is_not_reported_on_that_roster(self):
+        self.redis.kv[self.LEAD] = b"carol"
+        real = self.redis.hkeys
+
+        def listed_before_carol_was_enrolled(key):
+            names = real(key)
+            if key.endswith(":registry"):
+                self.redis.registry["carol"] = "tmux"  # enrolled right after the listing
+            return names
+
+        with patch.object(self.redis, "hkeys", listed_before_carol_was_enrolled):
+            body, flags = self.roster()
+        self.assertNotIn("carol", body["agents"])
+        self.assertIsNone(body["lead"])  # no top-level lead that the roster does not contain
+        self.assertFalse(any(flags.values()))
+
+    def test_a_lead_retired_after_the_roster_was_listed_is_never_a_lead_with_no_port_type(self):
+        self.redis.kv[self.LEAD] = b"alice"
+        real = self.redis.hkeys
+
+        def retired_after_listing(key):
+            names = real(key)
+            if key.endswith(":registry"):
+                self.redis.registry.pop("alice", None)
+            return names
+
+        with patch.object(self.redis, "hkeys", retired_after_listing):
+            body, flags = self.roster()
+        alice = next(item for item in body["agent_details"] if item["agent"] == "alice")
+        self.assertIsNone(alice["port_type"])
+        self.assertIs(alice["lead"], False)
+        self.assertIsNone(body["lead"])
+        self.assertFalse(any(flags.values()))
+
+    def test_the_agent_status_lead_comes_from_the_port_type_it_returns_not_a_second_read(self):
+        self.redis.kv[self.LEAD] = b"alice"
+        real, reads = self.redis.hget, []
+
+        def retired_after_the_first_read(key, field):
+            if key.endswith(":registry") and field == "alice":
+                reads.append(field)
+                return real(key, field) if len(reads) == 1 else None  # gone for any later read
+            return real(key, field)
+
+        with patch.object(self.redis, "hget", retired_after_the_first_read):
+            status, body = self.call("GET", "/agents/alice")
+        self.assertEqual(status, 200)
+        self.assertEqual(reads, ["alice"])  # one registry read, shared by port_type and lead
+        self.assertEqual((body["port_type"], body["lead"]), ("tmux", True))
+
+    def test_a_registry_value_that_is_not_utf8_reads_as_no_port_type_and_no_lead(self):
+        self.redis.kv[self.LEAD] = b"bob"
+        self.redis.registry["bob"] = b"\xff\xfe"
+        status, body = self.call("GET", "/agents/bob")
+        self.assertEqual(status, 200)
+        self.assertEqual((body["port_type"], body["lead"]), (None, False))
+
+    def test_a_lead_key_that_cannot_be_read_never_fails_the_roster(self):
+        self.redis.kv[self.LEAD] = b"alice"
+        real = self.redis.get
+
+        def broken(key, *args, **kwargs):
+            if key == self.LEAD:
+                raise RuntimeError("WRONGTYPE")
+            return real(key, *args, **kwargs)
+
+        with patch.object(self.redis, "get", broken):
+            body, flags = self.roster()
+            self.assertIsNone(body["lead"])
+            self.assertFalse(any(flags.values()))
+            self.assertEqual(self.call("GET", "/agents/bob")[0], 200)
+
+    def test_the_lead_fields_are_in_the_openapi_schema(self):
+        schemas = self.call("GET", "/openapi.json")[1]["components"]["schemas"]
+        self.assertIn("lead", schemas["AgentsResponse"]["properties"])
+        self.assertIn("lead", schemas["AgentDetail"]["properties"])
+        self.assertIn("lead", schemas["AgentStatusResponse"]["properties"])
 
     # POST /agents
     def test_hire_queues_start_agent_for_the_host(self):

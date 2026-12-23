@@ -1333,6 +1333,17 @@ class DeviceAuthTests(ApiCase):
         status, _, operator = asgi(self.app, "GET", "/whoami", token="operator-secret")
         self.assertEqual(operator, {"office": f"{self.pod}/{self.tenant}", "participant": None, "kinds": ["*"], "api": 1})
 
+    def test_a_device_sees_the_same_office_lead_as_the_operator(self):
+        device = self.device()
+        self.r.set(prefix(self.pod, self.tenant, resource="lead"), "alice")
+        for token in (device["token"], "operator-secret"):
+            status, _, roster = asgi(self.app, "GET", "/agents", token=token)
+            self.assertEqual(status, 200)
+            self.assertEqual(roster["lead"], "alice")
+            self.assertEqual({d["agent"] for d in roster["agent_details"] if d["lead"]}, {"alice"})
+            self.assertIs(asgi(self.app, "GET", "/agents/alice", token=token)[2]["lead"], True)
+            self.assertIs(asgi(self.app, "GET", "/agents/bob", token=token)[2]["lead"], False)
+
     def test_capabilities_for_a_device_has_the_device_grants_and_no_accounts_or_memory(self):
         device = self.device()
         status, _, body = asgi(self.app, "GET", "/capabilities", token=device["token"])
