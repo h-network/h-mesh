@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +19,10 @@ from core.logging import log_record, mirror
 from core.policy import require_allowed
 from core.queues import admit_ingress
 from core.registry import COLLEAGUE_PORT_TYPES, TUI_PORT_TYPES, is_interoffice, is_member, members, port_type
+from lib import openshell_clusters
 from lib.profile_env import cli_config_dir
+from modules.openshell.naming import sandbox_name as openshell_sandbox_name
+from modules.openshell.naming import workspace_name as openshell_workspace_name
 from modules.tmux import deliver_tmux, run_tmux
 from modules.tmux.context_monitor import ContextMonitor, parse_poll_seconds
 from modules.watchdog.activity import ActivityTailer
@@ -27,6 +31,69 @@ from modules.watchdog.verification import DeliveryVerifier
 
 # How long a lead-port child gets to exit on SIGTERM at shutdown before SIGKILL.
 KICK_STOP_GRACE_SECONDS = 5.0
+DEFAULT_SANDBOX_CHECK_INTERVAL_SECONDS = 30.0
+DEFAULT_SANDBOX_RPC_TIMEOUT_SECONDS = 5.0
+DEFAULT_SANDBOX_STARTUP_GRACE_SECONDS = 15.0
+_SANDBOX_READY_STRINGS = frozenset({"ready", "sandbox_phase_ready"})
+
+
+def _sandbox_ready_phase_int() -> int:
+    try:
+        from openshell._proto import openshell_pb2
+
+        val = getattr(openshell_pb2, "SANDBOX_PHASE_READY", 2)
+        return val if isinstance(val, int) and not isinstance(val, bool) else 2
+    except Exception:
+        return 2
+
+
+def _sandbox_is_ready(sandbox: object) -> bool:
+    """True iff `sandbox.status.phase` is explicitly READY (int or string enum)."""
+    status = getattr(sandbox, "status", None)
+    phase = getattr(status, "phase", None)
+    if phase is None:
+        return False
+    if isinstance(phase, int) and not isinstance(phase, bool):
+        return phase == _sandbox_ready_phase_int()
+    if isinstance(phase, str):
+        return phase.strip().lower() in _SANDBOX_READY_STRINGS
+    return False
+
+
+def _parse_sandbox_interval(raw: str | None) -> float:
+    if raw is None or not str(raw).strip():
+        return DEFAULT_SANDBOX_CHECK_INTERVAL_SECONDS
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return DEFAULT_SANDBOX_CHECK_INTERVAL_SECONDS
+    if value <= 0 or value != value or value == float("inf"):
+        return 0.0
+    return max(1.0, value)
+
+
+def _parse_finite_float_env(raw: str | None, default: float, *, minimum: float) -> float:
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return default
+    if value != value or value == float("inf") or value == float("-inf") or value < minimum:
+        return default
+    return value
+
+
+def _safe_hget_text(r, key: str, field: str) -> str | None:
+    raw = r.hget(key, field)
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return str(raw)
 
 
 def _text(value) -> str | None:
@@ -174,6 +241,10 @@ class Watchdog:
         ack_loop_window_seconds: float = 120,
         home_root: str | Path | None = None,
         context_monitor: ContextMonitor | None = None,
+        sandbox_check_interval_seconds: float = DEFAULT_SANDBOX_CHECK_INTERVAL_SECONDS,
+        sandbox_rpc_timeout_seconds: float = DEFAULT_SANDBOX_RPC_TIMEOUT_SECONDS,
+        sandbox_startup_grace_seconds: float = DEFAULT_SANDBOX_STARTUP_GRACE_SECONDS,
+        openshell_client_factory: Callable[..., object] | None = None,
     ):
         self.r = r
         self.pod = pod
@@ -198,6 +269,14 @@ class Watchdog:
         self._context_lock = threading.Lock()
         self._context_thread: threading.Thread | None = None
         self._context_stop = threading.Event()
+        self.sandbox_check_interval_seconds = sandbox_check_interval_seconds
+        self.sandbox_rpc_timeout_seconds = max(0.1, float(sandbox_rpc_timeout_seconds))
+        self.sandbox_startup_grace_seconds = max(0.0, float(sandbox_startup_grace_seconds))
+        self._openshell_client_factory = openshell_client_factory
+        self._sandbox_lock = threading.Lock()
+        self._sandbox_thread: threading.Thread | None = None
+        self._sandbox_stop = threading.Event()
+        self._sandbox_first_missing: dict[tuple[str, str], float] = {}
         self._last_presence_observed_at: float | None = None
         self._presence_stale_seconds: float = 15.0
         # In-flight lead-port kicks, one slot per (port_type, lead): see `_kick_port`.
@@ -261,6 +340,36 @@ class Watchdog:
         self._context_stop.set()
         with self._context_lock:
             thread = self._context_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def trigger_sandbox_check(self) -> bool:
+        """Start at most one non-blocking background OpenShell liveness pass; skip if already running."""
+        if self._sandbox_stop.is_set():
+            return False
+        with self._sandbox_lock:
+            if self._sandbox_thread is not None and self._sandbox_thread.is_alive():
+                return False
+            thread = threading.Thread(
+                target=self._run_sandbox_check_safe,
+                name="watchdog-sandbox-monitor",
+                daemon=True,
+            )
+            self._sandbox_thread = thread
+            thread.start()
+            return True
+
+    def _run_sandbox_check_safe(self) -> None:
+        try:
+            self.check_sandboxes()
+        except Exception as exc:
+            self._error("sandbox_monitor", exc)
+
+    def stop_sandbox_monitor(self, timeout: float = 5.0) -> None:
+        """Signal any in-flight OpenShell liveness pass to stop and wait up to `timeout` seconds."""
+        self._sandbox_stop.set()
+        with self._sandbox_lock:
+            thread = self._sandbox_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
 
@@ -1457,6 +1566,244 @@ class Watchdog:
         if stale_fields:
             self.r.hdel(alerted_key, *stale_fields)
 
+    def _open_sandbox_client(
+        self,
+        cluster_name: str,
+        config: openshell_clusters.ClusterConfig | None,
+        env: Mapping[str, str],
+    ) -> object:
+        workspace = openshell_workspace_name(self.pod, self.tenant)
+        if self._openshell_client_factory is not None:
+            return self._openshell_client_factory(
+                cluster_name, config, workspace, self.sandbox_rpc_timeout_seconds
+            )
+        from modules.openshell.client import OpenShellClient
+
+        if config is None:
+            return OpenShellClient(workspace, timeout=self.sandbox_rpc_timeout_seconds)
+        return OpenShellClient.from_cluster(
+            workspace, config, environ=env, timeout=self.sandbox_rpc_timeout_seconds
+        )
+
+    def check_sandboxes(
+        self,
+        *,
+        now: datetime | None = None,
+        monotonic_now: float | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Probe configured OpenShell clusters & bound agent sandboxes and emit deduplicated `sandbox` alerts.
+
+        Observe-only: never repairs sandboxes. Per-cluster fault isolation ensures one
+        unreachable remote cluster never prevents probing healthy clusters. Uses a closed
+        static reason vocabulary (`gateway_unavailable`, `invalid_config`, `missing`,
+        `not_ready`) so raw exception text, file paths, and token names never reach alerts.
+        """
+        now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        mono_now = time.monotonic() if monotonic_now is None else float(monotonic_now)
+        env = os.environ if environ is None else environ
+        alerted_key = prefix(self.pod, self.tenant, resource="sandbox.alerted")
+
+        # 1. Gather enrolled openshell agents & their cluster bindings (per-agent error isolated).
+        openshell_agents = self._registry_agents(frozenset({"openshell"}))
+        agents_by_cluster: dict[str, list[str]] = {}
+        active_agent_pairs: set[tuple[str, str]] = set()
+        for agent in openshell_agents:
+            try:
+                bound = openshell_clusters.bound_cluster(self.r, self.pod, self.tenant, agent)
+            except (openshell_clusters.ClusterError, redis.RedisError) as exc:
+                self._error("sandbox_binding", exc)
+                continue
+            cname = bound or openshell_clusters.DEFAULT_CLUSTER
+            agents_by_cluster.setdefault(cname, []).append(agent)
+            active_agent_pairs.add((cname, agent))
+
+        # 2. Gather configured clusters: registered clusters + active env-backed "default".
+        targets: list[tuple[str, openshell_clusters.ClusterConfig | None, str | None]] = []
+        raw_default_ep = (env.get("OPENSHELL_GATEWAY_ENDPOINT") or "").strip()
+        default_agents = agents_by_cluster.get(openshell_clusters.DEFAULT_CLUSTER, [])
+        if raw_default_ep or default_agents:
+            if not raw_default_ep:
+                targets.append((openshell_clusters.DEFAULT_CLUSTER, None, "invalid_config"))
+            else:
+                try:
+                    default_cfg = openshell_clusters.default_config(env)
+                    if default_cfg is None:
+                        targets.append((openshell_clusters.DEFAULT_CLUSTER, None, "invalid_config"))
+                    else:
+                        openshell_clusters.verify_files(default_cfg)
+                        targets.append((openshell_clusters.DEFAULT_CLUSTER, None, None))
+                except openshell_clusters.ClusterError:
+                    targets.append((openshell_clusters.DEFAULT_CLUSTER, None, "invalid_config"))
+
+        for entry in openshell_clusters.read_all(self.r, self.pod, self.tenant):
+            try:
+                validate_segment(entry.name)
+            except KeyError:
+                continue
+            if entry.config is None:
+                targets.append((entry.name, None, "invalid_config"))
+            else:
+                targets.append((entry.name, entry.config, None))
+
+        active_fields: set[str] = set()
+        outcomes: dict[str, str] = {}
+        completed_full_pass = True
+
+        for cluster_name, config, static_invalid in targets:
+            if self._sandbox_stop.is_set():
+                completed_full_pass = False
+                break
+            cluster_field = f"cluster:{cluster_name}"
+            active_fields.add(cluster_field)
+            cluster_agents = sorted(agents_by_cluster.get(cluster_name, ()))
+
+            # Helper to record cluster-level unreachable without spamming per-agent alerts.
+            def _mark_cluster_unreachable(reason: str) -> None:
+                state_val = f"unreachable:{reason}"
+                previous = _safe_hget_text(self.r, alerted_key, cluster_field)
+                if previous != state_val:
+                    self._alert(
+                        {
+                            "v": 1,
+                            "ts": _iso(now),
+                            "kind": "sandbox",
+                            "cluster": cluster_name,
+                            "status": "unreachable",
+                            "reason": reason,
+                        }
+                    )
+                    self.r.hset(alerted_key, cluster_field, state_val)
+                outcomes[cluster_name] = state_val
+                for agent in cluster_agents:
+                    active_fields.add(f"agent:{cluster_name}:{agent}")
+                    self._sandbox_first_missing.pop((cluster_name, agent), None)
+
+            if static_invalid is not None:
+                _mark_cluster_unreachable(static_invalid)
+                continue
+
+            # Pre-check registered cluster files & bearer token env var before RPC.
+            if config is not None:
+                try:
+                    openshell_clusters.verify_files(config)
+                    openshell_clusters.bearer_token(config, env)
+                except openshell_clusters.ClusterError:
+                    _mark_cluster_unreachable("invalid_config")
+                    continue
+
+            client = None
+            try:
+                client = self._open_sandbox_client(cluster_name, config, env)
+                sandboxes = client.list_sandboxes()
+            except openshell_clusters.ClusterError:
+                _mark_cluster_unreachable("invalid_config")
+                continue
+            except Exception:
+                _mark_cluster_unreachable("gateway_unavailable")
+                continue
+            finally:
+                if client is not None:
+                    close_fn = getattr(client, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+
+            # Cluster is reachable: emit recovery ONLY if it was previously alerted.
+            previous_cluster = _safe_hget_text(self.r, alerted_key, cluster_field)
+            if previous_cluster:
+                self._alert(
+                    {
+                        "v": 1,
+                        "ts": _iso(now),
+                        "kind": "sandbox",
+                        "cluster": cluster_name,
+                        "status": "ready",
+                    }
+                )
+                self.r.hdel(alerted_key, cluster_field)
+            outcomes[cluster_name] = "ready"
+
+            by_name = {
+                getattr(sbx, "name", None): sbx
+                for sbx in (sandboxes or ())
+                if isinstance(getattr(sbx, "name", None), str)
+            }
+            for agent in cluster_agents:
+                agent_field = f"agent:{cluster_name}:{agent}"
+                active_fields.add(agent_field)
+                expected_name = openshell_sandbox_name(agent)
+                previous_agent = _safe_hget_text(self.r, alerted_key, agent_field)
+                sbx = by_name.get(expected_name)
+                if sbx is None:
+                    first_seen = self._sandbox_first_missing.get((cluster_name, agent))
+                    if first_seen is None:
+                        self._sandbox_first_missing[(cluster_name, agent)] = mono_now
+                        first_seen = mono_now
+                    if (
+                        self.sandbox_startup_grace_seconds > 0.0
+                        and not previous_agent
+                        and (mono_now - first_seen) < self.sandbox_startup_grace_seconds
+                    ):
+                        continue
+                    reason = "missing"
+                else:
+                    self._sandbox_first_missing.pop((cluster_name, agent), None)
+                    if _sandbox_is_ready(sbx):
+                        if previous_agent:
+                            self._alert(
+                                {
+                                    "v": 1,
+                                    "ts": _iso(now),
+                                    "kind": "sandbox",
+                                    "cluster": cluster_name,
+                                    "agent": agent,
+                                    "status": "ready",
+                                }
+                            )
+                            self.r.hdel(alerted_key, agent_field)
+                        continue
+                    reason = "not_ready"
+
+                state_val = f"unready:{reason}"
+                if previous_agent != state_val:
+                    self._alert(
+                        {
+                            "v": 1,
+                            "ts": _iso(now),
+                            "kind": "sandbox",
+                            "cluster": cluster_name,
+                            "agent": agent,
+                            "status": "unready",
+                            "reason": reason,
+                        }
+                    )
+                    self.r.hset(alerted_key, agent_field, state_val)
+
+        # Prune stale dedup fields & grace entries when the pass completed uninterrupted.
+        if completed_full_pass:
+            stale_missing = [pair for pair in self._sandbox_first_missing if pair not in active_agent_pairs]
+            for pair in stale_missing:
+                self._sandbox_first_missing.pop(pair, None)
+            try:
+                raw_keys = self.r.hkeys(alerted_key) or ()
+                stale_raw = []
+                for raw_field in raw_keys:
+                    try:
+                        decoded = raw_field.decode("utf-8") if isinstance(raw_field, bytes) else str(raw_field)
+                    except UnicodeDecodeError:
+                        stale_raw.append(raw_field)
+                        continue
+                    if decoded not in active_fields:
+                        stale_raw.append(raw_field)
+                if stale_raw:
+                    self.r.hdel(alerted_key, *stale_raw)
+            except redis.RedisError as exc:
+                self._error("sandbox_alerted_prune", exc)
+        return outcomes
+
 
 def run_observers(watchdog, jobs, agents) -> list[str]:
     """Poll each observer under its OWN try, and report which failed.
@@ -1504,6 +1851,17 @@ def main() -> None:
         ingress_max=int(os.environ.get("INGRESS_MAX", "300")),
         ack_loop_threshold=int(os.environ.get("WATCHDOG_ACK_LOOP_THRESHOLD", "3")),
         ack_loop_window_seconds=float(os.environ.get("WATCHDOG_ACK_LOOP_WINDOW_SEC", "120")),
+        sandbox_check_interval_seconds=_parse_sandbox_interval(os.environ.get("WATCHDOG_SANDBOX_INTERVAL")),
+        sandbox_rpc_timeout_seconds=_parse_finite_float_env(
+            os.environ.get("WATCHDOG_SANDBOX_RPC_TIMEOUT"),
+            DEFAULT_SANDBOX_RPC_TIMEOUT_SECONDS,
+            minimum=0.1,
+        ),
+        sandbox_startup_grace_seconds=_parse_finite_float_env(
+            os.environ.get("WATCHDOG_SANDBOX_GRACE_SEC"),
+            DEFAULT_SANDBOX_STARTUP_GRACE_SECONDS,
+            minimum=0.0,
+        ),
     )
     # ⚠ These three stay off the switch's forwarding loop. They observe
     # agents — CLI transcripts, presence, whether a paste was followed by
@@ -1538,9 +1896,13 @@ def main() -> None:
 
     next_poll = 0.0
     next_credentials = 0.0
+    next_sandbox = 0.0
+    sandbox_interval = getattr(watchdog, "sandbox_check_interval_seconds", DEFAULT_SANDBOX_CHECK_INTERVAL_SECONDS)
     record_observed = getattr(watchdog, "record_presence_observed", None)
     trigger_context = getattr(watchdog, "trigger_context_poll", None)
     stop_context = getattr(watchdog, "stop_context_monitor", None)
+    trigger_sandbox = getattr(watchdog, "trigger_sandbox_check", None)
+    stop_sandbox = getattr(watchdog, "stop_sandbox_monitor", None)
     stop_kicks = getattr(watchdog, "stop_port_kicks", None)
     try:
         while True:
@@ -1558,6 +1920,12 @@ def main() -> None:
                 except Exception as exc:
                     watchdog._error("context_monitor", exc)
                 next_context = time.monotonic() + context_poll_seconds
+            if alerting and callable(trigger_sandbox) and sandbox_interval > 0 and time.monotonic() >= next_sandbox:
+                try:
+                    trigger_sandbox()
+                except Exception as exc:
+                    watchdog._error("sandbox_monitor", exc)
+                next_sandbox = time.monotonic() + sandbox_interval
             # ⚠ Gated separately from the observers. The loop now wakes every
             # observe_seconds (2s) to sample activity, and poll() is the expensive
             # one — it shells out to tmux and reads presence and a ticket per agent.
@@ -1574,9 +1942,14 @@ def main() -> None:
                     next_credentials = time.monotonic() + 3600
                 except Exception as exc:
                     watchdog._error("credentials", exc)
-            time.sleep(min(interval, observe_seconds, context_poll_seconds))
+            sleep_candidates = [interval, observe_seconds, context_poll_seconds]
+            if sandbox_interval > 0:
+                sleep_candidates.append(sandbox_interval)
+            time.sleep(min(sleep_candidates))
     finally:
         if callable(stop_kicks):
             stop_kicks()
         if callable(stop_context):
             stop_context()
+        if callable(stop_sandbox):
+            stop_sandbox()

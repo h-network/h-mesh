@@ -54,6 +54,8 @@ cd h-mesh
 h-mesh hire coder --cli codex                   # interactive tmux colleague
 h-mesh hire reviewer --cli claude --headless    # headless worker
 h-mesh switch-port coder --port headless        # live-swap tmux <-> headless
+h-mesh cluster-add dc-a --endpoint 10.0.0.5:17670 --tls-ca /etc/h-mesh/ca.pem  # remote OpenShell cluster
+h-mesh hire worker --port openshell --cluster dc-a                             # remote OpenShell colleague
 h-mesh send -a reviewer --context pr-42 "Review the diff"
 h-mesh contexts -a reviewer                     # list live contexts
 h-mesh let-go coder                             # retire colleague

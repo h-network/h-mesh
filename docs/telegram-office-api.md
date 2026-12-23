@@ -148,8 +148,8 @@ the alerts stream (`maxlen` about 1000) and, best effort, in the office event st
 | `/events/stream` (`event: alert`) | the same record plus `"event": "alert"` and `cursor` | the id in the events stream (not the alerts one) |
 
 The `alert_id` is identical across the routes: dedup on it. Common fields: `v` (`1`), `ts` (UTC ISO-8601 with
-milliseconds, `...Z`; one scan stamps several alerts with the same `ts`), `kind` (`blocked`, `stalled` or
-`credential`), `writer` (`"watchdog"`), `alert_id` (32 lowercase hex; absent on an entry stored before it was
+milliseconds, `...Z`; one scan stamps several alerts with the same `ts`), `kind` (`blocked`, `stalled`,
+`credential` or `sandbox`), `writer` (`"watchdog"`), `alert_id` (32 lowercase hex; absent on an entry stored before it was
 added) and `cursor`. There is **no** `severity` and no `text` / `message` field, and `delivery_unverified` is an agent
 status field, not an alert kind.
 
@@ -158,20 +158,28 @@ status field, not an alert kind.
 | `blocked` | `agent` (str), `since` (UTC ISO: the original pending-delivery marker's timestamp, written when the delivery was **attempted**, before the text is submitted to the pane, so it marks the attempt and not a confirmed delivery; `ts` is the watchdog scan that emitted the alert, which can be later than the verification), `stream_id` (str, `""` when unknown), `unconsumed_s` (int, 0 or more) |
 | `stalled` | `agent` (str), `ticket` (str, the ticket title), `doing_age_s` (int), `no_activity_s` (int or `null`), `no_output_s` (int or `null`), `unchecked` (list of str, `[]` or `["activity"]`). Present only when they apply: `window_missing` (`true`), `blocked` (`{since, stream_id, unconsumed_s}`), `last_activity_kind` (`input`, `tool` or `output`), `last_activity_tool` (str, only when the kind is `tool`) |
 | `credential` | **no** `agent`; `account` (str), `cli` (str), `status` (`absent`, `unknown`, `expired`, `expiring` or `present`), `expires_ts` (UTC ISO or `null`) |
+| `sandbox` | `cluster` (str), optional `agent` (str, present only on per-sandbox alerts; omitted on cluster-level alerts), `status` (`unreachable`, `unready` or `ready`), optional `reason` (closed static category: `"gateway_unavailable"` or `"invalid_config"` when `status` is `unreachable`; `"missing"` or `"not_ready"` when `status` is `unready`; omitted on `ready` recovery) |
 
 ```json
 {"v":1,"ts":"2026-12-23T00:10:00.000Z","kind":"blocked","agent":"bob","since":"2026-12-23T00:08:30.000Z","stream_id":"9f2c...","unconsumed_s":90,"writer":"watchdog","alert_id":"0123456789abcdef0123456789abcdef","cursor":"1797984600000-0"}
 {"v":1,"ts":"2026-12-23T00:10:00.000Z","kind":"stalled","agent":"alice","ticket":"Fix the build","doing_age_s":2400,"no_activity_s":900,"no_output_s":1200,"unchecked":[],"last_activity_kind":"tool","last_activity_tool":"Bash","writer":"watchdog","alert_id":"fedcba9876543210fedcba9876543210","cursor":"1797984600001-0"}
 {"v":1,"ts":"2026-12-23T00:10:00.000Z","kind":"credential","account":"work","cli":"claude","status":"expiring","expires_ts":"2026-12-24T00:00:00.000Z","writer":"watchdog","alert_id":"00112233445566778899aabbccddeeff","event":"alert","cursor":"1797984600002-0"}
+{"v":1,"ts":"2026-12-23T00:10:30.000Z","kind":"sandbox","cluster":"dc-a","status":"unreachable","reason":"gateway_unavailable","writer":"watchdog","alert_id":"11223344556677889900aabbccddeeff","cursor":"1797984630000-0"}
+{"v":1,"ts":"2026-12-23T00:11:00.000Z","kind":"sandbox","cluster":"dc-a","agent":"worker","status":"unready","reason":"not_ready","writer":"watchdog","alert_id":"22334455667788990011aabbccddeeff","cursor":"1797984660000-0"}
+{"v":1,"ts":"2026-12-23T00:11:30.000Z","kind":"sandbox","cluster":"dc-a","agent":"worker","status":"ready","writer":"watchdog","alert_id":"33445566778899001122aabbccddeeff","cursor":"1797984690000-0"}
 ```
 
-The last line is the shape on `/events/stream`; the first two are as `GET /alerts` returns them (`stream_id` shortened
+The third line is the shape on `/events/stream`; the others are as `GET /alerts` returns them (`stream_id` shortened
 here). **Nothing says an alert is cleared.** `blocked` and `stalled` have no resolved event (stream entries are
 immutable and trimmed): read the live state on `GET /agents` / `GET /agents/{agent}` (`delivery_unverified`, `presence`).
 A `credential` alert for a monitored Claude account is followed by another with `status: "present"` once its
 refresh-token expiry is known and beyond the warning threshold (only after an earlier alert for it). Codex and
 agy accounts cannot be checked: their recovery shows as `absent` then `unknown`, never `present`. An account that is
 no longer configured is dropped silently, with no alert.
+Similarly, a `sandbox` alert (`unreachable` for a cluster, or `unready` for a bound `openshell` agent's sandbox while
+its cluster is reachable) is deduplicated in `<pod>:<tenant>:sandbox.alerted` and followed by a single `status: "ready"`
+recovery alert once the cluster or sandbox becomes healthy again (only after an earlier alert for it; while a cluster is
+`unreachable`, per-agent `unready` alerts are suppressed). Removed clusters and retired agents are pruned silently.
 
 ### Ordering and duplicates
 

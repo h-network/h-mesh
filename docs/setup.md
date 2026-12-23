@@ -134,7 +134,7 @@ The install makes the top-level `core`, `lib`, `modules`, and `services` package
 - `h-mesh-memory-indexer` — the shared vector-memory indexer daemon (also `h-mesh memory-indexer`; `h-mesh start` runs it only when the `[memory]` extra, a verified model and Redis 8 Vector Sets are present)
 - `h-mesh-watchdog` — the delivery and presence watchdog daemon
 - `h-mesh-tmux-port AGENT` — direct tmux delivery-port invocation
-- `h-mesh` — the operator CLI & unified command dispatcher (`h-mesh start`, `h-mesh upgrade`, `h-mesh hire`, `h-mesh audit`, ...)
+- `h-mesh` — the operator CLI & unified command dispatcher (`h-mesh start`, `h-mesh upgrade`, `h-mesh hire`, `h-mesh cluster-add`, `h-mesh clusters`, `h-mesh audit`, ...)
 - `h-mesh-agent` — the role-gated agent CLI (`$OFFICE_TOOLS` inside agent windows: 17 colleague commands, or 30 for the registered lead)
 - `h-mesh-headless-port AGENT` — direct headless delivery-port invocation
 - `h-mesh-pair` — host-side QR device pairing CLI (also `h-mesh pair`; see [`docs/pairing.md`](pairing.md))

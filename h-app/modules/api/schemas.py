@@ -274,7 +274,7 @@ class ClusterSummary(_Open):
     description: str | None = None
     agent_count: int | None = Field(default=None, description="enrolled openshell agents bound to this cluster")
     valid: bool | None = Field(default=None, description="present (false) only for a cluster that cannot be used; `error` says why. `DELETE /clusters/{name}` clears a registry row; an env-backed `default` is fixed in the environment")
-    error: str | None = Field(default=None, description="why a stored row is unusable; present only with `valid: false`")
+    error: str | None = Field(default=None, description="why a cluster is unusable; present only with `valid: false`")
 
 
 class ClustersResponse(BaseModel):

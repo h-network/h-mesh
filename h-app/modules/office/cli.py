@@ -11,6 +11,7 @@ agentlifecycle itself, the same separation `office/cli.py` and
 
 import argparse
 import base64
+import errno
 import http.client
 import importlib
 import ipaddress
@@ -23,6 +24,7 @@ import secrets
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -57,7 +59,7 @@ from lib.chat_memory import TTL_SECONDS_MAX as _CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
 from lib.git_identity import configure_repo_git_identity_if_unset
 from lib.paths import ensure_workdir_ownership, get_workdir_root
-from lib import doc_store, port_switch, provider_config
+from lib import doc_store, openshell_clusters, port_switch, provider_config
 from lib.paths import get_workdir_root
 from lib.tls_context import TlsConfigError, build_context, check_ca_file, resolve_ca_file
 from lib.reply_correlation import is_valid_reply_id
@@ -806,6 +808,15 @@ def _non_tui_status_row(
         state = "ready"
 
     details = [f"port={agent_port_type}"]
+    if agent_port_type == "openshell":
+        try:
+            bound = openshell_clusters.bound_cluster(r, pod, tenant, agent)
+        except openshell_clusters.ClusterError:
+            details.append("cluster=(invalid)")
+        except redis.RedisError:
+            pass
+        else:
+            details.append(f"cluster={bound or openshell_clusters.DEFAULT_CLUSTER}")
     cli = _text(r.get(prefix(pod, tenant, agent=agent, resource="launch")))
     if cli:
         details.append(f"cli={cli}")
@@ -1102,6 +1113,8 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
                             help="reasoning effort level for this agent (headless/openshell only)")
         parser.add_argument("--cwd", metavar="PATH", default=None,
                             help="working directory for this agent (headless only)")
+        parser.add_argument("--cluster", metavar="CLUSTER", default=None,
+                            help="registered OpenShell cluster name (openshell only; omit for env default)")
         mode_group = parser.add_mutually_exclusive_group()
         mode_group.add_argument("--resume", action="store_true", default=None,
                                 help="resume prior session history (tmux only; explicit opt-in)")
@@ -1186,6 +1199,22 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
             parser.error(f"{flag} is only supported for tmux hires, not --port {hire_port}")
         if args.cwd is not None and hire_port != "headless":
             parser.error(f"--cwd is only supported for --port headless hires, not {hire_port}")
+        if args.cluster is not None:
+            if hire_port != "openshell":
+                parser.error(f"--cluster is only supported for --port openshell hires, not {hire_port}")
+            if not args.cluster.strip():
+                parser.error("--cluster cannot be empty")
+            if args.cluster == openshell_clusters.DEFAULT_CLUSTER:
+                parser.error(
+                    f"--cluster must name a registered cluster (omit --cluster for the env-backed {openshell_clusters.DEFAULT_CLUSTER!r} gateway)"
+                )
+            try:
+                validate_segment(args.cluster)
+            except KeyError:
+                parser.error(
+                    f"invalid --cluster {args.cluster!r}: lowercase alphanumeric/hyphens, 1-63 chars, "
+                    "starting with a letter or digit, not all-digits, not a reserved word"
+                )
         if hire_port not in ("headless", "openshell"):
             for flag_name, raw_val in (("--model", args.model), ("--effort", args.effort)):
                 if raw_val is not None:
@@ -1196,6 +1225,13 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
             if raw_val is not None and not raw_val.strip():
                 parser.error(f"{flag_name} cannot be empty")
     r, pod, tenant, source = _context()
+    if command == "hire" and args.cluster is not None:
+        try:
+            openshell_clusters.get_cluster(r, pod, tenant, args.cluster)
+        except openshell_clusters.ClusterError as exc:
+            raise OfficeError(f"cluster {args.cluster!r}: {exc}") from None
+        except (KeyError, redis.RedisError) as exc:
+            raise OfficeError(f"cannot verify cluster {args.cluster!r}: {exc}") from exc
     # ⚠ No client-side --profile validation here. `available_profiles()` (an
     # accounts-set read) has no h-mesh equivalent yet -- `--profile` still
     # goes straight into the payload; a mistyped account name surfaces
@@ -1215,6 +1251,8 @@ def _lifecycle_command(command: str, argv: list[str]) -> None:
             payload["effort"] = args.effort
         if args.cwd is not None:
             payload["cwd"] = args.cwd
+        if args.cluster is not None:
+            payload["cluster"] = args.cluster
         if hire_port == "tmux":
             # A hire envelope is consumed asynchronously, so it must never leave an
             # interactive choice waiting in the new pane. h-agent's bare --resume
@@ -4306,6 +4344,230 @@ def _forget_memory_command(argv: list[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# OpenShell clusters (operator-only: cluster-add, clusters, cluster-rm)
+# ---------------------------------------------------------------------------
+
+def _read_policy_file_safe(raw_path: str) -> str:
+    """Read a JSON sandbox policy file via component-by-component O_NOFOLLOW walk with size cap."""
+    if not isinstance(raw_path, str) or not raw_path or raw_path.endswith("/"):
+        raise OfficeError("--policy-file must be a non-empty regular file path")
+    if len(raw_path) > openshell_clusters.MAX_PATH or any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in raw_path):
+        raise OfficeError("--policy-file must be a path without control characters")
+    try:
+        raw_path.encode("utf-8")
+    except UnicodeEncodeError:
+        raise OfficeError("--policy-file must be valid UTF-8 text") from None
+    path = Path(raw_path)
+    if ".." in raw_path.split("/") or ".." in path.parts:
+        raise OfficeError("--policy-file must not contain '..' segments")
+    parts = path.parts
+    if not parts:
+        raise OfficeError("--policy-file must be a file path")
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_dir = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | o_cloexec
+    o_reg = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | o_cloexec
+    cur_fd = -1
+    leaf_fd = -1
+    try:
+        if path.is_absolute():
+            if len(parts) < 2:
+                raise OfficeError("--policy-file must point to a regular file")
+            cur_fd = os.open("/", o_dir)
+            parent_parts = parts[1:-1]
+            leaf = parts[-1]
+        else:
+            cur_fd = os.open(".", o_dir)
+            parent_parts = parts[:-1]
+            leaf = parts[-1]
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            raise OfficeError("--policy-file parent is not a directory")
+        for part in parent_parts:
+            if part in ("", "."):
+                continue
+            try:
+                next_fd = os.open(part, o_dir, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise OfficeError("--policy-file must not traverse a symlink or non-directory") from None
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+            if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                raise OfficeError("--policy-file parent is not a directory")
+        leaf_fd = os.open(leaf, o_reg, dir_fd=cur_fd)
+        st = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OfficeError("--policy-file must be a regular file")
+        max_bytes = openshell_clusters.MAX_POLICY_JSON
+        if st.st_size > max_bytes:
+            raise OfficeError(f"--policy-file exceeds maximum size ({max_bytes} bytes)")
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(leaf_fd, 4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OfficeError(f"--policy-file exceeds maximum size ({max_bytes} bytes)")
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8")
+    except OfficeError:
+        raise
+    except UnicodeDecodeError:
+        raise OfficeError("--policy-file must be valid UTF-8 text") from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OfficeError("--policy-file must not be or traverse a symlink") from None
+        if exc.errno in (errno.EISDIR, errno.ENOTDIR):
+            raise OfficeError("--policy-file must be a regular file") from None
+        raise OfficeError(f"cannot read --policy-file ({exc.strerror or type(exc).__name__})") from None
+    finally:
+        if leaf_fd >= 0:
+            try:
+                os.close(leaf_fd)
+            except OSError:
+                pass
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
+def _cluster_rows(r, *, pod: str, tenant: str) -> list[dict[str, object]]:
+    """Build redacted cluster summaries (env default + registered rows), matching GET /clusters."""
+    entries = openshell_clusters.read_all(r, pod, tenant)
+    counts: dict[str | None, int] = {}
+    for bound in openshell_clusters.bindings(r, pod, tenant).values():
+        key = None if isinstance(bound, openshell_clusters.ClusterError) else bound
+        counts[key] = counts.get(key, 0) + 1
+    rows: list[dict[str, object]] = []
+    default = openshell_clusters.default_summary(os.environ, counts.get(None, 0))
+    if default is not None:
+        rows.append(default)
+    for entry in entries:
+        if entry.config is None:
+            rows.append({"name": entry.name, "source": "registry", "valid": False, "error": entry.error})
+        else:
+            rows.append(openshell_clusters.cluster_summary(entry.config, counts.get(entry.name, 0)))
+    return rows
+
+
+def _cluster_add_command(argv: list[str]) -> None:
+    parser = _operation_parser(
+        "cluster-add",
+        "Register a named remote OpenShell cluster (operator only). "
+        "Stores TLS file paths and bearer-token env var names only; never stores secrets.",
+    )
+    parser.add_argument("name", help="cluster name (lowercase alphanumeric/hyphens; 'default' is reserved)")
+    parser.add_argument("--endpoint", required=True, metavar="HOST:PORT", help="bare gRPC host:port endpoint")
+    parser.add_argument("--tls-ca", metavar="PATH", default=None, help="absolute path to CA file (required unless loopback)")
+    parser.add_argument("--tls-cert", metavar="PATH", default=None, help="absolute path to client TLS cert (mTLS, with --tls-key)")
+    parser.add_argument("--tls-key", metavar="PATH", default=None, help="absolute path to client TLS key (chmod 600, with --tls-cert)")
+    parser.add_argument("--bearer-token-env", metavar="ENV_NAME", default=None,
+                        help="host env var name matching OPENSHELL_CLUSTER_TOKEN_[A-Z0-9_]+")
+    parser.add_argument("--image", metavar="IMAGE", default=None, help="default sandbox image for this cluster")
+    policy_group = parser.add_mutually_exclusive_group()
+    policy_group.add_argument("--policy-file", metavar="PATH", default=None, help="JSON sandbox policy file (max 16 KiB, no symlinks)")
+    policy_group.add_argument("--policy-json", metavar="JSON", default=None, help="inline JSON sandbox policy object")
+    parser.add_argument("--description", metavar="TEXT", default=None, help="short printable ASCII description (max 200 chars)")
+    parser.add_argument("--json", action="store_true", help="print the redacted cluster summary as compact JSON")
+    args = parser.parse_args(argv)
+
+    fields: dict[str, object] = {"endpoint": args.endpoint}
+    for key, val in (
+        ("tls_ca", args.tls_ca),
+        ("tls_cert", args.tls_cert),
+        ("tls_key", args.tls_key),
+        ("bearer_token_env", args.bearer_token_env),
+        ("image", args.image),
+        ("description", args.description),
+    ):
+        if val is not None:
+            fields[key] = val
+    if args.policy_file is not None:
+        fields["policy_json"] = _read_policy_file_safe(args.policy_file)
+    elif args.policy_json is not None:
+        fields["policy_json"] = args.policy_json
+
+    r, pod, tenant, _ = _context()
+    try:
+        config = openshell_clusters.add_cluster(r, pod, tenant, args.name, fields)
+    except openshell_clusters.ClusterError as exc:
+        raise OfficeError(str(exc)) from None
+    except (KeyError, redis.RedisError) as exc:
+        raise OfficeError(f"cannot register cluster {args.name!r}: {exc}") from exc
+
+    summary = openshell_clusters.cluster_summary(config, 0)
+    if args.json:
+        print(json.dumps(summary, separators=(",", ":")))
+        return
+    token_label = "yes" if summary["has_bearer_token"] else "no"
+    policy_label = "yes" if summary["has_policy"] else "no"
+    image_label = summary["image"] or "(default)"
+    print(
+        f"added cluster {summary['name']}: endpoint={summary['endpoint']} "
+        f"tls={summary['tls_mode']} token={token_label} image={image_label} policy={policy_label}"
+    )
+
+
+def _clusters_command(argv: list[str]) -> None:
+    parser = _operation_parser(
+        "clusters",
+        "List configured OpenShell clusters (env default + registered, redacted; operator only).",
+    )
+    parser.add_argument("--json", action="store_true", help="print cluster summaries as compact JSON")
+    args = parser.parse_args(argv)
+    r, pod, tenant, _ = _context()
+    try:
+        rows = _cluster_rows(r, pod=pod, tenant=tenant)
+    except (KeyError, redis.RedisError, UnicodeDecodeError) as exc:
+        raise OfficeError(f"cannot list clusters: {exc}") from exc
+    if args.json:
+        print(json.dumps({"clusters": rows}, separators=(",", ":")))
+        return
+    if not rows:
+        print("(no openshell clusters configured)")
+        return
+    print(f"{'NAME':<16} {'ENDPOINT':<28} {'TLS':<18} {'SOURCE':<9} {'IMAGE':<22} {'AGENTS':>6}  STATUS")
+    for row in rows:
+        name = str(row.get("name") or "")
+        endpoint = str(row.get("endpoint") or "-")
+        tls_mode = str(row.get("tls_mode") or "-")
+        source = str(row.get("source") or "-")
+        image = str(row.get("image") or "-")
+        agents = "-" if row.get("agent_count") is None else str(row["agent_count"])
+        status = f"invalid: {row.get('error') or 'unusable'}" if row.get("valid") is False else "ok"
+        print(f"{name:<16} {endpoint:<28} {tls_mode:<18} {source:<9} {image:<22} {agents:>6}  {status}")
+
+
+def _cluster_rm_command(argv: list[str]) -> None:
+    parser = _operation_parser(
+        "cluster-rm",
+        "Remove a registered OpenShell cluster (operator only; refuses if agents are bound or for 'default').",
+    )
+    parser.add_argument("name", help="registered cluster name to remove")
+    args = parser.parse_args(argv)
+    if args.name == openshell_clusters.DEFAULT_CLUSTER:
+        raise OfficeError(
+            f"the {openshell_clusters.DEFAULT_CLUSTER!r} cluster comes from OPENSHELL_GATEWAY_* and cannot be removed here"
+        )
+    try:
+        name = validate_segment(args.name)
+    except KeyError:
+        raise OfficeError(f"invalid cluster name {args.name!r}") from None
+    r, pod, tenant, _ = _context()
+    try:
+        openshell_clusters.remove_cluster(r, pod, tenant, name)
+    except openshell_clusters.ClusterError as exc:
+        raise OfficeError(str(exc)) from None
+    except (KeyError, redis.RedisError) as exc:
+        raise OfficeError(f"cannot remove cluster {name!r}: {exc}") from exc
+    print(f"removed cluster {name}")
+
+
+# ---------------------------------------------------------------------------
 # Dispatch: one table, not three hand-synced places.
 #
 # The previous system kept a command-name tuple, a descriptions dict, and an
@@ -4361,6 +4623,9 @@ _COMMAND_TABLE: tuple[tuple[tuple[str, ...], str, "callable"], ...] = (
     (("provider-add",), "add or update a local model provider (lead only)", _provider_add_command),
     (("providers",), "list the configured local model providers", _providers_command),
     (("provider-rm",), "remove a local model provider (lead only)", _provider_rm_command),
+    (("cluster-add",), "register a named remote OpenShell cluster (operator only)", _cluster_add_command),
+    (("clusters",), "list configured OpenShell clusters (operator only)", _clusters_command),
+    (("cluster-rm",), "remove a registered OpenShell cluster (operator only)", _cluster_rm_command),
     (("coop-grant",), "grant another office a cooperation token (lead only)", _coop_grant_command),
     (("coop-revoke",), "revoke a cooperation token (lead only)", _coop_revoke_command),
     (("coops",), "list granted cooperation tokens", _coops_command),
@@ -4378,7 +4643,7 @@ _DISPATCH: dict[str, "callable"] = {name: handler for names, _, handler in _COMM
 # Role-based command sets for `h-mesh-agent`:
 # - Colleague (17 primary commands + `unhold` alias of `take`)
 # - Lead (those 17 + 13 lead-only commands = 30 primary commands)
-# - Operator-only (remaining 17 commands, available ONLY on `h-mesh`)
+# - Operator-only (remaining 20 commands, available ONLY on `h-mesh`)
 COLLEAGUE_PRIMARY_COMMANDS: tuple[str, ...] = (
     "send",
     "send-file",

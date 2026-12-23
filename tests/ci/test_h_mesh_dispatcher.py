@@ -123,11 +123,13 @@ def test_service_modules_are_loaded_only_when_dispatched(monkeypatch):
 
 
 def test_h_mesh_agent_role_gating_help_counts_and_operator_refusal(monkeypatch, capsys):
-    # Exact partition of _COMMANDS: 17 colleague (+unhold alias), 13 lead-only, 17 operator-only
+    # Exact partition of _COMMANDS: 17 colleague (+unhold alias), 13 lead-only, 20 operator-only
     assert len(office_cli.COLLEAGUE_PRIMARY_COMMANDS) == 17
     assert len(office_cli.LEAD_ONLY_COMMANDS) == 13
     assert len(office_cli.LEAD_PRIMARY_COMMANDS) == 30
+    assert len(office_cli.OPERATOR_ONLY_COMMANDS) == 20
     assert "switch-port" in office_cli.LEAD_ONLY_COMMANDS
+    assert {"cluster-add", "clusters", "cluster-rm"} <= office_cli.OPERATOR_ONLY_COMMANDS
     assert office_cli.COLLEAGUE_COMMANDS.isdisjoint(office_cli.LEAD_ONLY_COMMANDS)
     assert office_cli.LEAD_COMMANDS.isdisjoint(office_cli.OPERATOR_ONLY_COMMANDS)
     assert (office_cli.LEAD_COMMANDS | office_cli.OPERATOR_ONLY_COMMANDS) == frozenset(office_cli._COMMANDS)
