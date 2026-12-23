@@ -20,7 +20,9 @@ from core.keys import prefix
 from modules.openshell.client import OpenShellNotFound, OpenShellUnavailable
 from modules.openshell.naming import sandbox_name
 from modules.openshell import reconciler as reconciler_module
-from modules.openshell.reconciler import OpenShellReconciler, _failed_phase_ints, _is_failed_sandbox, ownership_labels
+from modules.openshell.reconciler import (
+    OpenShellReconciler, _failed_phase_ints, _is_failed_sandbox, _is_ready_sandbox, _ready_phase_ints, ownership_labels,
+)
 from test_openshell_reconciler import _FakeOpenShellClient, _RegistryFakeRedis
 
 POD = "testpod"
@@ -85,6 +87,19 @@ class FailedPhaseTests(unittest.TestCase):
                 self.assertFalse(_is_failed_sandbox(SimpleNamespace(status=SimpleNamespace(phase=phase))))
         self.assertFalse(_is_failed_sandbox(SimpleNamespace()))
         self.assertFalse(_is_failed_sandbox(SimpleNamespace(status=None)))
+
+    def test_only_an_explicit_ready_phase_is_ready(self):
+        self.assertEqual(_ready_phase_ints(PB), frozenset({PB.SANDBOX_PHASE_READY}))
+        self.assertEqual(_ready_phase_ints(SimpleNamespace()), frozenset())
+        for phase in (2, "ready", " READY ", "SANDBOX_PHASE_READY", "sandbox_phase_ready"):
+            with self.subTest(phase=phase):
+                self.assertTrue(_is_ready_sandbox(SimpleNamespace(status=SimpleNamespace(phase=phase))))
+        for phase in (PB.SANDBOX_PHASE_UNSPECIFIED, PB.SANDBOX_PHASE_PROVISIONING, PB.SANDBOX_PHASE_STARTING, PB.SANDBOX_PHASE_STOPPING,
+                      PB.SANDBOX_PHASE_DELETING, PB.SANDBOX_PHASE_UNKNOWN, PB.SANDBOX_PHASE_ERROR, PB.SANDBOX_PHASE_STOPPED,
+                      "provisioning", "starting", "error", "", None, True, 2.0, []):
+            with self.subTest(phase=phase):
+                self.assertFalse(_is_ready_sandbox(SimpleNamespace(status=SimpleNamespace(phase=phase))))
+        self.assertFalse(_is_ready_sandbox(SimpleNamespace()))
 
     def test_a_proto_without_the_failed_phase_names_is_not_an_error(self):
         self.assertEqual(_failed_phase_ints(SimpleNamespace()), frozenset())
@@ -234,6 +249,40 @@ class SelfHealTests(unittest.TestCase):
         self.assertEqual(self.run_pass()["recreated"], ["bob"])  # the next failure starts over, immediately
         self.assertEqual(self.rec._heal_backoff[(None, "bob")][0], 1)
 
+    def test_a_slow_failing_sandbox_does_not_reset_the_backoff_but_a_ready_one_does(self):
+        transitional = (PB.SANDBOX_PHASE_PROVISIONING, PB.SANDBOX_PHASE_STARTING, PB.SANDBOX_PHASE_UNKNOWN, PB.SANDBOX_PHASE_UNSPECIFIED,
+                        PB.SANDBOX_PHASE_STOPPING, PB.SANDBOX_PHASE_DELETING, None)
+        for phase in transitional:
+            with self.subTest(phase=phase):
+                self.setUp()
+                self.enrol()
+                self.fail()
+                self.run_pass()  # attempt 1: the next one is due in 10 s
+                self.client.sandboxes[sandbox_name("bob")] = ref("bob", phase)
+                self.clock.now += 11  # the wait is over, but the sandbox only ever got as far as `phase`
+                self.run_pass()
+                self.assertEqual(self.rec._heal_backoff[(None, "bob")][0], 1, phase)
+                self.fail()  # ... and then it fails: this is attempt 2, 20 s from now, not a fresh start
+                self.assertEqual(self.run_pass()["recreated"], ["bob"])
+                self.assertEqual(self.rec._heal_backoff[(None, "bob")][0], 2)
+        self.setUp()
+        self.enrol()
+        self.fail()
+        self.run_pass()
+        self.client.sandboxes[sandbox_name("bob")] = ref("bob", PB.SANDBOX_PHASE_READY)
+        self.clock.now += 11
+        self.run_pass()
+        self.assertNotIn((None, "bob"), self.rec._heal_backoff)  # READY after the wait: cleared
+        for ready in (2, "ready", "SANDBOX_PHASE_READY"):
+            self.setUp()
+            self.enrol()
+            self.fail()
+            self.run_pass()
+            self.client.sandboxes[sandbox_name("bob")] = ref("bob", ready)
+            self.clock.now += 11
+            self.run_pass()
+            self.assertNotIn((None, "bob"), self.rec._heal_backoff, ready)
+
     def test_backoff_is_per_cluster_and_agent_and_is_pruned_when_the_agent_leaves(self):
         for agent in ("bob", "carol"):
             self.enrol(agent)
@@ -285,6 +334,40 @@ class SelfHealTests(unittest.TestCase):
             self.client.sandboxes[sandbox_name("bob")] = ref("bob", PB.SANDBOX_PHASE_ERROR)
             self.assertEqual(self.run_pass()["errors"], [])  # still waiting
             self.clock.now += 400
+
+    def test_a_sandbox_left_absent_by_a_failed_recreate_is_created_only_as_the_backoff_allows(self):
+        self.enrol()
+        self.fail()
+        self.client.create_error = OpenShellUnavailable("quota")
+        self.run_pass()  # attempt 1: deleted, create failed, the sandbox is now absent; next due in 10 s
+        self.assertEqual((self.rec._heal_backoff[(None, "bob")][0], len(self.client.created_calls)), (1, 0))
+        self.assertEqual(self.client.order, ["delete", "create"])
+        for _ in range(3):  # the 5 s polls inside the window never reach create_sandbox
+            self.clock.now += 3
+            summary = self.run_pass()
+            self.assertEqual((summary["created"], summary["errors"]), ([], []))
+        self.assertEqual(self.client.order, ["delete", "create"])
+        self.clock.now += 2  # 11 s: due; the ordinary create runs and fails again, so the wait doubles
+        summary = self.run_pass()
+        self.assertEqual(self.client.order, ["delete", "create", "create"])
+        self.assertTrue(any("create bob" in e for e in summary["errors"]))
+        attempts, next_allowed = self.rec._heal_backoff[(None, "bob")]
+        self.assertEqual((attempts, next_allowed - self.clock.now), (2, 20))
+        self.clock.now += 19
+        self.run_pass()
+        self.assertEqual(self.client.order, ["delete", "create", "create"])  # still inside the 20 s
+        self.clock.now += 1
+        self.client.create_error = None
+        summary = self.run_pass()  # due and the gateway is back: created, counted as attempt 3, not a reset
+        self.assertEqual((summary["created"], self.rec._heal_backoff[(None, "bob")][0]), (["bob"], 3))
+        self.clock.now += 100
+        self.run_pass()  # READY past its wait
+        self.assertNotIn((None, "bob"), self.rec._heal_backoff)
+
+    def test_an_agent_that_never_failed_is_created_at_once_as_before(self):
+        self.enrol()
+        self.assertEqual(self.run_pass()["created"], ["bob"])
+        self.assertEqual(self.rec._heal_backoff, {})
 
     def test_a_create_that_finds_no_workspace_asks_for_it_to_be_ensured_again(self):
         self.enrol()

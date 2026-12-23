@@ -89,7 +89,15 @@ def _failed_phase_ints(pb2=openshell_pb2) -> frozenset[int]:
     return frozenset(phase for phase in phases if phase is not None)
 
 
+def _ready_phase_ints(pb2=openshell_pb2) -> frozenset[int]:
+    """The `SANDBOX_PHASE_READY` number of whichever openshell proto is installed (empty if it has none)."""
+    phase = getattr(pb2, "SANDBOX_PHASE_READY", None)
+    return frozenset() if phase is None else frozenset({phase})
+
+
 _STOPPED_PHASE_INTS = _stopped_phase_ints()
+_READY_PHASE_INTS = _ready_phase_ints()
+_READY_PHASE_STRINGS = frozenset({"ready", "sandbox_phase_ready"})
 _FAILED_PHASE_INTS = _failed_phase_ints()
 _FAILED_PHASE_STRINGS = frozenset({"error", "sandbox_phase_error", "failed", "sandbox_phase_failed"})
 # Self-heal backoff: the first recreate is immediate, then 10 s, 20 s, 40 s ... capped at 5 minutes.
@@ -183,6 +191,16 @@ def _is_failed_sandbox(sandbox: object) -> bool:
     return False
 
 
+def _is_ready_sandbox(sandbox: object) -> bool:
+    """True only for an explicit `SANDBOX_PHASE_READY` (int or string); transitional and unknown phases are not."""
+    phase = _phase_of(sandbox)
+    if isinstance(phase, int) and not isinstance(phase, bool):
+        return phase in _READY_PHASE_INTS
+    if isinstance(phase, str):
+        return phase.strip().lower() in _READY_PHASE_STRINGS
+    return False
+
+
 class OpenShellReconciler:
     """Periodic reconciler converging OpenShell sandboxes to Redis registry state."""
 
@@ -268,7 +286,7 @@ class OpenShellReconciler:
         self._heal_backoff[(cluster, agent)] = (attempts, self._clock() + delay)
 
     def _heal_settled(self, cluster: str | None, agent: str) -> None:
-        """A healthy sandbox clears the backoff, but only once it has outlived the wait it earned.
+        """A READY sandbox clears the backoff, but only once it has outlived the wait it earned.
 
         A broken image can come up READY and die seconds later: a healthy reading inside the wait must not reset
         it, or the next failure would be recreated at once and a bad image would thrash the gateway."""
@@ -368,6 +386,12 @@ class OpenShellReconciler:
             try:
                 ref = client.get_sandbox(sbx_name)
             except OpenShellNotFound:
+                if (cluster, agent) in self._heal_backoff:
+                    # a recreate that deleted the failed sandbox and then failed to create it: the backoff it earned
+                    # still governs, and each failed create here escalates it like any other recreate attempt
+                    if not self._heal_due(cluster, agent):
+                        continue
+                    self._heal_attempted(cluster, agent)
                 labels = ownership_labels(self.pod, self.tenant, agent)
                 try:
                     created_ref = client.create_sandbox(
@@ -457,7 +481,8 @@ class OpenShellReconciler:
                     summary["started"].append(agent)
                     self._seed_git_identity(client, started_ref or ref, agent)
             else:
-                self._heal_settled(cluster, agent)
+                if _is_ready_sandbox(ref):  # only READY counts: a sandbox still PROVISIONING may yet fail
+                    self._heal_settled(cluster, agent)
                 self._seed_git_identity(client, ref, agent)
 
         for key in [key for key in self._heal_backoff if key[0] == cluster and key[1] not in desired_set]:

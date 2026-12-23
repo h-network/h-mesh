@@ -234,13 +234,15 @@ the Redis registry (`core.registry.member_types`):
   failed sandbox is left alone (no compute is started for it).
   Recreation is rate-limited per `(cluster, agent)` so a broken image or policy
   cannot thrash a gateway every poll: the first attempt is immediate, then the
-  wait doubles, 10 s, 20 s, 40 s, 80 s, 160 s, capped at 300 s. A healthy sandbox
-  clears the backoff only once it has stayed healthy past the wait it earned (an
+  wait doubles, 10 s, 20 s, 40 s, 80 s, 160 s, capped at 300 s. A `READY` sandbox
+  clears the backoff only once it has stayed `READY` past the wait it earned (a sandbox still `PROVISIONING`/`STARTING`, or in any unknown phase, never does) (an
   image that starts `READY` and dies seconds later keeps its backoff), and the
   state of an agent that is retired or moved is dropped. A delete that finds the
   sandbox already gone goes on to create; a delete or create the gateway fails is
   logged (`sandbox_recreate_failed`), added to the summary's `errors`, and retried
-  after the backoff.
+  after the backoff. If the create fails after the delete, the sandbox is absent and
+  the ordinary missing-sandbox create takes over, but it obeys the same backoff:
+  it waits until the wait is over and each failed create there doubles it.
 - Deletes sandboxes ONLY when they carry this `(pod, tenant)`'s exact ownership
   labels and their agent is no longer enrolled with `port_type == "openshell"`.
   Sandboxes from other pods/tenants or without ownership labels are never
