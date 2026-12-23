@@ -37,7 +37,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # launch instead of being skipped.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        tmux tini curl ca-certificates git procps jq \
+        tmux tini curl ca-certificates git procps jq qrencode \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=redis-bin /usr/local/bin/redis-server /usr/local/bin/redis-cli /usr/local/bin/

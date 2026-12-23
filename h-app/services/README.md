@@ -62,6 +62,7 @@ itself at import from the same variable.
 | file | service |
 |---|---|
 | `api.py` | Loads API settings and runs the module's FastAPI application with uvicorn. With TLS it also prints the bound origin and the leaf certificate's `cert_sha256` (public values only) and serves the certificate from a private `0600` snapshot (so the pinned hash is the served certificate; an unusable `API_TLS_CERT` makes it exit 1 instead of serving unpinned) and the local `0600` `api-pair.sock` control socket for device pairing (see `docs/pairing.md`), removing it on shutdown. |
+| `pair_cli.py` | Host-side `h-mesh pair` (`h-mesh-pair`) operator CLI for QR device pairing: talks to `$H_MESH_RUN_DIR/api-pair.sock` via `PairingControlClient` to issue 120 s invitations (rendering QR via `qrencode -t ANSIUTF8` on stdin with manual-entry fallback), list `--devices`, and `--revoke <device_id>` (see `docs/pairing.md`). |
 | `tmux_reconciler.py` | Loads tmux configuration and runs `TmuxReconciler.run_forever()`. |
 | `telegram_bot.py` | `clients.telegram.bot.TelegramBot` classic polling client (`TELEGRAM_MODE=classic`/unset) |
 | `telegram_headless.py` | `clients.telegram_headless` AG-UI streaming polling client (`TELEGRAM_MODE=headless`) |

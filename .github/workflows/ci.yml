@@ -68,6 +68,7 @@ jobs:
           import services.api
           import services.memory_indexer
           import services.openshell_reconciler
+          import services.pair_cli
           import services.session
           import services.tmux_reconciler
           import services.watchdog
@@ -84,6 +85,7 @@ jobs:
               "h-mesh-watchdog",
               "h-mesh-memory-indexer",
               "h-mesh-office",
+              "h-mesh-pair",
               "h-mesh-clone-to-all",
           }
           scripts = {
