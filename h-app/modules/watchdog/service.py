@@ -25,6 +25,9 @@ from modules.watchdog.activity import ActivityTailer
 from modules.watchdog.presence import PresenceSampler
 from modules.watchdog.verification import DeliveryVerifier
 
+# How long a lead-port child gets to exit on SIGTERM at shutdown before SIGKILL.
+KICK_STOP_GRACE_SECONDS = 5.0
+
 
 def _text(value) -> str | None:
     if value is None:
@@ -197,6 +200,10 @@ class Watchdog:
         self._context_stop = threading.Event()
         self._last_presence_observed_at: float | None = None
         self._presence_stale_seconds: float = 15.0
+        # In-flight lead-port kicks, one slot per (port_type, lead): see `_kick_port`.
+        self._kick_lock = threading.Lock()
+        self._kicks: dict[tuple[str, str], dict] = {}
+        self._kicks_stopped = False
 
     def record_presence_observed(self, *, monotonic_now: float | None = None) -> None:
         """Record a clean ActivityTailer + PresenceSampler pass so rollover knows presence is fresh."""
@@ -802,23 +809,101 @@ class Watchdog:
             self._error("lead_alert_kick", exc)
 
     def _kick_port(self, agent: str, port_type_name: str) -> None:
-        """Start the lead's own port process (`modules.<port_type>.port <agent>`), the way the switch's kick does.
+        """Start the lead's own port process (`modules.<port_type>.port <agent>`), the way the switch's kick does,
+        with at most ONE such process per (port_type, lead) at a time.
 
         A headless or openshell lead takes the alert as a real turn, which can run for minutes, so it is NEVER
         run in this process (unlike `deliver_tmux`, a paste): the child drains the lead's ingress itself, under
-        its delivery lock, and a thread reaps it. The child inherits this process's environment (Redis URL,
-        provider and profile roots) with the pod and tenant stated explicitly, and its structured log lines go
-        to the same stdout the watchdog's do. Nothing is awaited: the alert is already durably admitted, and a
-        child that fails leaves it queued for the next kick or the switch's ingress recovery.
+        its delivery lock, and a thread reaps it. The alert is already durably admitted, so a kick that arrives
+        while that child is still running is COALESCED into a single re-kick: the child may already have passed
+        the new entry, so when it exits the thread starts one more only if the lead's ingress is not empty.
+        However many alerts arrive meanwhile, they cost at most one extra process, never one each. The child
+        inherits this process's environment (Redis URL, provider and profile roots) with the pod and tenant stated
+        explicitly. Nothing is awaited by the poll, and a child that fails leaves the alert queued for the next
+        kick or the switch's ingress recovery. After `stop_port_kicks` no further child is started and a running one is terminated.
         """
+        key = (port_type_name, agent)
+        with self._kick_lock:
+            if self._kicks_stopped:
+                return
+            running = self._kicks.get(key)
+            if running is not None:
+                running["again"] = True
+                return
+            self._kicks[key] = {"again": False}
+        try:
+            threading.Thread(
+                target=self._run_port_kicks, args=(key, agent, port_type_name),
+                name=f"lead-alert-{agent}", daemon=True,
+            ).start()
+        except Exception:
+            with self._kick_lock:
+                self._kicks.pop(key, None)
+            raise
+
+    def _run_port_kicks(self, key: tuple[str, str], agent: str, port_type_name: str) -> None:
         env = dict(os.environ)
         env.update({"POD": self.pod, "TENANT": self.tenant})
-        proc = subprocess.Popen(
-            [sys.executable, "-m", f"modules.{port_type_name}.port", agent],
-            env=env,
-            stdin=subprocess.DEVNULL,
-        )
-        threading.Thread(target=proc.wait, name=f"lead-alert-{agent}", daemon=True).start()
+        try:
+            while True:
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", f"modules.{port_type_name}.port", agent],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                )
+                with self._kick_lock:
+                    stopped = self._kicks_stopped
+                    if not stopped:
+                        self._kicks[key]["proc"] = proc
+                if stopped:  # shutdown began while it was being started: it never gets to run
+                    self._terminate(proc)
+                    return
+                proc.wait()
+                with self._kick_lock:
+                    again = self._kicks[key]["again"] and not self._kicks_stopped
+                    self._kicks[key]["again"] = False
+                if not (again and self._ingress_pending(agent)):
+                    return
+        except Exception as exc:
+            self._error("lead_alert_kick", exc)
+        finally:
+            with self._kick_lock:
+                self._kicks.pop(key, None)
+
+    def _ingress_pending(self, agent: str) -> bool:
+        try:
+            return int(self.r.llen(prefix(self.pod, self.tenant, agent, "ingress"))) > 0
+        except Exception:
+            return False
+
+    @staticmethod
+    def _terminate(proc) -> None:
+        """SIGTERM, a short grace, then SIGKILL; always reaped."""
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=KICK_STOP_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        except Exception:
+            pass  # already gone, or not ours to signal: shutdown goes on
+
+    def stop_port_kicks(self) -> None:
+        """Shutdown: refuse every new or re-kicked lead-port process, and stop the live ones.
+
+        Sets the latch first (under the lock, so nothing can start behind it), then takes each tracked child
+        down with SIGTERM, `KICK_STOP_GRACE_SECONDS` of grace and SIGKILL, and reaps it. A lead turn that was
+        running is interrupted (an alert the port had already claimed follows `core.channels.receive`'s normal
+        handling of an interrupted delivery; one still queued is restarted by the switch's ingress recovery),
+        and no child outlives the watchdog. These are best-effort nags that re-fire on their own next threshold
+        crossing. Safe to call twice.
+        """
+        with self._kick_lock:
+            self._kicks_stopped = True
+            live = [slot["proc"] for slot in self._kicks.values() if slot.get("proc") is not None]
+        for proc in live:
+            self._terminate(proc)
 
     def _check_doing_duration(self, agents: list[str], now: datetime) -> None:
         """Tell the lead directly when a ticket has sat in `doing` too long.
@@ -1427,6 +1512,7 @@ def main() -> None:
     record_observed = getattr(watchdog, "record_presence_observed", None)
     trigger_context = getattr(watchdog, "trigger_context_poll", None)
     stop_context = getattr(watchdog, "stop_context_monitor", None)
+    stop_kicks = getattr(watchdog, "stop_port_kicks", None)
     try:
         while True:
             if time.monotonic() >= next_observe:
@@ -1461,5 +1547,7 @@ def main() -> None:
                     watchdog._error("credentials", exc)
             time.sleep(min(interval, observe_seconds, context_poll_seconds))
     finally:
+        if callable(stop_kicks):
+            stop_kicks()
         if callable(stop_context):
             stop_context()

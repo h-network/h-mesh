@@ -187,6 +187,19 @@ def _incarnation(r, pod: str, tenant: str, agent: str) -> str | None:
     return value.decode() if isinstance(value, bytes) else value
 
 
+def _decoded(value: object) -> str | None:
+    """A stored Redis value as text, or None when it is not valid UTF-8 or not text at all.
+
+    Whatever is stored under a key is not ours to trust: corrupt bytes must read as "does not match" (the
+    fail-closed direction of every function here), never raise out of a delivery."""
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return value if isinstance(value, str) else None
+
+
 def _unanswered_key(pod: str, tenant: str, agent: str, source: str, incarnation: str) -> str:
     # "i" keeps the incarnation segment from ever being all digits (see _key); `source` is validated as a
     # segment by prefix(), so a name that is not a valid agent name raises KeyError and the caller skips it.
@@ -329,8 +342,8 @@ def was_delivered(r, *, pod: str, tenant: str, agent: str, stream_id: str, sourc
         return None
     if stored is None:
         return False
-    stored = stored.decode() if isinstance(stored, bytes) else stored
-    return stored == source
+    stored = _decoded(stored)
+    return stored == source  # an undecodable stored value is None here: a verified mismatch, never an error
 
 
 def claim_unanswered(r, *, pod: str, tenant: str, agent: str, source: str) -> str | None:
@@ -358,7 +371,7 @@ def claim_unanswered(r, *, pod: str, tenant: str, agent: str, source: str) -> st
         return None
     if stored is None or stored is False:
         return None
-    stored = stored.decode() if isinstance(stored, bytes) else stored
+    stored = _decoded(stored)
     return stored if is_valid_reply_id(stored) else None
 
 

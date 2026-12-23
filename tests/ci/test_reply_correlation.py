@@ -14,7 +14,7 @@ H_APP = Path(__file__).resolve().parents[2] / "h-app"
 if str(H_APP) not in sys.path:
     sys.path.insert(0, str(H_APP))
 
-from core.envelope import build
+from core.envelope import build, encode
 from core.keys import incarnation_key, prefix
 from lib import reply_correlation
 from lib.reply_correlation import (
@@ -240,11 +240,22 @@ class AutoCorrelationTests(unittest.TestCase):
     def claim(self, source="telegram", agent="bob"):
         return claim_unanswered(self.r, pod=self.pod, tenant=self.tenant, agent=agent, source=source)
 
-    def reply(self, to="telegram", agent="bob", kind="Message", **extra):
-        """One envelope from `agent` to the api participant `to`, through the real deliver_api; returns the stored mailbox record."""
-        envelope = build(kind, agent, to, {"text": "an answer"}, pod=self.pod, tenant=self.tenant)
-        envelope.update(extra)
-        self.r.rpush(prefix(self.pod, self.tenant, to, "ingress"), json.dumps(envelope))
+    NO_REPLY_TO = object()
+
+    def reply(self, to="telegram", agent="bob", kind="Message", in_reply_to=NO_REPLY_TO):
+        """One envelope from `agent` to the api participant `to`, through the real deliver_api; returns the stored mailbox record.
+
+        `in_reply_to` is a valid id, or any (even malformed) value a hostile sender could put on the wire."""
+        placeholder = "e" * 32
+        carried = in_reply_to is not self.NO_REPLY_TO
+        envelope = build(
+            kind, agent, to, {"text": "an answer"}, pod=self.pod, tenant=self.tenant,
+            in_reply_to=placeholder if carried else None,
+        )
+        raw = encode(envelope)
+        if carried:  # encode() refuses a malformed id, so write the wire value in directly
+            raw = raw.replace(f'"in_reply_to":"{placeholder}"', f'"in_reply_to":{json.dumps(in_reply_to)}')
+        self.r.rpush(prefix(self.pod, self.tenant, to, "ingress"), raw)
         deliver_api(r=self.r, pod=self.pod, tenant=self.tenant, agent=to)
         entries = self.r.xrange(prefix(self.pod, self.tenant, agent=to, resource="inbox"))
         return json.loads(entries[-1][1][b"envelope"])
@@ -368,6 +379,35 @@ class AutoCorrelationTests(unittest.TestCase):
             stored = self.reply()
         self.assertEqual(stored["payload"], {"text": "an answer"})
         self.assertNotIn("in_reply_to", stored)
+
+    def pointer_key(self):
+        (key,) = list(self.r.scan_iter(f"pod:{self.pod}:tenant:{self.tenant}:agent:bob:unanswered.*"))
+        return key
+
+    def test_corrupt_bytes_in_the_stored_claim_or_pointer_fail_closed_and_never_abort_a_delivery(self):
+        self.delivered(self.A)
+        self.r.set(_key(self.pod, self.tenant, "bob", self.A), b"\xff\xfe")  # the delivery claim
+        self.r.set(self.pointer_key(), b"\xff\xfe")  # and the newest-unanswered pointer
+        self.assertFalse(was_delivered(self.r, pod=self.pod, tenant=self.tenant, agent="bob", stream_id=self.A, source="telegram"))
+        self.assertIsNone(self.claim())
+        explicit = self.reply(in_reply_to=self.A)
+        self.assertNotIn("in_reply_to", explicit)  # dropped, and the message still arrived
+        self.assertEqual(explicit["payload"], {"text": "an answer"})
+        plain = self.reply()
+        self.assertNotIn("in_reply_to", plain)
+        self.assertEqual(plain["payload"], {"text": "an answer"})
+
+    def test_a_corrupt_incarnation_never_raises_out_of_a_delivery(self):
+        self.delivered(self.A)
+        self.r.set(incarnation_key(self.pod, self.tenant, "bob"), b"\xff\xfe")
+        self.assertIn(was_delivered(self.r, pod=self.pod, tenant=self.tenant, agent="bob", stream_id=self.A, source="telegram"), (False, None))
+        self.assertIsNone(self.claim())
+        record_delivered(self.r, pod=self.pod, tenant=self.tenant, agent="bob", stream_id=self.B, source="telegram")
+        mark_answered(self.r, pod=self.pod, tenant=self.tenant, agent="bob", source="telegram", stream_id=self.A)
+        for extra in ({}, {"in_reply_to": self.A}):
+            stored = self.reply(**extra)
+            self.assertNotIn("in_reply_to", stored)
+            self.assertEqual(stored["payload"], {"text": "an answer"})
 
     def test_a_stale_incarnation_is_never_inferred(self):
         self.delivered(self.A)

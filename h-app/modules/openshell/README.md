@@ -274,7 +274,7 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   --stream -` with no memory read or write. A message from `watchdog` is run the
   same way and gets no reply (`watchdog_alert_handled` is logged): it is not an
   enrolled mailbox.
-- **`Message` with `context`** (an explicit one stays separate from `office`): validates `context` (`1..62` chars, no
+- **`Message` with `context`** (every explicit client context stays separate from the default one; a client that names `"office"` itself joins the default `office` context): validates `context` (`1..62` chars, no
   dots, `validate_segment(f"c{context}")`) and `stream_id` pre-exec, reads
   oldest-first turns from plain-Redis `ChatMemory`, formats strict complete
   `(user, assistant)` pairs via `lib/h_agent_contract.py` (converting finite

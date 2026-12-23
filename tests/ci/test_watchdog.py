@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import uuid
@@ -869,13 +870,184 @@ def _no_kick():
     return fake_deliver_tmux
 
 
+class LeadPortKickTests(unittest.TestCase):
+    """`Watchdog._kick_port` keeps at most one lead-port process per (port_type, lead): no Redis, no real process."""
+
+    def setUp(self):
+        from unittest.mock import MagicMock
+
+        self.pending = 0
+        self.redis = MagicMock()
+        self.redis.llen.side_effect = lambda key: self.pending
+        self.watchdog = Watchdog(self.redis, pod=POD, tenant=TENANT, session_name=TENANT)
+        self.started, self.gates, self.children = [], [], []
+        self.stubborn = False
+        self.lock = threading.Lock()
+
+        outer = self
+
+        class Child:
+            stubborn = False  # ignores SIGTERM: only kill() ends it
+
+            def __init__(self):
+                self.gate = threading.Event()
+                self.signals = []
+                with outer.lock:
+                    outer.gates.append(self.gate)
+                    outer.children.append(self)
+
+            def wait(self, timeout=None):
+                if not self.gate.wait(10 if timeout is None else timeout) and timeout is not None:
+                    raise service.subprocess.TimeoutExpired("port", timeout)
+
+            def terminate(self):
+                self.signals.append("TERM")
+                if not outer.stubborn:
+                    self.gate.set()
+
+            def kill(self):
+                self.signals.append("KILL")
+                self.gate.set()
+
+        def popen(argv, **kwargs):
+            with outer.lock:
+                outer.started.append(argv[-1] if argv[-2] == "-m" else argv)
+            return Child()
+
+        patcher = patch.object(service.subprocess, "Popen", popen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(lambda: [gate.set() for gate in list(self.gates)])
+
+    def until(self, condition, what):
+        deadline = time.time() + 5
+        while not condition() and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(condition(), what)
+
+    def idle(self):
+        with self.watchdog._kick_lock:
+            return not self.watchdog._kicks
+
+    def release_all(self):
+        for gate in list(self.gates):
+            gate.set()
+
+    def test_repeated_alerts_while_a_kick_is_in_flight_start_one_process_then_one_more(self):
+        self.pending = 3
+        for _ in range(200):
+            self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the first process")
+        time.sleep(0.1)
+        self.assertEqual(len(self.started), 1)  # 199 alerts did not start 199 processes
+        self.gates[0].set()
+        self.until(lambda: len(self.started) == 2, "one coalesced re-kick")
+        for _ in range(200):
+            self.watchdog._kick_port("boss", "headless")
+        time.sleep(0.1)
+        self.assertEqual(len(self.started), 2)
+        self.pending = 0
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        self.assertEqual(len(self.started), 2)  # nothing queued, so no third process
+
+    def test_no_re_kick_when_the_lead_ingress_is_empty_at_exit(self):
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the process")
+        self.watchdog._kick_port("boss", "headless")
+        self.pending = 0
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        self.assertEqual(len(self.started), 1)
+
+    def test_a_quiet_exit_leaves_the_slot_free_for_the_next_alert(self):
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the process")
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 2, "a fresh process for a later alert")
+
+    def test_each_port_type_and_lead_has_its_own_slot(self):
+        self.watchdog._kick_port("boss", "headless")
+        self.watchdog._kick_port("boss", "openshell")
+        self.watchdog._kick_port("chief", "headless")
+        self.until(lambda: len(self.started) == 3, "three independent processes")
+
+    def test_nothing_is_started_after_stop_and_a_running_process_is_not_re_kicked(self):
+        self.pending = 5
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the process")
+        self.watchdog._kick_port("boss", "headless")  # marks a re-kick...
+        self.watchdog.stop_port_kicks()  # ...that shutdown cancels
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        self.assertEqual(len(self.started), 1)
+        self.watchdog._kick_port("chief", "headless")
+        time.sleep(0.1)
+        self.assertEqual(len(self.started), 1)
+
+    def test_shutdown_terminates_and_reaps_every_live_child_and_refuses_new_ones(self):
+        self.pending = 5
+        self.watchdog._kick_port("boss", "headless")
+        self.watchdog._kick_port("chief", "openshell")
+        self.until(lambda: len(self.started) == 2, "two live children")
+        self.watchdog._kick_port("boss", "headless")  # a pending re-kick that shutdown must cancel
+        self.watchdog.stop_port_kicks()
+        self.assertEqual([c.signals for c in self.children], [["TERM"], ["TERM"]])  # SIGTERM was enough
+        self.until(self.idle, "both slots are reaped and freed")
+        self.watchdog._kick_port("boss", "headless")
+        self.watchdog._kick_port("late", "headless")
+        time.sleep(0.1)
+        self.assertEqual(len(self.started), 2)  # nothing started after shutdown, not even the re-kick
+        self.watchdog.stop_port_kicks()  # idempotent
+
+    def test_shutdown_falls_back_to_sigkill_for_a_child_that_ignores_sigterm(self):
+        self.stubborn = True
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the child")
+        self.until(lambda: self.watchdog._kicks.get(("headless", "boss"), {}).get("proc") is not None, "the child is tracked")
+        with patch.object(service, "KICK_STOP_GRACE_SECONDS", 0.05):
+            self.watchdog.stop_port_kicks()
+        self.assertEqual(self.children[0].signals, ["TERM", "KILL"])
+        self.until(self.idle, "the slot is freed")
+
+    def test_a_child_started_just_as_shutdown_begins_is_terminated_not_leaked(self):
+        original = service.subprocess.Popen
+        entered, proceed = threading.Event(), threading.Event()
+
+        def slow_popen(*args, **kwargs):
+            child = original(*args, **kwargs)
+            entered.set()
+            proceed.wait(5)
+            return child
+
+        with patch.object(service.subprocess, "Popen", slow_popen):
+            self.watchdog._kick_port("boss", "headless")
+            self.assertTrue(entered.wait(5))
+            self.watchdog.stop_port_kicks()  # no live child is tracked yet
+            proceed.set()
+            self.until(self.idle, "the late child is dealt with")
+        self.assertEqual(self.children[0].signals, ["TERM"])
+
+    def test_a_process_that_cannot_start_frees_its_slot_and_is_reported(self):
+        errors = []
+        with patch.object(service.subprocess, "Popen", side_effect=OSError("no exec")), \
+                patch.object(Watchdog, "_error", staticmethod(lambda job, exc: errors.append(job))):
+            self.watchdog._kick_port("boss", "headless")
+            self.until(self.idle, "the slot is freed")
+        self.assertEqual(errors, ["lead_alert_kick"])
+        self.watchdog._kick_port("boss", "headless")  # and a later alert can start one
+        self.until(lambda: len(self.started) == 1, "a process after the failure")
+
+
 class WatchdogTests(_IsolatedWatchdogCase):
     def setUp(self):
         super().setUp()
         self._live_patches = []
 
     def tearDown(self):
-        for p in self._live_patches:
+        for p in reversed(self._live_patches):  # LIFO: a target patched twice must unwind to the real attribute
             p.stop()
 
     def _set(self, target, name, value):
@@ -2111,7 +2283,7 @@ class WatchdogCredentialTests(_IsolatedWatchdogCase):
         self.addCleanup(shutil.rmtree, self.tmp_path, ignore_errors=True)
 
     def tearDown(self):
-        for p in self._live_patches:
+        for p in reversed(self._live_patches):  # LIFO: a target patched twice must unwind to the real attribute
             p.stop()
 
     def _set(self, target, name, value):
@@ -2384,7 +2556,7 @@ class WatchdogFailureIsolationTests(_IsolatedWatchdogCase):
         self._live_patches = []
 
     def tearDown(self):
-        for p in self._live_patches:
+        for p in reversed(self._live_patches):  # LIFO: a target patched twice must unwind to the real attribute
             p.stop()
 
     def _set(self, target, name, value):
@@ -2421,7 +2593,7 @@ class WatchdogMainLoopTests(_IsolatedWatchdogCase):
         self._live_patches = []
 
     def tearDown(self):
-        for p in self._live_patches:
+        for p in reversed(self._live_patches):  # LIFO: a target patched twice must unwind to the real attribute
             p.stop()
 
     def _set(self, target, name, value):

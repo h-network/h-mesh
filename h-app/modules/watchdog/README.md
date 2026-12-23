@@ -38,7 +38,10 @@ Two channels, deliberately different:
   A `headless` or `openshell` lead takes the alert as a real turn, which can run
   for minutes, so the watchdog starts the lead's own port process
   (`modules.<port_type>.port <lead>`, `Watchdog._kick_port`) and a thread reaps it;
-  the child drains the ingress itself under its delivery lock. That turn is run
+  the child drains the ingress itself under its delivery lock. At most one such
+  process runs per (port type, lead): alerts that arrive while it runs are coalesced
+  into a single re-kick after it exits, made only if the lead's ingress is not
+  empty. On shutdown (`stop_port_kicks`, in `main()`'s `finally`) none is started or re-kicked, and every live child gets SIGTERM, a 5 s grace and then SIGKILL, and is reaped. That turn is run
   like any other message (the lead may message colleagues, update tickets or notify
   `api`) but is **never answered**: `watchdog` is not an enrolled mailbox, so the
   headless/openshell ports send no reply to it. A lead that is not a colleague
