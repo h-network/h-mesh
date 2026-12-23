@@ -582,13 +582,24 @@ def validate_office_participant(raw: str | None) -> str | None:
 
 
 def _resolve_state_dir(env: Mapping[str, str]) -> Path:
-    configured = (env.get("H_MESH_STATE_DIR") or "").strip()
+    raw_configured = env.get("H_MESH_STATE_DIR")
+    if raw_configured is not None and not isinstance(raw_configured, str):
+        raise HuiLaunchConfigError("H_MESH_STATE_DIR must be a string path")
+    if isinstance(raw_configured, str) and _has_unsafe_chars(raw_configured):
+        raise HuiLaunchConfigError("H_MESH_STATE_DIR must be a single-line UTF-8 path without control characters")
+    configured = (raw_configured or "").strip()
     if configured:
-        return Path(configured).expanduser()
+        try:
+            return Path(configured).expanduser()
+        except (RuntimeError, OSError, ValueError):
+            raise HuiLaunchConfigError("H_MESH_STATE_DIR could not be resolved") from None
     home = (env.get("HOME") or "").strip()
     if home:
         return Path(home) / ".h-mesh"
-    return Path.home() / ".h-mesh"
+    try:
+        return Path.home() / ".h-mesh"
+    except (RuntimeError, OSError, ValueError):
+        raise HuiLaunchConfigError("H_MESH_STATE_DIR could not be resolved") from None
 
 
 def _build_hui_env_with_identities(
@@ -633,8 +644,6 @@ def _build_hui_env_with_identities(
 
     api_base = validate_loopback_telegram_api_base(env.get("TELEGRAM_API_BASE"))
     office_participant = validate_office_participant(env.get("H_UI_OFFICE_PARTICIPANT"))
-    voice_identities = inspect_voice_env(env)
-
     xdg_state_home = _resolve_state_dir(env) / tenant / "h-ui-state"
 
     child: dict[str, str] = {}
@@ -654,13 +663,23 @@ def _build_hui_env_with_identities(
     child["H_UI_OFFICE_ALERT_PUSH"] = "0" if no_alert_push else "1"
     if api_base is not None:
         child["TELEGRAM_API_BASE"] = api_base
-    if voice_identities is not None:
-        child["TELEGRAM_VOICE_HELPER"] = voice_identities.helper_path
-        child["TELEGRAM_VOICE_DIR"] = voice_identities.dir_path
     if office_participant is not None:
         child["H_UI_OFFICE_PARTICIPANT"] = office_participant
     child["H_UI_SCOPE"] = f"{pod}/{tenant}"
-    return child, voice_identities
+
+    # Acquire voice FD pins last, after all other inputs have been validated and
+    # resolved, and close them immediately on any exception before ownership
+    # passes to the caller.
+    voice_identities = inspect_voice_env(env)
+    try:
+        if voice_identities is not None:
+            child["TELEGRAM_VOICE_HELPER"] = voice_identities.helper_path
+            child["TELEGRAM_VOICE_DIR"] = voice_identities.dir_path
+        return child, voice_identities
+    except BaseException:
+        if voice_identities is not None:
+            voice_identities.close()
+        raise
 
 
 def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str, str]:

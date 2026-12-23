@@ -688,11 +688,34 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             if fds_before_pin is not None:
                 self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before_pin)
                 # Error path when helper pins succeed and dir validation fails must also leak zero FDs
-                with self.assertRaises(telegram_hui.HuiLaunchConfigError):
+                # even while a reference to the raised exception (and its traceback frames) is kept alive.
+                with self.assertRaises(telegram_hui.HuiLaunchConfigError) as dir_fail_ctx:
                     telegram_hui.inspect_voice_env(
                         {"TELEGRAM_VOICE_HELPER": str(pin_helper), "TELEGRAM_VOICE_DIR": str(pin_root / "missing")}
                     )
+                saved_dir_exc = dir_fail_ctx.exception
                 self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before_pin)
+                self.assertIsNotNone(saved_dir_exc)
+
+                # Unexpandable H_MESH_STATE_DIR (~nonexistent-user/path) fails closed with static
+                # HuiLaunchConfigError BEFORE acquiring pins, leaking zero FDs even while keeping a
+                # reference to the exception.
+                with self.assertRaisesRegex(
+                    telegram_hui.HuiLaunchConfigError, "H_MESH_STATE_DIR could not be resolved"
+                ) as state_exc_ctx:
+                    telegram_hui._build_hui_env_with_identities(
+                        {
+                            **source,
+                            "H_MESH_STATE_DIR": "~nonexistent-hmesh-user-xyz/state",
+                            "TELEGRAM_VOICE_HELPER": str(pin_helper),
+                            "TELEGRAM_VOICE_DIR": str(pin_dir),
+                        },
+                        pod="acme",
+                        tenant="hq",
+                    )
+                saved_state_exc = state_exc_ctx.exception
+                self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before_pin)
+                self.assertIsNotNone(saved_state_exc)
 
             # H_UI_OFFICE_PARTICIPANT: omitted when unset/empty; accepts api or valid non-reserved segment;
             # refuses reserved/fixed participants other than api and invalid segment names
@@ -844,6 +867,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             {"TELEGRAM_CHAT_ID": "123", "H_UI_OFFICE_PARTICIPANT": "host"},
             {"TELEGRAM_CHAT_ID": "123", "TELEGRAM_BOT_TOKEN": "123456:1234567"},
             {"TELEGRAM_CHAT_ID": "123", "API_TOKEN": "BAD SPACE SECRET"},
+            {"TELEGRAM_CHAT_ID": "123", "H_MESH_STATE_DIR": "~nonexistent-hmesh-user-xyz/state"},
         ):
             res = subprocess.run(
                 [sys.executable, "-m", "services.telegram_hui"],
@@ -861,6 +885,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 2, f"expected exit 2 for {extra_env!r}, stderr={res.stderr!r}")
             combined = res.stdout + "\n" + res.stderr
+            self.assertNotIn("Traceback", combined)
             self.assertNotIn("SUPER_SECRET_BOT_TOKEN", combined)
             self.assertNotIn("SUPER_SECRET_API_TOKEN", combined)
             if "TELEGRAM_BOT_TOKEN" in extra_env:
