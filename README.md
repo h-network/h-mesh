@@ -79,6 +79,7 @@ See the [h-mesh Wiki](https://github.com/h-network/h-mesh/wiki) for the step-by-
 | [Building External Clients](docs/building-clients.md) | Developer guide for apps outside this repo (native macOS/iOS, web, bots): auth/TLS/CORS, AG-UI 1.0 streaming and cancellation, attachments and correlated replies, the full REST v2 reference, curl and Swift examples, and mobile notes. |
 | [Inter-Office Guide](docs/inter-office.md) | Pairing and messaging across separate offices over HTTPS or lab HTTP. |
 | [Demo Recording](docs/demo/README.md) | Re-running and recording the live walkthrough (`walkthrough.sh`, `record_demo.sh`). |
+| [QR device pairing](docs/pairing.md) | `POST /api/v1/pair`, per-device revocable tokens, the paired-device scope. |
 | [CI & Testing](docs/ci.md) | Authoritative test suite and `test_nodeids.txt` manifest policy. |
 
 **Module references:** [Core](h-app/core/README.md) · [Office CLI](h-app/modules/office/README.md) · [Tmux](h-app/modules/tmux/README.md) · [Headless](h-app/modules/headless/README.md) · [OpenShell](h-app/modules/openshell/README.md) · [REST API](h-app/modules/api/README.md) · [Inter-Office](h-app/modules/interoffice/README.md) · [Telegram](h-app/clients/telegram/README.md)

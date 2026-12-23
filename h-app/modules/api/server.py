@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -66,6 +67,18 @@ from lib import audit as audit_store
 from lib.coop_tokens import TOKEN_PREFIX as COOP_TOKEN_PREFIX
 from lib.coop_tokens import diagnose as diagnose_coop_token
 from lib.coop_tokens import verify as verify_coop_token
+from lib.device_pairing import (
+    PAIR_PATH,
+    MAX_BODY_BYTES as PAIR_MAX_BODY_BYTES,
+    DeviceStore,
+    PairedDevice,
+    PairingError,
+    PairingManager,
+    invalid_request as pair_invalid_request,
+    leaf_cert_sha256,
+    parse_pair_request,
+    unavailable as pair_unavailable,
+)
 
 DEFAULT_ENVELOPE_MAX_BYTES = 1_048_576
 # Comfortably under both clients/telegram/bot.py's 90s idle-read timeout and
@@ -135,6 +148,33 @@ _HIRE_KEYS = frozenset({"name", "cli", "port_type", "provider", "profile", "mode
 _COOP_POST_RE = re.compile(r"^/agents/([^/]+)/envelopes$")
 _COOP_READ_RE = re.compile(r"^/agents/([^/]+)/messages(?:/stream)?$")
 WHOAMI_PATH = "/whoami"
+# What a paired device (lib/device_pairing.py) may call: method and a full-match path pattern. Everything
+# else is 403 before any handler runs. A device is a person's phone, not the operator: it never hires or
+# retires, never reaches providers, cooperations, offices, the audit, the dead letters or the memory
+# writes. Envelopes are further limited in `_enforce_device_post`.
+_A = r"[^/]+"
+_DEVICE_ROUTES = tuple(
+    (method, re.compile(pattern))
+    for method, patterns in {
+        "GET": (
+            r"/health", r"/whoami", r"/capabilities", r"/agents", rf"/agents/{_A}", r"/messages", r"/messages/stream",
+            rf"/agents/{_A}/messages", rf"/agents/{_A}/messages/stream", r"/events/stream", rf"/deliveries/{_A}",
+            r"/board", rf"/agents/{_A}/board", r"/alerts", r"/alerts/stream", r"/usage", rf"/agents/{_A}/usage",
+            rf"/agents/{_A}/activity", rf"/agents/{_A}/activity/stream", rf"/agents/{_A}/runs/stream",
+            rf"/agents/{_A}/contexts", rf"/agents/{_A}/contexts/{_A}", r"/documents", rf"/documents/{_A}",
+            rf"/documents/{_A}/raw", rf"/agents/{_A}/memory/search", r"/memory/search",
+        ),
+        "POST": (
+            rf"/agents/{_A}/board", rf"/agents/{_A}/runs/{_A}/cancel", rf"/agents/{_A}/ag-ui", rf"/agents/{_A}/envelopes",
+        ),
+        "PATCH": (rf"/agents/{_A}/board/{_A}",),
+        "DELETE": (rf"/agents/{_A}/board/{_A}", rf"/agents/{_A}/contexts/{_A}"),
+    }.items()
+    for pattern in patterns
+)
+DEVICE_KINDS = capabilities.DEVICE_KINDS
+# A device may pause or resume an agent (the lifecycle door `host`), never start or stop one.
+DEVICE_LIFECYCLE_KINDS = frozenset({"PauseAgent", "ResumeAgent"})
 CAPABILITIES_PATH = "/capabilities"
 WHOAMI_API_VERSION = 1
 # GET .../memory/search and the memory writes wait for the indexer's one encoder; the capabilities
@@ -542,7 +582,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"text": "The release freeze starts on Friday."}\' http://localhost:8080/memory',
         },
         "/agents/{agent}/envelopes": {
-            "desc": "Post an envelope of any kind to a specific agent or broadcast to 'all'. Accepts standard envelope shape, sugar `{\"text\": \"...\"}` for Message, and optional `\"as\"` for api client source identity. Optional `Idempotency-Key` header (1-128 printable ASCII, no space): a retry with the same key and request returns the original `202` body without sending again, a different request under the same key is `409`; keys live 24h per caller.",
+            "desc": "Post an envelope of any kind to a specific agent or broadcast to 'all' (a paired-device token is limited to kinds Message, AddTicket and Attachment to a concrete agent and PauseAgent/ResumeAgent to host: never 'all', StartAgent, StopAgent or `as`). Accepts standard envelope shape, sugar `{\"text\": \"...\"}` for Message, and optional `\"as\"` for api client source identity. Optional `Idempotency-Key` header (1-128 printable ASCII, no space): a retry with the same key and request returns the original `202` body without sending again, a different request under the same key is `409`; keys live 24h per caller.",
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"text": "hello", "as": "telegram"}\' http://localhost:8080/agents/sme-2/envelopes',
         },
         "/agents/{agent}/messages": {
@@ -608,6 +648,10 @@ def _render_restdoc_html(app: FastAPI) -> str:
         "/board": {
             "desc": "Get task boards for all enrolled agents across the tenant.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/board',
+        },
+        PAIR_PATH: {
+            "desc": "<strong>The one route that needs no Bearer token</strong>: the one-time pairing code is the credential. HTTPS only (the client pins the <code>cert_sha256</code> from the QR code), <code>Content-Type: application/json</code>, at most 1024 bytes, a JSON object with exactly the keys <code>{\"code\", \"name\"}</code> (<code>code</code>: 10 characters, optionally <code>XXXXX-XXXXX</code>; <code>name</code>: 1-64 printable ASCII). <code>201</code> + <code>Cache-Control: no-store</code> + <code>{device_id, name, token}</code> (the token is shown once); errors are <code>{\"error\": {\"code\", \"message\"}}</code>: <code>400 invalid_request</code>, <code>401 invalid_code</code>, <code>410 code_spent</code>, <code>429 pairing_throttled</code>, <code>503 pairing_unavailable</code> (also: no TLS). See docs/pairing.md.",
+            "curl": 'curl --cacert office-cert.pem -X POST -H "Content-Type: application/json" -d \'{"code":"ABCD2345EF","name":"My phone"}\' https://office.example.com:8443/api/v1/pair',
         },
         "/restdoc": {
             "desc": "Self-contained API and WebSocket documentation page.",
@@ -795,6 +839,10 @@ def _render_restdoc_html(app: FastAPI) -> str:
       <p style="margin-bottom:0;">
         Every HTTP REST provider and generated documentation route (<code>/restdoc</code>, <code>/docs</code>, <code>/redoc</code>, <code>/openapi.json</code>) requires a valid Bearer token header:
         <br><code>Authorization: Bearer &lt;API_TOKEN&gt;</code>
+        <br>The <strong>only exception</strong> is <code>POST /api/v1/pair</code> (QR device pairing: HTTPS, <code>Content-Type: application/json</code>, body <code>{{"code", "name"}}</code>), which takes no token.
+      </p>
+      <p style="margin-bottom:0;">
+        A <strong>paired-device token</strong> (from that pairing, one per phone, revocable) is accepted like the office token but only on the routes a device needs: reading the office, chatting (AG-UI), cancelling runs, board edits, and <code>POST /agents/{{agent}}/envelopes</code> with kind <code>Message</code>, <code>AddTicket</code> or <code>Attachment</code> to a concrete agent, or <code>PauseAgent</code> / <code>ResumeAgent</code> to <code>host</code>. Everything else is <code>403</code>: hire/retire, <code>StartAgent</code>/<code>StopAgent</code>, broadcast to <code>all</code>, <code>as</code>, <code>/providers</code>, <code>/coops</code>, <code>/offices</code>, <code>/audit</code>, <code>/dead</code>, <code>POST /documents</code> and the memory writes. See docs/pairing.md.
       </p>
       <p style="margin-bottom:0;">
         A <strong>cooperation token</strong> (<code>Authorization: Bearer coop.&lt;token-id&gt;.&lt;secret&gt;</code>) lets one remote office act as one enrolled api participant, and is accepted only on <code>POST /agents/{{agent}}/envelopes</code> (kind <code>Message</code>, <code>as</code> forced to its participant, never to <code>all</code>/<code>host</code>/<code>api</code>) on its own participant's <code>/agents/&lt;participant&gt;/messages</code> and <code>/messages/stream</code>, and on <code>GET /whoami</code> and <code>GET /capabilities</code> (a refusal there carries a top-level <code>reason</code>: <code>revoked</code>, <code>unknown_token</code> or <code>participant_not_enrolled</code>). Asking for another participant's mailbox returns 404, every other route returns 403 for it, and a revoked token fails on the next request. Use TLS; the office-wide <code>API_TOKEN</code> must never be shared with another office.
@@ -1036,6 +1084,68 @@ def _check_replay_cursor(client: Any, key: str, cursor: str | None) -> None:
         )
 
 
+class _StreamGuard:
+    """Per-stream revocation check for a paired device: `revoked` is an in-memory flag looked at on
+    every pass (a revocation closes THAT device's streams at once), and `recheck` asks Redis about the
+    token every `interval` seconds (a revocation made by another process)."""
+
+    def __init__(self, revoked: Any, recheck: Any, interval: float | None = None) -> None:
+        self._revoked, self._recheck = revoked, recheck
+        self._interval = COOP_STREAM_RECHECK_INTERVAL_S if interval is None else interval
+        self._last = time.monotonic()
+        self._dead = False
+
+    def dead(self) -> bool:
+        """True once the device is revoked (in memory, no I/O) or a recheck has found it gone; never reverts."""
+        if not self._dead and self._revoked():
+            self._dead = True
+        return self._dead
+
+    async def still_valid(self, force: bool = False) -> bool:
+        """False once revoked. Asks Redis at most every `interval` seconds; `force` asks now (used before
+        any irreversible step, like cancelling a job)."""
+        if self.dead():
+            return False
+        now = time.monotonic()
+        if force or now - self._last >= self._interval:
+            self._last = now
+            try:
+                ok = bool(await asyncio.to_thread(self._recheck))
+            except Exception:
+                ok = False  # storage failure fails closed
+            if not ok:
+                self._dead = True
+            # A local revocation that landed while Redis was being asked must not be outvoted by a stale "valid".
+            return ok and not self.dead()
+        return True
+
+
+async def _guarded_frames(inner: Any, guard: "_StreamGuard", closing_frames: Any, on_frame: Any = None) -> Any:
+    """`inner`'s frames for a paired device, and NONE once it is revoked.
+
+    The check (the in-memory flag at once, Redis every recheck interval) sits between producing a frame and
+    delivering it, so nothing read, buffered or drained before the revocation is sent after it. `on_frame`
+    sees every frame that IS handed on. `inner` is then closed (its own cleanup runs: a revocation ends a
+    STREAM, never the work behind it) and `closing_frames()` says why.
+    """
+    try:
+        async for frame in inner:
+            if not await guard.still_valid():
+                break
+            if on_frame is not None:
+                on_frame(frame)
+            yield frame
+    finally:
+        await inner.aclose()
+    if guard.dead():
+        for frame in closing_frames():
+            yield frame
+
+
+class _DeviceRevoked(Exception):
+    """Raised inside a device's AG-UI generator when its token is gone: end the stream, leave the run alone."""
+
+
 async def _stream_response(
     request: Request,
     client: Any,
@@ -1052,6 +1162,7 @@ async def _stream_response(
     cursor = after if after is not None else header_last_id
     # One XRANGE: keep it off the event loop, like every other Redis read of a stream.
     await asyncio.to_thread(_check_replay_cursor, client, key, cursor)
+    guard = getattr(request.state, "stream_guard", None)
 
     async def event_generator():
         nonlocal cursor
@@ -1060,6 +1171,8 @@ async def _stream_response(
         while True:
             if await request.is_disconnected():
                 break
+            if guard is not None and not await guard.still_valid():
+                break  # _guarded_frames says why
             if still_authorized is not None and time.monotonic() - last_checked >= COOP_STREAM_RECHECK_INTERVAL_S:
                 last_checked = time.monotonic()
                 try:
@@ -1079,6 +1192,8 @@ async def _stream_response(
                 err_payload = json.dumps({"error": err_detail})
                 yield f"event: error\ndata: {err_payload}\n\n"
                 break
+            if guard is not None and not await guard.still_valid():
+                break  # revoked while the read was in flight: nothing it returned is sent
             if last_id is not None:
                 cursor = last_id  # past skipped entries too
             if entries:
@@ -1105,7 +1220,11 @@ async def _stream_response(
                 await asyncio.sleep(SSE_POLL_INTERVAL_S)
 
     return StreamingResponse(
-        event_generator(),
+        (
+            event_generator() if guard is None else _guarded_frames(
+                event_generator(), guard, lambda: ['event: error\ndata: {"error": "token revoked"}\n\n'],
+            )
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -1137,6 +1256,45 @@ def _authorize_coop_route(request: Request, principal: dict[str, Any]) -> None:
             raise HTTPException(status_code=404, detail="invalid client agent")
         return
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="not permitted for a cooperation token")
+
+
+def _authorize_device_route(request: Request) -> None:
+    """A paired device reaches only the routes in `_DEVICE_ROUTES`; everything else is 403 before any handler."""
+    path = request.url.path
+    if any(method == request.method and pattern.fullmatch(path) for method, pattern in _DEVICE_ROUTES):
+        return
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="not permitted for a paired device")
+
+
+def _enforce_device_post(client: Any, settings: "ApiSettings", local_agent: str, envelope: dict[str, Any]) -> None:
+    """Rules a paired device's envelope must satisfy, all 403. Runs before anything is written.
+
+    Kinds: Message, AddTicket and Attachment to a concrete agent; PauseAgent and ResumeAgent to `host`
+    only. Never a broadcast, StartAgent/StopAgent, a message to `api`/`relay`, or `as` another participant.
+    """
+    def deny(detail: str) -> None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+    if any(name in envelope for name in ("as", "kid", "sig")):
+        deny("a paired device cannot post as another participant")
+    if "text" in envelope and set(envelope) <= {"text"}:
+        kind = "Message"
+    else:
+        kind = envelope.get("kind")
+    if not isinstance(kind, str) or kind not in DEVICE_KINDS:
+        deny("envelope kind not permitted for a paired device")
+    if kind in DEVICE_LIFECYCLE_KINDS:
+        if local_agent != "host":
+            deny("pause and resume are addressed to host")
+        return
+    if local_agent in COOP_FORBIDDEN_DESTINATIONS or local_agent == "relay":
+        deny("destination not permitted for a paired device")
+    try:
+        destination_type = port_type(client, pod=settings.pod, tenant=settings.tenant, agent=local_agent)
+    except (KeyError, TypeError):
+        destination_type = None
+    if destination_type in COOP_FORBIDDEN_DESTINATION_TYPES:
+        deny("destination not permitted for a paired device")
 
 
 def _enforce_coop_post(client: Any, settings: "ApiSettings", coop: dict[str, Any], local_agent: str, envelope: dict[str, Any]) -> None:
@@ -1321,12 +1479,32 @@ def _clean_feed_message(message: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _listener_cert_sha256(settings: "ApiSettings") -> str | None:
+    """The leaf certificate hash of this listener, or None when it has none (plaintext) or it is unusable.
+
+    Pairing needs a certificate the client can pin; an unreadable one disables pairing (the listener still
+    serves) rather than pairing against a hash nobody can check.
+    """
+    if not (settings.api_tls_cert and settings.api_tls_key):
+        return None
+    try:
+        return leaf_cert_sha256(settings.api_tls_cert)
+    except ValueError as exc:
+        logging.getLogger("api").error("device pairing disabled: %s", exc)
+        return None
+
+
 def create_app(
     *, settings: ApiSettings | None = None, redis_client: Any = None, memory_socket: str | Path | None = None,
+    pairing: PairingManager | None = None,
 ) -> FastAPI:
     settings = settings or ApiSettings.from_env()
     settings.validate()
     client = redis_client or redis.Redis.from_url(settings.redis_url)
+    device_store = DeviceStore(client, settings.pod, settings.tenant)
+    if pairing is None:
+        pairing = PairingManager(device_store, cert_sha256=_listener_cert_sha256(settings))
+    device_store = pairing.store
     bearer = HTTPBearer(auto_error=False)
 
     def authorize(
@@ -1334,6 +1512,10 @@ def create_app(
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     ) -> None:
         request.state.coop = None
+        request.state.device = None
+        request.state.stream_guard = None
+        if request.method == "POST" and request.url.path == PAIR_PATH:
+            return  # the one unauthenticated route: the code in the body is the credential
         whoami = request.method == "GET" and request.url.path == WHOAMI_PATH
         # /capabilities answers a bad cooperation token with the same reasoned 401 as /whoami.
         whoami = whoami or (request.method == "GET" and request.url.path == CAPABILITIES_PATH)
@@ -1352,7 +1534,19 @@ def create_app(
         if hmac.compare_digest(credentials.credentials, settings.api_token):
             return  # the office-wide token keeps full power
         if not credentials.credentials.startswith(f"{COOP_TOKEN_PREFIX}."):
-            raise unauthorized("unknown_token")
+            token = credentials.credentials
+            try:
+                device = device_store.authenticate(token)
+            except Exception:
+                device = None  # storage failure fails closed
+            if device is None:
+                raise unauthorized("unknown_token")
+            request.state.device = device
+            request.state.stream_guard = _StreamGuard(
+                lambda: pairing.is_revoked(device.device_id), lambda: device_store.authenticate(token) is not None,
+            )
+            _authorize_device_route(request)
+            return
         try:
             principal = verify_coop_token(
                 client, settings.pod, settings.tenant, credentials.credentials
@@ -1381,6 +1575,7 @@ def create_app(
     )
     app.state.redis = client
     app.state.settings = settings
+    app.state.pairing = pairing
     app.add_exception_handler(ReasonedHTTPException, _reasoned_http_exception_handler)
     # The memory indexer's socket (`$H_MESH_RUN_DIR/memory.sock`). Only the operator token ever reaches
     # code that uses it: a cooperation token is refused before any handler runs.
@@ -1459,23 +1654,51 @@ def create_app(
         causes neither the listing nor the probe.
         """
         coop, participant, kinds = _caller(request)
+        device = getattr(request.state, "device", None)
+        # A paired device sees neither the host's account inventory nor the memory probe (operator only).
+        operator = coop is None and device is None
         return capabilities.capabilities_response(
-            pod=settings.pod, tenant=settings.tenant, coop=coop, participant=participant, kinds=kinds,
+            pod=settings.pod, tenant=settings.tenant, coop=coop, participant=participant,
+            kinds=list(DEVICE_KINDS) if device is not None else kinds, device=device is not None,
             prompt_bytes=AGUI_MAX_PROMPT_BYTES, envelope_bytes=DEFAULT_ENVELOPE_MAX_BYTES,
             attachment_bytes=ATTACHMENT_MAX_BYTES, document_bytes=ATTACHMENT_MAX_BYTES,
-            accounts=_discover_accounts(capabilities.ACCOUNT_CLIS) if coop is None else None,
-            memory_available=memory_probe.ping() if coop is None else None,
+            accounts=_discover_accounts(capabilities.ACCOUNT_CLIS) if operator else None,
+            memory_available=memory_probe.ping() if operator else None,
         )
 
-    @app.get(WHOAMI_PATH, response_model=schemas.WhoamiResponse)
+    @app.get(WHOAMI_PATH, response_model=schemas.WhoamiResponse, response_model_exclude_unset=True)
     def whoami(request: Request) -> dict[str, Any]:
         _, participant, kinds = _caller(request)
-        return {
-            "office": f"{settings.pod}/{settings.tenant}",
-            "participant": participant,
-            "kinds": kinds,
-            "api": WHOAMI_API_VERSION,
-        }
+        office = f"{settings.pod}/{settings.tenant}"
+        device: PairedDevice | None = getattr(request.state, "device", None)
+        if device is not None:
+            # Additive: an operator or cooperation token's answer keeps its exact shape.
+            return {
+                "office": office, "participant": None, "kinds": list(DEVICE_KINDS), "api": WHOAMI_API_VERSION,
+                "kind": "device", "device_id": device.device_id, "device_name": device.name,
+            }
+        return {"office": office, "participant": participant, "kinds": kinds, "api": WHOAMI_API_VERSION}
+
+    @app.post(PAIR_PATH, include_in_schema=False, status_code=status.HTTP_201_CREATED)
+    async def pair_device(request: Request) -> JSONResponse:
+        """Redeem a pairing code for a per-device token (unauthenticated; docs/pairing.md)."""
+        headers = {"Cache-Control": "no-store"}
+        try:
+            if not pairing.enabled:
+                raise pair_unavailable()
+            declared = request.headers.get("content-length")
+            if declared is not None and (not declared.isdigit() or int(declared) > PAIR_MAX_BODY_BYTES):
+                raise pair_invalid_request("request body is larger than 1024 bytes")
+            body = b""
+            async for chunk in request.stream():
+                body += chunk
+                if len(body) > PAIR_MAX_BODY_BYTES:
+                    raise pair_invalid_request("request body is larger than 1024 bytes")
+            code, name = parse_pair_request(request.headers.get("content-type"), body)
+            result = await asyncio.to_thread(pairing.claim, code, name)
+        except PairingError as exc:
+            return JSONResponse(exc.body(), status_code=exc.status, headers=headers)
+        return JSONResponse(result, status_code=status.HTTP_201_CREATED, headers=headers)
 
     def _agent_setting(agent: str, resource: str) -> str | None:
         try:
@@ -1535,14 +1758,19 @@ def create_app(
         return models
 
     @app.get("/agents", response_model=schemas.AgentsResponse)
-    def agents() -> dict[str, Any]:
+    def agents(request: Request) -> dict[str, Any]:
         # Sampled before any snapshot read: an event landing during the read is then
         # after this cursor and is replayed, never missed.
         events_cursor = _events_cursor(client, prefix(settings.pod, settings.tenant, resource="events"))
+        # A paired device never learns the host's account names (as on /capabilities): the listing is not
+        # even read for it, and every target's `tuning.accounts` is empty.
+        hide_accounts = getattr(request.state, "device", None) is not None
 
         def accounts_of(cli: str | None) -> list[str] | None:
             if cli not in capabilities.ACCOUNT_CLIS:
                 return None
+            if hide_accounts:
+                return []
             if cli not in accounts:
                 accounts.update(_discover_accounts((cli,)))
             return accounts[cli]
@@ -1939,6 +2167,7 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
 
         translator = AgUiEventTranslator(parsed.thread_id, parsed.run_id, agent)
+        guard = getattr(request.state, "stream_guard", None)
 
         def _request_cancel() -> None:
             try:
@@ -1971,11 +2200,18 @@ def create_app(
                     return entry
                 return None
 
+            async def check(force: bool = False) -> None:
+                """End this stream (never the run) if the device was revoked: before frames, after awaits and,
+                `force`d, before anything irreversible."""
+                if guard is not None and not await guard.still_valid(force):
+                    raise _DeviceRevoked
+
             async def _wait_for_correlated_reply(wait_until: float) -> tuple[str | None, str | None]:
                 nonlocal inbox_cursor
                 while True:
                     if await request.is_disconnected():
                         return None, None
+                    await check()
                     try:
                         reply_entries, last_inbox_id = await asyncio.to_thread(
                             _read_stream_page,
@@ -1988,6 +2224,7 @@ def create_app(
                         )
                     except Exception:
                         return None, "stream_read_error"
+                    await check()
                     if last_inbox_id is not None:
                         inbox_cursor = last_inbox_id
                     if reply_entries:
@@ -2021,6 +2258,7 @@ def create_app(
                 while not translator.finished:
                     if await request.is_disconnected():
                         break
+                    await check()  # a revoked device loses its STREAM: the run keeps going (see `finally`)
                     try:
                         entries, last_id = await asyncio.to_thread(
                             _read_stream_page,
@@ -2032,16 +2270,19 @@ def create_app(
                             only_this_run,
                         )
                     except Exception:
+                        await check(force=True)  # revoked during the read: no cancel, the job is not ours to stop
                         await asyncio.to_thread(_request_cancel)
                         for ev in translator.error_events("stream read failed", "stream_read_error"):
                             yield format_agui_sse(ev)
                         break
+                    await check()
 
                     if last_id is not None:
                         cursor = last_id
 
                     if entries:
                         for entry in entries:
+                            await check()
                             if entry.get("type") == "run.completed":
                                 for ev in await _finish_completed():
                                     yield format_agui_sse(ev)
@@ -2054,6 +2295,7 @@ def create_app(
                         if translator.finished or run_completed_seen:
                             break
                         if last_sent >= deadline:
+                            await check(force=True)
                             await asyncio.to_thread(_request_cancel)
                             for ev in translator.error_events("agent run timed out", "run_timeout"):
                                 yield format_agui_sse(ev)
@@ -2062,6 +2304,7 @@ def create_app(
 
                     now = time.monotonic()
                     if now >= deadline:
+                        await check(force=True)
                         await asyncio.to_thread(_request_cancel)
                         for ev in translator.error_events("agent run timed out", "run_timeout"):
                             yield format_agui_sse(ev)
@@ -2077,6 +2320,7 @@ def create_app(
                             agent,
                             stream_id,
                         )
+                        await check()
                         if failure is not None:
                             # Final drain of runs.stream first so a real run.failed / run.cancelled
                             # terminal event wins over a generic dead-letter notice.
@@ -2095,10 +2339,12 @@ def create_app(
                                     )
                                 except Exception:
                                     break
+                                await check()
                                 if tail_id is None:
                                     break
                                 cursor = tail_id
                                 for entry in tail_entries:
+                                    await check()
                                     if entry.get("type") == "run.completed":
                                         for ev in await _finish_completed():
                                             yield format_agui_sse(ev)
@@ -2123,12 +2369,33 @@ def create_app(
                         continue
 
                     await asyncio.sleep(SSE_POLL_INTERVAL_S)
+            except _DeviceRevoked:
+                return  # the closing frame (if the client has not had a terminal one) comes from _guarded_frames
             finally:
-                if not translator.finished and not run_completed_seen:
+                # A client that goes away cancels its run; a device that is REVOKED does not: only its
+                # stream ends, the headless or openshell job behind it is untouched.
+                if not translator.finished and not run_completed_seen and not (guard is not None and guard.dead()):
                     _request_cancel()
 
+        # Whether a terminal frame (RUN_FINISHED / RUN_ERROR) was actually handed to the client: the translator
+        # being `finished` only says one was PRODUCED, and a revoked device may have had it withheld.
+        delivered_terminal = False
+
+        def note_frame(frame: str) -> None:
+            nonlocal delivered_terminal
+            if '"type":"RUN_FINISHED"' in frame or '"type":"RUN_ERROR"' in frame:
+                delivered_terminal = True
+
+        def revoked_frames() -> list[str]:
+            if delivered_terminal:
+                return []
+            events = translator.error_events("token revoked", "token_revoked") or [
+                {"type": "RUN_ERROR", "message": "token revoked", "code": "token_revoked"}  # finished but never delivered
+            ]
+            return [format_agui_sse(ev) for ev in events]
+
         return StreamingResponse(
-            event_generator(),
+            event_generator() if guard is None else _guarded_frames(event_generator(), guard, revoked_frames, note_frame),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -2239,8 +2506,11 @@ def create_app(
                     detail=detail,
                 ) from exc
             raise HTTPException(status_code=404, detail="invalid agent") from exc
+        device: PairedDevice | None = getattr(request.state, "device", None)
         if coop is not None:
             _enforce_coop_post(client, settings, coop, local_agent, envelope)
+        if device is not None:
+            _enforce_device_post(client, settings, local_agent, envelope)
         if local_agent != "all":
             if not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=local_agent):
                 raise HTTPException(status_code=404, detail="unknown agent")
@@ -2305,7 +2575,12 @@ def create_app(
                 )
         reservation = None
         if idempotency_key is not None:
-            principal = f"coop:{coop['participant']}" if coop is not None else f"operator:{source}"
+            if coop is not None:
+                principal = f"coop:{coop['participant']}"
+            elif device is not None:
+                principal = f"device:{device.device_id}"
+            else:
+                principal = f"operator:{source}"
             reservation = (
                 idempotency.redis_key(settings.pod, settings.tenant, principal, idempotency_key),
                 idempotency.fingerprint(destination=local_agent, source=source, kind=kind, payload=payload),

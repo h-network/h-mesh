@@ -28,6 +28,13 @@ OPERATOR_OFFICE_GRANTS = (
     "alerts", "messages_feed", "events_stream", "deliveries", "broadcast", "offices", "coops",
     "terminal_watch", "memory",
 )
+# A paired device (lib/device_pairing.py): no agents_admin, providers, broadcast, offices, coops or memory.
+DEVICE_OFFICE_GRANTS = (
+    "overview", "agents_read", "board_read", "board_write", "documents", "usage",
+    "alerts", "messages_feed", "events_stream", "deliveries", "terminal_watch",
+)
+# The envelope kinds a device may post: PauseAgent and ResumeAgent go to `host`, the rest to an agent.
+DEVICE_KINDS = ("Message", "AddTicket", "Attachment", "PauseAgent", "ResumeAgent")
 OPERATOR_TARGET_GRANTS = {
     "headless": ("submit", "cancel", "contexts", "attachments"),
     "openshell": ("submit", "cancel", "contexts", "attachments"),
@@ -138,9 +145,17 @@ def accounts_by_cli(discovered: Mapping[str, Sequence[str]] | None) -> dict[str,
     return {cli: account_names(found.get(cli)) for cli in ACCOUNT_CLIS}
 
 
-def grants(coop: dict[str, Any] | None) -> dict[str, Any]:
+def grants(coop: dict[str, Any] | None, *, device: bool = False) -> dict[str, Any]:
     """The caller's grants. A cooperation token may only ``submit``, and only if
-    its kinds include ``Message``; anything else fails closed to no grants."""
+    its kinds include ``Message``; anything else fails closed to no grants. A paired
+    device has the operator's per-target actions and the narrower `DEVICE_OFFICE_GRANTS`."""
+    if device and coop is None:
+        return {
+            "office_grants": list(DEVICE_OFFICE_GRANTS),
+            "target_grants_by_port_type": {
+                port: list(actions) for port, actions in OPERATOR_TARGET_GRANTS.items()
+            },
+        }
     if coop is None:
         return {
             "office_grants": list(OPERATOR_OFFICE_GRANTS),
@@ -162,6 +177,7 @@ def capabilities_response(
     *, pod: str, tenant: str, coop: dict[str, Any] | None, participant: str | None,
     kinds: list[str], prompt_bytes: int, envelope_bytes: int, attachment_bytes: int, document_bytes: int,
     accounts: Mapping[str, Sequence[str]] | None = None, memory_available: bool | None = None,
+    device: bool = False,
 ) -> dict[str, Any]:
     """``accounts`` (CLI name to the account names found on this host) is shown to the operator
     only; a cooperation token never sees the host's account inventory. ``memory_available`` (whether
@@ -169,7 +185,7 @@ def capabilities_response(
     cooperation token leaves the ``memory`` key out entirely."""
     office = f"{pod}/{tenant}"
     if coop is None:
-        role = "operator"
+        role = "device" if device else "operator"
         limits: dict[str, Any] = {
             "prompt_bytes": prompt_bytes,
             "envelope_bytes": envelope_bytes,
@@ -197,10 +213,10 @@ def capabilities_response(
         "instance_id": office,
         "session_scope": SESSION_SCOPE,
         "caller": {"role": role, "participant": participant, "kinds": kinds},
-        "grants": grants(coop),
+        "grants": grants(coop, device=device),
         "limits": limits,
     }
-    if coop is None:
+    if coop is None and not device:
         response["accounts"] = accounts_by_cli(accounts)
         if memory_available is not None:
             response["memory"] = {"available": bool(memory_available)}

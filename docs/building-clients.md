@@ -60,14 +60,14 @@ Every route, including `/health`, `/docs` and `/openapi.json`, requires
 Authorization: Bearer <token>
 ```
 
-Missing, malformed or wrong credentials are a bare `401`. Two kinds of token
+Missing, malformed or wrong credentials are a bare `401`. Three kinds of token
 exist:
 
 - **`API_TOKEN`** (office-wide, "operator" token). Full power over every route
   in this guide, including shell-like `Command` envelopes and hiring or
   retiring agents. Treat it like an SSH key to the office. **AG-UI, run
   streams, boards, documents, usage and the rest of section 6 need this
-  token.** The server refuses to start without one.
+  token or a paired-device token (below, a narrower scope).** The server refuses to start without one.
 - **Cooperation token** `coop.<16 hex>.<43 url-safe chars>`. Minted by an
   operator (`POST /coops`) for *another office*. It can do exactly four
   things: `POST /agents/{agent}/envelopes` with `kind: "Message"` (or the
@@ -76,10 +76,23 @@ exist:
   `GET /whoami` and `GET /capabilities`. Asking for *another* participant's mailbox is `404`
 (`invalid client agent`); everything else is `403`. It cannot use AG-UI or send
   attachments. It is not a mobile-app credential.
+- **Paired-device token.** The mobile-app credential: one opaque token per phone
+  or desktop client, obtained by scanning a QR code and redeeming its one-time code
+  at `POST /api/v1/pair` (no token needed for that single call; see
+  [`pairing.md`](pairing.md)), shown once and stored by the office only as a digest.
+  It is revocable per device and survives an `API_TOKEN` rotation. It may read the
+  office (agents, feeds, alerts, usage, boards, documents, contexts, read-only memory
+  search), chat (AG-UI, `Message` / `AddTicket` / `Attachment` envelopes), cancel runs,
+  edit boards and pause or resume an agent; it can **not** hire or retire agents,
+  `StartAgent` / `StopAgent`, broadcast, use `/providers`, `/coops`, `/offices`, the
+  audit, `/dead` or the memory writes (`403`). `GET /capabilities` answers
+  `role: "device"` and `GET /whoami` adds `kind: "device"`, `device_id`, `device_name`.
+  Revoking a device ends that device's open SSE streams and only its.
 
-There is no per-user login, OAuth, or scoped read-only token: an app that
-needs AG-UI holds the operator token. Put your own backend in front if end
-users must not hold it.
+There is no per-user login or OAuth, and no read-only token: a paired device is
+per-device and revocable but is not read-only (it can chat, edit boards and pause
+agents). Anything that needs more than a device's scope holds the operator token;
+put your own backend in front if end users must not hold it.
 
 `GET /whoami` is the cheap credential check:
 

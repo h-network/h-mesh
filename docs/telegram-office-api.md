@@ -303,7 +303,10 @@ Office identity is `<pod>/<tenant>`: `office` in `GET /whoami`, and `office` and
 and `target_grants_by_port_type` adds per target: `headless` and `openshell`
 `submit`, `cancel`, `contexts`, `attachments`; `tmux` `submit`, `attachments`,
 `activity_stream`, `terminal_watch`. A coop token has no office grants and only
-`submit` (when it may send `Message`).
+`submit` (when it may send `Message`). A paired device (`docs/pairing.md`) has the operator's
+per-target actions and the office grants `overview`, `agents_read`, `board_read`, `board_write`, `documents`,
+`usage`, `alerts`, `messages_feed`, `events_stream`, `deliveries`, `terminal_watch` (no `agents_admin`,
+`providers`, `broadcast`, `offices`, `coops` or `memory`, and no `accounts` / `memory` key).
 
 `events_stream` names `GET /events/stream`; `deliveries` names
 `GET /deliveries/{stream_id}`. Both are **operator-only today**. `/events/stream`
