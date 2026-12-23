@@ -13,6 +13,42 @@ non-lead guide. There is currently no direct leadership-transfer operation; a
 retire followed by a later hire changes ownership: retiring the current lead
 clears the key, and the next tmux hire claims it.
 
+## Switching port (`switch_port`)
+
+`SwitchPort` (operator/host only, payload `{agent, port_type: "tmux"|"headless",
+model?, effort?}`) moves an enrolled `tmux` or `headless` colleague to the other
+port without retiring it, in this order:
+
+1. Validate (pre-mutation; any refusal is `invalid_state`): a colleague of the
+   other type, `model`/`effort` only for `headless` (omitted means cleared, not
+   kept), a CLI that can run headless (to `headless`), no custom `cwd` (to `tmux`).
+2. Publish the `<pod>:<tenant>:<agent>:switching` marker atomically (one swap at
+   a time; TTL 300 s as a dead-host safety net) and announce it on the `events`
+   stream. `pause_agent`, `resume_agent` and `stop_agent` refuse while it exists
+   (`swap_in_progress`).
+3. Pause the agent (its own pause, restored afterwards; an operator's pause is
+   never lifted) and take the `delivery_lock`, waiting up to
+   `SWITCH_PORT_DRAIN_TIMEOUT_S` (default 60 s). An active turn is **never**
+   killed: on timeout the swap aborts, the agent is left exactly as found
+   (`drain_timeout`).
+4. Flush the hot tail (`modules/office/swap_hooks.py`): `tmux -> headless` indexes
+   the pane transcript into private memory and seeds the newest exchanges into the
+   `office` context; `headless -> tmux` indexes the hot turns of every context.
+5. Flip, in one Lua script that also checks the marker is still ours and the row
+   still names the old type: the registry row, plus the tmux-only keys (`context`,
+   `tmux.fresh-session`, `tmux.rolled-session`) and the model/effort when going to
+   headless, or the headless-only model/effort (and `resume=0`) when going to
+   tmux. Incarnation, board, workspace, private memory and `lead` are not touched.
+6. Close the tmux window (after the flip, so the reconciler cannot respawn it) or,
+   going to tmux, wait for the reconciler's window and queue the handoff message.
+7. Resume, kick the queued ingress, clear the marker, announce the end and record
+   the outcome (`delivered`, or `failed` with `drain_timeout` / `invalid_state` /
+   `host_error`) for `GET /deliveries/{stream_id}`.
+
+A failure before the flip restores everything and dead-letters the envelope with
+its reason. A failure after it is `host_error`, but the agent is already on the
+new port type and is released.
+
 ## State ownership at stop/re-hire
 
 A Redis key containing an agent name does not by itself say whether the state
@@ -27,6 +63,7 @@ map; an unlisted key is a defect, not implied permission to inherit it.
 | `opening` | Outcome-unknown custody. The stop script moves each exact raw once into tenant `unresolved`, then removes the per-name source key. |
 | `opened` | Bounded completion receipts. Preserved: they never replay an effect and remain acknowledgement evidence after retirement. |
 | `paused`, `delivering` | Disposable instance coordination state. Deleted in the stop script. |
+| `switching`, `switch-port.o<stream-id>` | A swap's in-flight marker (300 s TTL) and its outcome record (24 h TTL). Neither is deleted by stop; both expire on their own, and a stop is refused while the marker exists. |
 | `launch`, `profile`, `provider`, `resume`, `skip-permissions`, `claude-tools`, `tags`, `hmac-keys`, `window.cause` | Instance-owned launch, permission, policy, credential, and creation state. Deleted in the same script. A successor must state its own optional configuration; omission means the default, never predecessor inheritance. |
 | tenant `unresolved`, tenant `undeliverable` | Durable custody evidence that survives retirement and name reuse; each record carries the destination name, reason, and exact raw envelope. `unresolved` means an effect may have happened; `undeliverable` means it is known not to have begun because the destination retired. Both are read-only today, with no expiry. |
 | `dead`, API `inbox`, `egress` | Durable message custody or outcome evidence, preserved to avoid silent deletion. Their current name-keying can expose predecessor inbox content or queued sends to a successor; core/API owns the identity-aware resolution and must not replace this with lifecycle `DEL`. |

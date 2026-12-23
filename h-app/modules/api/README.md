@@ -190,7 +190,28 @@ offices, audit, dead letters and memory writes stay operator-only (`403` for a d
   queued, not running.
 - `DELETE /agents/{agent}` queues a `StopAgent` (as `h-mesh let-go`) and
   returns `202 {agent, stream_id}`. `host`, `api` and `relay` are `403`, an
-  unknown agent `404`, a participant that is not a colleague agent `400`.
+  unknown agent `404`, a participant that is not a colleague agent `400`, and
+  `409 swap_in_progress` while the agent is switching port (below).
+- `POST /agents/{agent}/port` (operator only, grant `agents_switch_port`; a paired
+  device or cooperation token is `403`, also for a `SwitchPort` envelope posted to
+  `host`) queues a `SwitchPort` for the host: the live tmux <-> headless swap of
+  `lib/port_switch.py` / `lib/agentlifecycle/lifecycle.py::switch_port`. Body
+  `{"port_type": "headless"|"tmux", "model"?, "effort"?}` (`extra="forbid"`; `model`
+  / `effort` only with `headless`, and omitting them clears them), optional
+  `Idempotency-Key`. `202 {agent, from_port_type, port_type, stream_id}`; `400` bad
+  argument, `404` unknown agent, `409` same port type / not a `tmux` or `headless`
+  colleague / custom `cwd` going to tmux / a CLI that cannot run headless /
+  `swap_in_progress`. In flight, `GET /agents` and `GET /agents/{agent}` carry
+  `switching: {from, to, since, stream_id}` (else `null`; a corrupt marker reads
+  `null`), the `events` stream gets an `event: presence` frame with `switching` at the
+  start and `switching: null` at the end, and `DELETE /agents/{agent}` plus
+  PauseAgent / ResumeAgent / StopAgent / SwitchPort for the agent answer `409
+  swap_in_progress`. The outcome is `GET /deliveries/{stream_id}`: `delivered`, or
+  `failed` with a `reason` (`drain_timeout`: the active turn did not finish within
+  `SWITCH_PORT_DRAIN_TIMEOUT_S`, default 60 s, and was never killed; `invalid_state`;
+  `host_error`). `tmux -> headless` loses unsent keystrokes and a pending permission
+  prompt in the live pane. The API only validates and queues; the host does the swap
+  (`modules/office/port.py` + `modules/office/swap_hooks.py`).
 - `GET /providers` returns `{"providers": [{name, url, model, small_model,
   has_token}]}` from `lib/provider_config.py`. A token value is never
   returned; an unreadable provider store is a generic `500`.
@@ -399,7 +420,7 @@ more) as an `api` participant, or a revoked or unknown token, gets the same
     "office_grants": ["overview", "agents_read", "agents_admin", "providers",
       "board_read", "board_write", "documents", "usage", "alerts",
       "messages_feed", "events_stream", "deliveries", "broadcast", "offices", "coops",
-      "terminal_watch", "memory"],
+      "terminal_watch", "memory", "agents_switch_port"],
     "target_grants_by_port_type": {
       "headless": ["submit", "cancel", "contexts", "attachments"],
       "openshell": ["submit", "cancel", "contexts", "attachments"],

@@ -13,9 +13,10 @@ from core.keys import prefix, validate_segment
 from core.logging import configure_logging, log_record
 from core.registry import COLLEAGUE_PORT_TYPES, port_type
 from lib.agentlifecycle.lifecycle import (
-    ProvableLifecycleRejection, pause_agent, resume_agent, start_agent, stop_agent,
+    ProvableLifecycleRejection, pause_agent, resume_agent, start_agent, stop_agent, switch_port,
 )
 from lib.vector_memory import MemoryClient, VectorMemoryStore, agent_scope
+from modules.office import swap_hooks
 from modules.tmux.ops import kill_window, run_tmux
 from services.memory_indexer import default_run_dir
 
@@ -200,6 +201,13 @@ def deliver_office(
         if isinstance(target, str):
             wipe_agent_vector_memory(r, pod=pod, tenant=tenant, agent=target)
 
+    def kick(target: str) -> None:
+        _kick(target, _kick_port_type(r, pod, tenant, target))
+
+    swap = swap_hooks.build_hooks(
+        r, pod, tenant, session_name=session_name, socket=socket, kill_window=kill, kick_agent=kick,
+    )
+
     openers = {
         "StartAgent": lambda envelope: _lifecycle_opener(
             start_agent, r=r,
@@ -219,7 +227,10 @@ def deliver_office(
             tenant=tenant,
             envelope=envelope,
             resume_window=resume,
-            kick_agent=lambda target: _kick(target, _kick_port_type(r, pod, tenant, target)),
+            kick_agent=kick,
+        ),
+        "SwitchPort": lambda envelope: _lifecycle_opener(
+            switch_port, r=r, pod=pod, tenant=tenant, envelope=envelope, hooks=swap
         ),
     }
 

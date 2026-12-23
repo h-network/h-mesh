@@ -987,6 +987,66 @@ class LeadPortKickTests(unittest.TestCase):
         time.sleep(0.1)
         self.assertEqual(len(self.started), 1)
 
+    def test_a_kick_that_lands_while_the_ingress_is_being_checked_is_not_lost(self):
+        """The lost-wakeup race: `again` is cleared, the ingress is looked at OUTSIDE the lock, and a new alert
+        arrives in that window. The slot must not be released over it."""
+        looks = []
+
+        def pending(agent):
+            looks.append(agent)
+            if len(looks) == 1:
+                self.watchdog._kick_port("boss", "headless")  # arrives mid-check: sets `again` on the live slot
+                return False  # ...while this look still saw an empty ingress
+            return len(looks) == 2  # the next look, after that kick, sees the new envelope; the port then drains it
+
+        self.watchdog._ingress_pending = pending
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the first process")
+        self.watchdog._kick_port("boss", "headless")  # an alert while it runs: one outstanding request
+        self.gates[0].set()
+        self.until(lambda: len(self.started) == 2, "the kick that landed mid-check must start a process")
+        self.assertEqual(len(looks), 2)
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        self.assertEqual(len(self.started), 2)
+
+    def test_the_slot_is_released_only_when_no_kick_is_outstanding(self):
+        """Release and the last look at `again` are one step under the lock: a kick after it gets a fresh slot."""
+        self.watchdog._ingress_pending = lambda agent: False
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the first process")
+        self.gates[0].set()
+        self.until(self.idle, "the slot is freed")
+        self.watchdog._kick_port("boss", "headless")  # after release: a brand-new slot, a brand-new process
+        self.until(lambda: len(self.started) == 2, "a fresh slot after release")
+
+    def test_an_envelope_that_arrives_after_a_waved_off_kick_re_arms_one_clean_kick(self):
+        looks = []
+
+        def pending(agent):
+            looks.append(agent)
+            return len(looks) >= 2  # empty when the kick was considered, non-empty on the look after release
+
+        self.watchdog._ingress_pending = pending
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the first process")
+        self.watchdog._kick_port("boss", "headless")  # outstanding request, ingress looks empty -> waved off
+        self.gates[0].set()
+        self.until(lambda: len(self.started) == 2, "one re-armed process")
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        time.sleep(0.1)
+        self.assertEqual(len(self.started), 2)
+
+    def test_a_port_that_never_drains_is_not_respawned_forever(self):
+        self.pending = 9  # a paused lead / a port that cannot drain: the ingress stays non-empty
+        self.watchdog._kick_port("boss", "headless")
+        self.until(lambda: len(self.started) == 1, "the first process")
+        self.release_all()
+        self.until(self.idle, "the slot is freed")
+        time.sleep(0.2)
+        self.assertEqual(len(self.started), 1)  # no kick was requested meanwhile: no re-arm, no loop
+
     def test_shutdown_terminates_and_reaps_every_live_child_and_refuses_new_ones(self):
         self.pending = 5
         self.watchdog._kick_port("boss", "headless")
@@ -1039,6 +1099,69 @@ class LeadPortKickTests(unittest.TestCase):
         self.assertEqual(errors, ["lead_alert_kick"])
         self.watchdog._kick_port("boss", "headless")  # and a later alert can start one
         self.until(lambda: len(self.started) == 1, "a process after the failure")
+
+    def _waiting_child_that_raises(self, kick_during_wait=True):
+        """A child whose `wait` raises after a concurrent `_kick_port` landed in the slot."""
+        outer = self
+        attempts = []
+
+        class Child:
+            def wait(self, timeout=None):
+                if kick_during_wait and not attempts:
+                    outer.watchdog._kick_port("boss", "headless")
+                attempts.append("wait")
+                raise OSError("wait failed")
+
+            terminate = kill = lambda self: None
+
+        def popen(argv, **kwargs):
+            outer.started.append(argv[-1])
+            return Child()
+
+        return popen, attempts
+
+    def test_a_kick_that_lands_while_wait_raises_is_not_stranded(self):
+        self.pending = 2
+        errors = []
+        popen, _ = self._waiting_child_that_raises()
+        with patch.object(service.subprocess, "Popen", popen), \
+                patch.object(Watchdog, "_error", staticmethod(lambda job, exc: errors.append(job))):
+            self.watchdog._kick_port("boss", "headless")
+            self.until(lambda: len(self.started) == 2, "the stranded kick gets a fresh process")
+            self.until(self.idle, "and everything is released")
+            time.sleep(0.1)
+        self.assertEqual(len(self.started), 2)  # one retry for the one kick, no busy loop
+        self.assertEqual(errors, ["lead_alert_kick", "lead_alert_kick"])
+
+    def test_a_failing_wait_with_no_new_kick_or_an_empty_ingress_does_not_respawn(self):
+        for label, kick, pending in (("no kick", False, 2), ("empty ingress", True, 0)):
+            with self.subTest(label):
+                self.started.clear()
+                self.pending = pending
+                popen, _ = self._waiting_child_that_raises(kick_during_wait=kick)
+                with patch.object(service.subprocess, "Popen", popen), \
+                        patch.object(Watchdog, "_error", staticmethod(lambda job, exc: None)):
+                    self.watchdog._kick_port("boss", "headless")
+                    self.until(lambda: len(self.started) >= 1 and self.idle(), "released")
+                    time.sleep(0.1)
+                self.assertEqual(len(self.started), 1)
+
+    def test_a_popen_that_keeps_failing_retries_once_for_a_kick_that_arrived_during_the_spawn(self):
+        self.pending = 2
+        attempts = []
+
+        def failing_popen(argv, **kwargs):
+            attempts.append(argv[-1])
+            if len(attempts) == 1:
+                self.watchdog._kick_port("boss", "headless")  # coalesced into the slot that is about to fail
+            raise OSError("no exec")
+
+        with patch.object(service.subprocess, "Popen", failing_popen), \
+                patch.object(Watchdog, "_error", staticmethod(lambda job, exc: None)):
+            self.watchdog._kick_port("boss", "headless")
+            self.until(lambda: len(attempts) == 2 and self.idle(), "one retry, then released")
+            time.sleep(0.1)
+        self.assertEqual(len(attempts), 2)  # it did not loop on a spawn that cannot succeed
 
 
 class WatchdogTests(_IsolatedWatchdogCase):

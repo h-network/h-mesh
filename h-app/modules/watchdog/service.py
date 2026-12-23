@@ -842,8 +842,16 @@ class Watchdog:
             raise
 
     def _run_port_kicks(self, key: tuple[str, str], agent: str, port_type_name: str) -> None:
+        """Run the lead's port process, and again for kicks that arrived while it ran; owns the slot `key`.
+
+        The slot is released ONLY under the lock and only when no kick request is outstanding, so a
+        `_kick_port` that lands at any moment before that (including while the ingress is being looked at
+        outside the lock) is seen by the next lock-held check and never lost.
+        """
         env = dict(os.environ)
         env.update({"POD": self.pod, "TENANT": self.tenant})
+        released = False
+        skipped_rekick = False  # a kick was requested but the ingress looked empty at the time
         try:
             while True:
                 proc = subprocess.Popen(
@@ -859,16 +867,37 @@ class Watchdog:
                     self._terminate(proc)
                     return
                 proc.wait()
-                with self._kick_lock:
-                    again = self._kicks[key]["again"] and not self._kicks_stopped
-                    self._kicks[key]["again"] = False
-                if not (again and self._ingress_pending(agent)):
-                    return
+                while True:
+                    with self._kick_lock:
+                        slot = self._kicks[key]
+                        again = slot["again"] and not self._kicks_stopped
+                        slot["again"] = False
+                        if not again:
+                            self._kicks.pop(key, None)  # nothing outstanding: the slot is released here, atomically
+                            released = True
+                    if released:
+                        break
+                    if self._ingress_pending(agent):
+                        break  # a kick was requested and there is work: run the port again
+                    skipped_rekick = True  # empty now: go round and look for a kick that arrived meanwhile
+                if released:
+                    break
         except Exception as exc:
             self._error("lead_alert_kick", exc)
         finally:
-            with self._kick_lock:
-                self._kicks.pop(key, None)
+            if not released:
+                with self._kick_lock:
+                    slot = self._kicks.pop(key, None)
+                # A kick that landed while `Popen` / `wait` was raising was coalesced into this slot and would be
+                # lost with it: treat it like one that was waved off, so the look below can give it a fresh slot.
+                if slot is not None and slot.get("again"):
+                    skipped_rekick = True
+        # One look after the release, only when a kick had been waved off as "ingress empty" or was outstanding when
+        # the spawn failed: an envelope admitted in that gap gets its own fresh slot. Never unconditionally -- a paused
+        # lead or a port that cannot drain would otherwise be respawned forever, and a `Popen` that keeps failing
+        # re-arms only for a kick that arrived DURING the failed attempt, so each failure costs one retry per new kick.
+        if skipped_rekick and not self._kicks_stopped and self._ingress_pending(agent):
+            self._kick_port(agent, port_type_name)
 
     def _ingress_pending(self, agent: str) -> bool:
         try:

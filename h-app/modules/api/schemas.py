@@ -167,6 +167,22 @@ class AgentContext(BaseModel):
     step_index: int | None = None
 
 
+class Switching(BaseModel):
+    """An in-flight tmux <-> headless port swap (`POST /agents/{agent}/port`)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+    from_: Literal["tmux", "headless"] = Field(alias="from", description="the port type the agent is leaving")
+    to: Literal["tmux", "headless"] = Field(description="the port type it is moving to")
+    since: str = Field(description="UTC ISO-8601 time the swap began")
+    stream_id: str = Field(description="the SwitchPort delivery: poll `GET /deliveries/{stream_id}` for the outcome")
+
+
+SWITCHING_DESC = (
+    "the agent's in-flight port swap `{from, to, since, stream_id}`, else null (also null when the stored marker is "
+    "unreadable). While it is set, Pause/Resume/Stop/Retire and another swap answer 409 `swap_in_progress`"
+)
+
+
 class AgentDetail(BaseModel):
     agent: str
     port_type: str | None
@@ -183,6 +199,7 @@ class AgentDetail(BaseModel):
         default=None,
         description="latest interactive tmux session context telemetry (`h-agent session info`), else null",
     )
+    switching: Switching | None = Field(default=None, description=SWITCHING_DESC)
 
 
 EVENTS_CURSOR_DESC = (
@@ -229,6 +246,20 @@ class RetireResponse(BaseModel):
     stream_id: str
 
 
+class SwitchPortRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    port_type: Literal["headless", "tmux"] = Field(description="the port type to move the agent to; it must differ from its current one")
+    model: str | None = Field(default=None, description="headless only; omitted or null clears the model (the provider default), it never keeps the previous one")
+    effort: Effort | None = Field(default=None, description="headless only; omitted or null clears it")
+
+
+class SwitchPortResponse(BaseModel):
+    agent: str
+    from_port_type: Literal["tmux", "headless"]
+    port_type: Literal["headless", "tmux"]
+    stream_id: str = Field(description="poll `GET /deliveries/{stream_id}`: `delivered`, or `failed` with a `reason` of `drain_timeout`, `invalid_state` or `host_error`")
+
+
 class AgentQueueDepths(BaseModel):
     ingress: int
     egress: int
@@ -248,6 +279,7 @@ class AgentStatusResponse(BaseModel):
         default=None,
         description="latest interactive tmux session context telemetry (`h-agent session info`), else null",
     )
+    switching: Switching | None = Field(default=None, description=SWITCHING_DESC)
     events_cursor: str | None = Field(default=None, description=EVENTS_CURSOR_DESC)
 
 
@@ -440,6 +472,10 @@ class DeliveryResponse(_Open):
     )
     locations: list[DeliveryLocation]
     confirmation: Any | None = None
+    reason: Literal["drain_timeout", "invalid_state", "host_error"] | None = Field(
+        default=None,
+        description="why a `SwitchPort` delivery is `failed`; null for every other delivery",
+    )
 
 
 class DeadLetter(BaseModel):
@@ -654,6 +690,7 @@ class BoardTicketDeleteResponse(BaseModel):
 
 REQUEST_MODELS = (
     HireRequest,
+    SwitchPortRequest,
     MemoryWriteRequest,
     ProviderWriteRequest,
     AgUiMessage,

@@ -38,7 +38,7 @@ def host_accounts():
 OPERATOR_OFFICE_GRANTS = [
     "overview", "agents_read", "agents_admin", "providers", "board_read", "board_write",
     "documents", "usage", "alerts", "messages_feed", "events_stream", "deliveries", "broadcast",
-    "offices", "coops", "terminal_watch", "memory",
+    "offices", "coops", "terminal_watch", "memory", "agents_switch_port",
 ]
 OPERATOR_TARGET_GRANTS = {
     "headless": ["submit", "cancel", "contexts", "attachments"],
@@ -279,6 +279,7 @@ class AgentDetailTests(unittest.TestCase):
         self.assertEqual((bob["agent"], bob["port_type"], bob["cli"], bob["provider"]), ("bob", "headless", "claude", "local"))
         self.assertEqual(sorted(bob), sorted([
             "agent", "port_type", "lead", "cli", "provider", "presence", "paused", "delivery_unverified", "model", "effort", "capabilities", "context",
+            "switching",
         ]))
         self.assertEqual(details["api"]["cli"], None)
         self.assertEqual(details["api"]["provider"], None)
