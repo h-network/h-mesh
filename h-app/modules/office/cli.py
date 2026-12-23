@@ -4281,14 +4281,25 @@ LEAD_COMMANDS: frozenset[str] = COLLEAGUE_COMMANDS | frozenset(LEAD_ONLY_COMMAND
 OPERATOR_ONLY_COMMANDS: frozenset[str] = frozenset(_COMMANDS) - LEAD_COMMANDS
 
 
-def _caller_is_lead() -> bool:
-    """Return True only when $AGENT_NAME matches the office's registered Redis lead.
+_NON_LEAD_PARTICIPANTS: frozenset[str] = _FIXED_PARTICIPANTS | frozenset({"relay", "all"})
 
-    Fails closed (returns False -> colleague role) when AGENT_NAME is unset,
-    pod/tenant is invalid, Redis is unreachable/malformed, or the office has no lead.
+
+def _service_route_names() -> frozenset[str]:
+    from modules.office.dispatcher import _SERVICE_ROUTES
+
+    return frozenset(_SERVICE_ROUTES)
+
+
+def _caller_is_lead() -> bool:
+    """Return True only when $AGENT_NAME matches a valid, enrolled colleague Redis lead.
+
+    Fails closed (returns False -> colleague role) when AGENT_NAME is unset or
+    reserved, pod/tenant is invalid, Redis is unreachable/malformed, the stored
+    lead fails segment/fixed-participant checks, or the lead is not enrolled as
+    a colleague (``COLLEAGUE_PORT_TYPES``).
     """
     source = os.environ.get("AGENT_NAME")
-    if not source:
+    if not source or source in _NON_LEAD_PARTICIPANTS:
         return False
     pod = os.environ.get("POD", "default")
     tenant = os.environ.get("TENANT", "default")
@@ -4301,7 +4312,16 @@ def _caller_is_lead() -> bool:
             socket_connect_timeout=1.0,
             socket_timeout=1.0,
         )
-        lead = _text(r.get(key))
+        raw_lead = r.get(key)
+        if not isinstance(raw_lead, (bytes, str)):
+            return False
+        lead = _text(raw_lead)
+        if not lead or lead in _NON_LEAD_PARTICIPANTS:
+            return False
+        validate_segment(lead)
+        if lead != source:
+            return False
+        pt = port_type(r, pod=pod, tenant=tenant, agent=lead)
     except (KeyError, redis.RedisError, UnicodeDecodeError, OSError, ValueError):
         return False
     finally:
@@ -4310,7 +4330,7 @@ def _caller_is_lead() -> bool:
                 r.close()
             except Exception:
                 pass
-    return bool(lead) and lead == source
+    return pt in COLLEAGUE_PORT_TYPES
 
 
 def _root_parser() -> argparse.ArgumentParser:
@@ -4371,7 +4391,7 @@ def _agent_dispatch(args: list[str]) -> None:
         return
 
     command, remainder = args[0], args[1:]
-    if command in OPERATOR_ONLY_COMMANDS:
+    if command in OPERATOR_ONLY_COMMANDS or command in _service_route_names():
         print(
             f"h-mesh-agent: error: '{command}' is an operator-only command (use 'h-mesh {command}')",
             file=sys.stderr,

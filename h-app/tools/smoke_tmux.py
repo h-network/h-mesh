@@ -111,7 +111,7 @@ def main() -> None:
         if code != 0:
             raise AssertionError(f"capture-pane failed ({code}): {stderr}")
 
-        expected_text = f"[message from {sender}] {payload['text']}"
+        expected_text = f"[from {sender}] {payload['text']}"
         if expected_text not in stdout:
             raise AssertionError(f"expected text {expected_text!r} not in pane: {stdout!r}")
 

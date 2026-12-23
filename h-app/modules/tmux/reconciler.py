@@ -109,7 +109,7 @@ class TmuxReconciler:
         if provider is None:
             raise MissingProviderError(
                 f"provider '{name}' is not configured ({env_key(name)}_URL is unset or removed); "
-                f"the lead can add it with `h-mesh-office provider-add {name} --url URL --model MODEL`"
+                f"the operator can add it with `h-mesh provider-add {name} --url URL --model MODEL`"
             )
         return provider
 

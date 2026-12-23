@@ -269,7 +269,7 @@ Update or finish board state (`note`, `done`, or `return`) before returning — 
             f"Use `{cmd} send` only for other colleagues, the lead, or `api` (`telegram` if enrolled). Once an exchange is down to pure closing acknowledgments "
             "(\"thanks\", \"got it\", \"noted\") with nothing new, let it end instead of looping.\n"
             "- Memory is per agent: a message sent with `--context <id>` carries that context's recent turns; "
-            "one without a context starts fresh.\n"
+            "context-less peer/watchdog messages use the default rolling `office` context.\n"
         )
     else:
         messaging_intro = (

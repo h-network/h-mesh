@@ -136,19 +136,49 @@ def test_h_mesh_agent_role_gating_help_counts_and_operator_refusal(monkeypatch, 
     monkeypatch.setattr(office_cli.redis.Redis, "from_url", Mock(side_effect=OSError("down")))
     assert real_caller_is_lead() is False
 
-    # Fake Redis lead lookup: matches exact lead, fails closed on mismatch / None / invalid bytes / bad segment
+    # Fake Redis lead lookup: matches exact enrolled colleague lead; fails closed on
+    # mismatch, None, invalid UTF-8/segment, fixed/reserved participants, or non-colleague port_type.
     class _FakeLeadRedis:
-        def __init__(self, value):
+        def __init__(self, value, registry=None):
             self._value = value
+            self._registry = registry or {}
             self.closed = False
         def get(self, key):
             return self._value
+        def hget(self, key, field):
+            return self._registry.get(field)
         def close(self):
             self.closed = True
 
-    monkeypatch.setattr(office_cli.redis.Redis, "from_url", lambda url, **kw: _FakeLeadRedis(b"pm"))
+    monkeypatch.setattr(
+        office_cli.redis.Redis, "from_url",
+        lambda url, **kw: _FakeLeadRedis(b"pm", {"pm": b"tmux"}),
+    )
     assert real_caller_is_lead() is True
-    monkeypatch.setattr(office_cli.redis.Redis, "from_url", lambda url, **kw: _FakeLeadRedis(b"architect"))
+    # Non-colleague port_type (e.g. api) or unenrolled lead fails closed
+    monkeypatch.setattr(
+        office_cli.redis.Redis, "from_url",
+        lambda url, **kw: _FakeLeadRedis(b"pm", {"pm": b"api"}),
+    )
+    assert real_caller_is_lead() is False
+    monkeypatch.setattr(
+        office_cli.redis.Redis, "from_url",
+        lambda url, **kw: _FakeLeadRedis(b"pm", {}),
+    )
+    assert real_caller_is_lead() is False
+    # Fixed/reserved participants never qualify even if stored as lead with matching AGENT_NAME and tmux port
+    for reserved in ("api", "host", "relay", "all"):
+        monkeypatch.setenv("AGENT_NAME", reserved)
+        monkeypatch.setattr(
+            office_cli.redis.Redis, "from_url",
+            lambda url, res=reserved, **kw: _FakeLeadRedis(res.encode(), {res: b"tmux"}),
+        )
+        assert real_caller_is_lead() is False, reserved
+    monkeypatch.setenv("AGENT_NAME", "pm")
+    monkeypatch.setattr(
+        office_cli.redis.Redis, "from_url",
+        lambda url, **kw: _FakeLeadRedis(b"architect", {"architect": b"tmux", "pm": b"tmux"}),
+    )
     assert real_caller_is_lead() is False
     monkeypatch.setattr(office_cli.redis.Redis, "from_url", lambda url, **kw: _FakeLeadRedis(None))
     assert real_caller_is_lead() is False
@@ -191,10 +221,10 @@ def test_h_mesh_agent_role_gating_help_counts_and_operator_refusal(monkeypatch, 
         err = capsys.readouterr().err
         assert "restricted to the office lead" in err
 
-    # Every operator-only command fails closed with exit 2 for BOTH colleague and lead
+    # Every operator-only command AND every h-mesh service route fails closed with exit 2 for BOTH colleague and lead
     for is_lead in (False, True):
         monkeypatch.setattr(office_cli, "_caller_is_lead", lambda flag=is_lead: flag)
-        for op_cmd in sorted(office_cli.OPERATOR_ONLY_COMMANDS):
+        for op_cmd in (*sorted(office_cli.OPERATOR_ONLY_COMMANDS), *sorted(dispatcher._SERVICE_ROUTES)):
             with pytest.raises(SystemExit) as exc:
                 office_cli.agent_main([op_cmd])
             assert exc.value.code == 2, (is_lead, op_cmd)

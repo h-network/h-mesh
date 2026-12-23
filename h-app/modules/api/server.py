@@ -514,7 +514,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/providers/local',
         },
         "/deliveries/{stream_id}": {
-            "desc": "Where a sent message is, read-only (`h-mesh-office delivery`): `{stream_id, state, locations[], confirmation?}` with `state` one of queued, delivering, delivered, failed, unresolved, partial (a broadcast whose copies are at different stages), unknown. `stream_id` is the 32-character lowercase hex id a POST returned; anything else is `400`. Operator token only.",
+            "desc": "Where a sent message is, read-only (`h-mesh delivery`): `{stream_id, state, locations[], confirmation?}` with `state` one of queued, delivering, delivered, failed, unresolved, partial (a broadcast whose copies are at different stages), unknown. `stream_id` is the 32-character lowercase hex id a POST returned; anything else is `400`. Operator token only.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/deliveries/0123456789abcdef0123456789abcdef',
         },
         "/agents/{agent}/dead": {
@@ -522,7 +522,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/agents/sme-2/dead?limit=20"',
         },
         "/usage": {
-            "desc": "Token usage across the office, the data of `h-mesh-office usage --json`: `rows` (tmux agents, priced when a rate is known), `headless` (native counters per agent/cli/model, never priced), `total_usd` and a per-agent `by_agent` summary. `since=<ISO-8601>` drops older records (`400` if unparseable). Operator token only.",
+            "desc": "Token usage across the office, the data of `h-mesh usage --json`: `rows` (tmux agents, priced when a rate is known), `headless` (native counters per agent/cli/model, never priced), `total_usd` and a per-agent `by_agent` summary. `since=<ISO-8601>` drops older records (`400` if unparseable). Operator token only.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/usage?since=2026-06-01T00:00:00Z"',
         },
         "/agents/{agent}/usage": {
@@ -1865,7 +1865,7 @@ def create_app(
         openapi_extra=schemas.request_body(schemas.HireRequest),
     )
     def hire_agent(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
-        """Queue a StartAgent for the host: the same request `h-mesh-office hire` makes."""
+        """Queue a StartAgent for the host: the same request `h-mesh hire` makes."""
         unknown = sorted(set(body) - _HIRE_KEYS)
         if unknown:
             raise _hire_error(f"unknown field {unknown[0]!r}")
@@ -1904,7 +1904,7 @@ def create_app(
             if value is not None:
                 payload[field] = value
         if kind == "tmux":
-            # As `h-mesh-office hire` does: without it a rehired name resumes old session history.
+            # As `h-mesh hire` does: without it a rehired name resumes old session history.
             payload["resume"] = False
         try:
             stream_id = send(
@@ -1917,7 +1917,7 @@ def create_app(
 
     @app.delete("/agents/{agent}", status_code=status.HTTP_202_ACCEPTED, response_model=schemas.RetireResponse)
     def retire_agent(agent: str) -> dict[str, Any]:
-        """Queue a StopAgent for the host: the same request `h-mesh-office let-go` makes."""
+        """Queue a StopAgent for the host: the same request `h-mesh let-go` makes."""
         try:
             prefix(settings.pod, settings.tenant, agent=agent)
         except KeyError as exc:
@@ -1968,7 +1968,7 @@ def create_app(
         openapi_extra=schemas.request_body(schemas.ProviderWriteRequest),
     )
     def add_provider(response: Response, body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
-        """Add or update a runtime provider (the same store as `h-mesh-office provider-add`)."""
+        """Add or update a runtime provider (the same store as `h-mesh provider-add`)."""
         if set(body) - {"name", "url", "model", "small_model", "token"}:
             # A fixed message: a misplaced URL or token can land in a key.
             raise _hire_error("unknown field in provider payload")
@@ -2008,7 +2008,7 @@ def create_app(
 
     @app.get("/deliveries/{stream_id}", response_model=schemas.DeliveryResponse)
     def delivery_status(stream_id: str) -> dict[str, Any]:
-        """Where a sent message is, read-only: the same answer as `h-mesh-office delivery`."""
+        """Where a sent message is, read-only: the same answer as `h-mesh delivery`."""
         if not _STREAM_ID_RE.fullmatch(stream_id):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="stream_id must be 32 lowercase hex characters")
         try:
@@ -2048,7 +2048,7 @@ def create_app(
 
     @app.get("/usage", response_model=schemas.UsageResponse)
     def office_usage(since: str | None = None) -> dict[str, Any]:
-        """Token usage across the office: the data of `h-mesh-office usage --json`."""
+        """Token usage across the office: the data of `h-mesh usage --json`."""
         report = collect_usage(client, settings.pod, settings.tenant, since_dt=_since(since))
         by_agent: dict[str, dict[str, Any]] = {}
         for row in report["rows"]:

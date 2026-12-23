@@ -1207,14 +1207,14 @@ def _build_handoff_message(
     office_cmd: str | None = None,
 ) -> str:
     """Build bounded, valid-UTF-8 rollover handoff text; never raises on corrupt board JSON or Redis error."""
-    raw_cmd = office_cmd if office_cmd is not None else os.environ.get("OFFICE_TOOLS", "h-mesh-office")
+    raw_cmd = office_cmd if office_cmd is not None else os.environ.get("OFFICE_TOOLS", "h-mesh-agent")
     if (
         not isinstance(raw_cmd, str)
         or not raw_cmd.strip()
         or _has_control(raw_cmd)
         or not _valid_utf8(raw_cmd)
     ):
-        cmd = "h-mesh-office"
+        cmd = "h-mesh-agent"
     else:
         cmd = raw_cmd.strip()[:128]
     header = f"[session rollover] Started a fresh session after archiving session {session_id[:12]} to long-term memory."

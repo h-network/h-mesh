@@ -29,6 +29,8 @@ class HeadlessGuideTextTests(unittest.TestCase):
         self.assertIn("Do NOT also run `h-mesh-agent send` to repeat it", guide)
         self.assertIn("OTHER colleagues, the lead, or the human inbox", guide)
         self.assertIn("`--context <id>` carries that context's recent turns", guide)
+        self.assertIn("default rolling `office` context", guide)
+        self.assertNotIn("starts fresh", guide)
         self.assertNotIn("Always reply through `h-mesh-agent send`", guide)
         self.assertNotIn("A message arrives in your terminal", guide)
 
