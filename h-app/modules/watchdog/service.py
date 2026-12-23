@@ -887,10 +887,15 @@ class Watchdog:
         finally:
             if not released:
                 with self._kick_lock:
-                    self._kicks.pop(key, None)
-        # One look after the release, only when a kick had been waved off as "ingress empty": an envelope admitted in
-        # that gap gets its own fresh slot. Never unconditionally -- a paused lead or a port that cannot drain would
-        # otherwise be respawned forever.
+                    slot = self._kicks.pop(key, None)
+                # A kick that landed while `Popen` / `wait` was raising was coalesced into this slot and would be
+                # lost with it: treat it like one that was waved off, so the look below can give it a fresh slot.
+                if slot is not None and slot.get("again"):
+                    skipped_rekick = True
+        # One look after the release, only when a kick had been waved off as "ingress empty" or was outstanding when
+        # the spawn failed: an envelope admitted in that gap gets its own fresh slot. Never unconditionally -- a paused
+        # lead or a port that cannot drain would otherwise be respawned forever, and a `Popen` that keeps failing
+        # re-arms only for a kick that arrived DURING the failed attempt, so each failure costs one retry per new kick.
         if skipped_rekick and not self._kicks_stopped and self._ingress_pending(agent):
             self._kick_port(agent, port_type_name)
 
