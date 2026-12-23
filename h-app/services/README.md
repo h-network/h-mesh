@@ -123,9 +123,10 @@ itself at import from the same variable.
   symlink-free, readable regular file — no `+x` bit required, as `h-ui` runs it
   via `python -I -B -S <helper>`) and `TELEGRAM_VOICE_DIR` (printable,
   absolute, symlink-free, existing readable and searchable directory) are
-  validated with no-follow descriptors, re-checked by `(st_dev, st_ino)` across
-  parent and target immediately before `os.execve`, and passed through only when
-  **both** are set. Setting only one or an invalid/replaced path fails closed
+  validated with no-follow descriptors (`O_CLOEXEC` pins held across setup),
+  re-checked by `st_nlink >= 1` and `(st_dev, st_ino)` across parent and target
+  immediately after redirecting stdin and before `os.execve`, and passed through
+  only when **both** are set. Setting only one or an invalid/replaced path fails closed
   with exit 2. Because `h-ui` reopens these paths by name on each use, both
   paths and their parent directories must live in trusted, operator-owned,
   stable locations.

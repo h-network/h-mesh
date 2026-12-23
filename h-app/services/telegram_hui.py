@@ -17,9 +17,9 @@ import os
 import re
 import stat
 import sys
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
-from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from core.keys import validate_segment
@@ -244,48 +244,108 @@ def validate_backend_token(raw: str | None, *, env_name: str = "API_TOKEN") -> s
     return raw
 
 
-_O_DIR_WALK = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-_O_DIR_OPEN = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-_O_REG_OPEN = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_DIR_WALK = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | _O_CLOEXEC
+_O_DIR_OPEN = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | _O_CLOEXEC
+_O_REG_OPEN = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | _O_CLOEXEC
 
 
-class _VoicePathIdentities(NamedTuple):
-    helper_path: str
-    helper_ancestors: tuple[tuple[int, int], ...]
-    helper_id: tuple[int, int]
-    dir_path: str
-    dir_ancestors: tuple[tuple[int, int], ...]
-    dir_id: tuple[int, int]
+def _close_fd(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _close_fds(fds: tuple[int, ...]) -> None:
+    for fd in fds:
+        _close_fd(fd)
+
+
+class _FdOwner:
+    """Plain object owning held descriptors so ``weakref.finalize`` can watch it."""
+
+
+class _VoicePathIdentities:
+    """Validated voice helper/dir paths together with held ``O_CLOEXEC`` pins.
+
+    Keeping non-inheritable descriptors open on every walked ancestor and on
+    both targets prevents ext4 inode reuse between initial validation and the
+    final pre-``execve`` check: while the descriptors stay open, unlinking and
+    recreating any ancestor or target cannot reuse its freed ``(st_dev, st_ino)``,
+    and ``fstat(fd).st_nlink < 1`` catches unlinked pins directly.
+    """
+
+    def __init__(
+        self,
+        *,
+        helper_path: str,
+        helper_ancestors: tuple[tuple[int, int], ...],
+        helper_id: tuple[int, int],
+        dir_path: str,
+        dir_ancestors: tuple[tuple[int, int], ...],
+        dir_id: tuple[int, int],
+        held_fds: tuple[int, ...],
+    ) -> None:
+        self.helper_path = helper_path
+        self.helper_ancestors = helper_ancestors
+        self.helper_id = helper_id
+        self.dir_path = dir_path
+        self.dir_ancestors = dir_ancestors
+        self.dir_id = dir_id
+        self._held_fds: tuple[int, ...] = held_fds
+        self._owner = _FdOwner()
+        self._release = weakref.finalize(self._owner, _close_fds, held_fds)
+
+    @property
+    def held_fds(self) -> tuple[int, ...]:
+        return self._held_fds
+
+    def close(self) -> None:
+        self._held_fds = ()
+        self._release()
+
+    def __enter__(self) -> "_VoicePathIdentities":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
 
 def _walk_parent_dir_nofollow(
-    parent_parts: tuple[str, ...], *, env_name: str
-) -> tuple[int, tuple[tuple[int, int], ...]]:
-    """Open ``/`` and walk ``parent_parts`` with ``O_DIRECTORY | O_NOFOLLOW``.
+    parent_parts: tuple[str, ...], *, env_name: str, keep_fds: bool = False
+) -> tuple[int, tuple[tuple[int, int], ...], list[int]]:
+    """Open ``/`` and walk ``parent_parts`` with ``O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC``.
 
-    Returns ``(parent_fd, ancestor_ids)`` where ``ancestor_ids`` holds
-    ``(st_dev, st_ino)`` for ``/`` and every walked parent component. Caller
-    owns closing ``parent_fd``.
+    Returns ``(parent_fd, ancestor_ids, held_fds)``. When ``keep_fds`` is True,
+    ``held_fds`` owns every opened ancestor descriptor (including ``parent_fd``);
+    when False, ``held_fds`` is empty and the caller owns closing ``parent_fd``.
     """
     cur_fd = -1
+    held: list[int] = []
     ancestors: list[tuple[int, int]] = []
+    committed = False
     try:
         cur_fd = os.open("/", _O_DIR_WALK)
+        if keep_fds:
+            held.append(cur_fd)
         root_st = os.fstat(cur_fd)
-        if not stat.S_ISDIR(root_st.st_mode):
+        if not stat.S_ISDIR(root_st.st_mode) or root_st.st_nlink < 1:
             raise HuiLaunchConfigError(f"{env_name} root directory is invalid")
         ancestors.append((root_st.st_dev, root_st.st_ino))
         for part in parent_parts:
             next_fd = os.open(part, _O_DIR_WALK, dir_fd=cur_fd)
-            os.close(cur_fd)
+            if keep_fds:
+                held.append(next_fd)
+            else:
+                _close_fd(cur_fd)
             cur_fd = next_fd
             st = os.fstat(cur_fd)
-            if not stat.S_ISDIR(st.st_mode):
-                raise HuiLaunchConfigError(f"{env_name} parent component is not a directory")
+            if not stat.S_ISDIR(st.st_mode) or st.st_nlink < 1:
+                raise HuiLaunchConfigError(f"{env_name} parent component is not a valid directory")
             ancestors.append((st.st_dev, st.st_ino))
-        result_fd = cur_fd
-        cur_fd = -1
-        return result_fd, tuple(ancestors)
+        committed = True
+        return cur_fd, tuple(ancestors), held
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise HuiLaunchConfigError(f"{env_name} must not be or traverse a symlink") from None
@@ -293,14 +353,17 @@ def _walk_parent_dir_nofollow(
             f"{env_name} does not exist or is unreadable ({exc.strerror or type(exc).__name__})"
         ) from None
     finally:
-        if cur_fd >= 0:
-            try:
-                os.close(cur_fd)
-            except OSError:
-                pass
+        if not committed:
+            if keep_fds:
+                _close_fds(tuple(held))
+                held.clear()
+            elif cur_fd >= 0:
+                _close_fd(cur_fd)
 
 
-def _inspect_voice_helper(raw_helper: str) -> tuple[str, tuple[tuple[int, int], ...], tuple[int, int]]:
+def _inspect_voice_helper(
+    raw_helper: str, *, keep_fds: bool = False
+) -> tuple[str, tuple[tuple[int, int], ...], tuple[int, int], tuple[int, ...]]:
     if not os.path.isabs(raw_helper):
         raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be an absolute path")
     if raw_helper.endswith("/"):
@@ -310,11 +373,23 @@ def _inspect_voice_helper(raw_helper: str) -> tuple[str, tuple[tuple[int, int], 
     helper_path = Path(raw_helper)
     if ".." in helper_path.parts or len(helper_path.parts) < 2:
         raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a readable regular file")
-    parent_fd, ancestors = _walk_parent_dir_nofollow(helper_path.parts[1:-1], env_name="TELEGRAM_VOICE_HELPER")
+    parent_fd, ancestors, held = _walk_parent_dir_nofollow(
+        helper_path.parts[1:-1], env_name="TELEGRAM_VOICE_HELPER", keep_fds=keep_fds
+    )
     leaf_fd = -1
+    committed = False
     try:
         leaf_fd = os.open(helper_path.parts[-1], _O_REG_OPEN, dir_fd=parent_fd)
         leaf_st = os.fstat(leaf_fd)
+        if not stat.S_ISREG(leaf_st.st_mode) or not (leaf_st.st_mode & 0o444) or leaf_st.st_nlink < 1:
+            raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a readable regular file")
+        if keep_fds:
+            held.append(leaf_fd)
+            leaf_fd = -1
+            committed = True
+            return str(helper_path), ancestors, (leaf_st.st_dev, leaf_st.st_ino), tuple(held)
+        committed = True
+        return str(helper_path), ancestors, (leaf_st.st_dev, leaf_st.st_ino), ()
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not be or traverse a symlink") from None
@@ -325,22 +400,18 @@ def _inspect_voice_helper(raw_helper: str) -> tuple[str, tuple[tuple[int, int], 
         ) from None
     finally:
         if leaf_fd >= 0:
-            try:
-                os.close(leaf_fd)
-            except OSError:
-                pass
-        try:
-            os.close(parent_fd)
-        except OSError:
-            pass
-    if not stat.S_ISREG(leaf_st.st_mode):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a readable regular file")
-    if not (leaf_st.st_mode & 0o444):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a readable regular file")
-    return str(helper_path), ancestors, (leaf_st.st_dev, leaf_st.st_ino)
+            _close_fd(leaf_fd)
+        if keep_fds:
+            if not committed:
+                _close_fds(tuple(held))
+                held.clear()
+        else:
+            _close_fd(parent_fd)
 
 
-def _inspect_voice_dir(raw_dir: str) -> tuple[str, tuple[tuple[int, int], ...], tuple[int, int]]:
+def _inspect_voice_dir(
+    raw_dir: str, *, keep_fds: bool = False
+) -> tuple[str, tuple[tuple[int, int], ...], tuple[int, int], tuple[int, ...]]:
     if not os.path.isabs(raw_dir):
         raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be an absolute path")
     if ".." in raw_dir.split("/"):
@@ -350,19 +421,32 @@ def _inspect_voice_dir(raw_dir: str) -> tuple[str, tuple[tuple[int, int], ...], 
         raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not contain '..' segments")
     parts = dir_path.parts
     parent_fd = -1
+    held: list[int] = []
     leaf_fd = -1
+    committed = False
     try:
         if len(parts) <= 1:
             ancestors: tuple[tuple[int, int], ...] = ()
             leaf_fd = os.open("/", _O_DIR_OPEN)
         else:
-            parent_fd, ancestors = _walk_parent_dir_nofollow(parts[1:-1], env_name="TELEGRAM_VOICE_DIR")
+            parent_fd, ancestors, held = _walk_parent_dir_nofollow(
+                parts[1:-1], env_name="TELEGRAM_VOICE_DIR", keep_fds=keep_fds
+            )
             leaf_fd = os.open(parts[-1], _O_DIR_OPEN, dir_fd=parent_fd)
         leaf_st = os.fstat(leaf_fd)
-        if not stat.S_ISDIR(leaf_st.st_mode):
+        if not stat.S_ISDIR(leaf_st.st_mode) or leaf_st.st_nlink < 1:
             raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be a readable, searchable directory")
         # Proves search (+x) permission on the pinned directory descriptor itself.
         os.stat(".", dir_fd=leaf_fd)
+        if not (leaf_st.st_mode & 0o444) or not (leaf_st.st_mode & 0o111):
+            raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be a readable, searchable directory")
+        if keep_fds:
+            held.append(leaf_fd)
+            leaf_fd = -1
+            committed = True
+            return str(dir_path), ancestors, (leaf_st.st_dev, leaf_st.st_ino), tuple(held)
+        committed = True
+        return str(dir_path), ancestors, (leaf_st.st_dev, leaf_st.st_ino), ()
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not be or traverse a symlink") from None
@@ -373,23 +457,19 @@ def _inspect_voice_dir(raw_dir: str) -> tuple[str, tuple[tuple[int, int], ...], 
         ) from None
     finally:
         if leaf_fd >= 0:
-            try:
-                os.close(leaf_fd)
-            except OSError:
-                pass
-        if parent_fd >= 0:
-            try:
-                os.close(parent_fd)
-            except OSError:
-                pass
-    if not (leaf_st.st_mode & 0o444) or not (leaf_st.st_mode & 0o111):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be a readable, searchable directory")
-    return str(dir_path), ancestors, (leaf_st.st_dev, leaf_st.st_ino)
+            _close_fd(leaf_fd)
+        if keep_fds:
+            if not committed:
+                _close_fds(tuple(held))
+                held.clear()
+        elif parent_fd >= 0:
+            _close_fd(parent_fd)
 
 
 def inspect_voice_env(env: Mapping[str, str]) -> _VoicePathIdentities | None:
     """Validate optional ``TELEGRAM_VOICE_HELPER`` and ``TELEGRAM_VOICE_DIR`` pair
-    using no-follow descriptors and capture their ``(st_dev, st_ino)`` identities.
+    using no-follow descriptors and hold ``O_CLOEXEC`` pins on all ancestors and
+    both targets until ``close()`` or ``os.execve()``.
 
     Both variables must be set together or both omitted/empty. The helper must
     be a printable, absolute, symlink-free, readable regular file (no ``+x``
@@ -423,8 +503,12 @@ def inspect_voice_env(env: Mapping[str, str]) -> _VoicePathIdentities | None:
         )
 
     assert raw_helper is not None and raw_dir is not None
-    helper_path, helper_ancestors, helper_id = _inspect_voice_helper(raw_helper)
-    dir_path, dir_ancestors, dir_id = _inspect_voice_dir(raw_dir)
+    helper_path, helper_ancestors, helper_id, helper_fds = _inspect_voice_helper(raw_helper, keep_fds=True)
+    try:
+        dir_path, dir_ancestors, dir_id, dir_fds = _inspect_voice_dir(raw_dir, keep_fds=True)
+    except BaseException:
+        _close_fds(helper_fds)
+        raise
     return _VoicePathIdentities(
         helper_path=helper_path,
         helper_ancestors=helper_ancestors,
@@ -432,16 +516,29 @@ def inspect_voice_env(env: Mapping[str, str]) -> _VoicePathIdentities | None:
         dir_path=dir_path,
         dir_ancestors=dir_ancestors,
         dir_id=dir_id,
+        held_fds=helper_fds + dir_fds,
     )
 
 
 def verify_voice_identities(expected: _VoicePathIdentities) -> None:
-    """Re-verify captured voice parent, helper, and dir ``(st_dev, st_ino)``
-    identities immediately before ``os.execve``."""
-    _hp, helper_ancestors, helper_id = _inspect_voice_helper(expected.helper_path)
+    """Re-verify held ``O_CLOEXEC`` pins (``st_nlink >= 1``) and current
+    no-follow path walks immediately before ``os.execve``."""
+    if not expected.held_fds:
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER or TELEGRAM_VOICE_DIR pin is closed before launch")
+    for fd in expected.held_fds:
+        try:
+            if os.fstat(fd).st_nlink < 1:
+                raise HuiLaunchConfigError(
+                    "TELEGRAM_VOICE_HELPER, TELEGRAM_VOICE_DIR, or an ancestor changed before launch"
+                )
+        except OSError:
+            raise HuiLaunchConfigError(
+                "TELEGRAM_VOICE_HELPER or TELEGRAM_VOICE_DIR pin is invalid before launch"
+            ) from None
+    _hp, helper_ancestors, helper_id, _ = _inspect_voice_helper(expected.helper_path, keep_fds=False)
     if helper_ancestors != expected.helper_ancestors or helper_id != expected.helper_id:
         raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER or its parent directory changed before launch")
-    _dp, dir_ancestors, dir_id = _inspect_voice_dir(expected.dir_path)
+    _dp, dir_ancestors, dir_id, _ = _inspect_voice_dir(expected.dir_path, keep_fds=False)
     if dir_ancestors != expected.dir_ancestors or dir_id != expected.dir_id:
         raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR or its parent directory changed before launch")
 
@@ -451,7 +548,10 @@ def validate_voice_env(env: Mapping[str, str]) -> tuple[str | None, str | None]:
     identities = inspect_voice_env(env)
     if identities is None:
         return None, None
-    return identities.helper_path, identities.dir_path
+    try:
+        return identities.helper_path, identities.dir_path
+    finally:
+        identities.close()
 
 
 def validate_office_participant(raw: str | None) -> str | None:
@@ -532,8 +632,8 @@ def _build_hui_env_with_identities(
             ca_file = validate_ca_file(raw_legacy_ca, env_name="H_MESH_CA_CERT")
 
     api_base = validate_loopback_telegram_api_base(env.get("TELEGRAM_API_BASE"))
-    voice_identities = inspect_voice_env(env)
     office_participant = validate_office_participant(env.get("H_UI_OFFICE_PARTICIPANT"))
+    voice_identities = inspect_voice_env(env)
 
     xdg_state_home = _resolve_state_dir(env) / tenant / "h-ui-state"
 
@@ -568,7 +668,9 @@ def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str,
 
     Never copies ``REDIS_URL``, provider credentials, or arbitrary host variables.
     """
-    child, _ = _build_hui_env_with_identities(env, pod=pod, tenant=tenant)
+    child, voice_identities = _build_hui_env_with_identities(env, pod=pod, tenant=tenant)
+    if voice_identities is not None:
+        voice_identities.close()
     return child
 
 
@@ -601,21 +703,34 @@ def _redirect_stdin_to_devnull() -> None:
 def main() -> None:
     pod, tenant = require_daemon_identity()
     configure_logging()
+    voice_identities: _VoicePathIdentities | None = None
     try:
         child_env, voice_identities = _build_hui_env_with_identities(os.environ, pod=pod, tenant=tenant)
         argv = build_hui_argv(os.environ)
         _ensure_state_home(Path(child_env["XDG_STATE_HOME"]))
+        _redirect_stdin_to_devnull()
         if voice_identities is not None:
             verify_voice_identities(voice_identities)
     except HuiLaunchConfigError as exc:
+        if voice_identities is not None:
+            voice_identities.close()
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     except OSError as exc:
+        if voice_identities is not None:
+            voice_identities.close()
         print(f"error: could not prepare h-ui state directory: {exc.strerror or type(exc).__name__}", file=sys.stderr)
         raise SystemExit(2) from None
+    except BaseException:
+        if voice_identities is not None:
+            voice_identities.close()
+        raise
 
-    _redirect_stdin_to_devnull()
-    os.execve(argv[0], argv, child_env)
+    try:
+        os.execve(argv[0], argv, child_env)
+    finally:
+        if voice_identities is not None:
+            voice_identities.close()
 
 
 if __name__ == "__main__":

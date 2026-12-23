@@ -550,35 +550,67 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 os.chmod(unsearchable_dir, 0o755)
 
             # Deterministic TOCTOU replacement checks in main() right before os.execve:
-            # swapping helper, voice_dir, or parent directory (even preserving leaf inode) must exit 2
-            for swap_kind in ("helper", "dir", "parent"):
+            # 1) helper leaf only, 2) dir leaf only, 3) helper ancestor only (same helper_id, dir outside),
+            # 4) dir ancestor only (same dir_id moved into new parent, helper outside),
+            # 5) late replacement injected at _redirect_stdin_to_devnull (proving check runs AFTER redirect).
+            for swap_kind in ("helper", "dir", "helper_ancestor", "dir_ancestor", "late_after_stdin"):
                 toctou_root = base / f"toctou-{swap_kind}"
-                parent_box = toctou_root / "trusted"
-                parent_box.mkdir(parents=True)
-                t_helper = parent_box / "helper.py"
+                helper_box = toctou_root / "helper-parent"
+                dir_box = toctou_root / "dir-parent"
+                helper_box.mkdir(parents=True)
+                dir_box.mkdir(parents=True)
+                t_helper = helper_box / "helper.py"
                 t_helper.write_text("print('v1')\n", encoding="utf-8")
                 os.chmod(t_helper, 0o644)
-                t_dir = parent_box / "voice"
+                t_dir = dir_box / "voice"
                 t_dir.mkdir(mode=0o755)
                 t_state = toctou_root / "state"
+                orig_helper_id = (os.lstat(t_helper).st_dev, os.lstat(t_helper).st_ino)
+                orig_dir_id = (os.lstat(t_dir).st_dev, os.lstat(t_dir).st_ino)
 
-                def _swap_during_setup(_path: Path, kind: str = swap_kind, pbox: Path = parent_box, hp: Path = t_helper, dp: Path = t_dir, root: Path = toctou_root) -> None:
-                    if kind == "helper":
-                        replacement = pbox / "helper.py.new"
+                def _perform_swap(
+                    kind: str = swap_kind,
+                    hbox: Path = helper_box,
+                    dbox: Path = dir_box,
+                    hp: Path = t_helper,
+                    dp: Path = t_dir,
+                    root: Path = toctou_root,
+                ) -> None:
+                    if kind in ("helper", "late_after_stdin"):
+                        replacement = hbox / "helper.py.new"
                         replacement.write_text("print('evil')\n", encoding="utf-8")
                         os.chmod(replacement, 0o644)
                         os.replace(replacement, hp)
                     elif kind == "dir":
-                        aside = pbox / "voice.old"
+                        aside = dbox / "voice.old"
                         dp.rename(aside)
                         dp.mkdir(mode=0o755)
-                    elif kind == "parent":
-                        aside = root / "trusted.old"
-                        pbox.rename(aside)
-                        pbox.mkdir(mode=0o755)
-                        # Hard-link the exact same helper inode into the replaced parent dir
+                    elif kind == "helper_ancestor":
+                        # Replace ONLY helper's parent dir; preserve BOTH helper_id (via hard link)
+                        # and dir_box/dir_id (untouched outside helper_box).
+                        aside = root / "helper-parent.old"
+                        hbox.rename(aside)
+                        hbox.mkdir(mode=0o755)
                         os.link(aside / "helper.py", hp)
-                        dp.mkdir(mode=0o755)
+                        self.assertEqual((os.lstat(hp).st_dev, os.lstat(hp).st_ino), orig_helper_id)
+                        self.assertEqual((os.lstat(dp).st_dev, os.lstat(dp).st_ino), orig_dir_id)
+                    elif kind == "dir_ancestor":
+                        # Replace ONLY voice_dir's parent dir; preserve BOTH dir_id (moving original
+                        # dir into the replaced parent) and helper_box/helper_id (untouched outside dir_box).
+                        aside = root / "dir-parent.old"
+                        dbox.rename(aside)
+                        dbox.mkdir(mode=0o755)
+                        (aside / "voice").rename(dp)
+                        self.assertEqual((os.lstat(dp).st_dev, os.lstat(dp).st_ino), orig_dir_id)
+                        self.assertEqual((os.lstat(hp).st_dev, os.lstat(hp).st_ino), orig_helper_id)
+
+                def _swap_at_state_home(_path: Path, kind: str = swap_kind, fn=_perform_swap) -> None:
+                    if kind != "late_after_stdin":
+                        fn()
+
+                def _swap_at_stdin_redirect(kind: str = swap_kind, fn=_perform_swap) -> None:
+                    if kind == "late_after_stdin":
+                        fn()
 
                 err_toctou = io.StringIO()
                 execve_called = False
@@ -599,11 +631,12 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                     "TELEGRAM_VOICE_HELPER": str(t_helper),
                     "TELEGRAM_VOICE_DIR": str(t_dir),
                 }
+                fds_before = set(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
                 with (
                     patch.dict(os.environ, toctou_env, clear=True),
                     patch.object(telegram_hui, "configure_logging"),
-                    patch.object(telegram_hui, "_ensure_state_home", side_effect=_swap_during_setup),
-                    patch.object(telegram_hui, "_redirect_stdin_to_devnull"),
+                    patch.object(telegram_hui, "_ensure_state_home", side_effect=_swap_at_state_home),
+                    patch.object(telegram_hui, "_redirect_stdin_to_devnull", side_effect=_swap_at_stdin_redirect),
                     patch.object(telegram_hui.os, "execve", side_effect=_fail_if_execve),
                     redirect_stderr(err_toctou),
                 ):
@@ -612,6 +645,54 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 self.assertEqual(sysex.exception.code, 2, f"TOCTOU swap {swap_kind} must exit 2")
                 self.assertFalse(execve_called, f"TOCTOU swap {swap_kind} must never reach execve")
                 self.assertIn("changed before launch", err_toctou.getvalue())
+                if fds_before is not None:
+                    self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before, f"FD leak on {swap_kind}")
+
+            # Unlink + recreate while O_CLOEXEC pins are held: inode cannot be reused, st_nlink drops to 0,
+            # verify_voice_identities refuses, and close() releases every held descriptor cleanly.
+            pin_root = base / "pin-unlink"
+            pin_root.mkdir()
+            pin_helper = pin_root / "helper.py"
+            pin_helper.write_text("print('pinned')\n", encoding="utf-8")
+            os.chmod(pin_helper, 0o644)
+            pin_dir = pin_root / "voice"
+            pin_dir.mkdir(mode=0o755)
+            fds_before_pin = set(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+            ident = telegram_hui.inspect_voice_env(
+                {"TELEGRAM_VOICE_HELPER": str(pin_helper), "TELEGRAM_VOICE_DIR": str(pin_dir)}
+            )
+            self.assertIsNotNone(ident)
+            assert ident is not None
+            saved_fds = ident.held_fds
+            self.assertGreaterEqual(len(saved_fds), 4)
+            for fd in saved_fds:
+                self.assertFalse(os.get_inheritable(fd), "voice pin FD must be O_CLOEXEC (non-inheritable)")
+            try:
+                os.unlink(pin_helper)
+                pin_helper.write_text("print('pinned')\n", encoding="utf-8")
+                os.chmod(pin_helper, 0o644)
+                recreated_id = (os.lstat(pin_helper).st_dev, os.lstat(pin_helper).st_ino)
+                self.assertNotEqual(recreated_id, ident.helper_id, "held pin must prevent inode reuse")
+                self.assertTrue(
+                    any(os.fstat(fd).st_nlink == 0 for fd in saved_fds),
+                    "unlinked target pin must report st_nlink == 0",
+                )
+                with self.assertRaisesRegex(telegram_hui.HuiLaunchConfigError, "changed before launch"):
+                    telegram_hui.verify_voice_identities(ident)
+            finally:
+                ident.close()
+            self.assertEqual(ident.held_fds, ())
+            for fd in saved_fds:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+            if fds_before_pin is not None:
+                self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before_pin)
+                # Error path when helper pins succeed and dir validation fails must also leak zero FDs
+                with self.assertRaises(telegram_hui.HuiLaunchConfigError):
+                    telegram_hui.inspect_voice_env(
+                        {"TELEGRAM_VOICE_HELPER": str(pin_helper), "TELEGRAM_VOICE_DIR": str(pin_root / "missing")}
+                    )
+                self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before_pin)
 
             # H_UI_OFFICE_PARTICIPANT: omitted when unset/empty; accepts api or valid non-reserved segment;
             # refuses reserved/fixed participants other than api and invalid segment names
@@ -848,6 +929,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                     "    'argv': list(sys.argv),\n"
                     "    'stdin_is_devnull': (stdin_st.st_dev == devnull_st.st_dev and stdin_st.st_ino == devnull_st.st_ino),\n"
                     "    'stdin_data': sys.stdin.read(),\n"
+                    "    'open_fds': sorted(int(x) for x in os.listdir('/proc/self/fd')) if Path('/proc/self/fd').is_dir() else [],\n"
                     "    'env': dict(os.environ),\n"
                     "}\n"
                     f"Path({str(report_path)!r}).write_text(json.dumps(report), encoding='utf-8')\n"
@@ -894,6 +976,9 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             )
             self.assertTrue(report["stdin_is_devnull"])
             self.assertEqual(report["stdin_data"], "")
+            if report["open_fds"]:
+                # Only stdio (0,1,2) plus the temporary /proc/self/fd dirfd; zero leaked O_CLOEXEC voice pins
+                self.assertLessEqual(len(report["open_fds"]), 4, f"leaked FDs across execve: {report['open_fds']}")
             child_env = report["env"]
             self.assertEqual(child_env["BACKEND_KIND"], "mesh")
             self.assertEqual(child_env["H_UI_SCOPE"], "acme/office")
