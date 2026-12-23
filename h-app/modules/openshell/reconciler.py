@@ -95,7 +95,15 @@ def _ready_phase_ints(pb2=openshell_pb2) -> frozenset[int]:
     return frozenset() if phase is None else frozenset({phase})
 
 
+def _deleting_phase_ints(pb2=openshell_pb2) -> frozenset[int]:
+    """The `SANDBOX_PHASE_DELETING` number of whichever openshell proto is installed (empty if it has none)."""
+    phase = getattr(pb2, "SANDBOX_PHASE_DELETING", None)
+    return frozenset() if phase is None else frozenset({phase})
+
+
 _STOPPED_PHASE_INTS = _stopped_phase_ints()
+_DELETING_PHASE_INTS = _deleting_phase_ints()
+_DELETING_PHASE_STRINGS = frozenset({"deleting", "sandbox_phase_deleting"})
 _READY_PHASE_INTS = _ready_phase_ints()
 _READY_PHASE_STRINGS = frozenset({"ready", "sandbox_phase_ready"})
 _FAILED_PHASE_INTS = _failed_phase_ints()
@@ -103,6 +111,11 @@ _FAILED_PHASE_STRINGS = frozenset({"error", "sandbox_phase_error", "failed", "sa
 # Self-heal backoff: the first recreate is immediate, then 10 s, 20 s, 40 s ... capped at 5 minutes.
 HEAL_BACKOFF_BASE_SECONDS = 10.0
 HEAL_BACKOFF_MAX_SECONDS = 300.0
+# DeleteSandbox can be asynchronous (the sandbox goes to DELETING first): wait this long, polling this often, for it
+# to be gone before creating it again; and a sandbox seen in DELETING this long is stuck and is deleted again.
+DELETE_WAIT_SECONDS = 5.0
+DELETE_POLL_SECONDS = 0.25
+STUCK_DELETING_GRACE_SECONDS = 10.0
 _STOPPED_PHASE_STRINGS = frozenset(
     {
         "stopped",
@@ -191,6 +204,16 @@ def _is_failed_sandbox(sandbox: object) -> bool:
     return False
 
 
+def _is_deleting_sandbox(sandbox: object) -> bool:
+    """True for a sandbox whose phase is `SANDBOX_PHASE_DELETING` (int, never bool, or its string form)."""
+    phase = _phase_of(sandbox)
+    if isinstance(phase, int) and not isinstance(phase, bool):
+        return phase in _DELETING_PHASE_INTS
+    if isinstance(phase, str):
+        return phase.strip().lower() in _DELETING_PHASE_STRINGS
+    return False
+
+
 def _is_ready_sandbox(sandbox: object) -> bool:
     """True only for an explicit `SANDBOX_PHASE_READY` (int or string); transitional and unknown phases are not."""
     phase = _phase_of(sandbox)
@@ -214,6 +237,7 @@ class OpenShellReconciler:
         image: str | None = None,
         policy: Mapping[str, object] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        wait: Callable[[float], bool] | None = None,
     ) -> None:
         self.pod = pod
         self.tenant = tenant
@@ -234,8 +258,12 @@ class OpenShellReconciler:
         self._clock = clock
         # (cluster, agent) -> (recreate attempts so far, earliest monotonic time of the next one)
         self._heal_backoff: dict[tuple[str | None, str], tuple[int, float]] = {}
+        # (cluster, agent) -> (sandbox id, monotonic time its deletion was started or first seen)
+        self._deleting_since: dict[tuple[str | None, str], tuple[str | None, float]] = {}
         self._clients: dict[str | None, tuple[ClusterConfig | None, OpenShellClient]] = {}
         self._stop_event = threading.Event()
+        # sleeps between delete polls; True means a stop was requested. Injectable so tests never really sleep.
+        self._wait: Callable[[float], bool] = wait if wait is not None else self._stop_event.wait
 
     def request_stop(self) -> None:
         self._stop_event.set()
@@ -294,6 +322,31 @@ class OpenShellReconciler:
         if entry is not None and self._clock() >= entry[1]:
             del self._heal_backoff[(cluster, agent)]
 
+    def _wait_until_deleted(
+        self, client: OpenShellClient, agent: str, sbx_name: str, old_id: str | None, delete_started: float,
+    ) -> tuple[str, str]:
+        """Poll until `sbx_name` is gone: `("deleted", "")`, or why not: `pending` (still there after
+        DELETE_WAIT_SECONDS, or a stop was requested), `unavailable` (the gateway failed), `replaced` (what is
+        there now is not the sandbox that was deleted, or is not ours: never clobber it)."""
+        deadline = delete_started + DELETE_WAIT_SECONDS
+        while True:
+            try:
+                current = client.get_sandbox(sbx_name)
+            except OpenShellNotFound:
+                return "deleted", ""  # the usual case when DeleteSandbox was synchronous: no sleep at all
+            except OpenShellUnavailable as exc:
+                return "unavailable", str(exc)
+            current_id = getattr(current, "id", None)
+            if _owned_agent_from_sandbox(current, self.pod, self.tenant) != agent or (old_id and current_id != old_id):
+                return "replaced", f"{sbx_name!r} is no longer the sandbox that was deleted"
+            if self._stop_event.is_set():
+                return "pending", "stopping"
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                return "pending", f"still {_phase_of(current)!r} after {DELETE_WAIT_SECONDS:g}s"
+            if self._wait(min(DELETE_POLL_SECONDS, remaining)):
+                return "pending", "stopping"
+
     def _recreate_failed(
         self, client: OpenShellClient, cluster: str | None, agent: str, ref: object, sbx_name: str,
         image: str | None, policy: Mapping[str, object], summary: dict[str, list[str]],
@@ -307,6 +360,9 @@ class OpenShellReconciler:
             "openshell_reconciler", "sandbox_failed_recreating", destination=agent,
             reason=f"{sbx_name} is in phase {_phase_of(ref)!r}",
         )
+        old_id = getattr(ref, "id", None)
+        old_id = old_id if isinstance(old_id, str) and old_id else None
+        delete_started = self._clock()
         try:
             client.delete_sandbox(sbx_name)
         except OpenShellNotFound:
@@ -315,9 +371,22 @@ class OpenShellReconciler:
             log_record("openshell_reconciler", "sandbox_recreate_failed", destination=agent, reason=f"delete: {exc}")
             summary["errors"].append(f"recreate {agent}: delete: {exc}")
             return
-        old_id = getattr(ref, "id", None)
-        if isinstance(old_id, str):
+        if old_id is not None:
             self._git_seeded.discard(old_id)
+        # DeleteSandbox may only accept the request (the sandbox goes to DELETING): creating now would be
+        # ALREADY_EXISTS. Remember when it started so a sandbox that stays DELETING is recognised as stuck.
+        self._deleting_since[(cluster, agent)] = (old_id, delete_started)
+        outcome, detail = self._wait_until_deleted(client, agent, sbx_name, old_id, delete_started)
+        if outcome == "pending":
+            log_record("openshell_reconciler", "sandbox_recreate_delete_pending", destination=agent, reason=detail)
+            summary["errors"].append(f"recreate {agent}: delete pending: {detail}")
+            return
+        if outcome != "deleted":
+            self._deleting_since.pop((cluster, agent), None)
+            log_record("openshell_reconciler", "sandbox_recreate_failed", destination=agent, reason=f"delete: {detail}")
+            summary["errors"].append(f"recreate {agent}: delete: {detail}")
+            return
+        self._deleting_since.pop((cluster, agent), None)
         try:
             created_ref = client.create_sandbox(
                 sbx_name, image=image, labels=ownership_labels(self.pod, self.tenant, agent), **policy,
@@ -386,6 +455,7 @@ class OpenShellReconciler:
             try:
                 ref = client.get_sandbox(sbx_name)
             except OpenShellNotFound:
+                self._deleting_since.pop((cluster, agent), None)
                 if (cluster, agent) in self._heal_backoff:
                     # a recreate that deleted the failed sandbox and then failed to create it: the backoff it earned
                     # still governs, and each failed create here escalates it like any other recreate attempt
@@ -449,10 +519,30 @@ class OpenShellReconciler:
                 summary["errors"].append(f"ownership mismatch {agent}: {sbx_name}")
                 continue
 
+            if not _is_deleting_sandbox(ref):
+                self._deleting_since.pop((cluster, agent), None)
+
             if _is_failed_sandbox(ref):
                 # e.g. a gateway killed uncleanly: its restart cannot reattach and leaves the sandbox in ERROR for good
                 if self._is_paused(r, agent):
                     continue  # never spin up compute for a paused agent
+                if self._heal_due(cluster, agent):
+                    self._recreate_failed(client, cluster, agent, ref, sbx_name, image, policy, summary)
+                continue
+
+            if _is_deleting_sandbox(ref):
+                # Deleting is normally over in moments; one that is not (openshell-gateway 0.1.12 can leave a
+                # sandbox in DELETING until the delete is sent again) is replaced like a failed one. Never exec into it.
+                ref_id = getattr(ref, "id", None)
+                ref_id = ref_id if isinstance(ref_id, str) and ref_id else None
+                seen = self._deleting_since.get((cluster, agent))
+                if seen is None or seen[0] != ref_id:
+                    self._deleting_since[(cluster, agent)] = (ref_id, self._clock())
+                    continue
+                if self._clock() - seen[1] < STUCK_DELETING_GRACE_SECONDS:
+                    continue
+                if self._is_paused(r, agent):
+                    continue
                 if self._heal_due(cluster, agent):
                     self._recreate_failed(client, cluster, agent, ref, sbx_name, image, policy, summary)
                 continue
@@ -481,12 +571,15 @@ class OpenShellReconciler:
                     summary["started"].append(agent)
                     self._seed_git_identity(client, started_ref or ref, agent)
             else:
-                if _is_ready_sandbox(ref):  # only READY counts: a sandbox still PROVISIONING may yet fail
+                # only READY counts, and only READY is exec'd into: a PROVISIONING/STARTING/UNKNOWN sandbox may yet
+                # fail, and an exec into it is FAILED_PRECONDITION "sandbox is not ready" on every poll
+                if _is_ready_sandbox(ref):
                     self._heal_settled(cluster, agent)
-                self._seed_git_identity(client, ref, agent)
+                    self._seed_git_identity(client, ref, agent)
 
-        for key in [key for key in self._heal_backoff if key[0] == cluster and key[1] not in desired_set]:
-            del self._heal_backoff[key]  # retired or moved: never leak state across churn
+        for state in (self._heal_backoff, self._deleting_since):
+            for key in [key for key in state if key[0] == cluster and key[1] not in desired_set]:
+                del state[key]  # retired or moved: never leak state across churn
 
         try:
             sandboxes = client.list_sandboxes()
@@ -650,8 +743,9 @@ class OpenShellReconciler:
         live = {label for label, _ in targets}
         for label in [label for label in self._clients if label not in live]:
             self._drop_client(label)  # unregistered since the last pass
-        for key in [key for key in self._heal_backoff if key[0] not in live]:
-            del self._heal_backoff[key]
+        for state in (self._heal_backoff, self._deleting_since):
+            for key in [key for key in state if key[0] not in live]:
+                del state[key]
         for label, config in targets:
             name = openshell_clusters.DEFAULT_CLUSTER if label is None else label
             try:

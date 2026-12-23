@@ -243,6 +243,30 @@ the Redis registry (`core.registry.member_types`):
   after the backoff. If the create fails after the delete, the sandbox is absent and
   the ordinary missing-sandbox create takes over, but it obeys the same backoff:
   it waits until the wait is over and each failed create there doubles it.
+- **Waits for an asynchronous delete before it creates.** `DeleteSandbox` on
+  openshell-gateway v0.1.12 can merely accept the request (`reason: accepted`) and
+  move the sandbox to `SANDBOX_PHASE_DELETING`; creating the same name at once is
+  `ALREADY_EXISTS`. After the delete, a recreate polls `get_sandbox` every 0.25 s
+  for up to 5 s (`DELETE_POLL_SECONDS`, `DELETE_WAIT_SECONDS`; no sleep at all when
+  the delete was synchronous, and the sleep is the reconciler's stop event, so
+  SIGTERM ends it at once) and creates only once the sandbox is gone. A sandbox that
+  is still there after 5 s (`sandbox_recreate_delete_pending`, listed in `errors`),
+  a gateway that fails, or a sandbox that is no longer the one that was deleted
+  (another id or owner: never clobbered) aborts the recreate without calling
+  `create_sandbox`; the backoff above governs the retry.
+- **Recovers a sandbox stuck in `SANDBOX_PHASE_DELETING`.** v0.1.12 can leave a
+  sandbox in `DELETING` until the delete is sent again. A sandbox this agent owns that
+  is seen in `DELETING` (per `(cluster, agent)` and sandbox id) is left alone for
+  `STUCK_DELETING_GRACE_SECONDS` (10 s, counted from the delete this reconciler sent,
+  or from when it was first seen); after that, unless the agent is paused, it is
+  replaced like a failed one: delete again, wait for it to be gone, create, all under
+  the same backoff. The bookkeeping is cleared as soon as the sandbox is anything but
+  `DELETING` (or absent) and pruned for retired agents and unregistered clusters.
+- **Seeds the git identity only into a `READY` sandbox.** A sandbox that is
+  `PROVISIONING`, `STARTING`, `DELETING`, `UNKNOWN` or in any other phase is never
+  exec'd into (the gateway answers `FAILED_PRECONDITION: sandbox is not ready`), so
+  there is no failed exec on every poll; the seed happens on the first pass that sees
+  it `READY`.
 - Deletes sandboxes ONLY when they carry this `(pod, tenant)`'s exact ownership
   labels and their agent is no longer enrolled with `port_type == "openshell"`.
   Sandboxes from other pods/tenants or without ownership labels are never
