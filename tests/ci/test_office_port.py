@@ -7,7 +7,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from core.channels import DeadLetter
-from lib.agentlifecycle.lifecycle import _IncompleteLifecycle
+from lib.agentlifecycle.lifecycle import SwitchPortRejection, _IncompleteLifecycle
 from modules.office import port
 
 
@@ -62,7 +62,7 @@ def test_deliver_office_wires_lifecycle_openers(mock_resume, mock_tmux, mock_sta
 
     kwargs = mock_receive.call_args.kwargs
     openers = kwargs["openers"]
-    assert set(openers) == {"StartAgent", "StopAgent", "PauseAgent", "ResumeAgent"}
+    assert set(openers) == {"StartAgent", "StopAgent", "PauseAgent", "ResumeAgent", "SwitchPort"}
     assert kwargs["module"] == "office"
     assert kwargs["timeout"] == 0
     assert kwargs["blocking"] is False
@@ -85,6 +85,35 @@ def test_deliver_office_wires_lifecycle_openers(mock_resume, mock_tmux, mock_sta
     with patch("modules.office.port.subprocess.Popen") as popen:
         resume_kw["kick_agent"]("bob")
     popen.assert_called_once_with([sys.executable, "-m", "modules.tmux.port", "bob"])
+
+
+@patch("modules.office.port.receive")
+@patch("modules.office.port.switch_port")
+def test_deliver_office_wires_the_switchport_opener_to_the_swap_hooks(mock_switch, mock_receive):
+    r = MagicMock()
+    r.hget.return_value = None
+    port.deliver_office(r, pod=POD, tenant=TENANT, agent="host", session_name="session", socket="sock")
+    opener = mock_receive.call_args.kwargs["openers"]["SwitchPort"]
+
+    envelope = {"kind": "SwitchPort", "payload": {"agent": "bob", "port_type": "tmux"}}
+    opener(envelope)
+    kwargs = mock_switch.call_args.kwargs
+    assert (kwargs["r"], kwargs["pod"], kwargs["tenant"], kwargs["envelope"]) == (r, POD, TENANT, envelope)
+    hooks = kwargs["hooks"]
+    with patch("modules.office.port.kill_window", return_value=(0, "", "")) as kill:
+        hooks.kill_window("bob")
+    kill.assert_called_once_with("session", "bob", socket="sock")
+    with patch("modules.office.port.subprocess.Popen") as popen:
+        hooks.kick_agent("bob")
+    popen.assert_called_once_with([sys.executable, "-m", "modules.tmux.port", "bob"])
+
+    # a swap the host refuses is a dead letter (reason in the message), never an unresolved opener
+    mock_switch.side_effect = SwitchPortRejection("drain_timeout", "turn still running")
+    with pytest.raises(DeadLetter, match="drain_timeout"):
+        opener(envelope)
+    mock_switch.side_effect = RuntimeError("redis went away")
+    with pytest.raises(RuntimeError):
+        opener(envelope)
 
 
 @patch("modules.office.port.receive")

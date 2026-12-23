@@ -26,9 +26,10 @@ OPERATOR_OFFICE_GRANTS = (
     "overview", "agents_read", "agents_admin", "providers",
     "board_read", "board_write", "documents", "usage",
     "alerts", "messages_feed", "events_stream", "deliveries", "broadcast", "offices", "coops",
-    "terminal_watch", "memory",
+    "terminal_watch", "memory", "agents_switch_port",
 )
-# A paired device (lib/device_pairing.py): no agents_admin, providers, broadcast, offices, coops or memory.
+# A paired device (lib/device_pairing.py): no agents_admin, providers, broadcast, offices, coops, memory or
+# agents_switch_port (the live tmux <-> headless swap, `POST /agents/{agent}/port`, is operator-only).
 DEVICE_OFFICE_GRANTS = (
     "overview", "agents_read", "board_read", "board_write", "documents", "usage",
     "alerts", "messages_feed", "events_stream", "deliveries", "terminal_watch",

@@ -7,7 +7,8 @@ none of them should own it exclusively, it goes here.
 
 | directory/file | what it holds |
 |---|---|
-| `agentlifecycle/` | start/stop/pause/resume desired-state logic for a participant, callback-driven, no port of its own |
+| `agentlifecycle/` | start/stop/pause/resume desired-state logic for a participant, plus `switch_port` (the live tmux <-> headless swap), callback-driven, no port of its own |
+| `port_switch.py` | the pieces of a live tmux <-> headless swap every caller shares: the `<agent>:switching` marker (`{from, to, since, stream_id}`, 300 s TTL), the atomic registry flip, the per-`SwitchPort` outcome record `GET /deliveries/{stream_id}` reads, and `SwitchHooks` (the actual-state steps the host supplies) |
 | `ingress_snapshot.py` | the atomic "drain everything queued" primitive, used by any port's own delivery handler |
 | `board_interaction.py` | centralized board/ticket operations -- `add_ticket` (write an incoming `AddTicket` to a board), `normalize_ticket`/`serialize_ticket` (the one ticket shape every reader/writer of a board entry uses, including `office`'s own board commands) |
 

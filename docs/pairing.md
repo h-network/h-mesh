@@ -189,7 +189,7 @@ A device is a person's phone, not the operator. Anything not listed is `403` bef
 | `GET /agents/{agent}/memory/search`, `GET /memory/search` | read only; not advertised as a grant |
 | `POST /agents/{agent}/envelopes` | kinds `Message`, `AddTicket`, `Attachment` to a concrete agent; `PauseAgent`, `ResumeAgent` to `host` only |
 
-Denied (`403`): hiring and retiring agents (`POST /agents`, `DELETE /agents/{agent}`), `StartAgent` / `StopAgent`,
+Denied (`403`): hiring and retiring agents (`POST /agents`, `DELETE /agents/{agent}`), the live port swap (`POST /agents/{agent}/port` and a `SwitchPort` envelope), `StartAgent` / `StopAgent`,
 any other envelope kind (`Command`, ...), a broadcast to `all`, a message to `host` / `api` / `relay`, an envelope
 with `as`, `kid` or `sig`, `/providers`, `/coops`, `/offices`, `/agents/{agent}/audit`, `POST /documents`,
 `POST` / `DELETE /memory`, `DELETE /agents/{agent}/memory`, `/agents/{agent}/dead`, and the API docs routes.
@@ -198,7 +198,7 @@ with `as`, `kid` or `sig`, `/providers`, `/coops`, `/offices`, `/agents/{agent}/
 `caller: {role: "device", participant: null, kinds: [...]}`, the operator's per-target grants and
 `office_grants` = `overview`, `agents_read`, `board_read`, `board_write`, `documents`, `usage`, `alerts`,
 `messages_feed`, `events_stream`, `deliveries`, `terminal_watch`. It has **no** `agents_admin`, `providers`,
-`broadcast`, `offices`, `coops` or `memory`, and **no** `accounts` or `memory` key.
+`broadcast`, `offices`, `coops`, `memory` or `agents_switch_port`, and **no** `accounts` or `memory` key.
 
 **Streams.** Every SSE stream a device opens (`/events/stream`, `/messages/stream`, `/alerts/stream`,
 `/agents/{agent}/messages/stream`, `.../activity/stream`, `.../runs/stream`, and an `ag-ui` run) is tied to its token.

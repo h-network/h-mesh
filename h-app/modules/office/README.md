@@ -10,7 +10,8 @@ settled `lib.agentlifecycle` API. Same domain, both sides, one module.
 | `cli.py` | the sending half -- argparse dispatch and every command that builds an envelope or reads/mutates Redis state the caller owns directly |
 | `dispatcher.py` | the unified `h-mesh COMMAND` routing layer; delegates to this CLI and the existing service entry points without replacing them |
 | `pricing.py` | model token pricing and cost calculation, used only by `usage` |
-| `port.py` | the receiving half -- one-envelope lifecycle dispatch plus its runnable kick entrypoint. `ResumeAgent` clears `paused` and then kicks one delivery per queued ingress envelope on the agent's own registered port module (`modules.<port_type>.port`: `tmux`, `headless` or `openshell`; tmux when the type is unknown) |
+| `port.py` | the receiving half -- one-envelope lifecycle dispatch (`StartAgent`, `StopAgent`, `PauseAgent`, `ResumeAgent`, `SwitchPort`) plus its runnable kick entrypoint. `SwitchPort` is the live tmux <-> headless swap of `lib/agentlifecycle/lifecycle.py::switch_port`; a refused swap is dead-lettered with its reason (`drain_timeout`, `invalid_state`, `host_error`), never left unresolved. `ResumeAgent` clears `paused` and then kicks one delivery per queued ingress envelope on the agent's own registered port module (`modules.<port_type>.port`: `tmux`, `headless` or `openshell`; tmux when the type is unknown) |
+| `swap_hooks.py` | the actual-state half of a live tmux <-> headless swap (`SwitchPort`): flush the pane transcript / hot turns into private memory and the `office` context, wait for the reconciler's window, queue the handoff message. Best effort; tunables `SWITCH_PORT_DRAIN_TIMEOUT_S` (wait for the active turn, default 60, at most 150) and `SWITCH_PORT_WINDOW_TIMEOUT_S` (wait for the new tmux window, default 30) |
 
 The installed commands split operator and agent surfaces:
 

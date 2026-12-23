@@ -9,6 +9,7 @@ h-agent. This library keeps track of it.
 import json
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from functools import wraps
 from uuid import uuid4
 
@@ -16,10 +17,12 @@ from core.keys import (
     SEGMENT_REGEX, incarnation_key, prefix, receive_opening_key, receive_processing_key,
     receive_undeliverable_key, receive_unresolved_key, retired_inbox_key,
 )
-from core.dispatch import delivery_lock_key
+from core.dispatch import delivery_lock, delivery_lock_key
 from core.logging import log_record
 from core.policy import tags_key
 from core.registry import TUI_PORT_TYPES, port_type
+from lib import port_switch
+from lib.presence_events import publish_switching
 
 
 _STARTABLE_VABS = {"tmux", "api", "headless", "openshell"}
@@ -327,6 +330,23 @@ class ProvableLifecycleRejection(ValueError):
 
 class _PartialLifecycle(RuntimeError):
     """Some work was acknowledged before a later action provably failed."""
+
+
+class SwitchPortRejection(ProvableLifecycleRejection):
+    """A SwitchPort that did not complete; `reason` is one of `port_switch.FAILURE_REASONS`.
+
+    The registry is back in the state the swap found it in, so receive() dead-letters the envelope."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        self.reason = reason
+        self.detail = detail
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+def _reject_if_switching(r, pod: str, tenant: str, agent: str, kind: str) -> None:
+    """A swap owns the agent until it ends: Pause/Resume/Stop must not interleave with it."""
+    if port_switch.marker_present(r, pod, tenant, agent):
+        raise ProvableLifecycleRejection(f"swap_in_progress: cannot {kind} {agent} while its port is switching")
 
 
 def _lifecycle_log(event: str, **fields) -> None:
@@ -873,6 +893,7 @@ def stop_agent(
     agent, _ = _target(envelope, _TARGET_ONLY_KEYS)
     if agent in _FIXED_PARTICIPANTS:
         raise ProvableLifecycleRejection(f"cannot stop fixed participant: {agent}")
+    _reject_if_switching(r, pod, tenant, agent, "stop")
     registry_key = prefix(pod, tenant, resource="registry")
     agent_port_type = port_type(r, pod=pod, tenant=tenant, agent=agent)
     committed: list[str] = []
@@ -929,6 +950,7 @@ def pause_agent(
 ) -> None:
     """Mark an agent paused, then interrupt its CLI without changing membership."""
     agent, _ = _target(envelope, _TARGET_ONLY_KEYS)
+    _reject_if_switching(r, pod, tenant, agent, "pause")
     agent_port_type = port_type(r, pod=pod, tenant=tenant, agent=agent)
     committed: list[str] = []
     _write_desired(
@@ -954,6 +976,7 @@ def resume_agent(
 ) -> None:
     """Clear pause, resume the CLI, then kick once per queued ingress envelope."""
     agent, _ = _target(envelope, _TARGET_ONLY_KEYS)
+    _reject_if_switching(r, pod, tenant, agent, "resume")
     agent_port_type = port_type(r, pod=pod, tenant=tenant, agent=agent)
     committed: list[str] = []
     _write_desired(
@@ -988,3 +1011,172 @@ def resume_agent(
                 committed, f"kick {index + 1}", exc,
                 actual_acknowledged=actual_acknowledged,
             ) from exc
+
+
+_SWITCH_PORT_KEYS = frozenset({"agent", "port_type", "model", "effort"})
+
+
+def _swap_preflight(r, pod: str, tenant: str, agent: str, request: "port_switch.SwitchRequest") -> str:
+    """The agent's current port type, once the swap is known to be valid. Nothing has been written yet."""
+    if agent in _FIXED_PARTICIPANTS:
+        raise SwitchPortRejection("invalid_state", f"{agent!r} is a system participant")
+    current = port_type(r, pod=pod, tenant=tenant, agent=agent)
+    if current is None:
+        raise SwitchPortRejection("invalid_state", f"unknown agent {agent!r}")
+    if current not in port_switch.PORT_TYPES:
+        raise SwitchPortRejection("invalid_state", f"{agent!r} is a {current} participant; only tmux and headless colleagues can switch")
+    if current == request.port_type:
+        raise SwitchPortRejection("invalid_state", f"{agent!r} is already on port_type {current!r}")
+    if request.port_type == "headless":
+        cli = r.get(prefix(pod, tenant, agent=agent, resource="launch"))
+        cli = cli.decode("utf-8", "replace") if isinstance(cli, bytes) else cli
+        if cli not in _HEADLESS_CLIS:
+            raise SwitchPortRejection(
+                "invalid_state", f"cli {cli!r} cannot run headless; one of: {', '.join(sorted(_HEADLESS_CLIS))}"
+            )
+    elif r.get(prefix(pod, tenant, agent=agent, resource="cwd")):
+        raise SwitchPortRejection(
+            "invalid_state", "the agent has a custom workspace (cwd); a tmux window always uses the default one"
+        )
+    return current
+
+
+@_record_lifecycle("switch_port")
+def switch_port(
+    r,
+    *,
+    pod: str,
+    tenant: str,
+    envelope: dict,
+    hooks: "port_switch.SwitchHooks",
+    drain_timeout: float | None = None,
+    window_timeout: float | None = None,
+) -> None:
+    """Swap one colleague between the tmux and headless ports without retiring it.
+
+    Validate, publish the in-flight marker, pause the agent, wait (never kill) for its active turn, move
+    the hot tail to where the new port reads it, flip the registry row and the port-specific keys in one
+    atomic script, then resume. Incarnation, board, workspace, private memory and lead are not touched.
+    Every failure before the flip leaves the agent exactly as found. A failure is a `SwitchPortRejection`
+    (`drain_timeout`, `invalid_state` or `host_error`), and `GET /deliveries/{stream_id}` reports it.
+    """
+    stream_id = envelope.get("stream_id") if isinstance(envelope, dict) else None
+    if not port_switch.is_stream_id(stream_id):
+        raise SwitchPortRejection("invalid_state", "envelope has no stream_id")
+
+    def fail(reason: str, detail: str = "") -> SwitchPortRejection:
+        try:
+            port_switch.record_outcome(
+                r, pod=pod, tenant=tenant, stream_id=stream_id, state="failed", reason=reason, detail=detail,
+            )
+        except Exception:
+            pass
+        return SwitchPortRejection(reason, detail)
+
+    try:
+        agent, payload = _target(envelope, _SWITCH_PORT_KEYS)
+        request = port_switch.parse_request(payload)
+        current = _swap_preflight(r, pod, tenant, agent, request)
+    except port_switch.SwitchPortError as exc:
+        raise fail(exc.reason, exc.detail) from exc
+    except SwitchPortRejection as exc:
+        raise fail(exc.reason, exc.detail) from exc
+    except ProvableLifecycleRejection as exc:
+        raise fail("invalid_state", str(exc)) from exc
+    except Exception as exc:
+        raise fail("host_error", f"preflight failed: {type(exc).__name__}") from exc
+
+    drain = port_switch.drain_timeout_s() if drain_timeout is None else drain_timeout
+    window_wait = port_switch.window_timeout_s() if window_timeout is None else window_timeout
+    marker = port_switch.marker_json(current, request.port_type, stream_id)
+    paused_key = prefix(pod, tenant, agent=agent, resource="paused")
+    try:
+        published = port_switch.publish_marker(
+            r, pod=pod, tenant=tenant, agent=agent, from_type=current, marker=marker,
+        )
+    except Exception as exc:
+        raise fail("host_error", f"marker publish outcome UNKNOWN: {type(exc).__name__}") from exc
+    if published != "ok":
+        detail = "swap_in_progress" if published == "in_progress" else f"{agent!r} changed port type"
+        raise fail("invalid_state", detail)
+
+    def announce(switching: dict | None) -> None:
+        publish_switching(r, pod=pod, tenant=tenant, agent=agent, switching=switching, ts=port_switch.now_iso())
+
+    paused_by_swap = False
+    flipped = False
+    window_ready = True
+    try:
+        announce(port_switch.parse_marker(marker))
+        # Safety net for a host that dies mid-swap: our own pause expires with the marker.
+        paused_by_swap = bool(r.set(paused_key, 1, nx=True, ex=port_switch.MARKER_TTL_SECONDS))
+        with ExitStack() as held:
+            try:
+                held.enter_context(delivery_lock(r, pod=pod, tenant=tenant, agent=agent, acquire_timeout=drain))
+            except TimeoutError as exc:
+                raise SwitchPortRejection(
+                    "drain_timeout", f"the active turn did not finish within {drain:g}s; the agent was left as it was"
+                ) from exc
+            # No new run starts from here (paused), and none is running (we hold the lock).
+            _swap_step(hooks.flush_tmux if current == "tmux" else hooks.flush_headless, agent, "flush hot tail")
+            outcome = port_switch.flip_registry(
+                r, pod=pod, tenant=tenant, agent=agent, from_type=current, to_type=request.port_type,
+                marker=marker, model=request.model, effort=request.effort,
+            )
+            if outcome != "ok":
+                raise SwitchPortRejection("invalid_state", f"{agent!r} changed while switching ({outcome})")
+            flipped = True
+            _lifecycle_log(
+                "switch_port_committed", correlation_id=envelope.get("correlation_id"), destination=agent,
+                reason=f"{current} -> {request.port_type}",
+            )
+            # After the flip, so the tmux reconciler cannot respawn the window it is about to lose.
+            if current == "tmux":
+                _swap_step(hooks.kill_window, agent, "kill window")
+            else:
+                window_ready = bool(_swap_step(hooks.await_window, agent, "await window", window_wait))
+                if window_ready:
+                    _swap_step(hooks.hand_off, agent, "hand off")
+        if paused_by_swap:
+            r.delete(paused_key)
+            paused_by_swap = False
+        if window_ready and not r.get(paused_key):
+            for _ in range(int(r.llen(prefix(pod, tenant, agent=agent, resource="ingress")))):
+                _swap_step(hooks.kick_agent, agent, "kick")
+        elif not window_ready:
+            _lifecycle_log(
+                "switch_port_incomplete", correlation_id=envelope.get("correlation_id"), destination=agent,
+                reason="tmux window did not appear in time; queued messages wait for the next kick",
+            )
+        port_switch.clear_marker(r, pod=pod, tenant=tenant, agent=agent, marker=marker)
+        announce(None)
+        port_switch.record_outcome(r, pod=pod, tenant=tenant, stream_id=stream_id, state="delivered", reason=None)
+    except SwitchPortRejection as exc:
+        _swap_cleanup(r, pod, tenant, agent, marker, paused_key, paused_by_swap, announce)
+        raise fail(exc.reason, exc.detail) from exc
+    except Exception as exc:
+        _swap_cleanup(r, pod, tenant, agent, marker, paused_key, paused_by_swap, announce)
+        where = "after the registry flip (the agent is on the new port type)" if flipped else "before the registry flip"
+        raise fail("host_error", f"{type(exc).__name__} {where}") from exc
+
+
+def _swap_step(hook, agent: str, label: str, *args):
+    """One post-flip actual-state action: logged, never fatal, because the swap is already committed."""
+    try:
+        return hook(agent, *args)
+    except Exception as exc:
+        _lifecycle_log("switch_port_step_failed", destination=agent, reason=f"{label}: {type(exc).__name__}: {exc}")
+        return False if label == "await window" else None
+
+
+def _swap_cleanup(r, pod, tenant, agent, marker, paused_key, paused_by_swap, announce) -> None:
+    """Give the agent back: lift our own pause, drop the marker, end the SSE `switching`. Best effort each."""
+    for step in (
+        lambda: r.delete(paused_key) if paused_by_swap else None,
+        lambda: port_switch.clear_marker(r, pod=pod, tenant=tenant, agent=agent, marker=marker),
+        lambda: announce(None),
+    ):
+        try:
+            step()
+        except Exception:
+            pass

@@ -42,12 +42,13 @@ Errors are `{"detail": "..."}` (a string, or a list for framework `422`).
 | `GET /agents/{agent}/memory/search`, `GET /memory/search` | operator, paired device (read only) | `{agent or scope, available, hits[], untrusted_block}`; `available: false` (never an error) when the memory indexer is down |
 | `POST /memory` | operator | write one record into the shared office memory: `201 {scope, source_id, indexed, record_id?, reason?}`; `400` for a bad body (control-only text, a `source_id` that breaks the key-segment rule: no leading hyphen, not all digits, not `pod`/`tenant`/`agent`/`all`), `422` for a body that is not a JSON object, `503` when the indexer is down, busy, times out or says to retry |
 | `DELETE /agents/{agent}/memory`, `DELETE /memory` | operator | forget an agent's (or the office's) long-term memory, `{..., deleted}`; direct Redis fallback only when the indexer's socket is absent or refuses connections, `503` for any ambiguous failure (timeout, busy, shutting down) |
-| `GET /agents` | operator, paired device | `{agents, lead, agent_details[], events_cursor}`; `lead` is the office lead's name or `null`, `agent_details[].lead` is `true` for that agent only; `agent_details[].presence` is `{state, since, last_activity}` |
-| `GET /agents/{agent}` | operator, paired device | queue depths, `presence`, `paused`, `lead` (boolean), `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
+| `GET /agents` | operator, paired device | `{agents, lead, agent_details[], events_cursor}`; `lead` is the office lead's name or `null`, `agent_details[].lead` is `true` for that agent only; `agent_details[].presence` is `{state, since, last_activity}`; `agent_details[].switching` is the in-flight port swap or `null` (section 11) |
+| `GET /agents/{agent}` | operator, paired device | queue depths, `presence`, `paused`, `lead` (boolean), `switching` (section 11), `delivery_unverified`, `ingress_stalled`, `events_cursor`; `404` unknown |
 | `POST /agents/{agent}/envelopes` | operator, coop (`Message` only), paired device (`Message`, `AddTicket`, `Attachment` to an agent; `PauseAgent` / `ResumeAgent` to `host`) | `202 {stream_id, correlation_id}` |
 | `GET /agents/{agent}/messages?after=&limit=` | operator, coop (own mailbox), paired device | `{agent, messages[], next_cursor}` |
 | `GET /messages?after=&limit=` | operator, paired device | the office feed `{messages[], next_cursor}` |
-| `GET /deliveries/{stream_id}` | operator, paired device | `{stream_id, state, locations[], confirmation}` (section 5) |
+| `GET /deliveries/{stream_id}` | operator, paired device | `{stream_id, state, locations[], confirmation, reason}` (section 5; `reason` only for a failed `SwitchPort`) |
+| `POST /agents/{agent}/port` | operator only (`agents_switch_port`) | live tmux <-> headless swap: `202 {agent, from_port_type, port_type, stream_id}` (section 11) |
 | `GET /alerts?after=&limit=` | operator, paired device | `{alerts[], next_cursor, events_cursor}`; every newly emitted alert carries `alert_id` (an older stored one has none) |
 | `GET /agents/{agent}/activity?after=&limit=` | operator, paired device | stored activity events |
 | SSE: see section 3 | | |
@@ -125,7 +126,7 @@ skipped and the cursor still advances. A stream the server must end sends
 | `/events/stream` | `message` | the `/messages` record: `{cursor, ts, stream_id, correlation_id, in_reply_to, source, destination, context, text}` |
 | | `run` | a live run event of a headless or openshell agent (`run.started`, `assistant.delta`, `tool.*`, one terminal `run.completed` / `run.failed` / `run.cancelled`) |
 | | `alert` | a watchdog alert; a newly emitted one carries a stable 32-hex `alert_id` |
-| | `presence` | `{event, agent, state, previous_state, since, last_activity, ts}` (section 6) |
+| | `presence` | `{event, agent, state, previous_state, since, last_activity, ts}`; the two frames of a port swap also carry `switching` (sections 6 and 11) |
 | `/messages/stream` | `message` | as above |
 | `/alerts/stream` | `alert` | a watchdog alert; a newly emitted one carries a stable 32-hex `alert_id` |
 | `/agents/{agent}/messages/stream` | `message` | the api participant's mailbox envelope |
@@ -257,6 +258,9 @@ changes where it is. `stream_id` is 32 lowercase hex (else `400`).
 means delivered, **not read or answered**; `confirmation` is `null`, `pending` or
 `unverified` and reflects only what the watchdog still retains.
 
+`reason` is `null` for every delivery except a `SwitchPort` (section 11) whose
+`state` is `failed`: then it is `drain_timeout`, `invalid_state` or `host_error`.
+
 ## 6. Presence
 
 `presence` is `{state, since, last_activity}` on `GET /agents` and
@@ -283,6 +287,14 @@ frame's `id:`.
 emitted **only on a state change**: a steady `working` with a moving
 `last_activity` emits none, so clients keep the last `state` per agent and read
 `GET /agents` after a reconnect or a `410` for the current snapshot.
+
+The one exception is a live port swap (section 11): it writes two extra
+presence frames with the same shape plus a `switching` key, one when the swap
+starts (`switching: {from, to, since, stream_id}`) and one when it ends
+(`switching: null`). They are **not** state changes: `state` and `previous_state`
+are both the agent's current state. A client that ignores `switching` is
+unaffected; one that shows it clears the indicator on the `null` frame, and
+re-reads `GET /agents` (`switching`) after a reconnect.
 
 `GET /agents` (`agent_details[].context`) and `GET /agents/{agent}` (`context`)
 also include optional interactive `tmux` context telemetry
@@ -336,13 +348,14 @@ Office identity is `<pod>/<tenant>`: `office` in `GET /whoami`, and `office` and
 `office_grants` is `overview`, `agents_read`, `agents_admin`, `providers`,
 `board_read`, `board_write`, `documents`, `usage`, `alerts`, `messages_feed`,
 `events_stream`, `deliveries`, `broadcast`, `offices`, `coops`, `terminal_watch`, `memory`,
+`agents_switch_port` (`POST /agents/{agent}/port`, section 11),
 and `target_grants_by_port_type` adds per target: `headless` and `openshell`
 `submit`, `cancel`, `contexts`, `attachments`; `tmux` `submit`, `attachments`,
 `activity_stream`, `terminal_watch`. A coop token has no office grants and only
 `submit` (when it may send `Message`). A paired device (`docs/pairing.md`) has the operator's
 per-target actions and the office grants `overview`, `agents_read`, `board_read`, `board_write`, `documents`,
 `usage`, `alerts`, `messages_feed`, `events_stream`, `deliveries`, `terminal_watch` (no `agents_admin`,
-`providers`, `broadcast`, `offices`, `coops` or `memory`, and no `accounts` / `memory` key).
+`providers`, `broadcast`, `offices`, `coops`, `memory` or `agents_switch_port`, and no `accounts` / `memory` key).
 
 `events_stream` names `GET /events/stream`; `deliveries` names
 `GET /deliveries/{stream_id}`. Both are for the operator and paired devices, **never a cooperation token**. `/events/stream`
@@ -373,7 +386,8 @@ never races an in-flight daemon delete.
 |---|---|---|---|
 | `POST /agents` (hire) | `agents_admin` | no | `202 {agent, port_type, cli, stream_id}`; `409` if the name is already enrolled; `400` bad field |
 | `DELETE /agents/{agent}` (retire) | `agents_admin` | no | `202 {agent, stream_id}` |
-| `POST /agents/host/envelopes` | `agents_admin` | **yes** | kind `PauseAgent` or `ResumeAgent`, `payload: {"agent": "<target>"}` |
+| `POST /agents/host/envelopes` | `agents_admin` | **yes** | kind `PauseAgent` or `ResumeAgent`, `payload: {"agent": "<target>"}`; `409 swap_in_progress` while the target is switching port |
+| `POST /agents/{agent}/port` | `agents_switch_port` | **yes** | live tmux <-> headless swap, section 11; operator only: `403` for a paired device and a cooperation token |
 | `POST /agents/all/envelopes` | `broadcast` | **yes** | broadcast, below |
 | `POST /agents/{agent}/board` | `board_write` | no | body may carry a client-chosen 32-hex `id`; `409` only once a ticket with that `id` is already on the board (see below) |
 
@@ -398,6 +412,53 @@ can end differently: `GET /deliveries/{stream_id}` reports `partial`, and
 `GET /agents/{agent}/dead` shows the copies that dead-lettered.
 
 ## 11. Targets, tickets and conversations
+
+- **Switch port** (`POST /agents/{agent}/port`, operator only, grant
+  `agents_switch_port`) moves a `tmux` or `headless` colleague to the other port
+  **live**, without a retire and re-hire: the agent keeps its incarnation, board,
+  workspace, private vector memory and lead (`lead` stays `true`; the roster
+  never drops it). Body `{"port_type": "headless"|"tmux", "model"?, "effort"?}`,
+  no other field. `model` / `effort` (`low`, `medium`, `high`) apply to `headless`
+  only; **omitting them clears the agent's model/effort** (the provider default),
+  it does not keep the old ones; with `tmux` they are `400`. `Idempotency-Key`
+  is honoured as on envelopes (24 h).
+
+  | status | meaning |
+  |---|---|
+  | `202 {agent, from_port_type, port_type, stream_id}` | queued for the host; `stream_id` is the `SwitchPort` delivery |
+  | `400` | unknown field, `port_type` not `headless` or `tmux`, bad `model` / `effort`, `model` / `effort` with `tmux`, bad `Idempotency-Key` |
+  | `403` | a paired device or a cooperation token (also for a `SwitchPort` envelope posted to `host`) |
+  | `404` | unknown agent, or a system participant |
+  | `409` | already on that `port_type`; not a `tmux` / `headless` colleague (`openshell`, `api`); `swap_in_progress` (a swap is already running); a `headless` agent with a custom `cwd` going to `tmux` (a tmux window always uses the default workspace); a CLI that cannot run headless; or the same `Idempotency-Key` with a different body |
+
+  While a swap runs, `GET /agents` (`agent_details[].switching`) and
+  `GET /agents/{agent}` (`switching`) carry `{"from", "to", "since", "stream_id"}`
+  (`since` UTC ISO-8601), else `null` (also `null` for a stored marker the server
+  cannot read). `DELETE /agents/{agent}` and `PauseAgent` / `ResumeAgent` /
+  `StopAgent` / `SwitchPort` for that agent answer `409` with `detail` and
+  `reason` `swap_in_progress` until it ends; messages to the agent are still
+  accepted and queue. `/events/stream` shows the start and the end as two
+  `event: presence` frames (section 6).
+
+  The outcome is `GET /deliveries/{stream_id}`: `delivered`, or `failed` with
+  `reason` `drain_timeout` (the agent's active turn did not finish within
+  `SWITCH_PORT_DRAIN_TIMEOUT_S`, default 60 s, at most 150 s: the turn is **never** killed, the
+  agent is left exactly as it was and un-paused), `invalid_state` (the host
+  re-checked and the agent was no longer a valid swap target) or `host_error`
+  (an unexpected failure; read `GET /agents/{agent}` for the port it ended on).
+  Poll it until it leaves `queued` / `delivering`; the swap is done when
+  `switching` is `null` again.
+
+  ⚠ **`tmux -> headless` drops what is only in the live pane**: keystrokes typed
+  but not sent and a pending permission prompt are lost when the window is
+  closed. The conversation itself is not lost: the pane's transcript is indexed
+  into the agent's private memory and its newest exchanges (up to 20 turns) are
+  seeded into the headless `office` context. `headless -> tmux` indexes the hot
+  turns of every context into private memory and queues one handoff message
+  (open ticket, recent notes, how to recall) for the new session, which starts
+  fresh. Lifecycle requests for the host are handled one at a time, so a swap
+  that is waiting on a running turn delays the host's other lifecycle requests
+  (hire, retire, pause, resume) by up to the drain timeout.
 
 - **Hire** takes `cli` one of `claude`, `codex`, `agy`, `grok` and `port_type`
   one of `headless` (default), `tmux`, `openshell`; `model` and `effort`

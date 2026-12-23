@@ -66,3 +66,40 @@ def publish_presence_transition(
         return True
     except Exception:
         return False
+
+
+def publish_switching(r, *, pod: str, tenant: str, agent: str, switching: dict | None, ts: str) -> bool:
+    """Emit one ``event: presence`` frame carrying ``switching`` (the in-flight port swap, or ``None`` at its end).
+
+    Same frame shape as a presence transition, with ``state`` / ``previous_state`` read from the agent's
+    presence hash (no transition happened) and an extra ``"switching"`` key. Best effort, like
+    :func:`publish_presence_transition`: a failed publish never disturbs the swap.
+    """
+    try:
+        raw = r.hgetall(prefix(pod, tenant, agent, "presence")) or {}
+
+        def field(name: str) -> str:
+            value = decode_presence_state(raw.get(name.encode(), raw.get(name)))
+            return value or ""
+
+        state = field("state")
+        state = state if state in ("working", "idle", "unknown") else "unknown"
+        payload = {
+            "event": "presence",
+            "agent": agent,
+            "state": state,
+            "previous_state": state,
+            "since": field("since"),
+            "last_activity": field("last_activity"),
+            "ts": ts,
+            "switching": switching,
+        }
+        r.xadd(
+            prefix(pod, tenant, resource=EVENTS_RESOURCE),
+            {"data": json.dumps(payload, separators=(",", ":"))},
+            maxlen=PRESENCE_EVENTS_MAXLEN,
+            approximate=True,
+        )
+        return True
+    except Exception:
+        return False

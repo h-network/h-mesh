@@ -88,7 +88,8 @@ def begin(client: Any, key: str, fp: str) -> dict[str, str] | None:
                     "idempotency key conflict: this key was already used for a different request"
                 )
             if record.get("state") == "done":
-                return {"stream_id": record["stream_id"], "correlation_id": record["correlation_id"]}
+                # The whole original answer: `{stream_id, correlation_id}` of an envelope, or a route's own body.
+                return {name: value for name, value in record.items() if name not in ("fp", "state")}
         if time.monotonic() >= deadline:
             raise IdempotencyConflict(
                 "idempotency key conflict: the original request with this key is still in progress"
@@ -97,6 +98,7 @@ def begin(client: Any, key: str, fp: str) -> dict[str, str] | None:
 
 
 def complete(client: Any, key: str, fp: str, response: dict[str, str]) -> None:
+    """Keep the answer under the key for 24 h; a replay returns it unchanged."""
     record = {"fp": fp, "state": "done", **response}
     client.set(key, json.dumps(record, separators=(",", ":")), ex=TTL_SECONDS)
 

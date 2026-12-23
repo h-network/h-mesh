@@ -37,7 +37,7 @@ from core.keys import (
 from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, is_member, members, port_type
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
-from lib import provider_config
+from lib import port_switch, provider_config
 from lib.profile_env import list_cli_accounts
 from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
 from lib.vector_memory import (
@@ -145,6 +145,9 @@ HIRE_PORT_TYPES = ("headless", "tmux", "openshell")
 LIVE_RUN_PORT_TYPES = ("headless", "openshell")
 HIRE_EFFORTS = ("low", "medium", "high")
 _HIRE_KEYS = frozenset({"name", "cli", "port_type", "provider", "profile", "model", "effort", "cwd"})
+_SWITCH_PORT_BODY_KEYS = frozenset({"port_type", "model", "effort"})
+# Lifecycle kinds that must not interleave with a live port swap of their target agent.
+_SWAP_EXCLUSIVE_KINDS = frozenset({"PauseAgent", "ResumeAgent", "StopAgent", "SwitchPort"})
 _COOP_POST_RE = re.compile(r"^/agents/([^/]+)/envelopes$")
 _COOP_READ_RE = re.compile(r"^/agents/([^/]+)/messages(?:/stream)?$")
 WHOAMI_PATH = "/whoami"
@@ -502,19 +505,23 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/capabilities',
         },
         "/agents": {
-            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort, capabilities (the delivery paths and what a target supports, `tuning.accounts` being the host's account names for the agent's CLI; null for non-colleague participants) and `context` (latest interactive tmux `h-agent session info` telemetry `{session_id, context_tokens, estimated, observed_at, step_index?}`, else null) -- never a provider URL or token), plus `lead`, the office lead's name (null when none is registered or the stored value is not an enrolled colleague; each `agent_details[]` entry carries `lead: true` for exactly that agent), plus `events_cursor`, the newest `/events/stream` id read before the snapshot (null if that stream is empty or its newest id cannot be read: then omit `after`, never send a blank one; otherwise open `/events/stream?after=` it). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
+            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort, capabilities (the delivery paths and what a target supports, `tuning.accounts` being the host's account names for the agent's CLI; null for non-colleague participants) and `context` (latest interactive tmux `h-agent session info` telemetry `{session_id, context_tokens, estimated, observed_at, step_index?}`, else null) -- never a provider URL or token), plus `lead`, the office lead's name (null when none is registered or the stored value is not an enrolled colleague; each `agent_details[]` entry carries `lead: true` for exactly that agent), plus `switching` per agent (`{from, to, since, stream_id}` while a live port swap runs, else null), plus `events_cursor`, the newest `/events/stream` id read before the snapshot (null if that stream is empty or its newest id cannot be read: then omit `after`, never send a blank one; otherwise open `/events/stream?after=` it). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents',
         },
         "/providers": {
             "desc": "GET: the configured local model providers (name, url, model, small_model, has_token). Never a token value; an inherited URL that is not a valid endpoint reads `(invalid)`. POST: add or update a runtime provider `{name, url, model, small_model?, token?}` (the token is write-only; errors never echo the URL or token) -> `201` created / `200` updated, body is the redacted provider plus `existed`. No endpoint probe is made. Operator token only.",
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"name":"local","url":"http://10.0.0.5:8000","model":"qwen"}\' http://localhost:8080/providers',
         },
+        "/agents/{agent}/port": {
+            "desc": "POST (operator token only; a paired device or cooperation token is `403`): move a colleague between the `tmux` and `headless` ports without retiring it, by queueing a SwitchPort for the host. Body `{port_type: \"headless\"|\"tmux\", model?, effort?}` (no other field; `model`/`effort` only with `headless`, and omitting them CLEARS the model/effort rather than keeping the old ones; with `tmux` they are `400`). `202 {agent, from_port_type, port_type, stream_id}`; `404` unknown agent; `409` already on that port type, not a tmux/headless colleague, a custom `cwd` (to tmux) or `swap_in_progress` (a swap is already running; also the answer of `DELETE /agents/{agent}` and PauseAgent/ResumeAgent/StopAgent while it runs). Optional `Idempotency-Key` (24 h, as for envelopes). The agent keeps its incarnation, board, workspace, private memory and lead; the swap waits for its active turn (never killing it) up to `SWITCH_PORT_DRAIN_TIMEOUT_S`, default 60 s. Progress: `GET /agents` / `GET /agents/{agent}` carry `switching: {from, to, since, stream_id}` (null otherwise) and `/events/stream` an `event: presence` frame with `switching` at start and `switching: null` at the end. Outcome: `GET /deliveries/{stream_id}` is `delivered`, or `failed` with `reason` `drain_timeout` (the agent is untouched), `invalid_state` or `host_error`. WARNING: tmux -> headless discards unsent keystrokes and any pending permission prompt in the live pane.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"port_type":"headless","model":"sonnet","effort":"high"}\' http://localhost:8080/agents/sme-2/port',
+        },
         "/providers/{name}": {
             "desc": "DELETE: remove a runtime provider (an inherited one is hidden) -> `{removed}`; `404` if none is configured. Agents bound to it dead-letter their next message rather than fall back to the vendor. Operator token only.",
             "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/providers/local',
         },
         "/deliveries/{stream_id}": {
-            "desc": "Where a sent message is, read-only (`h-mesh delivery`): `{stream_id, state, locations[], confirmation?}` with `state` one of queued, delivering, delivered, failed, unresolved, partial (a broadcast whose copies are at different stages), unknown. `stream_id` is the 32-character lowercase hex id a POST returned; anything else is `400`. Operator token only.",
+            "desc": "Where a sent message is, read-only (`h-mesh delivery`): `{stream_id, state, locations[], confirmation?, reason}` (`reason` is null except for a failed SwitchPort, see `/agents/{agent}/port`) with `state` one of queued, delivering, delivered, failed, unresolved, partial (a broadcast whose copies are at different stages), unknown. `stream_id` is the 32-character lowercase hex id a POST returned; anything else is `400`. Operator token only.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/deliveries/0123456789abcdef0123456789abcdef',
         },
         "/agents/{agent}/dead": {
@@ -554,7 +561,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages/stream"',
         },
         "/agents/{agent}": {
-            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, `lead` (boolean: true only when this agent is the office lead, an enrolled colleague), any separate unverified-delivery marker, optional interactive tmux `context` telemetry (`{session_id, context_tokens, estimated, observed_at, step_index?}` or null) for an agent, and `events_cursor` (the newest `/events/stream` id read before the snapshot; null if empty or unreadable: omit `after`, never send it blank). DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
+            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, `lead` (boolean: true only when this agent is the office lead, an enrolled colleague), any separate unverified-delivery marker, optional interactive tmux `context` telemetry (`{session_id, context_tokens, estimated, observed_at, step_index?}` or null) for an agent, `switching` (`{from, to, since, stream_id}` while a live port swap runs, else null; DELETE then answers `409 swap_in_progress`), and `events_cursor` (the newest `/events/stream` id read before the snapshot; null if empty or unreadable: omit `after`, never send it blank). DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
@@ -890,6 +897,11 @@ def _render_restdoc_html(app: FastAPI) -> str:
           <td><code>StopAgent</code></td>
           <td><code>{{"agent": "..."}}</code></td>
           <td>Reverses all three: terminates the CLI process, kills the terminal window, and removes it from the registry. Retiring the current lead clears the lead key; the next tmux hire claims it.</td>
+        </tr>
+        <tr>
+          <td><code>SwitchPort</code></td>
+          <td><code>{{"agent": "...", "port_type": "headless", "model": "...", "effort": "high"}}</code></td>
+          <td>Operator only: moves a <code>tmux</code> or <code>headless</code> agent to the other port without retiring it (use <code>POST /agents/{{agent}}/port</code>, which validates it first). <code>model</code>/<code>effort</code> only with <code>headless</code>; omitting them clears them. It waits for the agent's active turn (<code>SWITCH_PORT_DRAIN_TIMEOUT_S</code>, default 60 s) and never kills it.</td>
         </tr>
       </tbody>
     </table>
@@ -1744,6 +1756,16 @@ def create_app(
         except Exception:
             return False
 
+    def _switching(agent: str) -> dict[str, str] | None:
+        """The agent's in-flight port swap `{from, to, since, stream_id}`, or None: a missing, corrupt or
+        unreadable marker reads None, so one bad key never fails a listing."""
+        return port_switch.read_marker(client, settings.pod, settings.tenant, agent)
+
+    def _refuse_if_switching(agent: str) -> None:
+        """409 `swap_in_progress` while a live tmux <-> headless swap owns `agent` (an unreadable marker counts)."""
+        if port_switch.marker_present(client, settings.pod, settings.tenant, agent):
+            raise ReasonedHTTPException(status.HTTP_409_CONFLICT, "swap_in_progress", "swap_in_progress")
+
     def _stored_lead() -> str | None:
         """The name in the office's `lead` key, or None for a missing, non-UTF-8, malformed or reserved value
         (`api`, `host`, `relay`), a WRONGTYPE key or a Redis error: one bad key never fails `/agents`.
@@ -1832,6 +1854,7 @@ def create_app(
                     read_agent_context(client, settings.pod, settings.tenant, name)
                     if kind == "tmux" else None
                 ),
+                "switching": _switching(name) if colleague else None,
             })
         # From the very rows above: the top-level name exists in `agents` and is the one row marked `lead`.
         lead = next((item["agent"] for item in details if item["lead"]), None)
@@ -1928,6 +1951,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="unknown agent")
         if port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent) not in COLLEAGUE_PORT_TYPES:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="not a colleague agent")
+        _refuse_if_switching(agent)
         try:
             stream_id = send(
                 client, pod=settings.pod, tenant=settings.tenant, source="api", destination="host",
@@ -1936,6 +1960,83 @@ def create_app(
         except EnvelopeError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"agent": agent, "stream_id": stream_id}
+
+    @app.post(
+        "/agents/{agent}/port", status_code=status.HTTP_202_ACCEPTED, response_model=schemas.SwitchPortResponse,
+        openapi_extra=schemas.request_body(schemas.SwitchPortRequest),
+    )
+    def switch_agent_port(
+        agent: str, request: Request, body: dict[str, Any] = Depends(_json_object_body),
+    ) -> dict[str, Any]:
+        """Queue a SwitchPort for the host: move a colleague between the tmux and headless ports, live.
+
+        Operator only (`agents_switch_port`). Everything the host would refuse is answered here first, so a 202
+        means the swap was queued; its outcome is `GET /deliveries/{stream_id}`.
+        """
+        try:
+            idempotency_key = idempotency.validate_header_values(request.headers.getlist("idempotency-key"))
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        try:
+            prefix(settings.pod, settings.tenant, agent=agent)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="invalid agent") from exc
+        unknown = sorted(set(body) - _SWITCH_PORT_BODY_KEYS)
+        if unknown:
+            raise _hire_error(f"unknown field {unknown[0]!r}")
+        target = body.get("port_type")
+        if target not in port_switch.PORT_TYPES:
+            raise _hire_error(f"port_type must be one of: {', '.join(port_switch.PORT_TYPES)}")
+        model = _optional_text(body, "model")
+        effort = body.get("effort")
+        if effort is not None and effort not in port_switch.EFFORTS:
+            raise _hire_error(f"effort must be one of: {', '.join(port_switch.EFFORTS)}")
+        if target == "tmux" and (model is not None or effort is not None):
+            raise _hire_error("model and effort only apply to port_type 'headless'")
+        if agent in FIXED_PARTICIPANTS or not is_member(client, pod=settings.pod, tenant=settings.tenant, agent=agent):
+            raise HTTPException(status_code=404, detail="unknown agent")
+        current = port_type(client, pod=settings.pod, tenant=settings.tenant, agent=agent)
+        if current not in port_switch.PORT_TYPES:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="only a tmux or headless agent can switch port")
+        _refuse_if_switching(agent)
+        if current == target:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"agent is already on port_type {target!r}")
+        if target == "tmux" and _agent_setting(agent, "cwd") is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="the agent has a custom workspace (cwd); a tmux window always uses the default one",
+            )
+        if target == "headless" and _agent_setting(agent, "launch") not in HIRE_CLIS:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="the agent's cli cannot run headless")
+        payload: dict[str, Any] = {"agent": agent, "port_type": target}
+        for name, value in (("model", model), ("effort", effort)):
+            if value is not None:
+                payload[name] = value
+        reservation = None
+        if idempotency_key is not None:
+            reservation = (
+                idempotency.redis_key(settings.pod, settings.tenant, "operator:api", idempotency_key),
+                idempotency.fingerprint(destination="host", source="api", kind="SwitchPort", payload=payload),
+            )
+            try:
+                replay = idempotency.begin(client, *reservation)
+            except idempotency.IdempotencyConflict as exc:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+            if replay is not None:
+                return replay
+        try:
+            stream_id = send(
+                client, pod=settings.pod, tenant=settings.tenant, source="api", destination="host",
+                payload=payload, kind="SwitchPort", module="api",
+            )
+        except EnvelopeError as exc:
+            if reservation is not None:
+                idempotency.release(client, reservation[0])
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        response = {"agent": agent, "from_port_type": current, "port_type": target, "stream_id": stream_id}
+        if reservation is not None:
+            idempotency.complete(client, *reservation, response)
+        return response
 
     @app.get("/providers", response_model=schemas.ProvidersResponse)
     def providers() -> dict[str, Any]:
@@ -2012,9 +2113,14 @@ def create_app(
         if not _STREAM_ID_RE.fullmatch(stream_id):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="stream_id must be 32 lowercase hex characters")
         try:
-            return trace_delivery(client, pod=settings.pod, tenant=settings.tenant, stream_id=stream_id)
+            result = trace_delivery(client, pod=settings.pod, tenant=settings.tenant, stream_id=stream_id)
         except redis.exceptions.RedisError as exc:
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="delivery lookup failed") from exc
+        # A SwitchPort that failed says why (`drain_timeout`, `invalid_state`, `host_error`).
+        outcome = port_switch.read_outcome(client, settings.pod, settings.tenant, stream_id)
+        if outcome is not None and outcome["state"] == "failed":
+            result["reason"] = outcome["reason"]
+        return result
 
     def _colleague_or_member(agent: str) -> None:
         try:
@@ -2507,6 +2613,7 @@ def create_app(
                 read_agent_context(client, settings.pod, settings.tenant, agent)
                 if agent_port_type == "tmux" else None
             ),
+            "switching": _switching(agent) if agent_port_type in COLLEAGUE_PORT_TYPES else None,
             "events_cursor": events_cursor,
         }
 
@@ -2585,6 +2692,11 @@ def create_app(
         else:
             kind = envelope.get("kind")
             payload = envelope.get("payload")
+
+        if local_agent == "host" and kind in _SWAP_EXCLUSIVE_KINDS and isinstance(payload, dict):
+            target = payload.get("agent")
+            if isinstance(target, str):
+                _refuse_if_switching(target)
 
         if kind == "Attachment":
             _validate_attachment_payload(payload)
