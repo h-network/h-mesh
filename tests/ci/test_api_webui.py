@@ -52,8 +52,8 @@ class WebUiApiTests(unittest.TestCase):
         self.assertEqual({k: bob[k] for k in ("agent", "port_type", "cli", "provider")},
                          {"agent": "bob", "port_type": "headless", "cli": "codex", "provider": "local"})
         # additive capability fields (see tests/test_api_capabilities.py for the full contract)
-        self.assertEqual(sorted(bob), ["agent", "capabilities", "cli", "context", "delivery_unverified", "effort", "lead",
-                                       "model", "paused", "port_type", "presence", "provider", "switching"])
+        self.assertEqual(sorted(bob), ["agent", "capabilities", "cli", "cluster", "context", "delivery_unverified", "effort",
+                                       "lead", "model", "paused", "port_type", "presence", "provider", "switching"])
         self.assertEqual(details["api"]["cli"], None)
         self.assertEqual(set(details), set(body["agents"]))
 

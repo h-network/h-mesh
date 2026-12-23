@@ -22,6 +22,7 @@ from core.logging import log_record
 from core.policy import tags_key
 from core.registry import TUI_PORT_TYPES, port_type
 from lib import port_switch
+from lib.openshell_clusters import ClusterError, DEFAULT_CLUSTER, binding_key, clusters_key, get_cluster
 from lib.presence_events import publish_switching
 
 
@@ -30,7 +31,7 @@ _HEADLESS_CLIS = frozenset({"claude", "codex", "agy", "grok"})
 _FIXED_PARTICIPANTS = {"api", "host"}
 _START_AGENT_KEYS = frozenset(
     {
-        "agent", "port_type", "cli", "profile", "provider", "model", "effort", "cwd",
+        "agent", "port_type", "cli", "profile", "provider", "model", "effort", "cwd", "cluster",
         "export", "import", "resume", "skip_permissions", "claude_tools",
         "hmac_secret", "kid", "revoke_kid",
     }
@@ -107,13 +108,20 @@ _PUBLISH_HEADLESS_MEMBERSHIP_LUA = """
 -- validates it as a hash before any SET becomes the first mutation.
 -- Sets all headless launch/config resources, mints incarnation on new or
 -- legacy membership, and publishes the registry row in one atomic script.
--- KEYS (fixed arity 10):
+-- KEYS (arity 10, or 12 with the openshell cluster binding):
 --   1: registry, 2: incarnation, 3: launch, 4: profile, 5: provider,
---   6: model, 7: effort, 8: cwd, 9: skip-permissions, 10: claude-tools
--- ARGV (fixed arity 12):
+--   6: model, 7: effort, 8: cwd, 9: skip-permissions, 10: claude-tools,
+--   11: openshell.cluster binding, 12: openshell.clusters registry hash
+-- ARGV (arity 12, or 13 with the cluster name):
 --   1: agent, 2: port_type, 3: fresh_incarnation, 4: cli, 5: profile,
 --   6: provider, 7: model, 8: effort, 9: cwd, 10: skip_permissions,
---   11: claude_tools_present ('1'|'0'), 12: claude_tools
+--   11: claude_tools_present ('1'|'0'), 12: claude_tools,
+--   13: cluster name ('' = unbound: the binding is cleared, never inherited)
+-- A named cluster that is not registered returns 0 before the first write: the cluster is checked in the same
+-- atomic step that publishes the binding, so remove_cluster can never leave an agent bound to a deleted cluster.
+if KEYS[12] and ARGV[13] and ARGV[13] ~= '' and redis.call('HEXISTS', KEYS[12], ARGV[13]) == 0 then
+    return 0
+end
 local already_member = redis.call('HEXISTS', KEYS[1], ARGV[1])
 local has_incarnation = redis.call('EXISTS', KEYS[2])
 redis.call('SET', KEYS[3], ARGV[4])
@@ -137,6 +145,13 @@ if ARGV[10] ~= '' then
 end
 if ARGV[11] == '1' then
     redis.call('SET', KEYS[10], ARGV[12])
+end
+if KEYS[11] then
+    if ARGV[13] and ARGV[13] ~= '' then
+        redis.call('SET', KEYS[11], ARGV[13])
+    else
+        redis.call('DEL', KEYS[11])
+    end
 end
 if already_member == 0 or has_incarnation == 0 then
     redis.call('SET', KEYS[2], ARGV[3])
@@ -311,6 +326,11 @@ if KEYS[26] then
 end
 if KEYS[27] then
     redis.call('DEL', KEYS[27])
+end
+-- The openshell cluster binding goes with the membership. The reconciler garbage-collects the retired
+-- agent's sandbox from the cluster by its ownership labels (it lists every configured cluster), not by this key.
+if KEYS[28] then
+    redis.call('DEL', KEYS[28])
 end
 return {#processing, #ingress, #opening, #retired_inbox}
 """
@@ -563,6 +583,20 @@ def start_agent(
         raise ProvableLifecycleRejection(
             "StartAgent payload.cwd only applies to port_type 'headless'"
         )
+    cluster = payload.get("cluster")
+    if cluster is not None:
+        if agent_port_type != "openshell":
+            raise ProvableLifecycleRejection(
+                "StartAgent payload.cluster only applies to port_type 'openshell'"
+            )
+        if not isinstance(cluster, str) or not cluster or cluster == DEFAULT_CLUSTER:
+            raise ProvableLifecycleRejection(
+                f"StartAgent payload.cluster must name a registered cluster (omit it for the env-backed {DEFAULT_CLUSTER!r} gateway)"
+            )
+        try:
+            get_cluster(r, pod, tenant, cluster)
+        except ClusterError as exc:
+            raise ProvableLifecycleRejection(f"StartAgent payload.cluster {cluster!r}: {exc}") from exc
     if agent_port_type not in ("headless", "openshell") and (
         model is not None or effort is not None
     ):
@@ -696,12 +730,12 @@ def start_agent(
                 )
         skip_value = "" if skip_permissions is None else ("1" if skip_permissions else "0")
         tools_present = "1" if "claude_tools" in payload else "0"
-        _write_desired(
+        published = _write_desired(
             committed, f"{agent_port_type} config and registry row published",
             f"{agent_port_type} config and registry row publish",
             lambda: r.eval(
                 _PUBLISH_HEADLESS_MEMBERSHIP_LUA,
-                10,
+                12,
                 registry_key,
                 incarnation_key(pod, tenant, agent),
                 launch_key,
@@ -712,6 +746,8 @@ def start_agent(
                 cwd_key,
                 skip_key,
                 tools_key,
+                binding_key(pod, tenant, agent),
+                clusters_key(pod, tenant),
                 agent,
                 agent_port_type,
                 uuid4().hex,
@@ -724,8 +760,16 @@ def start_agent(
                 skip_value,
                 tools_present,
                 claude_tools if tools_present == "1" else "",
+                cluster or "",
             ),
         )
+        if published == 0:
+            # The script checks the named cluster before its first write: only the policy keys above may have been written.
+            committed.pop()  # _write_desired counted the publish; nothing in it was written
+            message = f"StartAgent payload.cluster {cluster!r} is not registered (it was removed before the start was published)"
+            if committed:
+                raise _PartialLifecycle(f"acknowledged: {', '.join(committed)}; {message}")
+            raise ProvableLifecycleRejection(message)
         return
 
     existing_port_type = port_type(r, pod=pod, tenant=tenant, agent=agent)
@@ -901,7 +945,7 @@ def stop_agent(
         committed, "registry row removed and owned lead cleared", "registry/lead removal",
         lambda: r.eval(
             _REMOVE_MEMBERSHIP_AND_OWN_LEAD_LUA,
-            27,
+            28,
             registry_key,
             prefix(pod, tenant, resource="lead"),
             receive_processing_key(pod, tenant, agent),
@@ -929,6 +973,7 @@ def stop_agent(
             prefix(pod, tenant, agent=agent, resource="context"),
             prefix(pod, tenant, agent=agent, resource="tmux.fresh-session"),
             prefix(pod, tenant, agent=agent, resource="tmux.rolled-session"),
+            binding_key(pod, tenant, agent),
             agent,
         ),
     )

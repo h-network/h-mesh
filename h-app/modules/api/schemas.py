@@ -177,6 +177,11 @@ class Switching(BaseModel):
     stream_id: str = Field(description="the SwitchPort delivery: poll `GET /deliveries/{stream_id}` for the outcome")
 
 
+CLUSTER_DESC = (
+    "`openshell` agents: the name of the OpenShell cluster the agent's sandbox runs on, `default` for the env-backed "
+    "gateway (not bound to a registered cluster); null for every other port type (and for a binding that cannot be read)"
+)
+
 SWITCHING_DESC = (
     "the agent's in-flight port swap `{from, to, since, stream_id}`, else null (also null when the stored marker is "
     "unreadable). While it is set, Pause/Resume/Stop/Retire and another swap answer 409 `swap_in_progress`"
@@ -200,6 +205,7 @@ class AgentDetail(BaseModel):
         description="latest interactive tmux session context telemetry (`h-agent session info`), else null",
     )
     switching: Switching | None = Field(default=None, description=SWITCHING_DESC)
+    cluster: str | None = Field(default=None, description=CLUSTER_DESC)
 
 
 EVENTS_CURSOR_DESC = (
@@ -232,6 +238,7 @@ class HireRequest(BaseModel):
     model: str | None = Field(default=None, description="headless or openshell only")
     effort: Effort | None = Field(default=None, description="headless or openshell only")
     cwd: str | None = Field(default=None, description="headless only")
+    cluster: str | None = Field(default=None, description="openshell only: a registered cluster (`GET /clusters`); omitted = the env-backed default gateway")
 
 
 class HireResponse(BaseModel):
@@ -239,6 +246,43 @@ class HireResponse(BaseModel):
     port_type: PortType
     cli: Cli
     stream_id: str
+
+
+class ClusterCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(description="lowercase letters, digits, hyphens; not all digits; not `default` or reserved")
+    endpoint: str = Field(description="`host:port` or `https://host:port`; stored as `host:port`")
+    tls_ca: str | None = Field(default=None, description="absolute path of the CA file on the host; REQUIRED unless the endpoint is literal loopback")
+    tls_cert: str | None = Field(default=None, description="absolute path of the client certificate (mTLS); only together with `tls_key`")
+    tls_key: str | None = Field(default=None, description="absolute path of the client key (mTLS), owner-only (chmod 600); only together with `tls_cert`")
+    bearer_token_env: str | None = Field(default=None, description="NAME of a host environment variable, `OPENSHELL_CLUSTER_TOKEN_*`, holding a bearer token; the value is never stored or returned")
+    image: str | None = Field(default=None, description="sandbox image; omitted = `OPENSHELL_SANDBOX_IMAGE`")
+    policy_json: str | None = Field(default=None, description="sandbox policy as a JSON object string (the `OPENSHELL_SANDBOX_POLICY_JSON` keys)")
+    description: str | None = Field(default=None, description="short printable ASCII, at most 200 characters")
+
+
+class ClusterSummary(_Open):
+    """One OpenShell cluster, redacted: no path, token or token value."""
+
+    name: str
+    source: Literal["env", "registry"] = Field(description="`env`: the default gateway from OPENSHELL_GATEWAY_*; `registry`: registered with `POST /clusters`")
+    endpoint: str | None = None
+    tls_mode: Literal["mtls", "tls", "plaintext-loopback"] | None = None
+    has_bearer_token: bool | None = Field(default=None, description="whether the token variable is set on this host; the value is never shown")
+    image: str | None = None
+    has_policy: bool | None = None
+    description: str | None = None
+    agent_count: int | None = Field(default=None, description="enrolled openshell agents bound to this cluster")
+    valid: bool | None = Field(default=None, description="present (false) only for a cluster that cannot be used; `error` says why. `DELETE /clusters/{name}` clears a registry row; an env-backed `default` is fixed in the environment")
+    error: str | None = Field(default=None, description="why a stored row is unusable; present only with `valid: false`")
+
+
+class ClustersResponse(BaseModel):
+    clusters: list[ClusterSummary]
+
+
+class ClusterDeleteResponse(BaseModel):
+    deleted: str
 
 
 class RetireResponse(BaseModel):
@@ -280,6 +324,7 @@ class AgentStatusResponse(BaseModel):
         description="latest interactive tmux session context telemetry (`h-agent session info`), else null",
     )
     switching: Switching | None = Field(default=None, description=SWITCHING_DESC)
+    cluster: str | None = Field(default=None, description=CLUSTER_DESC)
     events_cursor: str | None = Field(default=None, description=EVENTS_CURSOR_DESC)
 
 
@@ -690,6 +735,7 @@ class BoardTicketDeleteResponse(BaseModel):
 
 REQUEST_MODELS = (
     HireRequest,
+    ClusterCreateRequest,
     SwitchPortRequest,
     MemoryWriteRequest,
     ProviderWriteRequest,
