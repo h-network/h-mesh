@@ -14,34 +14,54 @@ its owned link file on shutdown or child exit.
 from __future__ import annotations
 
 import errno
+import http.client
 import ipaddress
+import json
+import math
 import os
 import re
 import secrets
 import select
 import signal
+import ssl
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from core.keys import validate_segment
 from core.logging import configure_logging
+from lib.tls_context import TlsConfigError, build_context
 from services.daemon_identity import require_daemon_identity
 from services.tenant_config import tenant_env_path
 
 TARGET_MODULE = "h_ui.surfaces.web"
 DEFAULT_WEB_BIND = "127.0.0.1:8787"
 LINK_FILENAME = "web-hui.link"
+STATUS_FILENAME = "web-hui.status"
 LINK_TTL_SECONDS = 120.0
 READY_TIMEOUT_SECONDS = 30.0
+DEFAULT_BACKEND_WAIT_SECONDS = 30.0
+BACKEND_POLL_INTERVAL_SECONDS = 0.25
+BACKEND_PROBE_TIMEOUT_SECONDS = 2.0
+_MAX_BACKEND_WAIT_SECONDS = 300.0
 CHILD_STOP_TIMEOUT_SECONDS = 10.0
+STDERR_TAIL_MAX_BYTES = 2048
+_MAX_STATUS_BYTES = 2048
+_MAX_STATUS_REASON_CHARS = 240
+_STATUS_STATES = frozenset({"starting", "ready", "degraded"})
+DEFAULT_BACKOFF_SCHEDULE: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 30.0)
+_BACKOFF_RESET_UPTIME_SECONDS = 30.0
 _READY_LINE = b"READY\n"
 _MAX_READY_BYTES = 64
 _MAX_TENANT_ENV_BYTES = 256 * 1024
+_LAUNCH_FRAGMENT_RE = re.compile(r"(#?\blaunch=)[^\s'\"&;#]+")
+_BEARER_HEADER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+")
 _H_UI_EXEC_SNIPPET = (
     "import sys, runpy; "
     "sys.path.insert(0, sys.argv[1]); "
@@ -60,6 +80,7 @@ OPTIONAL_WEB_HUI_ENV_KEYS: tuple[str, ...] = (
     "H_UI_WEB_BIND",
     "H_UI_PATH",
     "H_UI_WEB_OFFICE_LEAD",
+    "WEB_BACKEND_URL",
     "API_INTERNAL_HTTP_PORT",
 )
 
@@ -742,19 +763,22 @@ def _wait_for_ready_line(
     *,
     timeout: float,
     stop_flag: list[bool],
-) -> bool:
-    """Wait for exact ``READY\\n`` as the first stdout line within ``timeout`` seconds."""
+) -> tuple[bool, bool]:
+    """Wait for exact ``READY\\n`` as the first stdout line within ``timeout`` seconds.
+
+    Returns ``(ready, timed_out)``.
+    """
     if proc.stdout is None:
-        return False
+        return False, False
     fd = proc.stdout.fileno()
     buf = bytearray()
     deadline = time.monotonic() + timeout
     while True:
         if stop_flag[0]:
-            return False
+            return False, False
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False
+            return False, True
         try:
             readable, _, _ = select.select([fd], [], [], min(0.2, remaining))
         except InterruptedError:
@@ -769,7 +793,7 @@ def _wait_for_ready_line(
                 if chunk:
                     buf.extend(chunk)
                 else:
-                    return False
+                    return False, False
             else:
                 continue
         else:
@@ -778,15 +802,15 @@ def _wait_for_ready_line(
             except InterruptedError:
                 continue
             except OSError:
-                return False
+                return False, False
             if not chunk:
-                return False
+                return False, False
             buf.extend(chunk)
         if b"\n" in buf:
             first_line = bytes(buf[: buf.index(b"\n") + 1])
-            return first_line == _READY_LINE
+            return first_line == _READY_LINE, False
         if len(buf) >= _MAX_READY_BYTES:
-            return False
+            return False, False
 
 
 def _drain_stdout_nonblocking(fd: int) -> bool:
@@ -800,75 +824,410 @@ def _drain_stdout_nonblocking(fd: int) -> bool:
     return bool(chunk)
 
 
-def run_supervisor(
-    env: Mapping[str, str],
+def parse_backend_wait_seconds(raw: str | None) -> float:
+    """Validate optional ``H_UI_BACKEND_WAIT_SECONDS`` (finite float ``0..300``; default 30)."""
+    if raw is None or raw == "":
+        return DEFAULT_BACKEND_WAIT_SECONDS
+    if not isinstance(raw, str):
+        raise WebHuiConfigError("H_UI_BACKEND_WAIT_SECONDS must be a number between 0 and 300")
+    if not raw.isascii() or _has_control_or_newline(raw) or raw != raw.strip():
+        raise WebHuiConfigError("H_UI_BACKEND_WAIT_SECONDS must be an ASCII number without whitespace or control chars")
+    try:
+        value = float(raw)
+    except ValueError:
+        raise WebHuiConfigError("H_UI_BACKEND_WAIT_SECONDS must be a number between 0 and 300") from None
+    if not math.isfinite(value) or value < 0.0 or value > _MAX_BACKEND_WAIT_SECONDS:
+        raise WebHuiConfigError("H_UI_BACKEND_WAIT_SECONDS must be between 0 and 300")
+    return value
+
+
+def _sleep_interruptible(seconds: float, stop_flag: Sequence[bool] | None) -> bool:
+    """Sleep up to ``seconds`` in short slices; return True if interrupted by ``stop_flag``."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        if stop_flag and stop_flag[0]:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(0.05, remaining))
+
+
+def wait_for_backend_ready(
+    backend_url: str,
     *,
-    pod: str,
-    tenant: str,
-    python_executable: str | None = None,
-    ready_timeout: float = READY_TIMEOUT_SECONDS,
-    stop_timeout: float = CHILD_STOP_TIMEOUT_SECONDS,
-    link_ttl: float = LINK_TTL_SECONDS,
-    install_signals: bool = True,
-) -> int:
-    """Validate config, spawn ``h_ui.surfaces.web``, publish ``web-hui.link`` on ``READY\\n``,
-    and supervise the child until clean shutdown or child exit."""
-    child_env = build_web_hui_env(env, pod=pod, tenant=tenant)
-    launch_argv = build_web_hui_argv(env, python_executable=python_executable)
-    state_home = Path(child_env["XDG_STATE_HOME"])
-    run_dir = resolve_run_dir(env, tenant)
+    timeout: float = DEFAULT_BACKEND_WAIT_SECONDS,
+    poll_interval: float = BACKEND_POLL_INTERVAL_SECONDS,
+    attempt_timeout: float = BACKEND_PROBE_TIMEOUT_SECONDS,
+    ca_file: str | None = None,
+    stop_flag: Sequence[bool] | None = None,
+) -> tuple[bool, str]:
+    """Poll ``<backend_url>/health`` without sending credentials until HTTP 200 or 401.
 
-    state_fd = ensure_private_dir_nofollow(state_home, label="XDG_STATE_HOME")
-    _close_fd(state_fd)
-    run_fd = ensure_private_dir_nofollow(run_dir, label="H_MESH_RUN_DIR")
-    _close_fd(run_fd)
+    Uses ``http.client`` directly (no proxy env vars, no redirect following, no
+    ``Authorization`` header). On real ``h-mesh`` API servers with ``API_TOKEN``,
+    unauthenticated ``GET /health`` returns ``401`` as soon as FastAPI/uvicorn is
+    listening; open/stub backends return ``200``. Both prove the HTTP door is up.
+    Returns ``(True, "")`` when ready, ``(False, "stopped")`` if interrupted by
+    ``stop_flag``, or ``(False, reason)`` on timeout.
+    """
+    if timeout <= 0.0:
+        return True, ""
+    parsed = urlsplit(backend_url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    if scheme not in ("http", "https") or not host:
+        return False, "backend URL is invalid"
+    port = parsed.port or (443 if scheme == "https" else 80)
+    host_display = f"[{host}]" if ":" in host else host
+    safe_url = f"{scheme}://{host_display}:{port}"
 
-    stop_flag = [False]
-    prev_sigterm = None
-    prev_sigint = None
+    ssl_ctx: ssl.SSLContext | None = None
+    if scheme == "https":
+        try:
+            ssl_ctx = build_context(ca_file)
+        except (TlsConfigError, OSError, ssl.SSLError) as exc:
+            return False, f"backend TLS context invalid ({type(exc).__name__})"
 
-    def _on_signal(_signum: int, _frame: object) -> None:
-        stop_flag[0] = True
+    deadline = time.monotonic() + timeout
+    last_error = "no response"
+    while True:
+        if stop_flag and stop_flag[0]:
+            return False, "stopped"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False, f"backend not ready at {safe_url} within {timeout:g}s ({last_error})"
+        req_timeout = min(attempt_timeout, max(0.05, remaining))
+        conn: http.client.HTTPConnection | None = None
+        try:
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(host, port, timeout=req_timeout, context=ssl_ctx)
+            else:
+                conn = http.client.HTTPConnection(host, port, timeout=req_timeout)
+            conn.request("GET", "/health", headers={"Connection": "close"})
+            resp = conn.getresponse()
+            status_code = resp.status
+            try:
+                resp.read(256)
+            except Exception:
+                pass
+            if status_code in (200, 401):
+                return True, ""
+            last_error = f"HTTP {status_code}"
+        except (OSError, http.client.HTTPException, ssl.SSLError, TimeoutError) as exc:
+            if isinstance(exc, OSError) and exc.strerror:
+                last_error = exc.strerror
+            else:
+                last_error = type(exc).__name__
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
-    if install_signals:
-        prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
-        prev_sigint = signal.signal(signal.SIGINT, _on_signal)
+        remaining_after = deadline - time.monotonic()
+        if remaining_after <= 0.0:
+            return False, f"backend not ready at {safe_url} within {timeout:g}s ({last_error})"
+        if _sleep_interruptible(min(poll_interval, remaining_after), stop_flag):
+            return False, "stopped"
 
+
+def scrub_secrets(text: str, secrets_to_redact: Sequence[str] = ()) -> str:
+    """Redact configured secrets, ``launch=`` tokens, and Bearer headers from log text."""
+    result = text
+    for secret in secrets_to_redact:
+        if not isinstance(secret, str) or not secret:
+            continue
+        result = result.replace(secret, "[REDACTED]")
+        encoded = quote(secret, safe="")
+        if encoded and encoded != secret:
+            result = result.replace(encoded, "[REDACTED]")
+    result = _LAUNCH_FRAGMENT_RE.sub(r"\1[REDACTED]", result)
+    result = _BEARER_HEADER_RE.sub(r"\1[REDACTED]", result)
+    return result
+
+
+def _sanitize_status_reason(
+    text: str, secrets_to_redact: Sequence[str] = (), *, max_chars: int = _MAX_STATUS_REASON_CHARS
+) -> str:
+    """Return a single-line, printable, secret-free status reason capped at ``max_chars``."""
+    scrubbed = scrub_secrets(text, secrets_to_redact)
+    lines = [line.strip() for line in scrubbed.replace("\r", "\n").split("\n") if line.strip()]
+    joined = " | ".join(lines)
+    cleaned_chars = []
+    for ch in joined:
+        code = ord(ch)
+        if code < 0x20 or (0x7F <= code <= 0x9F) or (0xD800 <= code <= 0xDFFF):
+            continue
+        if ch.isprintable():
+            cleaned_chars.append(ch)
+    compact = " ".join("".join(cleaned_chars).split())
+    if len(compact) > max_chars:
+        compact = compact[: max_chars - 3].rstrip() + "..."
+    return compact
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def write_status_file_atomic(
+    run_dir: Path,
+    *,
+    state: str,
+    reason: str = "",
+    secrets_to_redact: Sequence[str] = (),
+) -> Path:
+    """Atomically write secret-free ``<run_dir>/web-hui.status`` (mode ``0600``, ``O_NOFOLLOW``)."""
+    if state not in _STATUS_STATES:
+        raise WebHuiConfigError(f"invalid web_hui status state: {state!r}")
+    clean_reason = _sanitize_status_reason(reason, secrets_to_redact)
+    body = (
+        json.dumps(
+            {"state": state, "reason": clean_reason, "updated_at": _utc_now_iso()},
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+    if len(body) > _MAX_STATUS_BYTES:
+        body = (
+            json.dumps(
+                {"state": state, "reason": clean_reason[:120], "updated_at": _utc_now_iso()},
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+    dir_fd = ensure_private_dir_nofollow(run_dir, label="H_MESH_RUN_DIR")
+    tmp_name = f".{STATUS_FILENAME}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    file_fd = -1
+    created_tmp = False
+    try:
+        try:
+            existing_st = os.lstat(STATUS_FILENAME, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing_st = None
+        if existing_st is not None and stat.S_ISDIR(existing_st.st_mode):
+            raise WebHuiConfigError(f"{STATUS_FILENAME} target is a directory")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | _O_CLOEXEC
+        file_fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+        created_tmp = True
+        os.fchmod(file_fd, 0o600)
+        view = memoryview(body)
+        written = 0
+        while written < len(body):
+            n = os.write(file_fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(file_fd)
+        _close_fd(file_fd)
+        file_fd = -1
+        os.replace(tmp_name, STATUS_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created_tmp = False
+        return run_dir / STATUS_FILENAME
+    except OSError as exc:
+        raise WebHuiConfigError(
+            f"could not publish {STATUS_FILENAME} ({exc.strerror or type(exc).__name__})"
+        ) from None
+    finally:
+        if file_fd >= 0:
+            _close_fd(file_fd)
+        if created_tmp:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        _close_fd(dir_fd)
+
+
+def remove_status_file_safe(run_dir: Path) -> None:
+    """Safely remove caller-owned regular ``<run_dir>/web-hui.status`` via dir_fd."""
+    try:
+        dir_fd = _open_dir_nofollow_walk(run_dir, label="H_MESH_RUN_DIR")
+    except WebHuiConfigError:
+        return
+    try:
+        st = os.lstat(STATUS_FILENAME, dir_fd=dir_fd)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid():
+            os.unlink(STATUS_FILENAME, dir_fd=dir_fd)
+    except OSError:
+        pass
+    finally:
+        _close_fd(dir_fd)
+
+
+class _StderrTailBuffer:
+    """Daemon thread draining child stderr continuously into a bounded rolling tail."""
+
+    def __init__(self, stream: object, *, max_bytes: int = STDERR_TAIL_MAX_BYTES) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._raw_cap = max_bytes + 1024
+        self._lock = threading.Lock()
+        self._buf = bytearray()
+        self._thread = threading.Thread(target=self._run, name="web-hui-stderr-drain", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        fd = -1
+        try:
+            fd = self._stream.fileno()
+        except Exception:
+            return
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            with self._lock:
+                self._buf.extend(chunk)
+                if len(self._buf) > self._raw_cap:
+                    del self._buf[: len(self._buf) - self._raw_cap]
+
+    def join(self, timeout: float = 1.0) -> None:
+        self._thread.join(timeout=timeout)
+
+    def tail_text(self, secrets_to_redact: Sequence[str] = ()) -> str:
+        with self._lock:
+            raw = bytes(self._buf)
+        decoded = raw.decode("utf-8", errors="replace")
+        # Scrub before trimming to max_bytes so a secret straddling the tail boundary is fully redacted.
+        scrubbed = scrub_secrets(decoded, secrets_to_redact)
+        if len(scrubbed) > self._max_bytes:
+            scrubbed = scrubbed[-self._max_bytes:]
+        # Keep printable lines plus newlines/tabs for stderr logging.
+        safe_chars = []
+        for ch in scrubbed:
+            code = ord(ch)
+            if ch in ("\n", "\t") or (code >= 0x20 and not (0x7F <= code <= 0x9F) and not (0xD800 <= code <= 0xDFFF)):
+                safe_chars.append(ch)
+        return "".join(safe_chars).strip()
+
+
+def _safe_write_status(
+    run_dir: Path,
+    *,
+    state: str,
+    reason: str = "",
+    secrets_to_redact: Sequence[str] = (),
+) -> None:
+    try:
+        write_status_file_atomic(run_dir, state=state, reason=reason, secrets_to_redact=secrets_to_redact)
+    except WebHuiConfigError:
+        pass
+
+
+def _run_one_attempt(
+    child_env: dict[str, str],
+    launch_argv: list[str],
+    run_dir: Path,
+    *,
+    backend_wait_timeout: float,
+    ready_timeout: float,
+    stop_timeout: float,
+    link_ttl: float,
+    stop_flag: list[bool],
+) -> tuple[int, bool, float, str]:
+    """Run one backend-wait + spawn + supervise cycle.
+
+    Returns ``(returncode, reached_ready, uptime_seconds, reason)``.
+    ``returncode == 0`` indicates clean shutdown via ``stop_flag``.
+    """
+    secrets_to_redact = (child_env["BACKEND_TOKEN"], child_env["H_UI_WEB_LAUNCH_TOKEN"])
+    if backend_wait_timeout > 0.0:
+        _safe_write_status(run_dir, state="starting", reason="waiting for backend")
+        ok, wait_reason = wait_for_backend_ready(
+            child_env["BACKEND_URL"],
+            timeout=backend_wait_timeout,
+            stop_flag=stop_flag,
+        )
+        if not ok:
+            if stop_flag[0]:
+                return 0, False, 0.0, ""
+            print(f"error: {wait_reason}", file=sys.stderr)
+            _safe_write_status(
+                run_dir, state="degraded", reason=wait_reason, secrets_to_redact=secrets_to_redact
+            )
+            return 1, False, 0.0, wait_reason
+
+    if stop_flag[0]:
+        return 0, False, 0.0, ""
+
+    _safe_write_status(run_dir, state="starting", reason="launching web surface")
     proc: subprocess.Popen[bytes] | None = None
+    stderr_buf: _StderrTailBuffer | None = None
     link_id: tuple[int, int] | None = None
+    ready_at: float | None = None
     try:
         proc = subprocess.Popen(
             launch_argv,
             env=child_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=None,
+            stderr=subprocess.PIPE,
             close_fds=True,
         )
-        ready = _wait_for_ready_line(proc, timeout=ready_timeout, stop_flag=stop_flag)
+        stderr_buf = _StderrTailBuffer(proc.stderr)
+        ready, timed_out = _wait_for_ready_line(proc, timeout=ready_timeout, stop_flag=stop_flag)
         if not ready:
-            _terminate_child(proc, timeout=stop_timeout)
+            if not timed_out and proc.poll() is None and not stop_flag[0]:
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            early_rc = proc.poll()
+            if early_rc is None:
+                _terminate_child(proc, timeout=stop_timeout)
+            stderr_buf.join(timeout=1.0)
             if stop_flag[0]:
-                return 0
-            print(
-                "error: h_ui.surfaces.web failed to emit READY within startup window",
-                file=sys.stderr,
+                return 0, False, 0.0, ""
+            final_rc = early_rc if early_rc is not None else (proc.returncode if proc.returncode is not None else 1)
+            tail = stderr_buf.tail_text(secrets_to_redact)
+            if early_rc is not None:
+                headline = f"h_ui.surfaces.web exited with code {final_rc} before emitting READY"
+            else:
+                headline = f"h_ui.surfaces.web failed to emit READY within startup window (rc={final_rc})"
+            if tail:
+                print(f"error: {headline}:\n{tail}", file=sys.stderr)
+                status_reason = f"{headline}: {tail}"
+            else:
+                print(f"error: {headline}", file=sys.stderr)
+                status_reason = headline
+            _safe_write_status(
+                run_dir, state="degraded", reason=status_reason, secrets_to_redact=secrets_to_redact
             )
-            return 1
+            exit_rc = early_rc if (early_rc is not None and early_rc > 0) else 1
+            return exit_rc, False, 0.0, status_reason
 
         if stop_flag[0]:
             _terminate_child(proc, timeout=stop_timeout)
-            return 0
-        if proc.poll() is not None:
-            print(
-                "error: h_ui.surfaces.web exited immediately after emitting READY",
-                file=sys.stderr,
+            return 0, False, 0.0, ""
+        immediate_rc = proc.poll()
+        if immediate_rc is not None:
+            stderr_buf.join(timeout=1.0)
+            tail = stderr_buf.tail_text(secrets_to_redact)
+            headline = f"h_ui.surfaces.web exited immediately after emitting READY (code {immediate_rc})"
+            if tail:
+                print(f"error: {headline}:\n{tail}", file=sys.stderr)
+                status_reason = f"{headline}: {tail}"
+            else:
+                print(f"error: {headline}", file=sys.stderr)
+                status_reason = headline
+            _safe_write_status(
+                run_dir, state="degraded", reason=status_reason, secrets_to_redact=secrets_to_redact
             )
-            return proc.returncode if proc.returncode != 0 else 1
+            return (immediate_rc if immediate_rc != 0 else 1), True, 0.0, status_reason
 
         link = build_launch_link(child_env["H_UI_WEB_BIND"], child_env["H_UI_WEB_LAUNCH_TOKEN"])
         _link_path, link_id = write_link_file_atomic(run_dir, link)
-        link_deadline = time.monotonic() + link_ttl
+        ready_at = time.monotonic()
+        link_deadline = ready_at + link_ttl
+        _safe_write_status(run_dir, state="ready", reason="")
 
         # Keep draining child stdout (discarded, never logged) while waiting for exit or signal.
         # Automatically remove the one-time link file once its 120 s launch window elapses;
@@ -883,10 +1242,22 @@ def run_supervisor(
                 remove_owned_link_file(run_dir, link_id)
                 link_id = None
                 _terminate_child(proc, timeout=stop_timeout)
-                return 0
+                return 0, True, time.monotonic() - ready_at, ""
             rc = proc.poll()
             if rc is not None:
-                return rc if rc != 0 else 1
+                stderr_buf.join(timeout=1.0)
+                tail = stderr_buf.tail_text(secrets_to_redact)
+                headline = f"h_ui.surfaces.web exited with code {rc}"
+                if tail:
+                    print(f"error: {headline}:\n{tail}", file=sys.stderr)
+                    status_reason = f"{headline}: {tail}"
+                else:
+                    print(f"error: {headline}", file=sys.stderr)
+                    status_reason = headline
+                _safe_write_status(
+                    run_dir, state="degraded", reason=status_reason, secrets_to_redact=secrets_to_redact
+                )
+                return (rc if rc > 0 else 1), True, time.monotonic() - ready_at, status_reason
             if stdout_open and stdout_fd >= 0:
                 try:
                     readable, _, _ = select.select([stdout_fd], [], [], 0.2)
@@ -909,6 +1280,105 @@ def run_supervisor(
                     proc.stdout.close()
                 except OSError:
                     pass
+            if stderr_buf is not None:
+                stderr_buf.join(timeout=1.0)
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+
+
+def run_supervisor(
+    env: Mapping[str, str],
+    *,
+    pod: str,
+    tenant: str,
+    python_executable: str | None = None,
+    backend_wait_timeout: float | None = None,
+    ready_timeout: float = READY_TIMEOUT_SECONDS,
+    stop_timeout: float = CHILD_STOP_TIMEOUT_SECONDS,
+    link_ttl: float = LINK_TTL_SECONDS,
+    max_attempts: int | None = None,
+    backoff_schedule: Sequence[float] = DEFAULT_BACKOFF_SCHEDULE,
+    install_signals: bool = True,
+) -> int:
+    """Validate config, wait for backend HTTP readiness, spawn ``h_ui.surfaces.web``,
+    publish ``web-hui.link`` on ``READY\\n``, and supervise the child.
+
+    Transient failures (backend unreachable or child exit != 2) record ``degraded``
+    status in ``web-hui.status`` and retry with bounded backoff until ``SIGTERM``/
+    ``SIGINT`` (or ``max_attempts`` when set). Child exit ``2`` (permanent bad
+    config/auth/discovery) records ``degraded`` status and stops retrying immediately.
+    """
+    wait_seconds = (
+        parse_backend_wait_seconds(env.get("H_UI_BACKEND_WAIT_SECONDS"))
+        if backend_wait_timeout is None
+        else backend_wait_timeout
+    )
+    # Validate all static inputs once up front before touching directories or signals.
+    initial_child_env = build_web_hui_env(env, pod=pod, tenant=tenant)
+    launch_argv = build_web_hui_argv(env, python_executable=python_executable)
+    state_home = Path(initial_child_env["XDG_STATE_HOME"])
+    run_dir = resolve_run_dir(env, tenant)
+
+    state_fd = ensure_private_dir_nofollow(state_home, label="XDG_STATE_HOME")
+    _close_fd(state_fd)
+    run_fd = ensure_private_dir_nofollow(run_dir, label="H_MESH_RUN_DIR")
+    _close_fd(run_fd)
+
+    stop_flag = [False]
+    prev_sigterm = None
+    prev_sigint = None
+
+    def _on_signal(_signum: int, _frame: object) -> None:
+        stop_flag[0] = True
+
+    if install_signals:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+        prev_sigint = signal.signal(signal.SIGINT, _on_signal)
+
+    schedule = tuple(backoff_schedule) if backoff_schedule else DEFAULT_BACKOFF_SCHEDULE
+    attempt = 0
+    backoff_idx = 0
+    try:
+        while True:
+            attempt += 1
+            child_env = (
+                initial_child_env
+                if attempt == 1
+                else {**initial_child_env, "H_UI_WEB_LAUNCH_TOKEN": generate_launch_token()}
+            )
+            rc, reached_ready, uptime, _reason = _run_one_attempt(
+                child_env,
+                launch_argv,
+                run_dir,
+                backend_wait_timeout=wait_seconds,
+                ready_timeout=ready_timeout,
+                stop_timeout=stop_timeout,
+                link_ttl=link_ttl,
+                stop_flag=stop_flag,
+            )
+            if stop_flag[0] or rc == 0:
+                remove_status_file_safe(run_dir)
+                return 0
+            # Exit code 2 indicates permanent configuration/auth/discovery failure: never loop.
+            if rc == 2:
+                return 2
+            if max_attempts is not None and attempt >= max_attempts:
+                return rc
+            if reached_ready and uptime >= _BACKOFF_RESET_UPTIME_SECONDS:
+                backoff_idx = 0
+            delay = schedule[min(backoff_idx, len(schedule) - 1)]
+            backoff_idx += 1
+            print(
+                f"warning: web_hui transient failure (rc={rc}); retrying in {delay:g}s",
+                file=sys.stderr,
+            )
+            if _sleep_interruptible(delay, stop_flag):
+                remove_status_file_safe(run_dir)
+                return 0
+    finally:
         if install_signals:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
@@ -1024,10 +1494,19 @@ def _read_persisted_tenant_env_safe(tenant: str) -> tuple[dict[str, str], list[s
 
 
 def filter_optional_web_env(
-    env: Mapping[str, str], *, persisted: Mapping[str, str] | None = None
+    env: Mapping[str, str],
+    *,
+    persisted: Mapping[str, str] | None = None,
+    telegram_hui_active: bool | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Resolve and validate optional ``WEB_MODE`` / ``H_UI_WEB_*`` / ``H_UI_PATH`` keys
-    for preservation across a ``setup.sh`` tenant-env rewrite."""
+    for preservation across a ``setup.sh`` tenant-env rewrite.
+
+    When ``WEB_MODE=off`` is set, clears persisted ``WEB_MODE``, ``H_UI_WEB_BIND``,
+    ``H_UI_WEB_OFFICE_LEAD``, and ``WEB_BACKEND_URL``; leaves ``H_UI_PATH`` untouched
+    only when ``TELEGRAM_MODE=hui`` is active (``telegram_hui_active=True``) and
+    clears ``H_UI_PATH`` when neither ``WEB_MODE=hui`` nor ``TELEGRAM_MODE=hui`` is active.
+    """
     persisted_map = persisted or {}
     kept: dict[str, str] = {}
     warnings: list[str] = []
@@ -1043,6 +1522,7 @@ def filter_optional_web_env(
 
     raw_mode = _pick("WEB_MODE")
     web_enabled = False
+    web_explicit_off = False
     if raw_mode is not None:
         if not isinstance(raw_mode, str) or _has_control_or_newline(raw_mode):
             warnings.append("warning: dropping invalid WEB_MODE (must be 'hui' or 'off')")
@@ -1052,20 +1532,27 @@ def filter_optional_web_env(
                 kept["WEB_MODE"] = "hui"
                 web_enabled = True
             elif norm == "off":
-                # Explicit off disables WEB_MODE without persisting WEB_MODE=hui.
-                pass
+                # Explicit off disables WEB_MODE and clears web-specific persisted keys.
+                web_explicit_off = True
             else:
                 warnings.append("warning: dropping invalid WEB_MODE (must be 'hui' or 'off')")
 
-    raw_h_ui_path = _pick("H_UI_PATH")
-    if raw_h_ui_path is not None:
-        try:
-            valid_path = validate_h_ui_path(raw_h_ui_path, require_web_module=web_enabled)
-        except WebHuiConfigError as exc:
-            warnings.append(f"warning: dropping invalid H_UI_PATH: {exc}")
-        else:
-            if valid_path is not None:
-                kept["H_UI_PATH"] = valid_path
+    if telegram_hui_active is None:
+        raw_tg_mode = _pick("TELEGRAM_MODE")
+        tg_active = isinstance(raw_tg_mode, str) and raw_tg_mode.strip().lower() == "hui"
+    else:
+        tg_active = bool(telegram_hui_active)
+
+    if not (web_explicit_off and not tg_active):
+        raw_h_ui_path = _pick("H_UI_PATH")
+        if raw_h_ui_path is not None:
+            try:
+                valid_path = validate_h_ui_path(raw_h_ui_path, require_web_module=web_enabled)
+            except WebHuiConfigError as exc:
+                warnings.append(f"warning: dropping invalid H_UI_PATH: {exc}")
+            else:
+                if valid_path is not None:
+                    kept["H_UI_PATH"] = valid_path
 
     if web_enabled:
         raw_bind = _pick("H_UI_WEB_BIND")
@@ -1086,6 +1573,21 @@ def filter_optional_web_env(
             else:
                 if valid_lead is not None:
                     kept["H_UI_WEB_OFFICE_LEAD"] = valid_lead
+
+        raw_web_backend = _pick("WEB_BACKEND_URL")
+        if raw_web_backend is not None:
+            try:
+                valid_backend = validate_loopback_backend_url(raw_web_backend)
+                bind_check = kept.get("H_UI_WEB_BIND")
+                _, _, web_port = validate_web_bind(bind_check)
+                if urlsplit(valid_backend).port == web_port:
+                    raise WebHuiConfigError(
+                        f"WEB_BACKEND_URL port ({web_port}) must differ from H_UI_WEB_BIND port ({web_port})"
+                    )
+            except WebHuiConfigError as exc:
+                warnings.append(f"warning: dropping invalid WEB_BACKEND_URL: {exc}")
+            else:
+                kept["WEB_BACKEND_URL"] = valid_backend
 
     raw_internal_port = _pick("API_INTERNAL_HTTP_PORT")
     if raw_internal_port is not None:
@@ -1110,20 +1612,35 @@ def filter_optional_web_env(
 
 
 def filter_optional_web_env_for_tenant(
-    tenant: str, *, environ: Mapping[str, str] | None = None
+    tenant: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    telegram_hui_active: bool | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     source = os.environ if environ is None else environ
     persisted, read_warnings = _read_persisted_tenant_env_safe(tenant)
-    kept, val_warnings = filter_optional_web_env(source, persisted=persisted)
+    kept, val_warnings = filter_optional_web_env(
+        source, persisted=persisted, telegram_hui_active=telegram_hui_active
+    )
     return kept, read_warnings + val_warnings
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = [] if argv is None else list(argv)
     if args:
-        if len(args) == 3 and args[0] == "--filter-optional-env" and args[1] == "--tenant":
+        if (
+            len(args) in (3, 4)
+            and args[0] == "--filter-optional-env"
+            and args[1] == "--tenant"
+            and (len(args) == 3 or args[3] in ("--telegram-hui", "--no-telegram-hui"))
+        ):
+            tg_flag: bool | None = None
+            if len(args) == 4:
+                tg_flag = args[3] == "--telegram-hui"
             try:
-                kept, warnings = filter_optional_web_env_for_tenant(args[2], environ=os.environ)
+                kept, warnings = filter_optional_web_env_for_tenant(
+                    args[2], environ=os.environ, telegram_hui_active=tg_flag
+                )
             except WebHuiConfigError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 raise SystemExit(2) from None
@@ -1134,7 +1651,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                     print(f"{key}={kept[key]}")
             return
         print(
-            "error: usage: python -m services.web_hui [--filter-optional-env --tenant <tenant>]",
+            "error: usage: python -m services.web_hui "
+            "[--filter-optional-env --tenant <tenant> [--telegram-hui|--no-telegram-hui]]",
             file=sys.stderr,
         )
         raise SystemExit(2)
@@ -1144,13 +1662,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         rc = run_supervisor(os.environ, pod=pod, tenant=tenant)
     except WebHuiConfigError as exc:
+        try:
+            run_dir = resolve_run_dir(os.environ, tenant)
+            _safe_write_status(run_dir, state="degraded", reason=str(exc))
+        except WebHuiConfigError:
+            pass
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None
     except OSError as exc:
-        print(
-            f"error: could not start h_ui.surfaces.web ({exc.strerror or type(exc).__name__})",
-            file=sys.stderr,
-        )
+        reason = f"could not start h_ui.surfaces.web ({exc.strerror or type(exc).__name__})"
+        try:
+            run_dir = resolve_run_dir(os.environ, tenant)
+            _safe_write_status(run_dir, state="degraded", reason=reason)
+        except WebHuiConfigError:
+            pass
+        print(f"error: {reason}", file=sys.stderr)
         raise SystemExit(2) from None
     if rc != 0:
         raise SystemExit(rc)

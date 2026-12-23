@@ -31,6 +31,7 @@ from services import daemons as daemon_svc
 from services.web_hui import (
     LINK_FILENAME,
     LINK_TTL_SECONDS,
+    STATUS_FILENAME,
     TARGET_MODULE,
     WebHuiConfigError,
     resolve_run_dir,
@@ -41,6 +42,8 @@ _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_DIR_WALK = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | _O_CLOEXEC
 _O_REG_OPEN = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | _O_CLOEXEC
 _MAX_LINK_BYTES = 1024
+_MAX_STATUS_BYTES = 2048
+_VALID_STATUS_STATES = frozenset({"starting", "ready", "degraded"})
 _MAX_FUTURE_MTIME_SKEW_SECONDS = 5.0
 REISSUE_WAIT_SECONDS = 30.0
 REISSUE_POLL_SECONDS = 0.1
@@ -265,8 +268,65 @@ def _emit_link(link: str, bind: str, *, as_json: bool) -> None:
     print(link)
 
 
-def _unlink_stale_link_safe(run_dir: Path) -> None:
-    """Safely remove an existing caller-owned regular ``web-hui.link`` via no-follow walk."""
+def read_status_file_safe(run_dir: Path) -> dict[str, str] | None:
+    """Safely read secret-free ``<run_dir>/web-hui.status`` via no-follow walk.
+
+    Verifies symlink-free directories, caller-owned regular file with mode 0600,
+    bounded size, and valid JSON schema. Returns ``None`` on any absent, unsafe,
+    or malformed status file (fail-closed, never raises).
+    """
+    if not run_dir.is_absolute() or ".." in str(run_dir).split("/") or ".." in run_dir.parts:
+        return None
+    parts = run_dir.parts
+    euid = os.geteuid()
+    cur_fd = -1
+    leaf_fd = -1
+    try:
+        cur_fd = os.open("/", _O_DIR_WALK)
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            return None
+        for part in parts[1:]:
+            if part in ("", "."):
+                continue
+            next_fd = os.open(part, _O_DIR_WALK, dir_fd=cur_fd)
+            _close_fd(cur_fd)
+            cur_fd = next_fd
+            if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                return None
+        dir_st = os.fstat(cur_fd)
+        if dir_st.st_uid != euid:
+            return None
+        leaf_fd = os.open(STATUS_FILENAME, _O_REG_OPEN, dir_fd=cur_fd)
+        st = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != euid or (st.st_mode & 0o077):
+            return None
+        if st.st_size > _MAX_STATUS_BYTES:
+            return None
+        raw_bytes = os.read(leaf_fd, _MAX_STATUS_BYTES + 1)
+        if len(raw_bytes) > _MAX_STATUS_BYTES:
+            return None
+        data = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        state = data.get("state")
+        reason = data.get("reason", "")
+        updated_at = data.get("updated_at", "")
+        if state not in _VALID_STATUS_STATES or not isinstance(reason, str) or not isinstance(updated_at, str):
+            return None
+        if _has_control(reason) or not _valid_utf8(reason) or _has_control(updated_at) or not _valid_utf8(updated_at):
+            return None
+        return {"state": state, "reason": reason[:240], "updated_at": updated_at[:64]}
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    finally:
+        if leaf_fd >= 0:
+            _close_fd(leaf_fd)
+        if cur_fd >= 0:
+            _close_fd(cur_fd)
+
+
+def _unlink_stale_file_safe(run_dir: Path, filename: str) -> None:
+    """Safely remove an existing caller-owned regular file under ``run_dir`` via no-follow walk."""
     if not run_dir.is_absolute() or ".." in str(run_dir).split("/") or ".." in run_dir.parts:
         return
     euid = os.geteuid()
@@ -282,9 +342,9 @@ def _unlink_stale_link_safe(run_dir: Path) -> None:
         dir_st = os.fstat(cur_fd)
         if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != euid:
             return
-        st = os.lstat(LINK_FILENAME, dir_fd=cur_fd)
+        st = os.lstat(filename, dir_fd=cur_fd)
         if stat.S_ISREG(st.st_mode) and st.st_uid == euid:
-            os.unlink(LINK_FILENAME, dir_fd=cur_fd)
+            os.unlink(filename, dir_fd=cur_fd)
     except OSError:
         pass
     finally:
@@ -292,14 +352,38 @@ def _unlink_stale_link_safe(run_dir: Path) -> None:
             _close_fd(cur_fd)
 
 
+def _unlink_stale_link_safe(run_dir: Path) -> None:
+    """Safely remove an existing caller-owned regular ``web-hui.link`` via no-follow walk."""
+    _unlink_stale_file_safe(run_dir, LINK_FILENAME)
+
+
+def _format_degraded_or_starting_status(run_dir: Path, *, pid_state: str) -> str | None:
+    status_info = read_status_file_safe(run_dir)
+    if status_info is None:
+        return None
+    state = status_info["state"]
+    reason = status_info["reason"]
+    if state == "degraded":
+        detail = reason or "web_hui degraded"
+        return f"error: web surface not running: {detail}"
+    if state == "starting" and pid_state == "running":
+        detail = reason or "initializing"
+        return f"error: web surface not running: starting ({detail})"
+    return None
+
+
 def _handle_link(run_dir: Path, *, as_json: bool) -> int:
     pid_state = _check_web_hui_pid_state(run_dir)
     if pid_state == "stale":
-        print(
-            "error: web_hui is not running (stale pidfile); "
-            "enable WEB_MODE=hui and run 'h-mesh start' or 'h-mesh web --reissue'",
-            file=sys.stderr,
-        )
+        status_msg = _format_degraded_or_starting_status(run_dir, pid_state=pid_state)
+        if status_msg is not None:
+            print(status_msg, file=sys.stderr)
+        else:
+            print(
+                "error: web_hui is not running (stale pidfile); "
+                "enable WEB_MODE=hui and run 'h-mesh start' or 'h-mesh web --reissue'",
+                file=sys.stderr,
+            )
         return 1
     if pid_state == "unverified":
         print(
@@ -310,7 +394,10 @@ def _handle_link(run_dir: Path, *, as_json: bool) -> int:
     try:
         link, bind, _token = read_link_file_safe(run_dir)
     except FileNotFoundError:
-        if pid_state == "running":
+        status_msg = _format_degraded_or_starting_status(run_dir, pid_state=pid_state)
+        if status_msg is not None:
+            print(status_msg, file=sys.stderr)
+        elif pid_state == "running":
             print(
                 f"error: web_hui is running but {run_dir / LINK_FILENAME} is absent "
                 "(either still starting or its 120 s one-time launch link has expired; "
@@ -436,8 +523,9 @@ def _handle_reissue(
         print(f"error: {err}", file=sys.stderr)
         return 1
 
-    # Remove any leftover link file while web_hui is stopped so polling waits for the fresh launch.
+    # Remove any leftover link/status files while web_hui is stopped so polling waits for the fresh launch.
     _unlink_stale_link_safe(run_dir)
+    _unlink_stale_file_safe(run_dir, STATUS_FILENAME)
 
     try:
         pids = daemon_svc.start_daemons(
@@ -452,6 +540,16 @@ def _handle_reissue(
         return 1
 
     new_pid = pids.get("web_hui")
+    if new_pid is None:
+        status_msg = _format_degraded_or_starting_status(run_dir, pid_state="absent")
+        if status_msg is not None:
+            print(status_msg, file=sys.stderr)
+        else:
+            print(
+                f"error: web_hui failed to start; check {run_dir / 'web_hui.log'}",
+                file=sys.stderr,
+            )
+        return 1
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
         try:
@@ -465,20 +563,28 @@ def _handle_reissue(
             if prior_token is None or token != prior_token:
                 _emit_link(link, bind, as_json=as_json)
                 return 0
-        if new_pid is not None and not daemon_svc.pid_alive(new_pid):
-            print(
-                f"error: web_hui exited before publishing a fresh {LINK_FILENAME}; "
-                f"check {run_dir / 'web_hui.log'}",
-                file=sys.stderr,
-            )
+        if not daemon_svc.pid_alive(new_pid):
+            status_msg = _format_degraded_or_starting_status(run_dir, pid_state="absent")
+            if status_msg is not None:
+                print(status_msg, file=sys.stderr)
+            else:
+                print(
+                    f"error: web_hui exited before publishing a fresh {LINK_FILENAME}; "
+                    f"check {run_dir / 'web_hui.log'}",
+                    file=sys.stderr,
+                )
             return 1
         time.sleep(min(REISSUE_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
 
-    print(
-        f"error: timed out waiting for web_hui to publish a fresh {LINK_FILENAME}; "
-        f"check {run_dir / 'web_hui.log'}",
-        file=sys.stderr,
-    )
+    status_msg = _format_degraded_or_starting_status(run_dir, pid_state="running")
+    if status_msg is not None:
+        print(status_msg, file=sys.stderr)
+    else:
+        print(
+            f"error: timed out waiting for web_hui to publish a fresh {LINK_FILENAME}; "
+            f"check {run_dir / 'web_hui.log'}",
+            file=sys.stderr,
+        )
     return 1
 
 

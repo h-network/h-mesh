@@ -160,11 +160,16 @@ itself at import from the same variable.
 
 ## `WEB_MODE=hui` (`web_hui` launcher & `h-mesh web`)
 
-- **Enablement (`services.daemons`):** setting `WEB_MODE=hui` alongside
+- **Enablement & non-fatal startup (`services.daemons`):** setting `WEB_MODE=hui` alongside
   `API_TOKEN` (or `H_MESH_API_TOKEN`) enables `web_hui` (and `api`) in
   `enabled_daemon_modules()`. `WEB_MODE=off` or unset leaves `web_hui` disabled
   (and `stop_disabled_daemons()` stops any previously running instance); any
-  other non-empty `WEB_MODE` fails closed with `DaemonError`.
+  other non-empty `WEB_MODE` fails closed with `DaemonError`. Optional UI
+  surfaces (`OPTIONAL_UI_DAEMONS`: `web_hui`, `telegram_hui`, `telegram_bot`,
+  `telegram_headless`) are non-fatal during `start_daemons()`: if one fails to
+  start, `daemons.py` logs a `degraded:` warning and keeps all core office
+  daemons (`switch`, `api`, `tmux_reconciler`, `watchdog`, etc.) running instead
+  of tearing down the office.
 - **Isolated child environment (`services.web_hui`):** validates daemon
   identity (`require_daemon_identity`), constructs a narrow allowlisted env
   (never passing `REDIS_URL`, provider secrets, Telegram tokens, or arbitrary
@@ -192,25 +197,38 @@ itself at import from the same variable.
   - Optional `H_UI_WEB_OFFICE_LEAD`: fallback only, validated
     `^[a-z0-9][a-z0-9-]{0,62}$` not all digits; omitted when unset.
   - Minimal `PATH`, `HOME`, `LANG` passthrough.
-- **Readiness handshake, 120 s launch-link lifetime & restart semantics:** the
-  supervisor spawns the child with `stdin=DEVNULL` and waits up to 30 s for
-  exact `READY\n` on stdout (terminating the child and exiting non-zero on
-  early exit, non-`READY` output, or timeout; child exit `2` exits `2` cleanly
-  without respawning, child exit `1` exits `1` cleanly without auto-changing
-  ports). Strictly after `READY\n`, it atomically publishes
+- **Backend readiness wait, handshake, scrubbed failure logs & backoff:** before
+  spawning `h_ui.surfaces.web` (and before `os.execve` in `telegram_hui.py`),
+  the launcher polls `<BACKEND_URL>/health` every `0.25 s` up to
+  `H_UI_BACKEND_WAIT_SECONDS` (default `30 s`, `0` disables the wait; honors
+  `BACKEND_CA_FILE` on HTTPS in `telegram_hui`, never sends auth tokens on the
+  probe, and exits cleanly on `SIGTERM`/`SIGINT`). The `web_hui` supervisor then
+  spawns the child with `stdin=DEVNULL`, drains `stderr` continuously into a
+  bounded 2 KiB ring buffer, and waits up to 30 s for exact `READY\n` on stdout.
+  On early exit, non-`READY` output, timeout, or post-`READY` crash, it logs the
+  exact exit code and secret-scrubbed stderr tail (redacting `BACKEND_TOKEN`,
+  `H_UI_WEB_LAUNCH_TOKEN`, `launch=` fragments, and Bearer headers) and writes a
+  secret-free `0600` status file `<run_dir>/web-hui.status` (`{"state":
+  "starting"|"ready"|"degraded", "reason": ..., "updated_at": ...}`). Transient
+  failures (backend unreachable or child exit != `2`) record `"degraded"` status
+  and retry with bounded backoff (`2s -> 4s -> 8s -> 16s -> 30s`, capped,
+  respecting `SIGTERM`/`SIGINT` immediately); child exit `2` (permanent bad
+  config/auth/discovery) records `"degraded"` status and stops retrying cleanly.
+  Strictly after `READY\n`, the supervisor atomically publishes
   `http://<bind>/#launch=<launch_token>` to `<run_dir>/web-hui.link` (mode
   `0600`, temp file + `O_NOFOLLOW` + `os.replace` inside a caller-owned `0700`
-  run dir; never written to logs). The launch token is single-use and valid for
-  **120 s** after `READY\n`: the supervisor removes `web-hui.link`
-  automatically after 120 s, and `h-mesh web --link` also checks file `mtime`
-  so it never hands out a dead >120 s link. The running `web_hui` gateway
-  continues serving open browser sessions indefinitely even after the 120 s
-  link expires; running `h-mesh web --reissue` (or restarting `web_hui`)
-  SIGTERMs the gateway and starts a fresh process with a new 120 s launch link,
-  which ends existing browser sessions. On `SIGTERM`/`SIGINT` or child exit,
-  the supervisor removes only its owned link file (verified by `(st_dev,
-  st_ino)`), forwards `SIGTERM` (escalating to `SIGKILL` after 10 s), and reaps
-  cleanly.
+  run dir; never written to logs) and sets `web-hui.status` to `"ready"`. The
+  launch token is single-use and valid for **120 s** after `READY\n`: the
+  supervisor removes `web-hui.link` automatically after 120 s, and `h-mesh web
+  --link` also checks file `mtime` so it never hands out a dead >120 s link
+  (and reads `web-hui.status` safely when `web-hui.link` is absent to report
+  `web surface not running: <reason>`). The running `web_hui` gateway continues
+  serving open browser sessions indefinitely even after the 120 s link expires;
+  running `h-mesh web --reissue` (or restarting `web_hui`) SIGTERMs the gateway
+  and starts a fresh process with a new 120 s launch link, which ends existing
+  browser sessions. On `SIGTERM`/`SIGINT`, the supervisor removes its owned link
+  file (verified by `(st_dev, st_ino)`) and `web-hui.status`, forwards `SIGTERM`
+  (escalating to `SIGKILL` after 10 s), and reaps cleanly.
 - **Dual TLS + loopback HTTP API listener (`API_INTERNAL_HTTP_PORT`):** when
   an office serves public HTTPS/TLS (for QR device pairing and native clients),
   set `API_INTERNAL_HTTP_PORT=<port>` (`1-65535`, distinct from `API_PORT` and
@@ -232,9 +250,15 @@ itself at import from the same variable.
     restarts `web_hui` via `services.daemons` (ending existing browser
     sessions), waits for a fresh 120 s link with a distinct token, and prints
     it under the same TTY/`--json` guard.
-- **Preservation across `setup.sh` reruns:** `setup.sh` preserves validated
-  `WEB_MODE`, `H_UI_WEB_BIND`, `H_UI_PATH`, `H_UI_WEB_OFFICE_LEAD`, and
-  `API_INTERNAL_HTTP_PORT` across tenant-env rewrites via `python -m
-  services.web_hui --filter-optional-env --tenant <tenant>` (dropping invalid
-  values with a warning). For mounting a local `h-ui` checkout into a container
-  via `H_UI_PATH`, see [`docs/container.md`](../../docs/container.md).
+- **Preservation across `setup.sh` reruns & explicit `WEB_MODE=off`:** `setup.sh`
+  preserves validated `WEB_MODE`, `H_UI_WEB_BIND`, `H_UI_PATH`,
+  `H_UI_WEB_OFFICE_LEAD`, `WEB_BACKEND_URL`, and `API_INTERNAL_HTTP_PORT` across
+  tenant-env rewrites via `python -m services.web_hui --filter-optional-env
+  --tenant <tenant>` (dropping invalid values with a warning). Passing
+  `WEB_MODE=off` explicitly clears persisted `WEB_MODE`, `H_UI_WEB_BIND`,
+  `H_UI_WEB_OFFICE_LEAD`, and `WEB_BACKEND_URL` from the tenant env file
+  (leaving `H_UI_PATH` untouched when `TELEGRAM_MODE=hui` is active, and
+  clearing `H_UI_PATH` when neither `WEB_MODE=hui` nor `TELEGRAM_MODE=hui` is
+  active) and unsets them before daemons start. For mounting a local `h-ui`
+  checkout into a container via `H_UI_PATH`, see
+  [`docs/container.md`](../../docs/container.md).

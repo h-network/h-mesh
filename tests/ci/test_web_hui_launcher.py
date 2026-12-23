@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import http.server
 import io
 import json
 import os
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -297,6 +300,7 @@ class WebHuiSupervisorLifecycleTests(unittest.TestCase):
             "API_PORT": "8080",
             "H_UI_WEB_BIND": "127.0.0.1:8787",
             "H_UI_PATH": str(checkout),
+            "H_UI_BACKEND_WAIT_SECONDS": "0",
             "REDIS_URL": "redis://:never-leak@127.0.0.1:6379/0",
         }
         if extra_env:
@@ -357,11 +361,16 @@ class WebHuiSupervisorLifecycleTests(unittest.TestCase):
             tmp = Path(tmp_str)
             bad_checkout = _make_fake_hui_checkout(
                 tmp,
-                script_body="import sys; sys.stdout.write('NOT_READY\\n'); sys.stdout.flush()\n",
+                script_body="import sys; sys.stdout.write('NOT_READY\\n'); sys.stdout.flush(); sys.exit(2)\n",
             )
             proc = self._spawn_supervisor(tmp, bad_checkout)
-            out, err = proc.communicate(timeout=10)
-            self.assertNotEqual(proc.returncode, 0)
+            try:
+                out, err = proc.communicate(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            self.assertEqual(proc.returncode, 2)
             self.assertIn("READY", err)
             self.assertFalse((tmp / "run" / web_hui.LINK_FILENAME).exists())
 
@@ -382,7 +391,14 @@ class WebHuiSupervisorLifecycleTests(unittest.TestCase):
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 rc = web_hui.run_supervisor(
-                    env, pod="lab", tenant="ops", ready_timeout=0.3, stop_timeout=2.0, install_signals=False
+                    env,
+                    pod="lab",
+                    tenant="ops",
+                    backend_wait_timeout=0.0,
+                    ready_timeout=0.3,
+                    stop_timeout=2.0,
+                    max_attempts=1,
+                    install_signals=False,
                 )
             self.assertEqual(rc, 1)
             self.assertIn("READY", stderr.getvalue())
@@ -408,7 +424,15 @@ class WebHuiSupervisorLifecycleTests(unittest.TestCase):
                 "API_TOKEN": "operator-secret-token",
                 "H_UI_PATH": str(crash_checkout),
             }
-            rc = web_hui.run_supervisor(env, pod="lab", tenant="ops", ready_timeout=5.0, install_signals=False)
+            rc = web_hui.run_supervisor(
+                env,
+                pod="lab",
+                tenant="ops",
+                backend_wait_timeout=0.0,
+                ready_timeout=5.0,
+                max_attempts=1,
+                install_signals=False,
+            )
             self.assertEqual(rc, 7)
             self.assertFalse((tmp / "run" / web_hui.LINK_FILENAME).exists())
 
@@ -421,7 +445,7 @@ class WebHuiSupervisorLifecycleTests(unittest.TestCase):
             self.assertTrue(link_path.exists())
             self.assertEqual(web_cli.read_link_file_safe(tmp / "run")[2], tok_b)
 
-            # Child exit code 2 (bad config/auth) and 1 (fatal) propagate cleanly without respawning.
+            # Child exit code 2 (bad config/auth) and 1 (fatal) propagate cleanly in single-shot check.
             for expected_rc in (2, 1):
                 exit_checkout = _make_fake_hui_checkout(
                     tmp / f"exit-{expected_rc}",
@@ -431,7 +455,9 @@ class WebHuiSupervisorLifecycleTests(unittest.TestCase):
                     dict(env, H_UI_PATH=str(exit_checkout)),
                     pod="lab",
                     tenant="ops",
+                    backend_wait_timeout=0.0,
                     ready_timeout=5.0,
+                    max_attempts=1,
                     install_signals=False,
                 )
                 self.assertEqual(rc_exit, expected_rc)
@@ -451,12 +477,285 @@ class WebHuiSupervisorLifecycleTests(unittest.TestCase):
                 dict(env, H_MESH_RUN_DIR=str(ttl_run), H_UI_PATH=str(ttl_checkout)),
                 pod="lab",
                 tenant="ops",
+                backend_wait_timeout=0.0,
                 ready_timeout=5.0,
                 link_ttl=0.15,
+                max_attempts=1,
                 install_signals=False,
             )
             self.assertEqual(rc_ttl, 3)
             self.assertFalse((ttl_run / web_hui.LINK_FILENAME).exists())
+
+    def test_backend_readiness_wait_polls_until_health_up_in_web_and_telegram_hui(self):
+        # Validate H_UI_BACKEND_WAIT_SECONDS parser bounds.
+        self.assertEqual(web_hui.parse_backend_wait_seconds(None), web_hui.DEFAULT_BACKEND_WAIT_SECONDS)
+        self.assertEqual(web_hui.parse_backend_wait_seconds("0"), 0.0)
+        self.assertEqual(web_hui.parse_backend_wait_seconds("15.5"), 15.5)
+        for bad_wait in ("-1", "301", "nan", "inf", "abc", " 5 ", "5\n"):
+            with self.assertRaises(web_hui.WebHuiConfigError, msg=bad_wait):
+                web_hui.parse_backend_wait_seconds(bad_wait)
+
+        # Pick an unbound ephemeral port (starts with ECONNREFUSED).
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+
+        seen_auth_headers: list[str | None] = []
+        status_to_return = [401]
+        server_holder: list[http.server.ThreadingHTTPServer] = []
+
+        class _HealthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_auth_headers.append(self.headers.get("Authorization"))
+                code = status_to_return[0]
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}' if code == 200 else b'{"detail":"unauthorized"}')
+
+            def log_message(self, _fmt, *_args):
+                pass
+
+        def _start_delayed_server():
+            time.sleep(0.35)
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _HealthHandler)
+            server_holder.append(srv)
+            srv.serve_forever(poll_interval=0.05)
+
+        srv_thread = threading.Thread(target=_start_delayed_server, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp_str:
+                tmp = Path(tmp_str)
+                checkout = _make_fake_hui_checkout(tmp)
+                proc = self._spawn_supervisor(
+                    tmp,
+                    checkout,
+                    extra_env={
+                        "API_PORT": str(port),
+                        "H_UI_BACKEND_WAIT_SECONDS": "5",
+                        "H_UI_WEB_BIND": f"127.0.0.1:{port + 1 if port < 65000 else port - 1}",
+                    },
+                )
+                link_path = tmp / "run" / web_hui.LINK_FILENAME
+                try:
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline and not link_path.exists():
+                        if proc.poll() is not None:
+                            out, err = proc.communicate(timeout=2)
+                            self.fail(f"web_hui exited while waiting for backend ({proc.returncode}): {out} {err}")
+                        time.sleep(0.05)
+                    self.assertTrue(link_path.exists())
+                    status_info = web_cli.read_status_file_safe(tmp / "run")
+                    self.assertIsNotNone(status_info)
+                    self.assertEqual(status_info["state"], "ready")
+                    proc.send_signal(signal.SIGTERM)
+                    _out, err = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, 0, err)
+                    self.assertFalse((tmp / "run" / web_hui.STATUS_FILENAME).exists())
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+                # Also verify telegram_hui waits for /health (200 or 401) before execve.
+                status_to_return[0] = 200
+                tg_dir = checkout / "h_ui" / "surfaces" / "telegram_office"
+                tg_dir.mkdir(parents=True, exist_ok=True)
+                (tg_dir / "__init__.py").write_text("", encoding="utf-8")
+                marker = tmp / "tg-ran.txt"
+                (tg_dir / "__main__.py").write_text(
+                    f"from pathlib import Path\nPath({str(marker)!r}).write_text('ok', encoding='utf-8')\n",
+                    encoding="utf-8",
+                )
+                tg_res = subprocess.run(
+                    [sys.executable, "-u", "-m", "services.telegram_hui"],
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "HOME": str(tmp),
+                        "PYTHONPATH": str(H_APP),
+                        "POD": "lab",
+                        "TENANT": "ops",
+                        "H_MESH_STATE_DIR": str(tmp / "state"),
+                        "H_UI_PATH": str(checkout),
+                        "API_URL": f"http://127.0.0.1:{port}",
+                        "API_TOKEN": "tg-wait-secret",
+                        "TELEGRAM_BOT_TOKEN": "123456:TG_WAIT_BOT_TOKEN",
+                        "TELEGRAM_CHAT_ID": "999111",
+                        "H_UI_BACKEND_WAIT_SECONDS": "5",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(tg_res.returncode, 0, tg_res.stderr)
+                self.assertTrue(marker.exists())
+                # Readiness probes never sent Authorization headers.
+                self.assertTrue(seen_auth_headers)
+                self.assertTrue(all(h is None for h in seen_auth_headers))
+
+                # 503 is NOT considered ready -> times out cleanly.
+                status_to_return[0] = 503
+                ok_503, reason_503 = web_hui.wait_for_backend_ready(
+                    f"http://127.0.0.1:{port}", timeout=0.35, poll_interval=0.05
+                )
+                self.assertFalse(ok_503)
+                self.assertIn("backend not ready at", reason_503)
+                self.assertIn("HTTP 503", reason_503)
+        finally:
+            if server_holder:
+                server_holder[0].shutdown()
+                server_holder[0].server_close()
+
+        # SIGTERM during backend wait exits 0 promptly without leaking secrets.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as dead_probe:
+            dead_probe.bind(("127.0.0.1", 0))
+            dead_port = dead_probe.getsockname()[1]
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            checkout = _make_fake_hui_checkout(tmp)
+            proc = self._spawn_supervisor(
+                tmp,
+                checkout,
+                extra_env={
+                    "API_PORT": str(dead_port),
+                    "H_UI_BACKEND_WAIT_SECONDS": "30",
+                    "H_UI_WEB_BIND": f"127.0.0.1:{dead_port + 1 if dead_port < 65000 else dead_port - 1}",
+                },
+            )
+            try:
+                time.sleep(0.25)
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertNotIn("operator-secret-token", out + err)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    def test_scrubbed_stderr_tail_exit_code_status_file_and_backoff_vs_exit2(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            attempts_file = tmp / "exit2-attempts.txt"
+            secret_tok = "tok-super-secret-998877"
+            exit2_checkout = _make_fake_hui_checkout(
+                tmp / "exit2-hui",
+                script_body=(
+                    "import os, sys\n"
+                    f"with open({str(attempts_file)!r}, 'a', encoding='utf-8') as fh: fh.write('1\\n')\n"
+                    "sys.stderr.write('X' * 3000 + '\\n')\n"
+                    "sys.stderr.write('auth fail token=' + os.environ['BACKEND_TOKEN'] + '\\n')\n"
+                    "sys.stderr.write('launch=http://127.0.0.1:8787/#launch=' + os.environ['H_UI_WEB_LAUNCH_TOKEN'] + '\\n')\n"
+                    "sys.stderr.write('Authorization: Bearer extra-bearer-secret\\n')\n"
+                    "sys.stderr.write('root cause: discovery rejected\\n')\n"
+                    "sys.stderr.flush()\n"
+                    "sys.exit(2)\n"
+                ),
+            )
+            run_dir = tmp / "run-exit2"
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(tmp),
+                "H_MESH_RUN_DIR": str(run_dir),
+                "H_MESH_STATE_DIR": str(tmp / "state"),
+                "API_TOKEN": secret_tok,
+                "H_UI_PATH": str(exit2_checkout),
+            }
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc = web_hui.run_supervisor(
+                    env,
+                    pod="lab",
+                    tenant="ops",
+                    backend_wait_timeout=0.0,
+                    ready_timeout=5.0,
+                    max_attempts=5,
+                    backoff_schedule=(0.05,),
+                    install_signals=False,
+                )
+            self.assertEqual(rc, 2)
+            # Exit code 2 MUST NOT retry.
+            self.assertEqual(len(attempts_file.read_text(encoding="utf-8").splitlines()), 1)
+            err_text = stderr.getvalue()
+            self.assertIn("code 2", err_text)
+            self.assertIn("root cause: discovery rejected", err_text)
+            self.assertIn("[REDACTED]", err_text)
+            self.assertNotIn(secret_tok, err_text)
+            self.assertNotIn("extra-bearer-secret", err_text)
+            # Bounded stderr tail (3000 X's trimmed down).
+            self.assertLess(err_text.count("X"), 2200)
+
+            # web-hui.status written atomically as 0600, degraded, secret-free, and surfaced by `h-mesh web --link`.
+            status_path = run_dir / web_hui.STATUS_FILENAME
+            self.assertTrue(status_path.exists())
+            self.assertEqual(stat.S_IMODE(os.lstat(status_path).st_mode), 0o600)
+            status_raw = status_path.read_text(encoding="utf-8")
+            self.assertNotIn(secret_tok, status_raw)
+            self.assertNotIn("extra-bearer-secret", status_raw)
+            status_data = web_cli.read_status_file_safe(run_dir)
+            self.assertIsNotNone(status_data)
+            self.assertEqual(status_data["state"], "degraded")
+            self.assertIn("code 2", status_data["reason"])
+
+            link_out, link_err = io.StringIO(), io.StringIO()
+            with redirect_stdout(link_out), redirect_stderr(link_err):
+                rc_link = web_cli.run(["--link", "--json"], environ={"H_MESH_RUN_DIR": str(run_dir), "TENANT": "ops"})
+            self.assertEqual(rc_link, 1)
+            self.assertIn("web surface not running:", link_err.getvalue())
+            self.assertIn("code 2", link_err.getvalue())
+            self.assertNotIn(secret_tok, link_err.getvalue())
+
+            # read_status_file_safe refuses loose permissions, symlinks, and FIFOs cleanly.
+            os.chmod(status_path, 0o644)
+            self.assertIsNone(web_cli.read_status_file_safe(run_dir))
+            status_path.unlink()
+            os.mkfifo(status_path, 0o600)
+            self.assertIsNone(web_cli.read_status_file_safe(run_dir))
+            status_path.unlink()
+            real_target = tmp / "other-status.json"
+            real_target.write_text('{"state":"degraded","reason":"x","updated_at":"2026-01-01T00:00:00Z"}\n')
+            os.chmod(real_target, 0o600)
+            status_path.symlink_to(real_target)
+            self.assertIsNone(web_cli.read_status_file_safe(run_dir))
+
+            # Transient exit != 2 retries with bounded backoff and recovers cleanly on attempt 2.
+            retry_file = tmp / "retry-attempts.txt"
+            tokens_file = tmp / "retry-tokens.txt"
+            retry_checkout = _make_fake_hui_checkout(
+                tmp / "retry-hui",
+                script_body=(
+                    "import os, sys, time\n"
+                    f"p = {str(retry_file)!r}\n"
+                    "n = len(open(p).readlines()) + 1 if os.path.exists(p) else 1\n"
+                    "open(p, 'a').write(f'{n}\\n')\n"
+                    f"open({str(tokens_file)!r}, 'a').write(os.environ['H_UI_WEB_LAUNCH_TOKEN'] + '\\n')\n"
+                    "if n == 1:\n"
+                    "    sys.stderr.write('transient bind glitch\\n'); sys.stderr.flush(); sys.exit(1)\n"
+                    "sys.stdout.write('READY\\n'); sys.stdout.flush()\n"
+                    "time.sleep(0.15)\n"
+                    "sys.exit(2)\n"
+                ),
+            )
+            run_retry = tmp / "run-retry"
+            retry_err = io.StringIO()
+            with redirect_stderr(retry_err):
+                rc_retry = web_hui.run_supervisor(
+                    dict(env, H_MESH_RUN_DIR=str(run_retry), H_UI_PATH=str(retry_checkout)),
+                    pod="lab",
+                    tenant="ops",
+                    backend_wait_timeout=0.0,
+                    ready_timeout=5.0,
+                    max_attempts=4,
+                    backoff_schedule=(0.05, 0.1),
+                    install_signals=False,
+                )
+            self.assertEqual(rc_retry, 2)
+            self.assertEqual(retry_file.read_text(encoding="utf-8").splitlines(), ["1", "2"])
+            tokens = tokens_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(tokens), 2)
+            self.assertNotEqual(tokens[0], tokens[1])
+            self.assertIn("retrying in 0.05s", retry_err.getvalue())
 
 
 class WebCliAndDaemonWiringTests(unittest.TestCase):
@@ -583,6 +882,7 @@ class WebCliAndDaemonWiringTests(unittest.TestCase):
                 "API_TOKEN": "reissue-secret-token",
                 "H_UI_WEB_BIND": "127.0.0.1:8787",
                 "H_UI_PATH": str(checkout),
+                "H_UI_BACKEND_WAIT_SECONDS": "0",
             }
             venv_dir = tmp / "fake-venv"
             (venv_dir / "bin").mkdir(parents=True)
@@ -816,6 +1116,181 @@ class WebCliAndDaemonWiringTests(unittest.TestCase):
         self.assertNotIn("ssl_certfile", configs[1][1])
         self.assertTrue(servers_created[0].served and servers_created[1].served)
         self.assertTrue(servers_created[1].should_exit)
+
+    def test_optional_ui_daemons_are_non_fatal_in_start_daemons(self):
+        self.assertEqual(
+            daemon_svc.OPTIONAL_UI_DAEMONS,
+            frozenset({"web_hui", "telegram_hui", "telegram_bot", "telegram_headless"}),
+        )
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            run_dir = tmp / "run"
+            (tmp / "healthy_core.py").write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+            (tmp / "crashing_ui.py").write_text("import sys\nsys.stderr.write('ui failed\\n')\nsys.exit(2)\n", encoding="utf-8")
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(tmp),
+                "PYTHONPATH": os.pathsep.join((str(tmp), str(H_APP))),
+                "POD": "lab",
+                "TENANT": "ops",
+                "H_MESH_RUN_DIR": str(run_dir),
+            }
+            logs: list[str] = []
+            with (
+                patch.object(daemon_svc, "HEALTH_CHECK_SECONDS", 0.4),
+                patch.object(daemon_svc, "HEALTH_POLL_SECONDS", 0.02),
+            ):
+                pids = daemon_svc.start_daemons(
+                    python=Path(sys.executable),
+                    run_dir=run_dir,
+                    env=env,
+                    daemon_modules={
+                        "switch": "healthy_core",
+                        "web_hui": "crashing_ui",
+                        "telegram_hui": "crashing_ui",
+                    },
+                    log=logs.append,
+                )
+            try:
+                self.assertIn("switch", pids)
+                self.assertTrue(daemon_svc.pid_alive(pids["switch"]))
+                self.assertNotIn("web_hui", pids)
+                self.assertNotIn("telegram_hui", pids)
+                self.assertFalse((run_dir / "web_hui.pid").exists())
+                self.assertFalse((run_dir / "telegram_hui.pid").exists())
+                combined_logs = "\n".join(logs)
+                self.assertIn("degraded: optional UI surface web_hui failed to start", combined_logs)
+                self.assertIn("degraded: optional UI surface telegram_hui failed to start", combined_logs)
+                self.assertNotIn("startup failed; stopping daemons", combined_logs)
+            finally:
+                daemon_svc._stop_one("switch", run_dir / "switch.pid", log=lambda _m: None, env=env, quiet_if_absent=True)
+
+    def test_setup_sh_web_mode_off_clears_web_keys_preserving_telegram_hui_h_ui_path(self):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            checkout = _make_fake_hui_checkout(tmp)
+            tg_dir = checkout / "h_ui" / "surfaces" / "telegram_office"
+            tg_dir.mkdir(parents=True, exist_ok=True)
+            (tg_dir / "__init__.py").write_text("", encoding="utf-8")
+            (tg_dir / "__main__.py").write_text("pass\n", encoding="utf-8")
+
+            persisted = {
+                "WEB_MODE": "hui",
+                "H_UI_WEB_BIND": "127.0.0.1:8788",
+                "H_UI_WEB_OFFICE_LEAD": "pm",
+                "WEB_BACKEND_URL": "http://127.0.0.1:8082",
+                "H_UI_PATH": str(checkout),
+                "API_INTERNAL_HTTP_PORT": "8082",
+            }
+            # 1. WEB_MODE=off WITHOUT TELEGRAM_MODE=hui clears web keys AND H_UI_PATH.
+            kept_no_tg, warns_no_tg = web_hui.filter_optional_web_env(
+                {"WEB_MODE": "off"}, persisted=persisted, telegram_hui_active=False
+            )
+            self.assertEqual(warns_no_tg, [])
+            for cleared in ("WEB_MODE", "H_UI_WEB_BIND", "H_UI_WEB_OFFICE_LEAD", "WEB_BACKEND_URL", "H_UI_PATH"):
+                self.assertNotIn(cleared, kept_no_tg)
+            self.assertEqual(kept_no_tg.get("API_INTERNAL_HTTP_PORT"), "8082")
+
+            # 2. WEB_MODE=off WITH TELEGRAM_MODE=hui active clears web keys but preserves H_UI_PATH.
+            kept_with_tg, warns_with_tg = web_hui.filter_optional_web_env(
+                {"WEB_MODE": "off"}, persisted=persisted, telegram_hui_active=True
+            )
+            self.assertEqual(warns_with_tg, [])
+            for cleared in ("WEB_MODE", "H_UI_WEB_BIND", "H_UI_WEB_OFFICE_LEAD", "WEB_BACKEND_URL"):
+                self.assertNotIn(cleared, kept_with_tg)
+            self.assertEqual(kept_with_tg.get("H_UI_PATH"), str(checkout))
+
+            # 3. WEB_MODE=hui preserves validated WEB_BACKEND_URL and drops invalid/colliding ones.
+            kept_hui, warns_hui = web_hui.filter_optional_web_env(
+                {"WEB_MODE": "hui", "WEB_BACKEND_URL": "http://127.0.0.1:8089", "H_UI_WEB_BIND": "127.0.0.1:8787"},
+                persisted={"H_UI_PATH": str(checkout)},
+                telegram_hui_active=False,
+            )
+            self.assertEqual(warns_hui, [])
+            self.assertEqual(kept_hui["WEB_BACKEND_URL"], "http://127.0.0.1:8089")
+
+            kept_bad_url, warns_bad_url = web_hui.filter_optional_web_env(
+                {"WEB_MODE": "hui", "WEB_BACKEND_URL": "https://127.0.0.1:8080"},
+                persisted={},
+                telegram_hui_active=False,
+            )
+            self.assertNotIn("WEB_BACKEND_URL", kept_bad_url)
+            self.assertTrue(any("WEB_BACKEND_URL" in w for w in warns_bad_url))
+
+            # 4. Exercise setup.sh's actual filter + persist + unset/export logic under `set -euo pipefail`.
+            setup_text = (REPO_ROOT / "setup.sh").read_text(encoding="utf-8")
+            self.assertIn("--no-telegram-hui", setup_text)
+            self.assertIn("--telegram-hui", setup_text)
+            self.assertIn("WEB_BACKEND_URL", setup_text)
+
+            state_dir = tmp / "state"
+            for case_name, tg_mode in (("no-tg", ""), ("with-tg", "hui")):
+                tenant = f"web-{case_name}"
+                t_dir = state_dir / tenant
+                t_dir.mkdir(parents=True, exist_ok=True)
+                (t_dir / "env").write_text(
+                    "\n".join(f"{k}={v}" for k, v in persisted.items()) + "\n",
+                    encoding="utf-8",
+                )
+                script = f"""
+set -euo pipefail
+PYTHON={sys.executable!r}
+TENANT={tenant!r}
+TELEGRAM_MODE={tg_mode!r}
+TELEGRAM_BOT_TOKEN={"123456:abcdef1234567890" if tg_mode == "hui" else ""}
+TELEGRAM_CHAT_ID={"987654321" if tg_mode == "hui" else ""}
+PERSIST_LINES=()
+persist_line() {{ PERSIST_LINES+=("$1=$2"); }}
+WEB_HUI_OPT_KEYS=()
+WEB_HUI_OPT_VALS=()
+_web_tg_hui_flag="--no-telegram-hui"
+if [ "${{TELEGRAM_MODE:-}}" = "hui" ] && [ -n "${{TELEGRAM_BOT_TOKEN:-}}" ] && [ -n "${{TELEGRAM_CHAT_ID:-}}" ]; then
+    _web_tg_hui_flag="--telegram-hui"
+fi
+_web_hui_filtered="$("$PYTHON" -m services.web_hui --filter-optional-env --tenant "$TENANT" "$_web_tg_hui_flag")"
+while IFS= read -r _web_line; do
+    [ -n "$_web_line" ] || continue
+    _web_k="${{_web_line%%=*}}"
+    _web_v="${{_web_line#*=}}"
+    WEB_HUI_OPT_KEYS+=("$_web_k")
+    WEB_HUI_OPT_VALS+=("$_web_v")
+    persist_line "$_web_k" "$_web_v"
+done <<< "$_web_hui_filtered"
+printf '%s\\n' "${{PERSIST_LINES[@]}}" | "$PYTHON" -m services.tenant_config set "$TENANT"
+unset WEB_MODE H_UI_WEB_BIND H_UI_PATH H_UI_WEB_OFFICE_LEAD WEB_BACKEND_URL API_INTERNAL_HTTP_PORT
+if [ "${{WEB_HUI_OPT_KEYS+set}}" = "set" ] && [ "${{#WEB_HUI_OPT_KEYS[@]}}" -gt 0 ]; then
+    for _web_idx in "${{!WEB_HUI_OPT_KEYS[@]}}"; do
+        export "${{WEB_HUI_OPT_KEYS[$_web_idx]}}=${{WEB_HUI_OPT_VALS[$_web_idx]}}"
+    done
+fi
+printf 'ENV_WEB_MODE=%s\\nENV_H_UI_PATH=%s\\nENV_WEB_BACKEND_URL=%s\\n' "${{WEB_MODE:-}}" "${{H_UI_PATH:-}}" "${{WEB_BACKEND_URL:-}}"
+"""
+                res = subprocess.run(
+                    ["bash", "-c", script],
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "HOME": str(tmp),
+                        "PYTHONPATH": str(H_APP),
+                        "H_MESH_STATE_DIR": str(state_dir),
+                        "WEB_MODE": "off",
+                        "WEB_BACKEND_URL": "http://127.0.0.1:8082",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                rewritten = (t_dir / "env").read_text(encoding="utf-8")
+                for cleared in ("WEB_MODE=", "H_UI_WEB_BIND=", "H_UI_WEB_OFFICE_LEAD=", "WEB_BACKEND_URL="):
+                    self.assertNotIn(cleared, rewritten, case_name)
+                self.assertIn("ENV_WEB_MODE=\n", res.stdout)
+                self.assertIn("ENV_WEB_BACKEND_URL=\n", res.stdout)
+                if tg_mode == "hui":
+                    self.assertIn(f"H_UI_PATH={checkout}", rewritten)
+                    self.assertIn(f"ENV_H_UI_PATH={checkout}\n", res.stdout)
+                else:
+                    self.assertNotIn("H_UI_PATH=", rewritten)
+                    self.assertIn("ENV_H_UI_PATH=\n", res.stdout)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from __future__ import annotations
 import errno
 import os
 import re
+import signal
 import stat
 import sys
 import weakref
@@ -991,10 +992,46 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     pod, tenant = require_daemon_identity()
     configure_logging()
+    from services.web_hui import WebHuiConfigError, parse_backend_wait_seconds, wait_for_backend_ready
+
+    try:
+        backend_wait_seconds = parse_backend_wait_seconds(os.environ.get("H_UI_BACKEND_WAIT_SECONDS"))
+    except WebHuiConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+
     voice_identities: _VoicePathIdentities | None = None
     try:
         child_env, voice_identities = _build_hui_env_with_identities(os.environ, pod=pod, tenant=tenant)
         launch_argv = build_hui_argv(os.environ)
+
+        if backend_wait_seconds > 0.0:
+            stop_flag = [False]
+
+            def _on_signal(_signum: int, _frame: object) -> None:
+                stop_flag[0] = True
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+            prev_sigint = signal.signal(signal.SIGINT, _on_signal)
+            try:
+                ok, wait_reason = wait_for_backend_ready(
+                    child_env["BACKEND_URL"],
+                    timeout=backend_wait_seconds,
+                    ca_file=child_env.get("BACKEND_CA_FILE"),
+                    stop_flag=stop_flag,
+                )
+            finally:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+                signal.signal(signal.SIGINT, prev_sigint)
+            if not ok:
+                if voice_identities is not None:
+                    voice_identities.close()
+                    voice_identities = None
+                if stop_flag[0]:
+                    raise SystemExit(0)
+                print(f"error: {wait_reason}", file=sys.stderr)
+                raise SystemExit(1)
+
         _ensure_state_home(Path(child_env["XDG_STATE_HOME"]))
         _redirect_stdin_to_devnull()
         if voice_identities is not None:
