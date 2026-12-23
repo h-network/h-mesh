@@ -418,6 +418,9 @@ upsert_env_line() {
         sed "s|^${key}=.*|${key}=${escaped}|" "$ENV_FILE" > "$tmp"
     else
         cp "$ENV_FILE" "$tmp"
+        if [ -s "$tmp" ] && [ "$(tail -c 1 "$tmp" | wc -l)" -eq 0 ]; then
+            printf '\n' >> "$tmp"
+        fi
         printf '%s=%s\n' "$key" "$value" >> "$tmp"
     fi
     mv "$tmp" "$ENV_FILE"

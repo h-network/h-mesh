@@ -18,7 +18,7 @@ import re
 import stat
 import sys
 import weakref
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -28,6 +28,7 @@ from core.registry import RELAY_PARTICIPANT
 from lib.profile_env import has_symlink_component
 from services.daemon_identity import require_daemon_identity
 from services.telegram_headless import derive_api_url
+from services.tenant_config import tenant_env_path
 
 TARGET_MODULE = "h_ui.surfaces.telegram_office"
 _H_UI_EXEC_SNIPPET = (
@@ -43,6 +44,14 @@ _BOT_TOKEN_RE = re.compile(r"\A[1-9][0-9]{0,19}:[A-Za-z0-9_-]{8,128}\Z")
 # the default H_UI_OFFICE_PARTICIPANT). Core key segments ("pod", "tenant",
 # "agent", "all") and all-digit names are also refused by validate_segment().
 _FORBIDDEN_OFFICE_PARTICIPANTS = frozenset({"host", RELAY_PARTICIPANT, "switch", "watchdog", "office"})
+OPTIONAL_HUI_ENV_KEYS: tuple[str, ...] = (
+    "TELEGRAM_VOICE_HELPER",
+    "TELEGRAM_VOICE_DIR",
+    "H_UI_OFFICE_PARTICIPANT",
+    "NO_ALERT_PUSH",
+    "TELEGRAM_API_BASE",
+)
+_MAX_TENANT_ENV_BYTES = 256 * 1024
 
 
 class HuiLaunchConfigError(ValueError):
@@ -503,6 +512,10 @@ def inspect_voice_env(env: Mapping[str, str]) -> _VoicePathIdentities | None:
         )
 
     assert raw_helper is not None and raw_dir is not None
+    if raw_helper != raw_helper.strip():
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not have leading or trailing whitespace")
+    if raw_dir != raw_dir.strip():
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not have leading or trailing whitespace")
     helper_path, helper_ancestors, helper_id, helper_fds = _inspect_voice_helper(raw_helper, keep_fds=True)
     try:
         dir_path, dir_ancestors, dir_id, dir_fds = _inspect_voice_dir(raw_dir, keep_fds=True)
@@ -581,6 +594,224 @@ def validate_office_participant(raw: str | None) -> str | None:
     return segment
 
 
+def normalize_no_alert_push(raw: str | None) -> str | None:
+    """Validate and normalize optional ``NO_ALERT_PUSH`` (ASCII-space-trimmed ``'0'`` or ``'1'``)."""
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or _has_control_or_newline(raw):
+        raise HuiLaunchConfigError("NO_ALERT_PUSH must be '0' or '1'")
+    trimmed = raw.strip(" ")
+    if trimmed not in ("0", "1"):
+        raise HuiLaunchConfigError("NO_ALERT_PUSH must be '0' or '1'")
+    return trimmed
+
+
+validate_no_alert_push = normalize_no_alert_push
+
+
+def _open_regular_nofollow_walk(path: Path) -> int:
+    """Open ``path`` as a regular file via a component-by-component no-follow
+    directory walk (supporting both absolute and relative paths).
+
+    Raises ``FileNotFoundError`` if absent, ``HuiLaunchConfigError`` on unsafe
+    paths (``..``, symlinks, non-regular targets), or ``OSError`` on I/O errors.
+    """
+    raw_str = str(path)
+    if ".." in raw_str.split("/") or ".." in path.parts:
+        raise HuiLaunchConfigError("unsafe '..' component in tenant env path")
+    parts = path.parts
+    if not parts:
+        raise HuiLaunchConfigError("empty tenant env path")
+    cur_fd = -1
+    leaf_fd = -1
+    try:
+        if path.is_absolute():
+            if len(parts) < 2:
+                raise HuiLaunchConfigError("tenant env path is not a regular file")
+            cur_fd = os.open("/", _O_DIR_WALK)
+            parent_parts = parts[1:-1]
+            leaf = parts[-1]
+        else:
+            cur_fd = os.open(".", _O_DIR_WALK)
+            parent_parts = parts[:-1]
+            leaf = parts[-1]
+        if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+            raise HuiLaunchConfigError("tenant env walk root is not a directory")
+        for part in parent_parts:
+            if part in ("", "."):
+                continue
+            try:
+                next_fd = os.open(part, _O_DIR_WALK, dir_fd=cur_fd)
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise HuiLaunchConfigError("symlinked or non-directory ancestor in tenant env path") from None
+                raise
+            _close_fd(cur_fd)
+            cur_fd = next_fd
+            if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                raise HuiLaunchConfigError("non-directory ancestor in tenant env path")
+        try:
+            leaf_fd = os.open(leaf, _O_REG_OPEN, dir_fd=cur_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise HuiLaunchConfigError("symlinked tenant env file") from None
+            if exc.errno == errno.EISDIR:
+                raise HuiLaunchConfigError("non-regular tenant env file") from None
+            raise
+        if not stat.S_ISREG(os.fstat(leaf_fd).st_mode):
+            raise HuiLaunchConfigError("non-regular tenant env file")
+        result_fd = leaf_fd
+        leaf_fd = -1
+        return result_fd
+    finally:
+        if leaf_fd >= 0:
+            _close_fd(leaf_fd)
+        if cur_fd >= 0:
+            _close_fd(cur_fd)
+
+
+def _read_persisted_tenant_env_safe(tenant: str) -> tuple[dict[str, str], list[str]]:
+    """Read persisted ``<state_dir>/<tenant>/env`` via a component-by-component
+    no-follow walk, preserving raw values (without stripping) for strict validation."""
+    try:
+        valid_tenant = validate_segment(tenant)
+    except KeyError:
+        raise HuiLaunchConfigError("invalid tenant name") from None
+    try:
+        path = tenant_env_path(valid_tenant)
+    except (RuntimeError, OSError, ValueError):
+        return {}, [
+            "warning: could not resolve persisted tenant env path while preserving optional hui settings"
+        ]
+    fd = -1
+    try:
+        fd = _open_regular_nofollow_walk(path)
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_TENANT_ENV_BYTES:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_TENANT_ENV_BYTES:
+                return {}, ["warning: ignoring oversized tenant env file while preserving optional hui settings"]
+            chunks.append(chunk)
+        text = b"".join(chunks).decode("utf-8")
+    except FileNotFoundError:
+        return {}, []
+    except HuiLaunchConfigError as exc:
+        return {}, [f"warning: ignoring {exc} while preserving optional hui settings"]
+    except (OSError, UnicodeDecodeError) as exc:
+        return {}, [
+            f"warning: could not read persisted tenant env while preserving optional hui settings "
+            f"({type(exc).__name__})"
+        ]
+    finally:
+        if fd >= 0:
+            _close_fd(fd)
+
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#") or "=" not in raw_line:
+            continue
+        raw_key, _, raw_value = raw_line.partition("=")
+        values[raw_key.strip()] = raw_value
+    return values, []
+
+
+def filter_optional_hui_env(
+    env: Mapping[str, str], *, persisted: Mapping[str, str] | None = None
+) -> tuple[dict[str, str], list[str]]:
+    """Resolve and validate the optional ``TELEGRAM_MODE=hui`` env keys for
+    preservation across a ``setup.sh`` tenant-env rewrite.
+
+    Precedence matches ``setup.sh``'s ``ENV_TENANT_GET``: a non-empty ambient
+    value in ``env`` overrides ``persisted``; otherwise ``persisted`` is used.
+    Every present key is validated with the exact ``services.telegram_hui``
+    rules; invalid values (and any half-configured or invalid voice pair) are
+    dropped with a secret-free warning rather than persisted.
+    """
+    persisted_map = persisted or {}
+    kept: dict[str, str] = {}
+    warnings: list[str] = []
+
+    def _pick(key: str) -> str | None:
+        raw_ambient = env.get(key)
+        if raw_ambient is not None and raw_ambient != "":
+            return raw_ambient
+        raw_persisted = persisted_map.get(key)
+        if raw_persisted is not None and raw_persisted != "":
+            return raw_persisted
+        return None
+
+    raw_helper = _pick("TELEGRAM_VOICE_HELPER")
+    raw_dir = _pick("TELEGRAM_VOICE_DIR")
+    if raw_helper is not None or raw_dir is not None:
+        voice_input: dict[str, str] = {}
+        if raw_helper is not None:
+            voice_input["TELEGRAM_VOICE_HELPER"] = raw_helper
+        if raw_dir is not None:
+            voice_input["TELEGRAM_VOICE_DIR"] = raw_dir
+        try:
+            helper_path, dir_path = validate_voice_env(voice_input)
+        except HuiLaunchConfigError as exc:
+            warnings.append(
+                f"warning: dropping invalid voice config (TELEGRAM_VOICE_HELPER/TELEGRAM_VOICE_DIR): {exc}"
+            )
+        else:
+            if helper_path is not None and dir_path is not None:
+                kept["TELEGRAM_VOICE_HELPER"] = helper_path
+                kept["TELEGRAM_VOICE_DIR"] = dir_path
+
+    raw_participant = _pick("H_UI_OFFICE_PARTICIPANT")
+    if raw_participant is not None:
+        try:
+            participant = validate_office_participant(raw_participant)
+        except HuiLaunchConfigError as exc:
+            warnings.append(f"warning: dropping invalid H_UI_OFFICE_PARTICIPANT: {exc}")
+        else:
+            if participant is not None:
+                kept["H_UI_OFFICE_PARTICIPANT"] = participant
+
+    raw_no_alert = _pick("NO_ALERT_PUSH")
+    if raw_no_alert is not None:
+        try:
+            no_alert = validate_no_alert_push(raw_no_alert)
+        except HuiLaunchConfigError as exc:
+            warnings.append(f"warning: dropping invalid NO_ALERT_PUSH: {exc}")
+        else:
+            if no_alert is not None:
+                kept["NO_ALERT_PUSH"] = no_alert
+
+    raw_api_base = _pick("TELEGRAM_API_BASE")
+    if raw_api_base is not None:
+        try:
+            api_base = validate_loopback_telegram_api_base(raw_api_base)
+        except HuiLaunchConfigError as exc:
+            warnings.append(f"warning: dropping invalid TELEGRAM_API_BASE: {exc}")
+        else:
+            if api_base is None:
+                warnings.append("warning: dropping invalid TELEGRAM_API_BASE: must not be blank whitespace")
+            else:
+                kept["TELEGRAM_API_BASE"] = api_base
+
+    return kept, warnings
+
+
+def filter_optional_hui_env_for_tenant(
+    tenant: str, *, environ: Mapping[str, str] | None = None
+) -> tuple[dict[str, str], list[str]]:
+    """Read ``<state_dir>/<tenant>/env`` safely and filter optional hui keys."""
+    source = os.environ if environ is None else environ
+    persisted, read_warnings = _read_persisted_tenant_env_safe(tenant)
+    kept, val_warnings = filter_optional_hui_env(source, persisted=persisted)
+    return kept, read_warnings + val_warnings
+
+
 def _resolve_state_dir(env: Mapping[str, str]) -> Path:
     raw_configured = env.get("H_MESH_STATE_DIR")
     if raw_configured is not None and not isinstance(raw_configured, str):
@@ -615,8 +846,10 @@ def _build_hui_env_with_identities(
     else:
         allowed_id = validate_single_positive_chat_id(raw_chat_env, env_name="TELEGRAM_CHAT_ID")
 
-    raw_no_alert = env.get("NO_ALERT_PUSH")
-    no_alert_push = isinstance(raw_no_alert, str) and raw_no_alert.strip(" ") == "1"
+    try:
+        no_alert_push = normalize_no_alert_push(env.get("NO_ALERT_PUSH")) == "1"
+    except HuiLaunchConfigError:
+        no_alert_push = False
 
     raw_api_url = env.get("API_URL")
     raw_legacy_api_url = env.get("H_MESH_API_URL")
@@ -719,13 +952,33 @@ def _redirect_stdin_to_devnull() -> None:
             os.close(devnull_fd)
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
+    args = [] if argv is None else list(argv)
+    if args:
+        if len(args) == 3 and args[0] == "--filter-optional-env" and args[1] == "--tenant":
+            try:
+                kept, warnings = filter_optional_hui_env_for_tenant(args[2], environ=os.environ)
+            except HuiLaunchConfigError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                raise SystemExit(2) from None
+            for warning in warnings:
+                print(warning, file=sys.stderr)
+            for key in OPTIONAL_HUI_ENV_KEYS:
+                if key in kept:
+                    print(f"{key}={kept[key]}")
+            return
+        print(
+            "error: usage: python -m services.telegram_hui [--filter-optional-env --tenant <tenant>]",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
     pod, tenant = require_daemon_identity()
     configure_logging()
     voice_identities: _VoicePathIdentities | None = None
     try:
         child_env, voice_identities = _build_hui_env_with_identities(os.environ, pod=pod, tenant=tenant)
-        argv = build_hui_argv(os.environ)
+        launch_argv = build_hui_argv(os.environ)
         _ensure_state_home(Path(child_env["XDG_STATE_HOME"]))
         _redirect_stdin_to_devnull()
         if voice_identities is not None:
@@ -746,11 +999,11 @@ def main() -> None:
         raise
 
     try:
-        os.execve(argv[0], argv, child_env)
+        os.execve(launch_argv[0], launch_argv, child_env)
     finally:
         if voice_identities is not None:
             voice_identities.close()
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

@@ -1254,6 +1254,26 @@ fi
 [ "$TELEGRAM_MODE" = "headless" ] && persist_line TELEGRAM_MODE "headless"
 [ "$TELEGRAM_MODE" = "hui" ] && persist_line TELEGRAM_MODE "hui"
 [ "$TELEGRAM_VOICE" = "1" ] && persist_line TELEGRAM_VOICE "1"
+# Whole-config rewrites must preserve valid optional TELEGRAM_MODE=hui settings
+# (voice helper/dir pair, dedicated participant, alert push toggle, loopback
+# TELEGRAM_API_BASE) validated with the exact services.telegram_hui rules;
+# invalid values are dropped with a warning rather than persisted.
+HUI_OPT_KEYS=()
+HUI_OPT_VALS=()
+if [ "${TELEGRAM_MODE:-}" = "hui" ] && [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
+    if _hui_filtered="$("$PYTHON" -m services.telegram_hui --filter-optional-env --tenant "$TENANT")"; then
+        while IFS= read -r _hui_line; do
+            [ -n "$_hui_line" ] || continue
+            _hui_k="${_hui_line%%=*}"
+            _hui_v="${_hui_line#*=}"
+            HUI_OPT_KEYS+=("$_hui_k")
+            HUI_OPT_VALS+=("$_hui_v")
+            persist_line "$_hui_k" "$_hui_v"
+        done <<< "$_hui_filtered"
+    else
+        echo "warning: could not validate optional TELEGRAM_MODE=hui settings; dropping them" >&2
+    fi
+fi
 persist_line API_TOKEN "$RESOLVED_API_TOKEN"
 # The API door's bind/port are carried across the whole-config rewrite (and set
 # by the host wizard's exposure prompt). Only the persisted value or the
@@ -1306,15 +1326,23 @@ export DEFAULT_MODEL AGENT_MODELS
 [ -z "$OPENSHELL_IMAGE" ] || export OPENSHELL_SANDBOX_IMAGE="$OPENSHELL_IMAGE"
 # Export/unset Telegram settings before starting daemons so an ambient
 # TELEGRAM_* variable cannot silently override the wizard's choice.
-if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
     export TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID
     unset TELEGRAM_ALLOWED_CHAT_IDS
-    if [ "$TELEGRAM_MODE" = "headless" ] || [ "$TELEGRAM_MODE" = "hui" ]; then
+    if [ "${TELEGRAM_MODE:-}" = "headless" ] || [ "${TELEGRAM_MODE:-}" = "hui" ]; then
         export TELEGRAM_MODE
     else
         unset TELEGRAM_MODE
     fi
-    if [ "$TELEGRAM_VOICE" = "1" ]; then
+    if [ "${TELEGRAM_MODE:-}" = "hui" ]; then
+        unset TELEGRAM_VOICE_HELPER TELEGRAM_VOICE_DIR H_UI_OFFICE_PARTICIPANT NO_ALERT_PUSH TELEGRAM_API_BASE
+        if [ "${HUI_OPT_KEYS+set}" = "set" ] && [ "${#HUI_OPT_KEYS[@]}" -gt 0 ]; then
+            for _hui_idx in "${!HUI_OPT_KEYS[@]}"; do
+                export "${HUI_OPT_KEYS[$_hui_idx]}=${HUI_OPT_VALS[$_hui_idx]}"
+            done
+        fi
+    fi
+    if [ "${TELEGRAM_VOICE:-}" = "1" ]; then
         export TELEGRAM_VOICE="1"
     else
         unset TELEGRAM_VOICE
