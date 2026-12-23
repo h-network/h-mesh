@@ -1494,6 +1494,272 @@ class TelegramHuiLauncherTests(unittest.TestCase):
         )
         self.assertEqual(r_tab_read.returncode, 2, "setup.sh interactive IFS= read must preserve tab padding and reject it")
 
+        # (c) Optional TELEGRAM_MODE=hui env preservation across setup.sh tenant-env rewrite
+        #     and bootstrap.sh .env upsert (unit + actual bash blocks)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            state_root = base / "state"
+            voice_box = base / "my voice box"  # spaces in path must survive cleanly
+            voice_box.mkdir()
+            voice_helper = voice_box / "voice_helper.py"
+            voice_helper.write_text("print('voice')\n", encoding="utf-8")
+            os.chmod(voice_helper, 0o644)
+            voice_dir = voice_box / "voice dir"
+            voice_dir.mkdir(mode=0o755)
+
+            # Direct filter_optional_hui_env checks: valid persisted preserved, ambient wins,
+            # empty ambient keeps persisted, invalid dropped with warnings while valid siblings stay
+            persisted_ok = {
+                "TELEGRAM_VOICE_HELPER": str(voice_helper),
+                "TELEGRAM_VOICE_DIR": str(voice_dir),
+                "H_UI_OFFICE_PARTICIPANT": "telegram",
+                "NO_ALERT_PUSH": "1",
+                "TELEGRAM_API_BASE": "http://127.0.0.1:9000/",
+            }
+            kept_ok, warns_ok = telegram_hui.filter_optional_hui_env({}, persisted=persisted_ok)
+            self.assertEqual(warns_ok, [])
+            self.assertEqual(
+                kept_ok,
+                {
+                    "TELEGRAM_VOICE_HELPER": str(voice_helper),
+                    "TELEGRAM_VOICE_DIR": str(voice_dir),
+                    "H_UI_OFFICE_PARTICIPANT": "telegram",
+                    "NO_ALERT_PUSH": "1",
+                    "TELEGRAM_API_BASE": "http://127.0.0.1:9000",
+                },
+            )
+
+            # Non-empty ambient overrides persisted; empty ambient does NOT clobber persisted
+            kept_ovr, warns_ovr = telegram_hui.filter_optional_hui_env(
+                {
+                    "TELEGRAM_VOICE_HELPER": "",
+                    "H_UI_OFFICE_PARTICIPANT": "api",
+                    "NO_ALERT_PUSH": "0",
+                },
+                persisted=persisted_ok,
+            )
+            self.assertEqual(warns_ovr, [])
+            self.assertEqual(kept_ovr["TELEGRAM_VOICE_HELPER"], str(voice_helper))
+            self.assertEqual(kept_ovr["TELEGRAM_VOICE_DIR"], str(voice_dir))
+            self.assertEqual(kept_ovr["H_UI_OFFICE_PARTICIPANT"], "api")
+            self.assertEqual(kept_ovr["NO_ALERT_PUSH"], "0")
+
+            # Half-configured or invalid voice drops BOTH helper and dir with warning;
+            # invalid participant / NO_ALERT_PUSH / TELEGRAM_API_BASE drop with warnings
+            kept_bad, warns_bad = telegram_hui.filter_optional_hui_env(
+                {
+                    "TELEGRAM_VOICE_HELPER": str(base / "missing.py"),
+                    "H_UI_OFFICE_PARTICIPANT": "host",
+                    "NO_ALERT_PUSH": "yes",
+                    "TELEGRAM_API_BASE": "https://127.0.0.1:9000",
+                },
+                persisted={"TELEGRAM_VOICE_DIR": str(voice_dir)},
+            )
+            self.assertEqual(kept_bad, {})
+            self.assertEqual(len(warns_bad), 4)
+            for key_name in ("TELEGRAM_VOICE_HELPER/TELEGRAM_VOICE_DIR", "H_UI_OFFICE_PARTICIPANT", "NO_ALERT_PUSH", "TELEGRAM_API_BASE"):
+                self.assertTrue(any(key_name in w for w in warns_bad), f"expected warning mentioning {key_name}: {warns_bad}")
+
+            for bad_no_alert in ("true", "1\n", " 1 ", "2"):
+                k_na, w_na = telegram_hui.filter_optional_hui_env({"NO_ALERT_PUSH": bad_no_alert})
+                self.assertEqual(k_na, {})
+                self.assertEqual(len(w_na), 1)
+            k_ws, w_ws = telegram_hui.filter_optional_hui_env({"TELEGRAM_API_BASE": "   "})
+            self.assertEqual(k_ws, {})
+            self.assertEqual(len(w_ws), 1)
+
+            # Invalid tenant segment fails closed with exit 2 on CLI
+            r_bad_tenant = subprocess.run(
+                [sys.executable, "-m", "services.telegram_hui", "--filter-optional-env", "--tenant", "../evil"],
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": str(H_APP)},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_bad_tenant.returncode, 2)
+
+            # Symlinked tenant env is ignored with warning and zero FD leaks
+            sym_target = base / "real-env"
+            sym_target.write_text("NO_ALERT_PUSH=1\n", encoding="utf-8")
+            (state_root / "symt").mkdir(parents=True)
+            (state_root / "symt" / "env").symlink_to(sym_target)
+            fds_before = set(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").is_dir() else None
+            with patch.dict(os.environ, {"H_MESH_STATE_DIR": str(state_root)}, clear=False):
+                k_sym, w_sym = telegram_hui.filter_optional_hui_env_for_tenant("symt", environ={})
+            self.assertEqual(k_sym, {})
+            self.assertTrue(any("symlinked tenant env" in w for w in w_sym))
+            if fds_before is not None:
+                self.assertEqual(set(os.listdir("/proc/self/fd")), fds_before)
+
+            # Extract actual setup.sh persist_line + HUI_OPT_KEYS block + export_block and run end-to-end
+            m_persist_fn = re.search(
+                r"(PERSIST_LINES=\(\)\nENV_SOURCED_KEYS=\"\"\npersist_line\(\) \{.*?\n\})",
+                setup_text,
+                re.M | re.S,
+            )
+            self.assertIsNotNone(m_persist_fn)
+            m_hui_persist = re.search(
+                r"(\[ -n \"\$TELEGRAM_BOT_TOKEN\" \] && persist_line TELEGRAM_BOT_TOKEN.*?^fi)",
+                setup_text,
+                re.M | re.S,
+            )
+            self.assertIsNotNone(m_hui_persist)
+
+            with patch.dict(os.environ, {"H_MESH_STATE_DIR": str(state_root)}, clear=False):
+                # 1. hui mode rerun preserves all 5 valid persisted keys (including spaces in voice path)
+                #    across whole-file rewrite AND exports them to daemons
+                write_tenant_env(
+                    "huikeep",
+                    {
+                        "TELEGRAM_MODE": "hui",
+                        "TELEGRAM_BOT_TOKEN": "123456:HUI_KEEP_SECRET",
+                        "TELEGRAM_CHAT_ID": "777888",
+                        **persisted_ok,
+                    },
+                )
+                setup_rewrite_script = (
+                    f'PYTHON="{sys.executable}"\n'
+                    'TENANT="huikeep"\n'
+                    'TELEGRAM_BOT_TOKEN="123456:HUI_KEEP_SECRET"\n'
+                    'TELEGRAM_CHAT_ID="777888"\n'
+                    'TELEGRAM_MODE="hui"\n'
+                    'TELEGRAM_VOICE=""\n'
+                    + m_persist_fn.group(1)
+                    + "\n"
+                    + m_hui_persist.group(1)
+                    + '\nprintf "%s\\n" "${PERSIST_LINES[@]}" | "$PYTHON" -m services.tenant_config set "$TENANT"\n'
+                    + export_block
+                    + '\nprintf "HELPER=%s|DIR=%s|PART=%s|NOALERT=%s|BASE=%s\\n" '
+                    '"${TELEGRAM_VOICE_HELPER:-}" "${TELEGRAM_VOICE_DIR:-}" "${H_UI_OFFICE_PARTICIPANT:-}" '
+                    '"${NO_ALERT_PUSH:-}" "${TELEGRAM_API_BASE:-}"\n'
+                )
+                r_keep = subprocess.run(
+                    ["bash", "-c", setup_rewrite_script],
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "PYTHONPATH": str(H_APP),
+                        "H_MESH_STATE_DIR": str(state_root),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(r_keep.stderr, "")
+                self.assertEqual(
+                    r_keep.stdout.strip(),
+                    f"HELPER={voice_helper}|DIR={voice_dir}|PART=telegram|NOALERT=1|BASE=http://127.0.0.1:9000",
+                )
+                rewritten = read_tenant_env("huikeep")
+                self.assertEqual(rewritten["TELEGRAM_VOICE_HELPER"], str(voice_helper))
+                self.assertEqual(rewritten["TELEGRAM_VOICE_DIR"], str(voice_dir))
+                self.assertEqual(rewritten["H_UI_OFFICE_PARTICIPANT"], "telegram")
+                self.assertEqual(rewritten["NO_ALERT_PUSH"], "1")
+                self.assertEqual(rewritten["TELEGRAM_API_BASE"], "http://127.0.0.1:9000")
+
+                # 2. Invalid persisted & ambient values are dropped with warning AND unset before daemons start
+                write_tenant_env(
+                    "huidrop",
+                    {
+                        "TELEGRAM_MODE": "hui",
+                        "TELEGRAM_BOT_TOKEN": "123456:HUI_DROP_SECRET",
+                        "TELEGRAM_CHAT_ID": "777888",
+                        "TELEGRAM_VOICE_HELPER": str(voice_helper),
+                        # Missing TELEGRAM_VOICE_DIR -> half-configured pair must be dropped
+                        "H_UI_OFFICE_PARTICIPANT": "relay",
+                        "NO_ALERT_PUSH": "bogus",
+                        "TELEGRAM_API_BASE": "http://127.0.0.2:9000",
+                    },
+                )
+                setup_drop_script = setup_rewrite_script.replace('TENANT="huikeep"', 'TENANT="huidrop"')
+                r_drop = subprocess.run(
+                    ["bash", "-c", setup_drop_script],
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "PYTHONPATH": str(H_APP),
+                        "H_MESH_STATE_DIR": str(state_root),
+                        "TELEGRAM_API_BASE": "https://evil.example.com",
+                        "H_UI_OFFICE_PARTICIPANT": "host",
+                        "NO_ALERT_PUSH": "yes",
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("warning: dropping invalid", r_drop.stderr)
+                self.assertEqual(r_drop.stdout.strip(), "HELPER=|DIR=|PART=|NOALERT=|BASE=")
+                rewritten_drop = read_tenant_env("huidrop")
+                for key_name in telegram_hui.OPTIONAL_HUI_ENV_KEYS:
+                    self.assertNotIn(key_name, rewritten_drop)
+
+                # 3. Legacy modes (classic and headless) remain unchanged: hui-only keys not persisted,
+                #    and ambient NO_ALERT_PUSH is not stripped in classic mode
+                write_tenant_env("classickeep", {"TELEGRAM_BOT_TOKEN": "123456:CLASSIC_SECRET", "TELEGRAM_CHAT_ID": "777888", **persisted_ok})
+                setup_classic_script = (
+                    setup_rewrite_script
+                    .replace('TENANT="huikeep"', 'TENANT="classickeep"')
+                    .replace('TELEGRAM_MODE="hui"', 'TELEGRAM_MODE=""')
+                )
+                r_classic = subprocess.run(
+                    ["bash", "-c", setup_classic_script],
+                    env={
+                        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                        "PYTHONPATH": str(H_APP),
+                        "H_MESH_STATE_DIR": str(state_root),
+                        "NO_ALERT_PUSH": "1",
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(r_classic.stderr, "")
+                self.assertIn("|NOALERT=1|", r_classic.stdout.strip())
+                rewritten_classic = read_tenant_env("classickeep")
+                for key_name in telegram_hui.OPTIONAL_HUI_ENV_KEYS:
+                    self.assertNotIn(key_name, rewritten_classic)
+
+            # 4. container/bootstrap.sh upsert_env_line / remove_env_line preserves operator-added
+            #    optional hui keys in .env (including container-internal paths absent on the host)
+            m_upsert = re.search(
+                r"(upsert_env_line\(\) \{.*?^remove_env_line\(\) \{.*?\n\})",
+                boot_text,
+                re.M | re.S,
+            )
+            self.assertIsNotNone(m_upsert)
+            boot_env_file = base / "office.env"
+            boot_env_file.write_text(
+                "TELEGRAM_MODE=hui\n"
+                "TELEGRAM_BOT_TOKEN=123456:OLD_TOKEN_VAL\n"
+                "TELEGRAM_CHAT_ID=777888\n"
+                "TELEGRAM_VOICE_HELPER=/opt/h-ui/voice_helper.py\n"
+                "TELEGRAM_VOICE_DIR=/var/lib/h-mesh/voice\n"
+                "H_UI_OFFICE_PARTICIPANT=telegram\n"
+                "NO_ALERT_PUSH=1\n"
+                "TELEGRAM_API_BASE=http://127.0.0.1:9000\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'ENV_FILE="{boot_env_file}"\n'
+                    + m_upsert.group(1)
+                    + '\nupsert_env_line TELEGRAM_BOT_TOKEN "123456:NEW_TOKEN_VAL"'
+                    + '\nupsert_env_line TELEGRAM_CHAT_ID "777888"'
+                    + '\nupsert_env_line TELEGRAM_MODE "hui"'
+                    + '\nremove_env_line TELEGRAM_VOICE',
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            boot_after = boot_env_file.read_text(encoding="utf-8")
+            self.assertIn("TELEGRAM_BOT_TOKEN=123456:NEW_TOKEN_VAL\n", boot_after)
+            self.assertIn("TELEGRAM_VOICE_HELPER=/opt/h-ui/voice_helper.py\n", boot_after)
+            self.assertIn("TELEGRAM_VOICE_DIR=/var/lib/h-mesh/voice\n", boot_after)
+            self.assertIn("H_UI_OFFICE_PARTICIPANT=telegram\n", boot_after)
+            self.assertIn("NO_ALERT_PUSH=1\n", boot_after)
+            self.assertIn("TELEGRAM_API_BASE=http://127.0.0.1:9000\n", boot_after)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -139,3 +139,14 @@ itself at import from the same variable.
 - **Backend scope:** `services.telegram_hui` passes `BACKEND_KIND=mesh` and
   `H_UI_SCOPE=<pod>/<tenant>` alongside `BACKEND_URL`, `BACKEND_TOKEN`,
   `XDG_STATE_HOME`, and minimal `PATH`/`HOME`/`LANG`.
+- **Preservation across `setup.sh` / `bootstrap.sh` reruns:** when `setup.sh`
+  rewrites `<state_dir>/<tenant>/env` in `TELEGRAM_MODE=hui`, it preserves the
+  optional `hui` settings (`TELEGRAM_VOICE_HELPER`, `TELEGRAM_VOICE_DIR`,
+  `H_UI_OFFICE_PARTICIPANT`, `NO_ALERT_PUSH`, `TELEGRAM_API_BASE`) validated
+  with the exact `services.telegram_hui` rules (ambient non-empty values win
+  over persisted ones; invalid values or half-configured voice pairs are dropped
+  with a warning and unset before starting daemons). Legacy `classic` and
+  `headless` modes are unchanged. `container/bootstrap.sh` updates `.env` via
+  in-place upsert, so operator-added optional `hui` keys in `.env` already
+  survive container reruns and are then validated by `setup.sh` inside the
+  container.
