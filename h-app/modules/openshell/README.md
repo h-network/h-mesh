@@ -2,7 +2,11 @@
 
 This module provides the NVIDIA OpenShell SDK wrapper (`client.py`), sandbox
 reconciler (`reconciler.py`), and one-shot `h-agent run` delivery port
-(`port.py`) for agents whose `port_type` is `openshell`.
+(`port.py`) for agents whose `port_type` is `openshell`. The package
+(`modules/openshell/__init__.py`) loads `port.py` lazily (PEP 562):
+`from modules.openshell import SUPPORTED_CLIS, build_h_agent_run_command` still
+works, but importing the package does not import the port, so
+`python -m modules.openshell.port` starts without a runpy `RuntimeWarning`.
 
 Each delivery runs one headless `h-agent run` turn inside the agent's
 long-lived OpenShell sandbox via `ExecSandbox`:
@@ -215,6 +219,30 @@ the Redis registry (`core.registry.member_types`):
   Git identity (`<agent>` / `116771890+h-network@users.noreply.github.com` before
   `[include] path = /etc/gitconfig`).
 - Starts stopped/suspended sandboxes for enrolled non-paused agents.
+- **Self-heals failed sandboxes.** A sandbox in `SANDBOX_PHASE_ERROR` (or
+  `SANDBOX_PHASE_FAILED`, when the installed proto has it; the phase as an int or
+  its string form) is deleted and created again from the same ownership labels, the
+  cluster's image and policy, and its git identity is seeded anew; the agent is
+  listed in the pass summary's `recreated`. The typical cause is an unclean kill of
+  a remote gateway: on restart it cannot reattach (`sandbox runtime is already
+  bound to another supervisor process`) and leaves the sandboxes in `ERROR`
+  (`Ready=False, reason=StartFailed`) for good. Everything h-mesh keeps for the
+  agent is in Redis on the office host, so recreating loses nothing there; the
+  old sandbox's own filesystem is gone. Transitional phases (`PROVISIONING`,
+  `STARTING`, `STOPPING`, `DELETING`), `UNKNOWN`/`UNSPECIFIED` and anything not
+  owned by this `(pod, tenant, agent)` are never touched, and a **paused** agent's
+  failed sandbox is left alone (no compute is started for it).
+  Recreation is rate-limited per `(cluster, agent)` so a broken image or policy
+  cannot thrash a gateway every poll: the first attempt is immediate, then the
+  wait doubles, 10 s, 20 s, 40 s, 80 s, 160 s, capped at 300 s. A `READY` sandbox
+  clears the backoff only once it has stayed `READY` past the wait it earned (a sandbox still `PROVISIONING`/`STARTING`, or in any unknown phase, never does) (an
+  image that starts `READY` and dies seconds later keeps its backoff), and the
+  state of an agent that is retired or moved is dropped. A delete that finds the
+  sandbox already gone goes on to create; a delete or create the gateway fails is
+  logged (`sandbox_recreate_failed`), added to the summary's `errors`, and retried
+  after the backoff. If the create fails after the delete, the sandbox is absent and
+  the ordinary missing-sandbox create takes over, but it obeys the same backoff:
+  it waits until the wait is over and each failed create there doubles it.
 - Deletes sandboxes ONLY when they carry this `(pod, tenant)`'s exact ownership
   labels and their agent is no longer enrolled with `port_type == "openshell"`.
   Sandboxes from other pods/tenants or without ownership labels are never
