@@ -9,8 +9,9 @@ of ``docs/pairing.md``:
 * ``POST /api/v1/pair`` -- ``ok``: the printed code pairs once (``201``), then answers ``410 code_spent``;
   ``expired`` and ``used``: every code answers ``410 code_spent``; ``throttled``: ``429 pairing_throttled``.
   A wrong code is ``401 invalid_code``; a malformed request ``400 invalid_request``.
-* ``GET /capabilities`` -- authenticated with the token the pairing returned: ``backend: "mesh"``,
-  ``api_version: "2.0"``, ``session_scope: "target"`` and a paired device's ``office_grants``.
+* ``GET /capabilities`` -- authenticated with the token the pairing returned: the real
+  ``capabilities_response`` of a paired device (``backend: "mesh"``, ``api_version: "2.0"``, ``office``,
+  ``instance_id``, ``session_scope: "target"``, ``caller``, ``grants``, ``limits``).
 * ``GET /health``.
 
 Nothing is stored beyond this process, and nothing here talks to Redis or an office. The request logic is the
@@ -43,7 +44,7 @@ from lib.device_pairing import (  # noqa: E402  (after the path tweak above)
     parse_pair_request,
     validate_device_name,
 )
-from modules.api import capabilities  # noqa: E402
+from modules.api import capabilities, server  # noqa: E402
 
 SCENARIOS = ("ok", "expired", "used", "throttled")
 
@@ -100,11 +101,12 @@ def handle_request(
         scheme, _, token = headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or token.strip() not in state.tokens:
             return _json(401, {"detail": "Unauthorized"})
-        return _json(200, {
-            "backend": capabilities.BACKEND, "api_version": capabilities.API_VERSION,
-            "session_scope": capabilities.SESSION_SCOPE,
-            "office_grants": list(capabilities.DEVICE_OFFICE_GRANTS),
-        })
+        # The real builder, as a paired device sees it: the same keys a client decodes from a mesh office.
+        return _json(200, capabilities.capabilities_response(
+            pod="mock", tenant="office", coop=None, participant=None, kinds=list(capabilities.DEVICE_KINDS), device=True,
+            prompt_bytes=server.AGUI_MAX_PROMPT_BYTES, envelope_bytes=server.DEFAULT_ENVELOPE_MAX_BYTES,
+            attachment_bytes=server.ATTACHMENT_MAX_BYTES, document_bytes=server.ATTACHMENT_MAX_BYTES,
+        ))
     return _json(404, {"detail": "Not Found"})
 
 

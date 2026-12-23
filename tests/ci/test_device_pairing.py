@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -134,10 +135,6 @@ class CertificateTests(CertCase):
         self.assertNotEqual(dp.leaf_cert_sha256(swapped), self.der_sha)
 
     def test_unusable_files_fail_closed(self):
-        link = self.dir / "link.pem"
-        link.symlink_to(self.cert)
-        behind = self.dir / "dirlink"
-        behind.symlink_to(self.dir)
         junk = self.dir / "junk.pem"
         junk.write_text("not a certificate\n")
         key_only = self.key
@@ -151,9 +148,83 @@ class CertificateTests(CertCase):
         huge.write_text(self.cert.read_text() + "#" * dp.MAX_CERT_BYTES)
         binary = self.dir / "binary.pem"
         binary.write_bytes(b"\xff\xfe" + self.cert.read_bytes())
-        for path in (link, behind / "cert.pem", self.dir / "missing.pem", self.dir, junk, key_only, truncated, garbage, not_der, huge, binary):
+        for path in (self.dir / "missing.pem", self.dir, junk, key_only, truncated, garbage, not_der, huge, binary):
             with self.subTest(path=path.name), self.assertRaises(ValueError):
                 dp.leaf_cert_sha256(path)
+
+
+    def test_a_symlinked_certificate_is_followed_like_lets_encrypt_live_links(self):
+        archive = self.dir / "archive"
+        archive.mkdir(exist_ok=True)
+        (archive / "cert1.pem").write_text(self.cert.read_text())
+        live = self.dir / "live"
+        live.mkdir(exist_ok=True)
+        (live / "cert.pem").unlink(missing_ok=True)
+        (live / "cert.pem").symlink_to("../archive/cert1.pem")
+        self.assertEqual(dp.leaf_cert_sha256(live / "cert.pem"), self.der_sha)
+        behind = self.dir / "dirlink"
+        behind.unlink(missing_ok=True)
+        behind.symlink_to(self.dir)
+        self.assertEqual(dp.leaf_cert_sha256(behind / "cert.pem"), self.der_sha)
+
+    def test_a_fifo_is_refused_without_blocking(self):
+        fifo = self.dir / "fifo.pem"
+        fifo.unlink(missing_ok=True)
+        os.mkfifo(fifo)
+        outcome = []
+
+        def attempt():
+            try:
+                dp.leaf_cert_sha256(fifo)
+            except ValueError as exc:
+                outcome.append(str(exc))
+
+        thread = threading.Thread(target=attempt, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "opening a FIFO blocked")
+        self.assertEqual(outcome, ["certificate is not a regular file"])
+        with self.assertRaises(ValueError):
+            dp.snapshot_certificate(fifo)
+
+    def test_the_snapshot_is_a_private_copy_of_the_bytes_that_were_hashed(self):
+        live = self.dir / "live2.pem"
+        live.unlink(missing_ok=True)
+        live.write_text(self.cert.read_text())
+        snapshot = dp.snapshot_certificate(live)
+        self.addCleanup(snapshot.cleanup)
+        self.assertEqual(snapshot.sha256, self.der_sha)
+        self.assertEqual(oct(os.stat(snapshot.path).st_mode & 0o777), "0o600")
+        self.assertEqual(oct(os.stat(snapshot.path.parent).st_mode & 0o777), "0o700")
+        # certbot rotates the original after the hash was taken: the pin and the served copy still agree
+        live.write_text((self.dir / "cert2.pem").read_text())
+        self.assertNotEqual(dp.leaf_cert_sha256(live), self.der_sha)
+        self.assertEqual(dp.leaf_cert_sha256(snapshot.path), snapshot.sha256)
+        self.assertEqual(snapshot.path.read_bytes(), self.cert.read_bytes())
+        snapshot.cleanup()
+        self.assertFalse(snapshot.path.parent.exists())
+
+    def test_a_rotation_through_a_live_symlink_does_not_move_the_snapshot(self):
+        first = self.dir / "first.pem"
+        first.write_text(self.cert.read_text())
+        link = self.dir / "current.pem"
+        link.unlink(missing_ok=True)
+        link.symlink_to(first)
+        snapshot = dp.snapshot_certificate(link)
+        self.addCleanup(snapshot.cleanup)
+        link.unlink()
+        link.symlink_to(self.dir / "cert2.pem")
+        self.assertNotEqual(dp.leaf_cert_sha256(link), snapshot.sha256)
+        self.assertEqual(snapshot.sha256, self.der_sha)
+        self.assertEqual(dp.leaf_cert_sha256(snapshot.path), self.der_sha)
+
+    def test_an_unusable_file_makes_no_snapshot_and_leaves_no_directory(self):
+        before = set(Path(tempfile.gettempdir()).glob("h-mesh-cert-*"))
+        junk = self.dir / "junk2.pem"
+        junk.write_text("nope")
+        with self.assertRaises(ValueError):
+            dp.snapshot_certificate(junk)
+        self.assertEqual(set(Path(tempfile.gettempdir()).glob("h-mesh-cert-*")), before)
 
 
 class QrPayloadTests(unittest.TestCase):
@@ -165,11 +236,16 @@ class QrPayloadTests(unittest.TestCase):
         self.assertNotIn("backend", data)
 
     def test_the_url_must_be_an_https_origin(self):
-        for good in ("https://example.com", "https://example.com:1", "https://10.0.0.1:65535", "https://a-b.c1.example.org", "https://localhost:8080"):
+        for good in ("https://example.com", "https://example.com:1", "https://10.0.0.1:65535", "https://a-b.c1.example.org", "https://localhost:8080",
+                     "https://127.0.0.1:8443", "https://192.168.1.20", "https://8.8.8.8:443"):
             self.assertEqual(dp.validate_origin(good), good)
+        self.assertEqual(dp.validate_origin("https://Office.Example.COM:8443"), "https://office.example.com:8443")  # canonical: lowercase host
+        self.assertEqual(dp.build_qr_payload("https://Office.Example.COM", SHA, "ABCD2345EF"), dp.build_qr_payload("https://office.example.com", SHA, "ABCD2345EF"))
         for bad in ("http://example.com", "example.com", "https://", "https://user@example.com", "https://user:pw@example.com",
                     "https://example.com/", "https://example.com/path", "https://example.com?x=1", "https://example.com#f",
-                    "https://example.com:0", "https://example.com:65536", "https://example.com:port", "https://999.1.1.1",
+                    "https://example.com:0", "https://example.com:08443", "https://example.com:00", "https://example.com:65536",
+                    "https://0.0.0.0", "https://0.0.0.0:8443", "https://224.0.0.1", "https://239.255.255.250:8443", "https://240.0.0.1",
+                    "https://255.255.255.255", "https://01.2.3.4", "https://example.com:port", "https://999.1.1.1",
                     "https://1.2.3", "https://[::1]:8080", "https://-bad.example.com", "https://bad-.example.com",
                     "https://exa mple.com", "https://example.com\n", "https://" + "a" * 64 + ".com", "https://" + ("a." * 130) + "com", None, 5):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -284,11 +360,15 @@ class InvitationTests(unittest.TestCase):
             self.assertEqual(self.store.authenticate(device["token"]).device_id, device["device_id"])
         self.assertEqual(sorted(d.name for d in self.store.list_devices()), ["Phone", "Phone (2)", "Phone (3)", "Phone (4)"])
 
-    def test_a_used_code_is_spent(self):
+    def test_a_used_code_is_spent_for_one_invitation_lifetime_then_unknown(self):
         invite = self.manager.issue(self.url)
         self.manager.claim(invite["code"], "Phone")
         self.assertEqual(self.refused(invite["code"]), (410, "code_spent"))
         self.assertEqual(len(self.store.devices), 1)
+        self.clock.now += 119
+        self.assertEqual(self.refused(invite["code"]), (410, "code_spent"))
+        self.clock.now += 1  # 120 s after it was spent
+        self.assertEqual(self.refused(invite["code"]), (401, "invalid_code"))
 
     def test_a_replaced_code_is_spent_and_only_the_newest_pairs(self):
         old = self.manager.issue(self.url)["code"]
@@ -296,11 +376,13 @@ class InvitationTests(unittest.TestCase):
         self.assertEqual(self.refused(old), (410, "code_spent"))
         self.assertEqual(self.manager.claim(new, "Phone")["name"], "Phone")
 
-    def test_an_expired_code_is_spent(self):
+    def test_an_expired_code_is_spent_then_unknown(self):
         code = self.manager.issue(self.url)["code"]
         self.clock.now += 120
         self.assertEqual(self.refused(code), (410, "code_spent"))
         self.assertEqual(self.store.devices, {})
+        self.clock.now += 120  # a further invitation lifetime after it expired
+        self.assertEqual(self.refused(code), (401, "invalid_code"))
 
     def test_a_wrong_code_is_the_same_401_with_or_without_an_invitation(self):
         without = self.refused("ABCD2345EF")
@@ -309,12 +391,11 @@ class InvitationTests(unittest.TestCase):
         self.assertEqual(without, with_one)
         self.assertEqual(without, (401, "invalid_code"))
 
-    def test_five_wrong_codes_in_a_minute_retire_the_invitation_and_start_a_cooldown(self):
+    def test_the_fifth_wrong_code_is_429_retires_the_invitation_and_starts_a_cooldown(self):
         invite = self.manager.issue(self.url)
         for _ in range(4):
             self.assertEqual(self.refused("ZZZZZZZZZZ"), (401, "invalid_code"))
-        self.assertEqual(self.refused("ZZZZZZZZZZ"), (401, "invalid_code"))  # the fifth miss is still a wrong code...
-        self.assertEqual(self.refused("ZZZZZZZZZZ"), (429, "pairing_throttled"))  # ...and then the listener cools down
+        self.assertEqual(self.refused("ZZZZZZZZZZ"), (429, "pairing_throttled"))  # miss #5 itself
         self.assertEqual(self.refused(invite["code"]), (429, "pairing_throttled"))  # even the live code is refused
         self.clock.now += 59
         self.assertEqual(self.refused(invite["code"]), (429, "pairing_throttled"))
@@ -324,13 +405,38 @@ class InvitationTests(unittest.TestCase):
         fresh = self.manager.issue(self.url)
         self.assertEqual(self.manager.claim(fresh["code"], "Phone")["name"], "Phone")  # a new invitation works again
 
-    def test_misses_outside_the_sliding_minute_do_not_count(self):
-        invite = self.manager.issue(self.url)
+    def test_no_invitation_can_be_issued_during_the_cooldown(self):
+        for _ in range(5):
+            with self.assertRaises(PairingError):
+                self.manager.claim("ZZZZZZZZZZ", "Phone")
+        with self.assertRaises(PairingError) as raised:
+            self.manager.issue(self.url)
+        self.assertEqual((raised.exception.status, raised.exception.code), (429, "pairing_throttled"))
+        self.clock.now += 59.9
+        with self.assertRaises(PairingError):
+            self.manager.issue(self.url)
+        self.clock.now += 0.1
+        self.assertTrue(self.manager.issue(self.url)["code"])
+
+    def test_a_miss_ages_out_at_exactly_sixty_seconds(self):
         for _ in range(4):
             self.refused("ZZZZZZZZZZ")
+        self.clock.now += 59.9
+        self.assertEqual(self.refused("ZZZZZZZZZZ"), (429, "pairing_throttled"))  # still inside the minute: the fifth
+        self.setUp()
+        for _ in range(4):
+            self.refused("ZZZZZZZZZZ")
+        self.clock.now += 60.0
+        self.assertEqual(self.refused("ZZZZZZZZZZ"), (401, "invalid_code"))  # the four are 60 s old: aged out, this is the first
+
+    def test_misses_spread_over_more_than_a_minute_never_throttle(self):
+        invite = self.manager.issue(self.url)
+        for _ in range(12):
+            self.assertEqual(self.refused("ZZZZZZZZZZ"), (401, "invalid_code"))
             self.clock.now += 20
-        self.refused("ZZZZZZZZZZ")  # the first three are now older than 60 s
-        self.assertEqual(self.manager.claim(invite["code"], "Phone")["name"], "Phone")
+        live = self.manager.issue(self.url)
+        self.assertEqual(self.manager.claim(live["code"], "Phone")["name"], "Phone")
+        self.assertEqual(self.refused(invite["code"]), (401, "invalid_code"))  # replaced 240 s ago: no longer remembered as spent
 
     def test_malformed_requests_and_spent_codes_are_not_guesses(self):
         invite = self.manager.issue(self.url)
@@ -352,7 +458,7 @@ class InvitationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             PairingManager(self.store, cert_sha256="not-a-hash")
 
-    def test_a_full_store_refuses_without_burning_the_invitation(self):
+    def test_a_full_store_burns_the_code_but_never_lets_it_pair_twice(self):
         manager = PairingManager(MemoryStore(limit=1), cert_sha256=SHA, clock=self.clock)
         first = manager.issue(self.url)
         manager.claim(first["code"], "One")
@@ -360,17 +466,54 @@ class InvitationTests(unittest.TestCase):
         with self.assertRaises(PairingError) as raised:
             manager.claim(second["code"], "Two")
         self.assertEqual((raised.exception.status, raised.exception.code), (503, "pairing_unavailable"))
-        manager.store.devices.clear()  # a device was revoked: the same invitation still works
-        self.assertEqual(manager.claim(second["code"], "Two")["name"], "Two")
+        manager.store.devices.clear()  # room again: the code is spent all the same, a new invitation is needed
+        with self.assertRaises(PairingError) as raised:
+            manager.claim(second["code"], "Two")
+        self.assertEqual((raised.exception.status, raised.exception.code), (410, "code_spent"))
+        self.assertEqual(manager.claim(manager.issue(self.url)["code"], "Two")["name"], "Two")
 
-    def test_a_storage_error_is_503_and_keeps_the_invitation(self):
+    def test_a_storage_error_or_a_lost_commit_burns_the_code_so_it_cannot_pair_twice(self):
         store = MemoryStore()
         manager = PairingManager(store, cert_sha256=SHA, clock=self.clock)
+        real_add = store.add
+
+        def committed_then_failed(name):
+            real_add(name)  # the device WAS stored, but the reply is lost
+            raise redis.TimeoutError("lost reply")
+
         invite = manager.issue(self.url)
-        with patch.object(store, "add", side_effect=redis.ConnectionError("down")), self.assertRaises(PairingError) as raised:
+        with patch.object(store, "add", committed_then_failed), self.assertRaises(PairingError) as raised:
             manager.claim(invite["code"], "Phone")
         self.assertEqual((raised.exception.status, raised.exception.code), (503, "pairing_unavailable"))
-        self.assertEqual(manager.claim(invite["code"], "Phone")["name"], "Phone")
+        with self.assertRaises(PairingError) as again:
+            manager.claim(invite["code"], "Phone")
+        self.assertEqual((again.exception.status, again.exception.code), (410, "code_spent"))
+        self.assertEqual(len(store.devices), 1)  # never two devices from one code
+
+    def test_a_slow_store_write_blocks_neither_the_revocation_check_nor_an_invitation(self):
+        store = MemoryStore()
+        manager = PairingManager(store, cert_sha256=SHA, clock=self.clock)
+        entered, release = threading.Event(), threading.Event()
+        real_add = store.add
+
+        def slow_add(name):
+            entered.set()
+            release.wait(10)
+            return real_add(name)
+
+        invite = manager.issue(self.url)
+        outcome = []
+        thread = threading.Thread(target=lambda: outcome.append(manager.claim(invite["code"], "Phone")), daemon=True)
+        with patch.object(store, "add", slow_add):
+            thread.start()
+            self.assertTrue(entered.wait(5))
+            began = time.monotonic()
+            self.assertFalse(manager.is_revoked("0123456789abcdef"))  # what a stream's guard asks on the event loop
+            self.assertTrue(manager.issue(self.url)["code"])  # and the invitation lock is free
+            self.assertLess(time.monotonic() - began, 1.0)
+            release.set()
+            thread.join(10)
+        self.assertEqual(outcome[0]["name"], "Phone")
 
     def test_exactly_one_of_many_simultaneous_claims_wins(self):
         invite = self.manager.issue(self.url)
@@ -487,6 +630,10 @@ class ControlSocketTests(unittest.TestCase):
         conn.getsockopt.side_effect = OSError
         self.assertFalse(PairingControlServer._same_user(conn))
 
+    def test_without_peer_credentials_the_peer_is_refused(self):
+        with patch.object(dp, "socket", types.SimpleNamespace()):  # a platform with no SO_PEERCRED
+            self.assertFalse(PairingControlServer._same_user(MagicMock()))
+
     def test_an_unsafe_path_is_refused(self):
         real = self.dir / "real"
         real.mkdir()
@@ -574,7 +721,16 @@ class PairMockTests(unittest.TestCase):
         status, _, raw = self.mock.handle_request(state, "GET", "/capabilities", {"authorization": f"Bearer {body['token']}"}, b"")
         caps = json.loads(raw)
         self.assertEqual((status, caps["backend"], caps["api_version"], caps["session_scope"]), (200, "mesh", "2.0", "target"))
-        self.assertEqual(caps["office_grants"], list(capabilities.DEVICE_OFFICE_GRANTS))
+        self.assertEqual(caps["grants"]["office_grants"], list(capabilities.DEVICE_OFFICE_GRANTS))
+        self.assertEqual(caps["caller"], {"role": "device", "participant": None, "kinds": list(capabilities.DEVICE_KINDS)})
+        expected = capabilities.capabilities_response(
+            pod="mock", tenant="office", coop=None, participant=None, kinds=list(capabilities.DEVICE_KINDS), device=True,
+            prompt_bytes=server_module.AGUI_MAX_PROMPT_BYTES, envelope_bytes=server_module.DEFAULT_ENVELOPE_MAX_BYTES,
+            attachment_bytes=server_module.ATTACHMENT_MAX_BYTES, document_bytes=server_module.ATTACHMENT_MAX_BYTES,
+        )
+        self.assertEqual(caps, expected)  # exactly what a mesh office answers a paired device
+        self.assertEqual((caps["office"], caps["instance_id"]), ("mock/office", "mock/office"))
+        self.assertNotIn("accounts", caps)
         for headers in ({}, {"authorization": "Bearer nope"}, {"authorization": "Basic x"}):
             self.assertEqual(self.mock.handle_request(state, "GET", "/capabilities", headers, b"")[0], 401)
 
@@ -710,11 +866,80 @@ class DeviceStoreTests(RealRedisCase):
         self.assertEqual(len({d.name.lower() for d in results}), 24)
         self.assertEqual(len(self.store.list_devices()), 24)
 
-    def test_a_corrupt_record_is_ignored_not_fatal(self):
-        device, token = self.store.add("Good")
+    def test_a_corrupt_row_never_breaks_its_valid_siblings(self):
+        first, token_first = self.store.add("First")
         key = prefix(self.pod, self.tenant, "api", "devices")
-        self.r.hset(key, "0123456789abcdef", "not json")
-        self.r.hset(key, "fedcba9876543210", json.dumps({"device_id": "other", "name": "x", "token_sha256": "y", "created_at": "z"}))
+        good_digest = hashlib.sha256(b"x").hexdigest()
+        corrupt = {
+            b"0123456789abcdef": b"not json",
+            b"fedcba9876543210": json.dumps({"device_id": "other", "name": "x", "token_sha256": good_digest, "created_at": "z"}).encode(),
+            b"aaaaaaaaaaaaaaaa": json.dumps({"device_id": "aaaaaaaaaaaaaaaa", "name": "Ünïcode", "token_sha256": "é" * 64, "created_at": "2026"}).encode(),
+            b"bbbbbbbbbbbbbbbb": json.dumps({"device_id": "bbbbbbbbbbbbbbbb", "name": "ok", "token_sha256": "é" + "a" * 63, "created_at": "2026"}).encode(),
+            b"cccccccccccccccc": json.dumps({"device_id": "cccccccccccccccc", "name": "ok", "token_sha256": "A" * 64, "created_at": "2026"}).encode(),
+            b"dddddddddddddddd": json.dumps({"device_id": "dddddddddddddddd", "name": "", "token_sha256": good_digest, "created_at": "2026"}).encode(),
+            b"eeeeeeeeeeeeeeee": json.dumps({"device_id": "eeeeeeeeeeeeeeee", "name": "x" * 65, "token_sha256": good_digest, "created_at": "2026"}).encode(),
+            b"ffffffffffffffff": b"\xff\xfe\x00",
+            b"1111111111111111": b"[1, 2]",
+            b"2222222222222222": b'{"device_id": 5}',
+            b"\xff\xfe-not-an-id": json.dumps({"device_id": "x", "name": "x", "token_sha256": good_digest, "created_at": "z"}).encode(),
+            b"SHORT": b"{}",
+        }
+        for field, value in corrupt.items():
+            self.r.hset(key, field, value)
+        self.assertEqual(self.store.authenticate(token_first), first)
+        self.assertIsNone(self.store.authenticate("x"))  # the digest of a corrupt row does not authenticate either
+        self.assertIsNone(self.store.authenticate("é" * 64))
+        self.assertEqual([d.device_id for d in self.store.list_devices()], [first.device_id])
+        second, token_second = self.store.add("First")  # the name check ignores corrupt rows, the adds still work
+        self.assertEqual(second.name, "First (2)")
+        self.assertEqual(self.store.authenticate(token_second), second)
+        self.assertTrue(self.store.revoke(second.device_id))
+        self.assertEqual(len(self.r.hgetall(key)), len(corrupt) + 1)  # corrupt rows are left for an operator, not deleted
+
+    def test_corrupt_rows_still_count_towards_the_cap_and_never_collide_with_a_new_id(self):
+        key = prefix(self.pod, self.tenant, "api", "devices")
+        for n in range(dp.MAX_DEVICES):
+            self.r.hset(key, f"{n:016x}".encode(), b"garbage")
+        with self.assertRaises(DeviceLimitReached):
+            self.store.add("Phone")
+        self.r.hdel(key, f"{0:016x}".encode())
+        device, token = self.store.add("Phone")
+        self.assertEqual(self.store.authenticate(token), device)
+
+    def test_a_lost_exec_reply_never_leaves_two_devices_for_one_token(self):
+        real = redis.client.Pipeline.execute
+        calls = []
+
+        def committed_then_lost(pipe, *args, **kwargs):
+            result = real(pipe, *args, **kwargs)  # the write LANDED...
+            if not calls:
+                calls.append(1)
+                raise redis.WatchError("the reply was lost")  # ...but the caller is told to retry
+            return result
+
+        with patch.object(redis.client.Pipeline, "execute", committed_then_lost):
+            device, token = self.store.add("Phone")
+        self.assertEqual(calls, [1])
+        self.assertEqual(len(self.store.list_devices()), 1)
+        self.assertEqual(len(self.r.hgetall(prefix(self.pod, self.tenant, "api", "devices"))), 1)
+        self.assertEqual(self.store.authenticate(token), device)
+        self.assertTrue(self.store.revoke(device.device_id))
+        self.assertIsNone(self.store.authenticate(token))  # revoking the returned id ends the token for good
+
+    def test_a_real_watch_conflict_retries_with_the_same_id(self):
+        key = prefix(self.pod, self.tenant, "api", "devices")
+        real = redis.client.Pipeline.execute
+        calls = []
+
+        def interleaved(pipe, *args, **kwargs):
+            if not calls:
+                calls.append(1)
+                self.store._r.hset(key, "0123456789abcdef", "garbage")  # another writer touches the hash first
+            return real(pipe, *args, **kwargs)
+
+        with patch.object(redis.client.Pipeline, "execute", interleaved):
+            device, token = self.store.add("Phone")
+        self.assertEqual(calls, [1])
         self.assertEqual(self.store.authenticate(token), device)
         self.assertEqual([d.device_id for d in self.store.list_devices()], [device.device_id])
 
@@ -844,8 +1069,10 @@ class PairEndpointTests(ApiCase):
 
     def test_five_misses_retire_the_invitation_and_throttle_for_a_minute(self):
         invite = self.manager.issue("https://office.example.com")
-        for _ in range(5):
+        for _ in range(4):
             self.assertEqual(self.pair(code="ZZZZZZZZZZ")[0], 401)
+        status, headers, body = self.pair(code="ZZZZZZZZZZ")  # the fifth miss is the 429
+        self.assertEqual((status, body["error"]["code"], headers["cache-control"]), (429, "pairing_throttled", "no-store"))
         status, headers, body = self.pair(code=invite["code"])
         self.assertEqual((status, body["error"]["code"], headers["cache-control"]), (429, "pairing_throttled", "no-store"))
         self.clock.now += 60
@@ -897,7 +1124,18 @@ class PairEndpointTests(ApiCase):
         with patch.object(self.store, "add", side_effect=redis.ConnectionError("down")):
             status, _, body = self.pair(code=invite["code"])
         self.assertEqual((status, body["error"]["code"]), (503, "pairing_unavailable"))
-        self.assertEqual(self.pair(code=invite["code"])[0], 201)  # the invitation survived the outage
+        self.assertEqual(self.pair(code=invite["code"])[0], 410)  # the code was consumed first: it cannot pair later
+
+    def test_restdoc_documents_the_pair_route_and_its_one_exception_to_bearer_auth(self):
+        status, _, html = asgi(self.app, "GET", "/restdoc", token="operator-secret")
+        self.assertEqual(status, 200)
+        page = html.decode()
+        self.assertIn("POST</span>", page)
+        self.assertIn(PAIR, page)
+        for needle in ("no Bearer token", "Content-Type: application/json", "https://office.example.com:8443/api/v1/pair",
+                       "1024 bytes", "only exception", "paired-device token", "PauseAgent", "never 'all'"):
+            self.assertIn(needle, page, needle)
+        self.assertIn("Cache-Control: no-store", page)
 
     def test_only_post_is_the_pair_method(self):
         for token in (None, "operator-secret"):
@@ -998,7 +1236,7 @@ DENIED = [
     ("GET", "/agents/bob/audit", None), ("POST", "/agents/bob/audit", {}), ("POST", "/memory", {"text": "x", "source_id": "y"}),
     ("DELETE", "/memory", None), ("DELETE", "/agents/bob/memory", None), ("DELETE", "/agents/bob/memory?context=ctx", None),
     ("GET", "/agents/bob/dead", None), ("POST", "/documents", {"name": "x"}), ("GET", "/openapi.json", None), ("GET", "/docs", None),
-    ("GET", "/restdoc", None), ("GET", "/redoc", None), ("POST", "/agents/bob/runs/some-run/cancel/", None),
+    ("GET", "/restdoc", None), ("GET", "/redoc", None),
 ]
 # Requests no route matches (an unknown path, a method no route has, a trailing slash) are answered by the router
 # itself -- 404, 405 or a 307 -- before any dependency or handler, so they say nothing a device may not learn.
@@ -1026,6 +1264,33 @@ class DeviceScopeTests(ApiCase):
                 self.assertNotEqual(operator, 401)  # and the operator is not locked out by the table
         self.assertEqual(self.store.list_devices()[0].name, "Phone")  # nothing above retired or changed anything
         self.assertEqual(self.r.hget(prefix(self.pod, self.tenant, resource="registry"), "bob"), b"headless")
+
+    def test_a_trailing_slash_is_the_routers_redirect_to_the_allowed_route_not_a_403(self):
+        # Starlette answers the redirect before any dependency runs; the target is still checked on its own.
+        status, headers, _ = asgi(self.app, "POST", "/agents/bob/runs/some-run/cancel/", token=self.token)
+        self.assertEqual(status, 307)
+        self.assertTrue(headers["location"].endswith("/agents/bob/runs/some-run/cancel"), headers["location"])
+        self.assertNotEqual(asgi(self.app, "POST", "/agents/bob/runs/some-run/cancel", token=self.token)[0], 403)
+        self.assertEqual(asgi(self.app, "DELETE", "/agents/bob/memory", token=self.token)[0], 403)  # the denied route itself
+
+    def test_a_device_never_sees_the_hosts_account_names_on_agents(self):
+        self.r.set(prefix(self.pod, self.tenant, agent="bob", resource="launch"), "claude")
+        found = {"claude": ["default", "work"], "codex": ["default"], "grok": ["default"], "agy": ["default"]}
+
+        def accounts_of(response):
+            (bob,) = [d for d in response["agent_details"] if d["agent"] == "bob"]
+            return bob["capabilities"]["tuning"]["accounts"]
+
+        with patch.object(server_module, "_discover_accounts", side_effect=lambda clis: {c: found[c] for c in clis}) as discover:
+            status, _, operator = asgi(self.app, "GET", "/agents", token="operator-secret")
+            self.assertEqual((status, accounts_of(operator)), (200, ["default", "work"]))
+            self.assertTrue(discover.called)
+            discover.reset_mock()
+            status, _, device = asgi(self.app, "GET", "/agents", token=self.token)
+            self.assertEqual((status, accounts_of(device)), (200, []))
+            discover.assert_not_called()  # the host's account directories are not even listed for a device
+        self.assertNotIn("work", json.dumps(device))
+        self.assertEqual(asgi(self.app, "GET", "/agents/bob", token=self.token)[0], 200)
 
     def envelope(self, agent, envelope, token=None):
         return asgi(self.app, "POST", f"/agents/{agent}/envelopes", token=token or self.token, body=envelope)
@@ -1083,23 +1348,30 @@ class DeviceScopeTests(ApiCase):
 class StreamRevocationTests(ApiCase):
     """Revoking a device closes ITS streams at once; other devices' and the operator's keep running."""
 
-    def open_stream(self, path, token, chunks):
+    def open_stream(self, path, token, chunks, method="GET", body=None, on_body=None):
+        payload = json.dumps(body).encode() if body is not None else b""
+
         async def receive():
             if not chunks.setdefault("sent", False):
                 chunks["sent"] = True
-                return {"type": "http.request", "body": b"", "more_body": False}
-            await asyncio.sleep(3600)
+                return {"type": "http.request", "body": payload, "more_body": False}
+            while not chunks.get("disconnect"):
+                await asyncio.sleep(0.02)
             return {"type": "http.disconnect"}
 
         async def send(message):
             if message["type"] == "http.response.body":
                 chunks.setdefault("body", []).append(message.get("body", b""))
+                if on_body is not None:
+                    on_body(message.get("body", b""))
             elif message["type"] == "http.response.start":
                 chunks["status"] = message["status"]
+                chunks["headers"] = {k.decode().lower(): v.decode() for k, v in message["headers"]}
 
         scope = {
-            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "https", "path": path,
-            "raw_path": path.encode(), "query_string": b"", "headers": [(b"authorization", f"Bearer {token}".encode())],
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "https", "path": path,
+            "raw_path": path.encode(), "query_string": b"",
+            "headers": [(b"authorization", f"Bearer {token}".encode()), (b"content-type", b"application/json")],
             "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8443), "root_path": "",
         }
         return asyncio.ensure_future(self.app(scope, receive, send))
@@ -1148,6 +1420,105 @@ class StreamRevocationTests(ApiCase):
         for path in ("/messages/stream", "/alerts/stream", "/agents/api/messages/stream", "/agents/bob/activity/stream"):
             with self.subTest(path=path):
                 self.check(self.run_scenario(lambda device: self.manager.revoke(device["device_id"]), path=path))
+
+    def run_until_closed(self, path, token, on_started, *, method="GET", body=None, wait=3.0, on_body=None):
+        """Open one stream, call `on_started()` once it is flowing, return (chunks, closed_in_time)."""
+        chunks, result = {}, {}
+
+        async def scenario():
+            task = self.open_stream(path, token, chunks, method, body, on_body)
+            await asyncio.sleep(0.5)
+            await asyncio.to_thread(on_started)
+            deadline = time.monotonic() + wait
+            while not task.done() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            result["closed"] = task.done()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        with patch.object(server_module, "COOP_STREAM_RECHECK_INTERVAL_S", 0.2), patch.object(server_module, "SSE_POLL_INTERVAL_S", 0.05):
+            asyncio.run(scenario())
+        return chunks, result["closed"]
+
+    def test_revoking_a_device_ends_its_ag_ui_stream_without_cancelling_the_running_job(self):
+        from lib.run_control import cancel_key
+
+        device = self.device()
+        body = {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": "hello"}]}
+        chunks, closed = self.run_until_closed(
+            "/agents/bob/ag-ui", device["token"], lambda: self.manager.revoke(device["device_id"]), method="POST", body=body,
+        )
+        self.assertEqual(chunks["status"], 200)
+        self.assertTrue(closed, "the AG-UI stream did not end")
+        frames = b"".join(chunks["body"]).decode()
+        self.assertIn("RUN_STARTED", frames)
+        self.assertIn("token_revoked", frames)  # one closing RUN_ERROR says why
+        self.assertEqual(frames.count("RUN_ERROR"), 1)
+        stream_id = chunks["headers"]["x-h-mesh-stream-id"]
+        self.assertEqual(self.r.exists(cancel_key(self.pod, self.tenant, "bob", stream_id)), 0)  # the job was not cancelled
+
+    def test_a_client_that_disconnects_still_cancels_its_run(self):
+        from lib.run_control import cancel_key
+
+        device = self.device()
+        body = {"threadId": "t1", "runId": "r1", "messages": [{"id": "m1", "role": "user", "content": "hello"}]}
+        chunks = {}
+
+        async def scenario():
+            task = self.open_stream("/agents/bob/ag-ui", device["token"], chunks, "POST", body)
+            await asyncio.sleep(0.5)
+            chunks["disconnect"] = True  # the client goes away
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+
+        asyncio.run(scenario())
+        self.assertEqual(self.r.exists(cancel_key(self.pod, self.tenant, "bob", chunks["headers"]["x-h-mesh-stream-id"])), 1)
+
+    def fill_alerts(self, count):
+        key = prefix(self.pod, self.tenant, resource="alerts")
+        for n in range(count):
+            self.r.xadd(key, {"alert": json.dumps({"n": n})})
+
+    def test_a_batch_already_read_when_the_device_is_revoked_is_not_sent(self):
+        device = self.device()
+        self.fill_alerts(40)
+        real = server_module._read_stream_page
+
+        def read_then_revoke(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if result[0]:
+                self.manager.revoke(device["device_id"])  # revoked while that read was in flight
+            return result
+
+        with patch.object(server_module, "_read_stream_page", read_then_revoke):
+            chunks, closed = self.run_until_closed("/alerts/stream", device["token"], lambda: None)
+        frames = b"".join(chunks.get("body", [])).decode()
+        self.assertTrue(closed)
+        self.assertNotIn("event: alert", frames)  # none of the 40 buffered entries went out
+        self.assertIn('{"error": "token revoked"}', frames)
+
+    def test_a_multi_item_batch_stops_at_the_first_frame_after_revocation(self):
+        device = self.device()
+        self.fill_alerts(40)
+        seen = []
+
+        def revoke_after_first(chunk):
+            if b"event: alert" in chunk:
+                seen.append(chunk)
+                if len(seen) == 1:
+                    self.manager.revoke(device["device_id"])  # revoked while the batch is being delivered
+
+        chunks, closed = self.run_until_closed("/alerts/stream", device["token"], lambda: None, on_body=revoke_after_first)
+        frames = b"".join(chunks["body"]).decode()
+        self.assertTrue(closed)
+        self.assertEqual(frames.count("event: alert"), 1)  # the frame in flight, and not one more of the other 39
+        self.assertTrue(frames.rstrip().endswith('{"error": "token revoked"}'))
+
+    def test_the_operator_stream_is_not_cut_by_a_device_revocation_in_a_batch(self):
+        device = self.device()
+        self.fill_alerts(5)
+        chunks, closed = self.run_until_closed("/alerts/stream", "operator-secret", lambda: self.manager.revoke(device["device_id"]))
+        self.assertFalse(closed)
+        self.assertEqual(b"".join(chunks["body"]).decode().count("event: alert"), 5)
 
     def test_a_revoked_device_that_reconnects_is_refused(self):
         device = self.device()

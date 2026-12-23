@@ -582,7 +582,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"text": "The release freeze starts on Friday."}\' http://localhost:8080/memory',
         },
         "/agents/{agent}/envelopes": {
-            "desc": "Post an envelope of any kind to a specific agent or broadcast to 'all'. Accepts standard envelope shape, sugar `{\"text\": \"...\"}` for Message, and optional `\"as\"` for api client source identity. Optional `Idempotency-Key` header (1-128 printable ASCII, no space): a retry with the same key and request returns the original `202` body without sending again, a different request under the same key is `409`; keys live 24h per caller.",
+            "desc": "Post an envelope of any kind to a specific agent or broadcast to 'all' (a paired-device token is limited to kinds Message, AddTicket and Attachment to a concrete agent and PauseAgent/ResumeAgent to host: never 'all', StartAgent, StopAgent or `as`). Accepts standard envelope shape, sugar `{\"text\": \"...\"}` for Message, and optional `\"as\"` for api client source identity. Optional `Idempotency-Key` header (1-128 printable ASCII, no space): a retry with the same key and request returns the original `202` body without sending again, a different request under the same key is `409`; keys live 24h per caller.",
             "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"text": "hello", "as": "telegram"}\' http://localhost:8080/agents/sme-2/envelopes',
         },
         "/agents/{agent}/messages": {
@@ -648,6 +648,10 @@ def _render_restdoc_html(app: FastAPI) -> str:
         "/board": {
             "desc": "Get task boards for all enrolled agents across the tenant.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/board',
+        },
+        PAIR_PATH: {
+            "desc": "<strong>The one route that needs no Bearer token</strong>: the one-time pairing code is the credential. HTTPS only (the client pins the <code>cert_sha256</code> from the QR code), <code>Content-Type: application/json</code>, at most 1024 bytes, a JSON object with exactly the keys <code>{\"code\", \"name\"}</code> (<code>code</code>: 10 characters, optionally <code>XXXXX-XXXXX</code>; <code>name</code>: 1-64 printable ASCII). <code>201</code> + <code>Cache-Control: no-store</code> + <code>{device_id, name, token}</code> (the token is shown once); errors are <code>{\"error\": {\"code\", \"message\"}}</code>: <code>400 invalid_request</code>, <code>401 invalid_code</code>, <code>410 code_spent</code>, <code>429 pairing_throttled</code>, <code>503 pairing_unavailable</code> (also: no TLS). See docs/pairing.md.",
+            "curl": 'curl --cacert office-cert.pem -X POST -H "Content-Type: application/json" -d \'{"code":"ABCD2345EF","name":"My phone"}\' https://office.example.com:8443/api/v1/pair',
         },
         "/restdoc": {
             "desc": "Self-contained API and WebSocket documentation page.",
@@ -835,6 +839,10 @@ def _render_restdoc_html(app: FastAPI) -> str:
       <p style="margin-bottom:0;">
         Every HTTP REST provider and generated documentation route (<code>/restdoc</code>, <code>/docs</code>, <code>/redoc</code>, <code>/openapi.json</code>) requires a valid Bearer token header:
         <br><code>Authorization: Bearer &lt;API_TOKEN&gt;</code>
+        <br>The <strong>only exception</strong> is <code>POST /api/v1/pair</code> (QR device pairing: HTTPS, <code>Content-Type: application/json</code>, body <code>{{"code", "name"}}</code>), which takes no token.
+      </p>
+      <p style="margin-bottom:0;">
+        A <strong>paired-device token</strong> (from that pairing, one per phone, revocable) is accepted like the office token but only on the routes a device needs: reading the office, chatting (AG-UI), cancelling runs, board edits, and <code>POST /agents/{{agent}}/envelopes</code> with kind <code>Message</code>, <code>AddTicket</code> or <code>Attachment</code> to a concrete agent, or <code>PauseAgent</code> / <code>ResumeAgent</code> to <code>host</code>. Everything else is <code>403</code>: hire/retire, <code>StartAgent</code>/<code>StopAgent</code>, broadcast to <code>all</code>, <code>as</code>, <code>/providers</code>, <code>/coops</code>, <code>/offices</code>, <code>/audit</code>, <code>/dead</code>, <code>POST /documents</code> and the memory writes. See docs/pairing.md.
       </p>
       <p style="margin-bottom:0;">
         A <strong>cooperation token</strong> (<code>Authorization: Bearer coop.&lt;token-id&gt;.&lt;secret&gt;</code>) lets one remote office act as one enrolled api participant, and is accepted only on <code>POST /agents/{{agent}}/envelopes</code> (kind <code>Message</code>, <code>as</code> forced to its participant, never to <code>all</code>/<code>host</code>/<code>api</code>) on its own participant's <code>/agents/&lt;participant&gt;/messages</code> and <code>/messages/stream</code>, and on <code>GET /whoami</code> and <code>GET /capabilities</code> (a refusal there carries a top-level <code>reason</code>: <code>revoked</code>, <code>unknown_token</code> or <code>participant_not_enrolled</code>). Asking for another participant's mailbox returns 404, every other route returns 403 for it, and a revoked token fails on the next request. Use TLS; the office-wide <code>API_TOKEN</code> must never be shared with another office.
@@ -1085,18 +1093,47 @@ class _StreamGuard:
         self._revoked, self._recheck = revoked, recheck
         self._interval = COOP_STREAM_RECHECK_INTERVAL_S if interval is None else interval
         self._last = time.monotonic()
+        self._dead = False
+
+    def dead(self) -> bool:
+        """True once the device is revoked (in memory, no I/O) or a recheck has found it gone; never reverts."""
+        if not self._dead and self._revoked():
+            self._dead = True
+        return self._dead
 
     async def still_valid(self) -> bool:
-        if self._revoked():
+        if self.dead():
             return False
         now = time.monotonic()
         if now - self._last >= self._interval:
             self._last = now
             try:
-                return bool(await asyncio.to_thread(self._recheck))
+                ok = bool(await asyncio.to_thread(self._recheck))
             except Exception:
-                return False  # storage failure fails closed
+                ok = False  # storage failure fails closed
+            if not ok:
+                self._dead = True
+            return ok
         return True
+
+
+async def _guarded_frames(inner: Any, guard: "_StreamGuard", closing_frames: Any) -> Any:
+    """`inner`'s frames for a paired device, and NONE once it is revoked.
+
+    The check sits between producing a frame and delivering it, so nothing read, buffered or drained
+    before the revocation is sent after it. `inner` is then closed (its own cleanup runs: a revocation
+    ends a STREAM, never the work behind it) and `closing_frames()` says why.
+    """
+    try:
+        async for frame in inner:
+            if guard.dead():
+                break
+            yield frame
+    finally:
+        await inner.aclose()
+    if guard.dead():
+        for frame in closing_frames():
+            yield frame
 
 
 async def _stream_response(
@@ -1125,8 +1162,7 @@ async def _stream_response(
             if await request.is_disconnected():
                 break
             if guard is not None and not await guard.still_valid():
-                yield 'event: error\ndata: {"error": "token revoked"}\n\n'
-                break
+                break  # _guarded_frames says why
             if still_authorized is not None and time.monotonic() - last_checked >= COOP_STREAM_RECHECK_INTERVAL_S:
                 last_checked = time.monotonic()
                 try:
@@ -1146,6 +1182,8 @@ async def _stream_response(
                 err_payload = json.dumps({"error": err_detail})
                 yield f"event: error\ndata: {err_payload}\n\n"
                 break
+            if guard is not None and guard.dead():
+                break  # revoked while the read was in flight: nothing it returned is sent
             if last_id is not None:
                 cursor = last_id  # past skipped entries too
             if entries:
@@ -1172,7 +1210,11 @@ async def _stream_response(
                 await asyncio.sleep(SSE_POLL_INTERVAL_S)
 
     return StreamingResponse(
-        event_generator(),
+        (
+            event_generator() if guard is None else _guarded_frames(
+                event_generator(), guard, lambda: ['event: error\ndata: {"error": "token revoked"}\n\n'],
+            )
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -1706,14 +1748,19 @@ def create_app(
         return models
 
     @app.get("/agents", response_model=schemas.AgentsResponse)
-    def agents() -> dict[str, Any]:
+    def agents(request: Request) -> dict[str, Any]:
         # Sampled before any snapshot read: an event landing during the read is then
         # after this cursor and is replayed, never missed.
         events_cursor = _events_cursor(client, prefix(settings.pod, settings.tenant, resource="events"))
+        # A paired device never learns the host's account names (as on /capabilities): the listing is not
+        # even read for it, and every target's `tuning.accounts` is empty.
+        hide_accounts = getattr(request.state, "device", None) is not None
 
         def accounts_of(cli: str | None) -> list[str] | None:
             if cli not in capabilities.ACCOUNT_CLIS:
                 return None
+            if hide_accounts:
+                return []
             if cli not in accounts:
                 accounts.update(_discover_accounts((cli,)))
             return accounts[cli]
@@ -2194,10 +2241,7 @@ def create_app(
                     if await request.is_disconnected():
                         break
                     if guard is not None and not await guard.still_valid():
-                        await asyncio.to_thread(_request_cancel)
-                        for ev in translator.error_events("token revoked", "token_revoked"):
-                            yield format_agui_sse(ev)
-                        break
+                        break  # a revoked device loses its STREAM: the run keeps going (see `finally`)
                     try:
                         entries, last_id = await asyncio.to_thread(
                             _read_stream_page,
@@ -2301,11 +2345,16 @@ def create_app(
 
                     await asyncio.sleep(SSE_POLL_INTERVAL_S)
             finally:
-                if not translator.finished and not run_completed_seen:
+                # A client that goes away cancels its run; a device that is REVOKED does not: only its
+                # stream ends, the headless or openshell job behind it is untouched.
+                if not translator.finished and not run_completed_seen and not (guard is not None and guard.dead()):
                     _request_cancel()
 
+        def revoked_frames() -> list[str]:
+            return [] if translator.finished else [format_agui_sse(ev) for ev in translator.error_events("token revoked", "token_revoked")]
+
         return StreamingResponse(
-            event_generator(),
+            event_generator() if guard is None else _guarded_frames(event_generator(), guard, revoked_frames),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",

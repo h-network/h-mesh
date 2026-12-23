@@ -336,7 +336,7 @@ A device token may call the routes in `_DEVICE_ROUTES` (server.py) and, on `POST
 else is `403` before any handler runs: hiring and retiring, `StartAgent` / `StopAgent`, a broadcast, `as`,
 `/providers`, `/coops`, `/offices`, `/audit`, `POST /documents`, the memory writes and deletes, and `/dead`.
 `GET /capabilities` answers `role: "device"` with `DEVICE_OFFICE_GRANTS` and **no** `accounts` or `memory`.
-Revoking a device ends its open SSE streams (`event: error`, `token revoked`) and only its.
+Revoking a device ends its open SSE streams (`event: error`, `token revoked`; an AG-UI stream a `RUN_ERROR`) and only its, without cancelling any running job; `GET /agents` shows a device empty `tuning.accounts`.
 
 ### `GET /whoami`
 

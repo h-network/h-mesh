@@ -1,11 +1,18 @@
 """Thin launcher for the API module's uvicorn server."""
 
+import dataclasses
 import logging
 
 import uvicorn
 
 from core.logging import configure_logging
-from lib.device_pairing import PairingControlServer, control_socket_path, validate_origin
+from lib.device_pairing import (
+    CertificateSnapshot,
+    PairingControlServer,
+    control_socket_path,
+    snapshot_certificate,
+    validate_origin,
+)
 from modules.api.server import ApiSettings, create_app
 
 logger = logging.getLogger("api")
@@ -32,27 +39,38 @@ def main() -> None:
     settings = ApiSettings.from_env()
     settings.validate()
     kwargs = {}
+    snapshot: CertificateSnapshot | None = None
     if settings.api_tls_cert and settings.api_tls_key:
+        # One private copy of the certificate, made once: the hash a client pins and the certificate uvicorn
+        # serves are the same bytes, whatever certbot does to the original in between. An unusable
+        # certificate is left to uvicorn (which refuses it) and just disables pairing.
+        try:
+            snapshot = snapshot_certificate(settings.api_tls_cert)
+            settings = dataclasses.replace(settings, api_tls_cert=str(snapshot.path))
+        except ValueError as exc:
+            logger.error("device pairing disabled: %s", exc)
         kwargs["ssl_certfile"] = settings.api_tls_cert
         kwargs["ssl_keyfile"] = settings.api_tls_key
-    app = create_app(settings=settings)
     control = None
-    pairing = app.state.pairing
-    if pairing.enabled:
-        # Never a secret: the origin and the certificate hash a client pins are public.
-        origin = pairing_url(settings) or f"https://<host>:{settings.api_port}"
-        print(f"api: serving {origin} (device pairing on; certificate sha256 {pairing.cert_sha256})", flush=True)
-        control = PairingControlServer(pairing, control_socket_path(settings.tenant), default_url=pairing_url(settings))
-        try:
-            control.start()
-        except (OSError, RuntimeError) as exc:
-            logger.error("pairing control socket not started: %s", exc)
-            control = None
     try:
+        app = create_app(settings=settings)
+        pairing = app.state.pairing
+        if pairing.enabled:
+            # Never a secret: the origin and the certificate hash a client pins are public.
+            origin = pairing_url(settings) or f"https://<host>:{settings.api_port}"
+            print(f"api: serving {origin} (device pairing on; certificate sha256 {pairing.cert_sha256})", flush=True)
+            control = PairingControlServer(pairing, control_socket_path(settings.tenant), default_url=pairing_url(settings))
+            try:
+                control.start()
+            except (OSError, RuntimeError) as exc:
+                logger.error("pairing control socket not started: %s", exc)
+                control = None
         uvicorn.run(app, host=settings.api_bind, port=settings.api_port, **kwargs)
     finally:
         if control is not None:
             control.shutdown()
+        if snapshot is not None:
+            snapshot.cleanup()
 
 
 if __name__ == "__main__":

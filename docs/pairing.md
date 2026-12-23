@@ -11,8 +11,10 @@ A disposable client fixture is `h-app/tools/pair_mock.py`.
 ## 1. The flow
 
 1. The API listens with TLS (`API_TLS_CERT` / `API_TLS_KEY`). At startup it hashes the **leaf** certificate and
-   prints the bound origin and `cert_sha256` (public values, never a secret). Without TLS, or with an unusable
-   certificate, pairing is off: `POST /api/v1/pair` answers `503 pairing_unavailable`.
+   prints the bound origin and `cert_sha256` (public values, never a secret). It reads the certificate **once** into a
+   private `0600` copy (in a `0700` temp directory, removed on shutdown) and both hashes and serves that copy, so the
+   pinned hash and the served certificate are the same bytes even if certbot rotates the original in between. Without
+   TLS, or with an unusable certificate, pairing is off: `POST /api/v1/pair` answers `503 pairing_unavailable`.
 2. An operator on the host asks the running API for an **invitation** over its local control socket
    (`$H_MESH_RUN_DIR/api-pair.sock`, `PairingControlClient.issue()`; the `h-mesh pair` command of the next change
    wraps it). The reply carries the QR payload and the code for manual entry.
@@ -29,11 +31,15 @@ Exactly four keys, in this order, compact JSON, no `backend` key:
 {"v":1,"url":"https://office.example.com:8443","cert_sha256":"<64 lowercase hex>","code":"ABCD2345EF"}
 ```
 
-* `url`: an HTTPS **origin**: a DNS hostname or IPv4 address and an optional port; no userinfo, path, query or
-  fragment (IPv6 literals are not accepted).
+* `url`: an HTTPS **origin**: a DNS hostname (lowercased) or a usable IPv4 address and an optional port without
+  leading zeros (`:08443` is refused); no userinfo, path, query or fragment (IPv6 literals are not accepted).
+  An unspecified (`0.0.0.0`), multicast or reserved (`240.0.0.0/4`, the limited broadcast included) IPv4 address is
+  refused.
 * `cert_sha256`: the SHA-256 of the DER of the first certificate in `API_TLS_CERT`, 64 lowercase hex characters.
-  `API_TLS_CERT` must be the real file: a path that is (or sits behind) a symlink, is not a regular file, is over
-  256 KiB or holds no PEM certificate disables pairing rather than pinning a hash nobody can check.
+  A symlink (Let's Encrypt's `live/` links) is followed; a file that is not a regular file (a FIFO is refused
+  without blocking), is over 256 KiB or holds no PEM certificate disables pairing rather than pinning a hash nobody
+  can check. The private key is not copied: if the original pair is rotated between the copy and the bind, uvicorn
+  refuses the mismatched pair and the API stops, rather than serving anything that differs from the pin.
 * `code`: ten characters of `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (no `I`, `O`, `0`, `1`), drawn with `secrets`.
   Shown for manual entry as `XXXXX-XXXXX`. The API accepts upper or ASCII lower case, with or without that one
   middle hyphen.
@@ -60,10 +66,10 @@ Every refusal has the same shape and also carries `Cache-Control: no-store`:
 | status | `code` | when |
 |---|---|---|
 | 400 | `invalid_request` | wrong `Content-Type`, not JSON, over 1024 bytes, not exactly `{code, name}`, a malformed code or name. Never spends or counts against a code |
-| 401 | `invalid_code` | the code matches nothing. **Identical** whether or not an invitation is pending, so a probe learns nothing |
-| 410 | `code_spent` | the code was already used, was replaced by a newer invitation, expired, or was retired by the throttle |
-| 429 | `pairing_throttled` | during the 60 s cooldown (below), whatever code is sent |
-| 503 | `pairing_unavailable` | no TLS / unusable certificate, the 128-device limit is reached, or device storage is unavailable. A full or unavailable store does not burn the invitation |
+| 401 | `invalid_code` | the code matches nothing (including a spent code remembered for longer than 120 s). **Identical** whether or not an invitation is pending, so a probe learns nothing |
+| 410 | `code_spent` | the code was used, was replaced by a newer invitation, expired, or was retired by the throttle, within the last 120 s |
+| 429 | `pairing_throttled` | the fifth wrong code in a minute, and every request during the 60 s cooldown after it (below), whatever code is sent |
+| 503 | `pairing_unavailable` | no TLS / unusable certificate, the 128-device limit is reached, or device storage is unavailable or failed ambiguously. The code is **consumed first**, so after any such 503 it answers `410`: ask for a new invitation |
 
 ### The invitation
 
@@ -71,11 +77,15 @@ Every refusal has the same shape and also carries `Cache-Control: no-store`:
 * It lives in the API process's memory and is bound to that process and its certificate. **Restarting the API
   discards it** (the old code is then `401`, not even remembered as spent); paired devices are untouched.
 * Redeeming is **single-winner**: of any number of simultaneous requests carrying the live code exactly one pairs;
-  the rest get `410`.
-* **Throttle**: five wrong codes (`401`) within a sliding 60 s retire the active invitation and start a 60 s
-  **listener-wide** cooldown. The fifth miss itself is still `401`; from the next request until the cooldown ends
-  every request is `429` (even with the right code, which by then answers `410`). Malformed requests (`400`) and
-  spent codes (`410`) are not guesses.
+  the rest get `410`. The matching invitation is retired **before** the device is stored, so a full store, a Redis
+  outage or a lost reply can never leave the same code usable a second time.
+* A spent (used, replaced, expired or retired) code is remembered for one invitation lifetime (120 s); after that it
+  is just an unknown code again (`401`).
+* **Throttle**: five wrong codes (`401`) within a sliding 60 s (a miss ages out at exactly 60 s) retire the active
+  invitation and start a 60 s **listener-wide** cooldown. The fifth miss is itself the `429`, and every request until
+  the cooldown ends is `429` (even with the right code, which by then answers `410`). **No invitation can be issued
+  during the cooldown** (`429` on the control socket too). Malformed requests (`400`) and spent codes (`410`) are
+  not guesses.
 
 ## 4. Devices and tokens
 
@@ -83,7 +93,10 @@ Devices are in Redis under `prefix(pod, tenant, "api", "devices")` (hash `device
 `secrets.token_urlsafe(32)`; only its **SHA-256** is stored, compared in constant time. The raw token exists in the
 pairing response and nowhere else, so a Redis dump cannot be replayed.
 
-* At most **128** devices.
+* At most **128** devices. A row in Redis that is corrupt (bad key, JSON, name or digest, non-ASCII bytes) is skipped
+  on its own: it is never listed, never authenticates and never stops another device working (it still counts toward
+  the 128). A pairing writes one row under one `device_id` chosen together with the token, so even a lost reply can
+  never leave two rows for one token.
 * Rotating or changing `API_TOKEN` does **not** revoke a paired device, and revoking a device does not touch
   `API_TOKEN` or another device.
 * Revoking deletes the record: the token is `401` on the next request, and that device's open SSE streams end
@@ -92,7 +105,7 @@ pairing response and nowhere else, so a Redis dump cannot be replayed.
 ## 5. The local control socket
 
 `$H_MESH_RUN_DIR/api-pair.sock` (`~/.h-mesh/run/<tenant>/` by default), mode `0600`, only same-UID peers
-(`SO_PEERCRED`), refusing a symlinked path and replacing only a socket nobody listens on, exactly like the memory
+(`SO_PEERCRED`; where the platform cannot report the peer the socket serves nobody), refusing a symlinked path and replacing only a socket nobody listens on, exactly like the memory
 indexer's. Started with the API when pairing is on, removed on shutdown (only the socket it created).
 Newline-delimited JSON; `PairingControlClient` is the helper:
 
@@ -109,7 +122,7 @@ A device is a person's phone, not the operator. Anything not listed is `403` bef
 | allowed | |
 |---|---|
 | `GET /health`, `/whoami`, `/capabilities` | `/whoami` adds `kind: "device"`, `device_id`, `device_name` |
-| `GET /agents`, `/agents/{agent}`, `/agents/{agent}/activity`, `/activity/stream`, `/usage`, `/runs/stream` | |
+| `GET /agents` (with every target's `tuning.accounts` empty: a device never learns the host's account names), `/agents/{agent}`, `/agents/{agent}/activity`, `/activity/stream`, `/usage`, `/runs/stream` | |
 | `GET /messages`, `/messages/stream`, `/agents/{agent}/messages`, `/messages/stream`, `/events/stream`, `/alerts`, `/alerts/stream`, `/usage`, `/deliveries/{stream_id}` | |
 | `GET /board`, `GET`/`POST /agents/{agent}/board`, `PATCH`/`DELETE /agents/{agent}/board/{ticket}` | |
 | `GET /agents/{agent}/contexts`, `GET`/`DELETE /agents/{agent}/contexts/{context}` | hot turns only |
@@ -131,14 +144,17 @@ with `as`, `kid` or `sig`, `/providers`, `/coops`, `/offices`, `/agents/{agent}/
 
 **Streams.** Every SSE stream a device opens (`/events/stream`, `/messages/stream`, `/alerts/stream`,
 `/agents/{agent}/messages/stream`, `.../activity/stream`, `.../runs/stream`, and an `ag-ui` run) is tied to its token.
-On revocation, that device's streams end with `event: error` / `{"error": "token revoked"}` (an `ag-ui` run ends with
-a `RUN_ERROR` and its run is cancelled) within a second, and **only** that device's: other devices' and the
-operator's streams, and running jobs, continue.
+On revocation, that device's streams end with `event: error` / `{"error": "token revoked"}` (an `ag-ui` stream ends
+with one `RUN_ERROR`, code `token_revoked`) within a second, and **only** that device's: other devices' and the
+operator's streams continue, and **no running job is cancelled** (a revoked device loses its stream, not the work
+behind it; a client that merely disconnects from an `ag-ui` stream still cancels its run, as before). The revocation
+is checked after every read and before every frame, so nothing that was already read or buffered is sent after it.
 
 ## 7. Discovery
 
 A scanner can tell a mesh office from an h-agent one with `GET /capabilities` (`backend: "mesh"`). `pair_mock.py`
-reproduces this shape for client development:
+answers `GET /capabilities` with the real `capabilities_response` of a paired device (`office`, `instance_id`,
+`caller`, `grants`, `limits`...) for client development:
 
 ```sh
 python h-app/tools/pair_mock.py --scenario ok        # ok | expired | used | throttled

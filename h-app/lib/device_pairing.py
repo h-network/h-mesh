@@ -33,10 +33,12 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import socket
 import ssl
 import stat
 import struct
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection
@@ -73,7 +75,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _DEVICE_ID_RE = re.compile(r"[0-9a-f]{16}")
 _CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL)
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-_ORIGIN_RE = re.compile(rf"https://(?P<host>{_LABEL}(?:\.{_LABEL})*)(?::(?P<port>[0-9]{{1,5}}))?")
+_ORIGIN_RE = re.compile(rf"https://(?P<host>{_LABEL}(?:\.{_LABEL})*)(?::(?P<port>[1-9][0-9]{{0,4}}))?")
 _NUMERIC_HOST_RE = re.compile(r"[0-9.]+")
 
 
@@ -99,18 +101,15 @@ def unavailable(message: str = "device pairing is not available") -> PairingErro
 # -- certificate and QR payload ----------------------------------------------------------------------
 
 
-def leaf_cert_sha256(cert_path: str | os.PathLike[str]) -> str:
-    """64 lowercase hex characters: the SHA-256 of the DER of the FIRST certificate in the PEM file.
+def _read_certificate(cert_path: str | os.PathLike[str]) -> bytes:
+    """The bytes of a regular certificate file, read once from ONE open descriptor.
 
-    Fails closed (``ValueError``): a path that is a symlink (or sits behind one), is not a regular file,
-    is unreadable, is larger than 256 KiB, or holds no well-formed PEM certificate. Point
-    ``API_TLS_CERT`` at the real file, not at a link to it.
+    A symlink is followed (Let's Encrypt's ``live/`` entries are links). ``O_NONBLOCK`` keeps a FIFO or
+    device from blocking the open, and the descriptor, not the path, is checked: ``fstat`` must say regular
+    file, at most :data:`MAX_CERT_BYTES`. Anything else is a ``ValueError``.
     """
-    path = Path(cert_path)
     try:
-        if has_symlink_component(path):
-            raise ValueError("certificate path is a symlink or sits behind one")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(cert_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as exc:
         raise ValueError(f"certificate is not readable ({type(exc).__name__})") from None
     try:
@@ -127,6 +126,10 @@ def leaf_cert_sha256(cert_path: str | os.PathLike[str]) -> str:
         os.close(fd)
     if len(data) > MAX_CERT_BYTES:
         raise ValueError("certificate file is too large")
+    return data
+
+
+def _leaf_sha256(data: bytes) -> str:
     try:
         match = _CERT_RE.search(data.decode("ascii"))
     except UnicodeDecodeError:
@@ -142,27 +145,75 @@ def leaf_cert_sha256(cert_path: str | os.PathLike[str]) -> str:
     return hashlib.sha256(der).hexdigest()
 
 
+def leaf_cert_sha256(cert_path: str | os.PathLike[str]) -> str:
+    """64 lowercase hex characters: the SHA-256 of the DER of the FIRST certificate in the PEM file.
+
+    Fails closed (``ValueError``): a file that is unreadable, not a regular file (a FIFO, a directory), over
+    256 KiB or without a well-formed PEM certificate. Symlinks are followed.
+    """
+    return _leaf_sha256(_read_certificate(cert_path))
+
+
+@dataclass(frozen=True)
+class CertificateSnapshot:
+    """A private copy of the served certificate and the hash of exactly those bytes."""
+
+    path: Path
+    sha256: str
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.path.parent, ignore_errors=True)
+
+
+def snapshot_certificate(cert_path: str | os.PathLike[str]) -> CertificateSnapshot:
+    """Copy the validated certificate to a private ``0600`` file in a private ``0700`` directory.
+
+    The bytes are read once; the hash is of those bytes and the copy holds those bytes, so serving the copy
+    can never differ from what was pinned, even if the original is rotated (certbot) in between. The caller
+    serves ``path`` and calls :meth:`CertificateSnapshot.cleanup` on shutdown.
+    """
+    data = _read_certificate(cert_path)
+    digest = _leaf_sha256(data)
+    directory = Path(tempfile.mkdtemp(prefix="h-mesh-cert-"))  # mkdtemp: mode 0700
+    try:
+        target = directory / "cert.pem"
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return CertificateSnapshot(target, digest)
+
+
 def validate_origin(url: object) -> str:
-    """`url` if it is an HTTPS origin: a DNS hostname or IPv4 address, an optional port, nothing else."""
+    """The canonical form of `url`, if it is an HTTPS origin: a DNS hostname (lowercased) or a usable IPv4
+    address, an optional port without leading zeros, nothing else.
+
+    An IPv4 address that is unspecified (``0.0.0.0``), multicast or reserved (``240.0.0.0/4``, which holds
+    the limited broadcast) is no address a client can pair with, and is refused.
+    """
     match = _ORIGIN_RE.fullmatch(url) if isinstance(url, str) and len(url) <= 300 else None
     if match is None:
         raise ValueError("url must be an https origin (host[:port]) with no userinfo, path, query or fragment")
-    host, port = match.group("host"), match.group("port")
+    host, port = match.group("host").lower(), match.group("port")
     if len(host) > 253:
         raise ValueError("url host is too long")
     if _NUMERIC_HOST_RE.fullmatch(host):  # all digits and dots: it must be a real IPv4 address
         try:
-            ipaddress.IPv4Address(host)
+            address = ipaddress.IPv4Address(host)
         except ValueError:
             raise ValueError("url host is not a valid IPv4 address") from None
+        if address.is_unspecified or address.is_multicast or address.is_reserved:
+            raise ValueError("url host is not a usable IPv4 address")
     if port is not None and not 1 <= int(port) <= 65535:
         raise ValueError("url port is out of range")
-    return url  # type: ignore[return-value]
+    return f"https://{host}" if port is None else f"https://{host}:{port}"
 
 
 def build_qr_payload(url: str, cert_sha256: str, code: str) -> str:
     """The QR v1 JSON: exactly ``{"v":1,"url":...,"cert_sha256":...,"code":...}`` (compact, in that order)."""
-    validate_origin(url)
+    url = validate_origin(url)
     if not isinstance(cert_sha256, str) or not _SHA256_RE.fullmatch(cert_sha256):
         raise ValueError("cert_sha256 must be 64 lowercase hex characters")
     if not isinstance(code, str) or normalize_code(code) != code:
@@ -235,61 +286,93 @@ def _digest(token: str) -> str:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 class DeviceLimitReached(Exception):
     """The store already holds :data:`MAX_DEVICES` devices."""
 
 
+def _text(value: Any) -> str:
+    return value.decode("utf-8") if isinstance(value, bytes) else value
+
+
+def _printable(value: str) -> bool:
+    return all(0x20 <= ord(c) <= 0x7E for c in value)
+
+
 class DeviceStore:
-    """Paired devices in Redis; only the SHA-256 of a token is ever stored."""
+    """Paired devices in Redis; only the SHA-256 of a token is ever stored.
+
+    A row that is corrupt in any way (a key that is not 16 hex characters, a value that is not JSON, a
+    name or digest of the wrong shape, non-ASCII bytes) is skipped on its own: it is never listed, never
+    matches a token and never stops another row from working.
+    """
 
     def __init__(self, client: Any, pod: str, tenant: str) -> None:
         self._r = client
         self._key = prefix(pod, tenant, "api", "devices")
 
     @staticmethod
-    def _decode(value: Any) -> str:
-        return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+    def _record(field: Any, value: Any) -> dict[str, Any] | None:
+        """One validated row, or None. Never raises."""
+        try:
+            device_id = _text(field)
+            if not isinstance(device_id, str) or not _DEVICE_ID_RE.fullmatch(device_id):
+                return None
+            record = json.loads(_text(value))
+            if not isinstance(record, dict) or record.get("device_id") != device_id:
+                return None
+            name, digest, created = record.get("name"), record.get("token_sha256"), record.get("created_at")
+            if (
+                not isinstance(name, str) or not 1 <= len(name) <= MAX_NAME_LENGTH or not _printable(name)
+                or not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest)
+                or not isinstance(created, str) or len(created) > 40 or not _printable(created)
+            ):
+                return None
+            return record
+        except (ValueError, TypeError, UnicodeError, RecursionError, AttributeError):
+            return None
 
     def _records(self, raw: dict[Any, Any]) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
         for field, value in raw.items():
-            try:
-                record = json.loads(self._decode(value))
-            except (ValueError, UnicodeDecodeError, RecursionError):
-                continue
-            device_id = self._decode(field)
-            if (
-                isinstance(record, dict) and record.get("device_id") == device_id
-                and isinstance(record.get("name"), str) and isinstance(record.get("token_sha256"), str)
-                and isinstance(record.get("created_at"), str)
-            ):
-                out[device_id] = record
+            record = self._record(field, value)
+            if record is not None:
+                out[record["device_id"]] = record
         return out
 
     def add(self, name: str) -> tuple[PairedDevice, str]:
         """Register a device: ``(device, token)``. The token is returned here and nowhere else.
 
         The name is made unique (` (2)`, ` (3)`...) and the cap enforced in one optimistic transaction.
+        The ``device_id`` is chosen ONCE, with the token: a retry after a lost ``EXEC`` reply first looks
+        for that very device already stored with this token's digest and, finding it, returns it, so one
+        token can never be registered under two ids (and revoking the returned id always ends it).
         Raises :class:`DeviceLimitReached` or a ``redis.RedisError``.
         """
         token = secrets.token_urlsafe(32)
+        digest = _digest(token)
+        device_id = secrets.token_hex(8)
         with self._r.pipeline() as pipe:
             for _ in range(20):
                 try:
                     pipe.watch(self._key)
                     raw = pipe.hgetall(self._key)
+                    keys = {k if isinstance(k, bytes) else str(k).encode("utf-8", "replace") for k in raw}
+                    ours = next((v for k, v in raw.items() if _text_or_none(k) == device_id), None)
+                    if ours is not None:
+                        landed = self._record(device_id, ours)
+                        if landed is not None and landed["token_sha256"] == digest:
+                            return PairedDevice(device_id, landed["name"], landed["created_at"]), token
+                        device_id = secrets.token_hex(8)  # that id is another device's (or garbage): take a fresh one
+                        while device_id.encode() in keys:
+                            device_id = secrets.token_hex(8)
                     if len(raw) >= MAX_DEVICES:
                         raise DeviceLimitReached
                     records = self._records(raw)
                     final = unique_name(name, [r["name"] for r in records.values()])
-                    taken = {self._decode(f) for f in raw}
-                    device_id = secrets.token_hex(8)
-                    while device_id in taken:
-                        device_id = secrets.token_hex(8)
-                    record = {"device_id": device_id, "name": final, "token_sha256": _digest(token), "created_at": _now_iso()}
+                    record = {"device_id": device_id, "name": final, "token_sha256": digest, "created_at": _now_iso()}
                     pipe.multi()
                     pipe.hset(self._key, device_id, json.dumps(record, separators=(",", ":")))
                     pipe.execute()
@@ -308,7 +391,10 @@ class DeviceStore:
         """The device a bearer token belongs to (compared by digest, in constant time), or None."""
         if not isinstance(token, str) or not token or len(token) > 512:
             return None
-        digest = _digest(token)
+        try:
+            digest = _digest(token)
+        except UnicodeError:  # a lone surrogate cannot be a token we issued
+            return None
         found: PairedDevice | None = None
         for record in self._records(self._r.hgetall(self._key)).values():
             if hmac.compare_digest(digest, record["token_sha256"]) and found is None:
@@ -321,6 +407,13 @@ class DeviceStore:
         return bool(self._r.hdel(self._key, device_id))
 
 
+def _text_or_none(value: Any) -> str | None:
+    try:
+        return _text(value)
+    except UnicodeError:
+        return None
+
+
 # -- the invitation -----------------------------------------------------------------------------------
 
 
@@ -330,12 +423,20 @@ class _Invitation:
     expires_at: float
 
 
+def _throttled() -> PairingError:
+    return PairingError(429, "pairing_throttled", "too many wrong codes; try again later")
+
+
 class PairingManager:
     """One process's pairing state: the invitation, its rate limit and the revoked-device signal.
 
     `cert_sha256` is the certificate this listener serves; without it (no TLS, or an unreadable
     certificate) pairing is disabled and every call answers ``503 pairing_unavailable``. Nothing here
     survives a restart except the devices in Redis.
+
+    Two locks, so a slow Redis write never holds up the other: `_lock` guards the invitation, the spent
+    codes and the miss window (memory only, never held across I/O); `_revoked_lock` guards the revoked-id
+    set the SSE streams read on the event loop.
     """
 
     def __init__(
@@ -350,36 +451,57 @@ class PairingManager:
         self._ttl = ttl_seconds
         self._lock = threading.Lock()
         self._active: _Invitation | None = None
-        self._spent: collections.deque[str] = collections.deque(maxlen=SPENT_CACHE_SIZE)
+        self._spent: collections.deque[tuple[str, float]] = collections.deque(maxlen=SPENT_CACHE_SIZE)
         self._failures: collections.deque[float] = collections.deque()
         self._cooldown_until = 0.0
+        self._revoked_lock = threading.Lock()
         self._revoked: set[str] = set()
 
     @property
     def enabled(self) -> bool:
         return self.cert_sha256 is not None
 
-    def _retire_active(self) -> None:
+    def _retire_active(self, at: float) -> None:
+        """Move the active code to the spent cache, stamped `at` (call with `_lock` held)."""
         if self._active is not None:
-            self._spent.append(self._active.code)
+            self._spent.append((self._active.code, at))
             self._active = None
 
+    def _forget_old_spent(self, now: float) -> None:
+        """A spent code is remembered for one invitation lifetime, then it is just an unknown code again."""
+        keep = [(code, at) for code, at in self._spent if now - at < self._ttl]
+        if len(keep) != len(self._spent):
+            self._spent.clear()
+            self._spent.extend(keep)
+
     def issue(self, url: str) -> dict[str, Any]:
-        """A fresh invitation (replacing any active one, whose code then answers ``410 code_spent``)."""
+        """A fresh invitation (replacing any active one, whose code then answers ``410 code_spent``).
+
+        Refused (``429``) while the listener cools down after too many wrong codes.
+        """
         if self.cert_sha256 is None:
             raise unavailable()
-        validate_origin(url)
+        url = validate_origin(url)
         with self._lock:
-            self._retire_active()
+            now = self._clock()
+            if now < self._cooldown_until:
+                raise _throttled()
+            self._forget_old_spent(now)
+            self._retire_active(now)
             code = new_code()
-            self._active = _Invitation(code, self._clock() + self._ttl)
+            self._active = _Invitation(code, now + self._ttl)
         return {
             "url": url, "cert_sha256": self.cert_sha256, "code": code, "grouped_code": group_code(code),
             "expires_in": int(self._ttl), "qr_json": build_qr_payload(url, self.cert_sha256, code),
         }
 
     def claim(self, code: object, name: object) -> dict[str, str]:
-        """Redeem a code: ``{"device_id", "name", "token"}`` for exactly one caller, else a PairingError."""
+        """Redeem a code: ``{"device_id", "name", "token"}`` for exactly one caller, else a PairingError.
+
+        The matching invitation is retired BEFORE the device is stored, under the lock: of any number of
+        simultaneous claims exactly one wins, and whatever then happens to the store (the device limit, an
+        outage, a lost reply) the same code can never be used a second time.
+        """
         if self.cert_sha256 is None:
             raise unavailable()
         normalized = normalize_code(code)
@@ -388,33 +510,35 @@ class PairingManager:
         device_name = validate_device_name(name)
         with self._lock:
             now = self._clock()
+            self._forget_old_spent(now)
             if now < self._cooldown_until:
-                raise PairingError(429, "pairing_throttled", "too many wrong codes; try again later")
+                raise _throttled()
             if self._active is not None and now >= self._active.expires_at:
-                self._retire_active()  # expired: its code now answers code_spent
+                self._retire_active(self._active.expires_at)  # expired: its code now answers code_spent
             active = self._active
             live = active is not None and hmac.compare_digest(normalized, active.code)
-            spent = any([hmac.compare_digest(normalized, old) for old in self._spent])
+            spent = any([hmac.compare_digest(normalized, old) for old, _ in self._spent])
             if live:
-                try:
-                    device, token = self.store.add(device_name)
-                except DeviceLimitReached:
-                    raise unavailable("the device limit has been reached; revoke a device first") from None
-                except redis.RedisError:
-                    raise unavailable("device storage is unavailable") from None
-                self._retire_active()
-                self._revoked.discard(device.device_id)
-                return {"device_id": device.device_id, "name": device.name, "token": token}
-            if spent:
+                self._retire_active(now)
+            elif spent:
                 raise PairingError(410, "code_spent", "that code has already been used, replaced or has expired")
-            self._failures.append(now)
-            while self._failures and now - self._failures[0] > FAILURE_WINDOW_SECONDS:
-                self._failures.popleft()
-            if len(self._failures) >= FAILURE_LIMIT:
-                self._retire_active()
-                self._failures.clear()
-                self._cooldown_until = now + COOLDOWN_SECONDS
-            raise PairingError(401, "invalid_code", "that code is not valid")
+            else:
+                while self._failures and now - self._failures[0] >= FAILURE_WINDOW_SECONDS:
+                    self._failures.popleft()
+                self._failures.append(now)
+                if len(self._failures) >= FAILURE_LIMIT:
+                    self._retire_active(now)
+                    self._failures.clear()
+                    self._cooldown_until = now + COOLDOWN_SECONDS
+                    raise _throttled()
+                raise PairingError(401, "invalid_code", "that code is not valid")
+        try:
+            device, token = self.store.add(device_name)
+        except DeviceLimitReached:
+            raise unavailable("the device limit has been reached; revoke a device first") from None
+        except redis.RedisError:
+            raise unavailable("device storage is unavailable") from None
+        return {"device_id": device.device_id, "name": device.name, "token": token}
 
     def devices(self) -> list[PairedDevice]:
         return self.store.list_devices()
@@ -423,12 +547,13 @@ class PairingManager:
         """Delete a device and signal its open streams at once (and only its)."""
         removed = self.store.revoke(device_id)
         if removed:
-            with self._lock:
+            with self._revoked_lock:
                 self._revoked.add(device_id)
         return removed
 
     def is_revoked(self, device_id: str) -> bool:
-        with self._lock:
+        """Memory only, behind its own tiny lock: safe to call from the event loop while a claim writes Redis."""
+        with self._revoked_lock:
             return device_id in self._revoked
 
 
@@ -576,7 +701,7 @@ class PairingControlServer:
     def _same_user(conn: socket.socket) -> bool:
         option = getattr(socket, "SO_PEERCRED", None)
         if option is None:
-            return True  # no peer credentials on this platform: the 0600 socket is the only guard
+            return False  # no way to see who is calling (not Linux): refuse rather than trust the file mode alone
         try:
             creds = conn.getsockopt(socket.SOL_SOCKET, option, struct.calcsize("3i"))
             _pid, uid, _gid = struct.unpack("3i", creds)
