@@ -317,7 +317,7 @@ Take a ticket *before* starting work (`doing` is how the office tracks your work
 {messaging_intro}    {cmd} send -a <name> "one quoted argument"
     {cmd} send -a <name> --stdin              < body on stdin
     {cmd} send -a <name> --file PATH          body from a file
-    {cmd} send -a <name> --context <id> "..." headless/openshell memory context
+    {cmd} send -a <name> --context <id> "..." headless/openshell named context (default: rolling "office")
     {cmd} send-file -a <name> PATH            send a file attachment
     {cmd} doc ... | delivery STREAM_ID        store/fetch docs or check message delivery
 

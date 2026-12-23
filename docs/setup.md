@@ -93,11 +93,11 @@ Restart the office daemons to reload settings after changing them on a rerun.
 
 Not every agent needs a persistent terminal session. A `headless`-type agent (see [`h-app/modules/headless/README.md`](../h-app/modules/headless/README.md)) runs one `h-agent run` process per message instead of hosting a live CLI pane -- no persistent vendor session, the opener sends the reply itself. Hire one with `h-mesh hire --headless`.
 
-A `Message` payload's `context` field names a hot-tier, TTL-evicted conversation ([`h-app/lib/chat_memory.py`](../h-app/lib/chat_memory.py)) -- the same `context` on a later message recalls that conversation's recent turns; omitting `context` entirely is a genuine one-off, no memory read or write at all:
+A `Message` payload's `context` field names a hot-tier, TTL-evicted conversation ([`h-app/lib/chat_memory.py`](../h-app/lib/chat_memory.py)) -- the same `context` on a later message recalls that thread's recent turns, while omitting `context` uses the agent's default rolling `"office"` context (so peer, lead, and watchdog messages stay in one continuing conversation):
 
 ```bash
-h-mesh send -a AGENT --context bgp-65001 "..."   # threads into that context
-h-mesh send -a AGENT "..."                        # genuine one-off, no memory touched
+h-mesh send -a AGENT --context bgp-65001 "..."   # threads into a separate named context
+h-mesh send -a AGENT "..."                        # uses the default rolling "office" context
 h-mesh contexts -a AGENT                          # list AGENT's live contexts
 ```
 

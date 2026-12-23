@@ -45,9 +45,16 @@ drained through `core.channels.receive`. Hire with `office hire --headless`.
 
 ## Memory
 
-A `Message` without `context` is a genuine one-off: plain-text stdin, no memory
-read or write. With `context` (validated before anything runs; invalid ->
-dead letter), the port reads `ChatMemory.read_turns`, sends them as strict
+A `Message` that names no `context` runs in the agent's default rolling
+**`"office"` context**: the same memory handling as an explicit one (hot turns,
+vector recall, opt-in rollover), so the agent keeps one continuing conversation
+with whoever writes to it (colleagues, the lead, the watchdog, a client that sets
+no context). Only an envelope with no usable `stream_id` (nothing to key the
+exchange's dedup on) runs as plain-text stdin with no memory. An explicit
+`context` (validated before anything runs; invalid -> dead letter) stays a
+separate context, never mixed with `office` (a client that names `"office"`
+itself joins the default one). The prompt is `[from <source>] <text>`. The port
+reads `ChatMemory.read_turns`, sends them as strict
 user/assistant pairs with `--input-format json` (no `ts`, `completed_at` in UTC,
 orphan turns dropped), and after a run that exits 0 with `status: completed`
 and a string `response` commits the raw `(text, response)` with
@@ -56,9 +63,14 @@ and a string `response` commits the raw `(text, response)` with
 dead-letters the envelope. `--session` is never used. `ListContexts` replies
 with the agent's live contexts.
 
+A message whose source is `watchdog` (an escalation to a headless lead) runs a turn
+exactly like any other, is remembered, and gets **no reply** (`watchdog_alert_handled`
+is logged instead): `watchdog` is not an enrolled mailbox, so a reply would only
+dead-letter.
+
 ### Long-term memory (vector memory)
 
-For a `context` turn the port also uses the office's shared memory indexer
+For a turn in a context (including the default `office` one) the port also uses the office's shared memory indexer
 (`services/memory_indexer.py`, see `lib/port_memory.py`), best effort and
 silent when it is not running (`H_MESH_MEMORY_ENABLED=0`, no Vector Sets, or
 no daemon):
@@ -72,8 +84,8 @@ no daemon):
   block never snowballs. `H_MESH_PORT_MEMORY_RECALL=0` turns recall off alone.
 - **Index, after the commit**: the committed `(text, response)` is queued on
   `mem.queue` (`source_id` = `s<stream_id>`, so a redelivery is a no-op) only when
-  the commit was new and the job is one the indexer can index. A stateless turn
-  queues nothing.
+  the commit was new and the job is one the indexer can index. A turn with no usable
+  `stream_id` (no context) queues nothing.
 - **Opt-in rollover**: with `HEADLESS_ROLLOVER_TOKENS=N` the hot buffer is
   trimmed to the newest 2 exchanges once a run reports `context_tokens >= N`;
   `HEADLESS_ROLLOVER_BYTES=N` does the same for `history_bytes_included`
@@ -175,9 +187,9 @@ bin directories come before the caller's own `PATH` entries. `h-agent` itself is
 resolved through this PATH too.
 
 The child also gets `AGENT_NAME` (the agent), `POD` and `TENANT` (this
-office), so any `h-mesh-office` command it runs addresses exactly this agent,
+office), so any `h-mesh-agent` command it runs addresses exactly this agent,
 `OFFICE_TOOLS`: the caller's value when it is set and not blank (whitespace
-only counts as blank), else `h-mesh-office`, and `GIT_CONFIG_SYSTEM` from
+only counts as blank), else `h-mesh-agent`, and `GIT_CONFIG_SYSTEM` from
 `lib/git_identity.py` (pointing to `<state_dir>/<tenant>/git/<agent>.gitconfig`
 unless `GIT_CONFIG_NOSYSTEM` is truthy), giving unconfigured workspaces a
 lowest-precedence `<agent>` / `116771890+h-network@users.noreply.github.com` fallback without
@@ -185,9 +197,9 @@ overriding `/etc/gitconfig`, `~/.gitconfig`, repo `.git/config`, or
 `GIT_AUTHOR_*`/`GIT_COMMITTER_*`. This process's own `os.environ` is never modified.
 
 Troubleshooting a child that cannot reach the office: first tell an absent
-installation from a missing `PATH` entry. A failed `command -v h-mesh-office`
+installation from a missing `PATH` entry. A failed `command -v h-mesh-agent`
 alone cannot show absence (it only searches the shell's own `PATH`), so check
-the venv executable directly -- `ls -l <venv>/bin/h-mesh-office` -- and the
+the venv executable directly -- `ls -l <venv>/bin/h-mesh-agent` -- and the
 user bin directories listed above. If the file exists, the problem is a
 missing `PATH` entry (its directory is not the venv `bin`, a user bin
 directory, or on the port's own `PATH`); if it does not, h-mesh is not
@@ -209,7 +221,7 @@ board and attachment envelope kinds as the `tmux` and `openshell` ports:
 - **`AddTicket`**: delegates directly to the shared
   `lib.board_interaction.add_ticket`, appending the ticket to the agent's
   `tasks.todo` board without spawning `h-agent`. Headless agents can run
-  `h-mesh-office list`/`take`/`note`/`done`/`return`/`show` during a turn.
+  `h-mesh-agent list`/`take`/`note`/`done`/`return`/`show` during a turn.
 - **`Attachment`**: validates the payload with
   `lib.attachment_schema.validate_attachment_payload` (strict RFC 4648 base64,
   safe basename, 10 MiB decoded cap) and resolves agent provider/CLI config

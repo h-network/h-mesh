@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -210,6 +211,80 @@ class ProfileEnvTests(unittest.TestCase):
         self.assertEqual(env, {"CLAUDE_CODE_OAUTH_TOKEN": "tok-default"})
 
 
+class DefaultContextRoutingTests(unittest.TestCase):
+    """The headless port's choice of context, prompt tag and reply, with no Redis and no h-agent."""
+
+    SID = "d" * 32
+
+    def message(self, payload, *, source="alice", stream_id=SID):
+        from modules.headless import port as headless_port
+
+        captured = {}
+        envelope = {"l2": {"source": source}, "payload": payload, "stream_id": stream_id, "correlation_id": "c" * 32}
+        with patch.object(headless_port, "_prepare_run_config", return_value=("claude", None, None, ["h-agent"])), \
+                patch.object(headless_port, "_abort_if_pre_cancelled"), \
+                patch.object(headless_port, "_run_headless_turn", side_effect=lambda *a, **kw: captured.update(kw)):
+            headless_port._deliver_message(object(), "pod", "tenant", "bob", envelope)
+        return captured
+
+    def test_a_message_that_names_no_context_gets_the_office_context_and_the_minimal_tag(self):
+        turn = self.message({"text": "hi"})
+        self.assertEqual((turn["context"], turn["prompt"], turn["raw_text"]), ("office", "[from alice] hi", "hi"))
+        self.assertEqual(self.message({"text": "hi", "context": None})["context"], "office")
+
+    def test_an_explicit_context_is_kept_and_never_replaced_by_the_default(self):
+        for context in ("ctx-a", "42", "a" * 62):
+            self.assertEqual(self.message({"text": "hi", "context": context})["context"], context)
+
+    def test_the_default_context_needs_a_usable_stream_id_and_is_otherwise_stateless(self):
+        for bad in (None, "", "a.b", "UPPER", 5):
+            turn = self.message({"text": "hi"}, stream_id=bad)
+            self.assertIsNone(turn["context"], bad)
+            self.assertEqual(turn["prompt"], "[from alice] hi")
+
+    def test_a_watchdog_turn_is_run_like_any_other(self):
+        turn = self.message({"text": "[alert from watchdog] look"}, source="watchdog")
+        self.assertEqual((turn["context"], turn["prompt"]), ("office", "[from watchdog] [alert from watchdog] look"))
+
+    def run_turn(self, source):
+        from types import SimpleNamespace
+
+        from modules.headless import port as headless_port
+
+        result = SimpleNamespace(ok=True, status="completed", response="done", returncode=0, run_id="run-1", error=None)
+        memory = unittest.mock.MagicMock()
+        memory.commit_exchange.return_value = False
+        with patch.object(headless_port, "ChatMemory", return_value=memory), \
+                patch.object(headless_port, "recall_for_turn", return_value=(None, "")), \
+                patch.object(headless_port, "_build_env", return_value={}), \
+                patch.object(headless_port, "_agent_cwd", return_value=("/tmp", False)), \
+                patch.object(headless_port, "_seed_guide"), \
+                patch.object(headless_port, "_set_presence"), \
+                patch.object(headless_port, "_RunEvents"), \
+                patch.object(headless_port, "_run_h_agent", return_value=result), \
+                patch.object(headless_port, "_record_usage"), \
+                patch.object(headless_port, "record_delivered"), \
+                patch.object(headless_port, "log_record") as log, \
+                patch.object(headless_port, "send") as send:
+            headless_port._run_headless_turn(
+                object(), "pod", "tenant", "bob", source=source, stream_id=self.SID, correlation_id="c" * 32,
+                prompt=f"[from {source}] x", cli="claude", profile=None, provider=None, command=["h-agent"],
+                context="office", raw_text="x",
+            )
+        return send, log, memory
+
+    def test_a_turn_for_the_watchdog_is_committed_but_no_reply_is_sent_to_it(self):
+        send, log, memory = self.run_turn("watchdog")
+        send.assert_not_called()
+        memory.commit_exchange.assert_called_once()
+        self.assertIn("watchdog_alert_handled", [c.args[1] for c in log.call_args_list])
+
+    def test_a_turn_for_anyone_else_is_answered_with_a_correlated_reply(self):
+        send, _, _ = self.run_turn("alice")
+        send.assert_called_once()
+        self.assertEqual((send.call_args.kwargs["destination"], send.call_args.kwargs["in_reply_to"]), ("alice", self.SID))
+
+
 class HeadlessPortTests(unittest.TestCase):
     def setUp(self):
         self.redis = redis.Redis.from_url(os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"))
@@ -219,7 +294,7 @@ class HeadlessPortTests(unittest.TestCase):
             self.skipTest("real Redis server not available at REDIS_URL")
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        # A nonstandard venv holds the fake h-agent and a real h-mesh-office
+        # A nonstandard venv holds the fake h-agent and a real h-mesh-agent
         # shim; the inherited PATH is minimal and lacks both, so only the
         # rebuilt child PATH can resolve them. HOME is a throwaway so a real
         # ~/.local/bin/h-agent never shadows the fake.
@@ -227,9 +302,10 @@ class HeadlessPortTests(unittest.TestCase):
         self.bin = self.venv / "bin"
         self.bin.mkdir(parents=True)
         fake_h_agent.install(self.bin)
-        office = self.bin / "h-mesh-office"
+        office = self.bin / "h-mesh-agent"
         office.write_text(
-            f'#!/bin/sh\nPYTHONPATH="{H_APP}" exec "{sys.executable}" -m modules.office.cli "$@"\n'
+            f'#!/bin/sh\nPYTHONPATH="{H_APP}" exec "{sys.executable}" -c '
+            '\'import sys; from modules.office.cli import agent_main; agent_main(sys.argv[1:])\' "$@"\n'
         )
         office.chmod(0o755)
         self.home = Path(self.tmp.name) / "home"
@@ -301,18 +377,69 @@ class HeadlessPortTests(unittest.TestCase):
         key = prefix(POD, self.tenant, agent="bob", resource="headless.usage")
         return [json.loads(x) for x in self.redis.lrange(key, 0, -1)]
 
-    def test_one_shot_plain_text_stdin_no_memory_and_correlated_reply(self):
+    def test_a_message_without_a_context_runs_in_the_office_context_with_a_correlated_reply(self):
         stream_id = self.queue(payload={"text": "what is 2+2"})
         self.deliver()
 
         (call,) = self.calls()
-        self.assertEqual(call["argv"], ["run", "claude", "--stream", "-"])
-        self.assertEqual(call["stdin"], "[message from alice] what is 2+2")
+        self.assertEqual(call["argv"], ["run", "claude", "--input-format", "json", "--stream", "-"])
+        self.assertEqual(json.loads(call["stdin"]), {"prompt": "[from alice] what is 2+2", "history": []})
         reply = self.reply()
         self.assertEqual(reply["payload"], {"text": "reply-1"})
         self.assertEqual((reply["correlation_id"], reply["in_reply_to"]), (stream_id, stream_id))
         self.assertEqual((reply["l2"]["source"], reply["l2"]["destination"]), ("bob", "alice"))
-        self.assertEqual(self.memory().list_chat_ids(), [])
+        self.assertEqual(self.memory().list_chat_ids(), ["office"])
+        self.assertEqual([t["content"] for t in self.memory().read_turns("office")], ["what is 2+2", "reply-1"])
+
+    def test_the_office_context_rolls_across_messages_and_senders_but_never_mixes_with_an_explicit_context(self):
+        self.queue(payload={"text": "first"})
+        self.queue(payload={"text": "mine", "context": "ctx-a"})
+        self.queue(payload={"text": "second"})
+        self.deliver()
+
+        first, mine, second = self.calls()
+        self.assertEqual(json.loads(first["stdin"])["history"], [])
+        self.assertEqual(json.loads(mine["stdin"]), {"prompt": "[from alice] mine", "history": []})  # not the office history
+        history = json.loads(second["stdin"])["history"]
+        self.assertEqual([m["content"] for m in history], ["first", "reply-1"])  # not ctx-a's turn
+        self.assertEqual([t["content"] for t in self.memory().read_turns("ctx-a")], ["mine", "reply-2"])
+        self.assertEqual(self.memory().list_chat_ids(), ["ctx-a", "office"])
+
+    def _queue_from_the_watchdog(self, text="[alert from watchdog] sme-2 has been working on a ticket for 15 min"):
+        from core.envelope import build, encode
+
+        envelope = build("Message", "watchdog", "bob", {"text": text}, pod=POD, tenant=self.tenant)
+        self.redis.rpush(prefix(POD, self.tenant, "bob", "ingress"), encode(envelope))
+        return envelope["stream_id"]
+
+    def test_a_watchdog_alert_runs_a_turn_in_the_office_context_and_is_never_answered(self):
+        self._queue_from_the_watchdog()
+        self.deliver()
+
+        (call,) = self.calls()
+        self.assertTrue(json.loads(call["stdin"])["prompt"].startswith("[from watchdog] [alert from watchdog]"))
+        self.assertIsNone(self.reply())  # no envelope to the unenrolled `watchdog`
+        self.assertEqual(self.dead(), 0)
+        self.assertEqual(self.redis.llen(prefix(POD, self.tenant, "watchdog", "ingress")), 0)
+        self.assertEqual(len(self.memory().read_turns("office")), 2)  # the turn is remembered like any other
+        self.assertEqual(len(self.usage_rows()), 1)
+
+    def test_a_watchdog_alert_then_a_colleague_message_share_the_office_conversation(self):
+        self._queue_from_the_watchdog("[alert from watchdog] check the lead")
+        self.queue(payload={"text": "status?"})
+        self.deliver()
+
+        _, second = self.calls()
+        history = json.loads(second["stdin"])["history"]
+        self.assertEqual([m["content"] for m in history], ["[alert from watchdog] check the lead", "reply-1"])
+        self.assertEqual(self.reply()["payload"], {"text": "reply-2"})  # alice's message IS answered
+
+    def test_the_default_context_names_agree_between_the_headless_and_openshell_ports(self):
+        from modules.headless import port as headless_port
+        from modules.openshell import port as openshell_port
+
+        self.assertEqual(headless_port.DEFAULT_CONTEXT, openshell_port.DEFAULT_CONTEXT)
+        self.assertEqual(headless_port.WATCHDOG_SOURCE, openshell_port.WATCHDOG_SOURCE)
 
     def test_blank_response_sends_no_reply(self):
         fake_h_agent.configure(self.bin, result={"response": "   "})
@@ -336,9 +463,9 @@ class HeadlessPortTests(unittest.TestCase):
 
         first, second = self.calls()
         self.assertEqual(first["argv"], ["run", "claude", "--input-format", "json", "--stream", "-"])
-        self.assertEqual(json.loads(first["stdin"]), {"prompt": "[message from alice] first", "history": []})
+        self.assertEqual(json.loads(first["stdin"]), {"prompt": "[from alice] first", "history": []})
         body = json.loads(second["stdin"])
-        self.assertEqual(body["prompt"], "[message from alice] second")
+        self.assertEqual(body["prompt"], "[from alice] second")
         self.assertEqual([m["role"] for m in body["history"]], ["user", "assistant"])
         self.assertEqual([m["content"] for m in body["history"]], ["first", "reply-1"])
         self.assertEqual(set(body["history"][0]), {"role", "content"})
@@ -482,7 +609,7 @@ class HeadlessPortTests(unittest.TestCase):
         self.queue()
         self.deliver()
         (call,) = self.calls()
-        self.assertEqual(call["argv"], ["run", "codex", "--model", "gpt-x", "--effort", "high", "--stream", "-"])
+        self.assertEqual(call["argv"], ["run", "codex", "--input-format", "json", "--model", "gpt-x", "--effort", "high", "--stream", "-"])
 
     def test_provider_wins_over_model_and_sets_agent_provider_env(self):
         self.set_config("model", "gpt-x")
@@ -1074,7 +1201,7 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual(dict(os.environ), before)
 
     def test_office_tools_defaults_to_h_mesh_office_and_an_explicit_value_wins(self):
-        for value, expected in ((None, "h-mesh-office"), ("", "h-mesh-office"), ("  \t ", "h-mesh-office"),
+        for value, expected in ((None, "h-mesh-agent"), ("", "h-mesh-agent"), ("  \t ", "h-mesh-agent"),
                                 ("/custom/office-tools", "/custom/office-tools")):
             with patch.dict(os.environ):
                 os.environ.pop("OFFICE_TOOLS", None)

@@ -18,9 +18,12 @@ final post-exit validation.
 
 Conversation continuity is owned by h-mesh via plain-Redis `ChatMemory`
 (`lib/chat_memory.py`):
-- When a `Message` payload omits `context` (or `context` is null), the prompt
-  is sent as plain-text stdin to `h-agent run <cli> --stream -` with no memory
-  read or write.
+- When a `Message` payload omits `context` (or `context` is null), it is bound
+  to the agent's default rolling `"office"` context (the same memory handling
+  as an explicit context, below); only an envelope with no usable `stream_id`
+  (nothing to dedup the exchange on) runs as plain-text stdin to
+  `h-agent run <cli> --stream -` with no memory read or write. A client's own
+  explicit `context` stays a separate context.
 - When `context` is provided, recent turns are read from `ChatMemory`,
   formatted as oldest-first complete `(user, assistant)` pairs, and piped via
   `--input-format json --stream -`. Raw `(text, response)` is committed via
@@ -233,6 +236,14 @@ def _resolve_provider_env(tenant: str | None, provider_name: str | None) -> dict
     return env
 
 
+# The rolling context a Message that names none is bound to (see the module docstring). Kept equal to
+# modules/headless/port.py's (a test pins that).
+DEFAULT_CONTEXT = "office"
+# Fire-and-forget: the watchdog's escalations run a turn but are never answered (`watchdog` is not an enrolled
+# mailbox, so a reply would only dead-letter).
+WATCHDOG_SOURCE = "watchdog"
+
+
 def _validate_context_id(raw_context: object) -> str | None:
     """Validate an optional Message payload `context` identifier pre-exec.
 
@@ -248,6 +259,14 @@ def _validate_context_id(raw_context: object) -> str | None:
         return raw_context
     except KeyError:
         raise DeadLetter(f"invalid context: {raw_context!r}") from None
+
+
+def _has_usable_stream_id(stream_id: object) -> bool:
+    try:
+        _validate_memory_stream_id(stream_id)
+    except DeadLetter:
+        return False
+    return True
 
 
 def _validate_memory_stream_id(stream_id: object) -> str:
@@ -1013,6 +1032,12 @@ def _reply(
         )
     if not text.strip():
         return
+    if destination == WATCHDOG_SOURCE:
+        log_record(
+            MODULE, "watchdog_alert_handled", stream_id=stream_id, destination=agent,
+            reason="no reply is sent to the watchdog",
+        )
+        return
     send(
         r,
         pod=pod,
@@ -1094,10 +1119,12 @@ def _deliver_text(
     if is_message:
         raw_context = payload.get("context") if isinstance(payload, dict) else None
         context = _validate_context_id(raw_context)
+        if context is None and _has_usable_stream_id(envelope.get("stream_id")):
+            context = DEFAULT_CONTEXT
         if context is not None:
             _validate_memory_stream_id(envelope.get("stream_id"))
 
-    prompt = f"[message from {source}] {text}" if is_message else text
+    prompt = f"[from {source}] {text}" if is_message else text
     memory: ChatMemory | None = None
     input_format: str | None = None
     stdin_text = prompt

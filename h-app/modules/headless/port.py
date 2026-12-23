@@ -134,14 +134,14 @@ def _build_env(
     The port is started by the switch/daemons from a minimal environment, so
     the child's PATH is rebuilt (venv bin, user bin dirs, the caller's own
     entries, system dirs) rather than inherited as-is: ``h-agent`` and
-    ``h-mesh-office`` must resolve without any shell startup file. POD/TENANT
+    ``h-mesh-agent`` must resolve without any shell startup file. POD/TENANT
     and AGENT_NAME address the child's own office commands at this exact
     agent, and OFFICE_TOOLS names the command it should use to reach the
     office (an explicit caller value that is not blank wins).
     """
     env = dict(os.environ)
     env["PATH"] = build_pane_path(venv_bin=venv_bin)
-    env["OFFICE_TOOLS"] = (os.environ.get("OFFICE_TOOLS") or "").strip() or "h-mesh-office"
+    env["OFFICE_TOOLS"] = (os.environ.get("OFFICE_TOOLS") or "").strip() or "h-mesh-agent"
     env["POD"] = pod
     env["TENANT"] = tenant
     env["AGENT_NAME"] = agent
@@ -613,6 +613,26 @@ def _record_usage(r, pod: str, tenant: str, agent: str, cli: str, stream_id, res
         log_record(MODULE, "headless_usage_record_failed", stream_id=stream_id, reason=type(exc).__name__)
 
 
+# The rolling context a message that names none is bound to: the agent's one continuing "office" conversation
+# (hot turns, pre-turn vector recall, rollover), as opposed to a client's own explicit `payload.context`, which
+# stays a separate ChatMemory context. Kept equal to modules/openshell/port.py's (a test pins that).
+DEFAULT_CONTEXT = "office"
+# Fire-and-forget: the watchdog's escalations run a turn like any other message but are never answered, because
+# `watchdog` is not an enrolled mailbox (a reply to it would only dead-letter).
+WATCHDOG_SOURCE = "watchdog"
+
+
+def _usable_stream_id(stream_id) -> bool:
+    """A stream_id ChatMemory can dedup an exchange on (what an explicit context also needs)."""
+    try:
+        if not isinstance(stream_id, str) or not stream_id or "." in stream_id:
+            return False
+        validate_segment(f"s{stream_id}")
+    except KeyError:
+        return False
+    return True
+
+
 def _valid_context(payload) -> str | None:
     raw_context = payload.get("context") if isinstance(payload, dict) else None
     if raw_context is None:
@@ -784,6 +804,12 @@ def _run_headless_turn(
         record_delivered(r, pod=pod, tenant=tenant, agent=agent, stream_id=stream_id, source=source)
     if not result.response.strip():
         return
+    if source == WATCHDOG_SOURCE:
+        log_record(
+            MODULE, "watchdog_alert_handled", stream_id=stream_id, correlation_id=correlation_id,
+            source=source, destination=agent, reason="no reply is sent to the watchdog",
+        )
+        return
     send(
         r, pod=pod, tenant=tenant, source=agent, destination=source,
         payload={"text": result.response}, kind="Message",
@@ -802,6 +828,9 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
     context = _valid_context(payload)
     stream_id = envelope.get("stream_id")
     correlation_id = envelope.get("correlation_id")
+    if context is None and _usable_stream_id(stream_id):
+        # No context named: the rolling "office" conversation (needs the stream_id its dedup is keyed on).
+        context = DEFAULT_CONTEXT
     if context is not None and not stream_id:
         raise DeadLetter("remembered message has no stream_id")
 
@@ -813,7 +842,7 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         stream_id=stream_id, correlation_id=correlation_id,
         source=source, cli=cli, context=context,
     )
-    prompt = f"[message from {source}] {text}"
+    prompt = f"[from {source}] {text}"
     _run_headless_turn(
         r, pod, tenant, agent,
         source=source, stream_id=stream_id, correlation_id=correlation_id,

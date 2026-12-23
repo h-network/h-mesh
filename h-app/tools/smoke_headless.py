@@ -86,8 +86,9 @@ def main() -> None:
             history = json.loads(second["stdin"])["history"]
             if [m["content"] for m in history] != ["first", "reply-1"] or set(history[0]) != {"role", "content"}:
                 raise AssertionError(f"second call history wrong: {history!r}")
-            if plain["stdin"] != "[message from smoke-caller] no context at all" or "--input-format" in plain["argv"]:
-                raise AssertionError(f"no-context call must be plain text: {plain!r}")
+            # A message that names no context runs in the default rolling "office" context.
+            if json.loads(plain["stdin"]) != {"prompt": "[from smoke-caller] no context at all", "history": []}:
+                raise AssertionError(f"no-context call must use the office context: {plain!r}")
 
             for _ in range(3):
                 r.lpop(prefix(pod, tenant, agent, "egress"))
@@ -96,7 +97,7 @@ def main() -> None:
             r.rpush(prefix(pod, tenant, agent, "ingress"), r.lpop(prefix(pod, tenant, sender, "egress")))
             deliver_headless(r, pod=pod, tenant=tenant, agent=agent)
             reply = parse(r.lpop(prefix(pod, tenant, agent, "egress")))
-            if reply["payload"] != {"contexts": ["ctx-a"]}:
+            if sorted(reply["payload"].get("contexts", [])) != ["ctx-a", "office"]:
                 raise AssertionError(f"ListContexts reply wrong: {reply['payload']!r}")
             if r.llen(prefix(pod, tenant, agent=agent, resource="headless.usage")) != 3:
                 raise AssertionError("expected one usage record per run")
@@ -104,7 +105,7 @@ def main() -> None:
             cleanup()
 
     print(
-        "real Redis headless smoke passed: paired-history recall, plain-text one-shot, "
+        "real Redis headless smoke passed: paired-history recall, the default office context, "
         "ListContexts and usage records verified against real ChatMemory state"
     )
 

@@ -307,9 +307,9 @@ def _send_command(argv: list[str]) -> None:
         "--context",
         metavar="CONTEXT",
         help=(
-            "for a context-memory destination (headless or openshell): the memory context this message belongs "
-            "to -- same context on a later send recalls this one, a fresh context or none starts "
-            "(or stays) memory-free. Ignored by every other destination port_type."
+            "for a context-memory destination (headless or openshell): the named memory context this message "
+            "belongs to -- same context on a later send recalls that thread's recent turns; omitting --context "
+            "uses the agent's default rolling 'office' context. Ignored by every other destination port_type."
         ),
     )
     parser.add_argument(
