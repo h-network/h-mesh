@@ -369,9 +369,9 @@ validate_telegram_chat_id() {
         return 1
     fi
     if [ "$mode" = "hui" ]; then
-        local _hui_chat_re='^ *[1-9][0-9]{0,19}( *, *[1-9][0-9]{0,19})* *$'
+        local _hui_chat_re='^[1-9][0-9]{0,19}$'
         if ! [[ "$chat_id" =~ $_hui_chat_re ]]; then
-            echo "error: invalid TELEGRAM_CHAT_ID for hui mode (expected positive private base-10 integer or comma-separated positive integers)" >&2
+            echo "error: invalid TELEGRAM_CHAT_ID for hui mode (expected a single positive private base-10 integer with no spaces or commas)" >&2
             return 1
         fi
     elif [ "$mode" = "headless" ]; then

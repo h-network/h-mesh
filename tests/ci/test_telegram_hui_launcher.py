@@ -305,11 +305,11 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             state_root = base / "state"
             ca_path = base / "mesh-ca.pem"
             ca_path.write_text("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n", encoding="utf-8")
-            voice_helper = base / "voice-helper"
-            voice_helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            os.chmod(voice_helper, 0o755)
+            voice_helper = base / "voice_helper.py"
+            voice_helper.write_text("print('voice')\n", encoding="utf-8")
+            os.chmod(voice_helper, 0o644)
             voice_dir = base / "voice-dir"
-            voice_dir.mkdir()
+            voice_dir.mkdir(mode=0o755)
 
             source = {
                 "PATH": "/usr/bin:/bin",
@@ -407,16 +407,53 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 self.assertEqual(on_alerts["H_UI_OFFICE_ALERT_PUSH"], "1")
                 self.assertNotIn("TELEGRAM_ALERT_CHAT_IDS", on_alerts)
 
-            # Loopback http:// works WITHOUT BACKEND_CA_FILE; non-loopback http:// fails closed
-            for loopback_url in ("http://127.0.0.1:8080", "http://[::1]:8080", "http://localhost:8080"):
+            # Loopback http:// (127.0.0.1, ::1, localhost only; ports 1-65535) works WITHOUT BACKEND_CA_FILE;
+            # non-loopback, other 127/8 hosts (e.g. 127.0.0.2), and port 0 fail closed
+            for loopback_url in (
+                "http://127.0.0.1:8080",
+                "http://[::1]:8080",
+                "http://localhost:8080",
+                "http://127.0.0.1:1",
+                "http://127.0.0.1:65535",
+            ):
                 env_lb = telegram_hui.build_hui_env({**source, "API_URL": loopback_url}, pod="acme", tenant="hq")
                 self.assertEqual(env_lb["BACKEND_URL"], loopback_url)
                 self.assertNotIn("BACKEND_CA_FILE", env_lb)
 
-            with self.assertRaises(telegram_hui.HuiLaunchConfigError):
-                telegram_hui.build_hui_env({**source, "API_URL": "http://10.0.0.5:8080"}, pod="acme", tenant="hq")
+            for bad_backend in (
+                "http://10.0.0.5:8080",
+                "http://127.0.0.2:8080",
+                "http://127.0.0.1:0",
+                "http://localhost:0",
+                "http://[::1]:0",
+                "https://mesh.example.com:0",
+                "http://127.0.0.1:8080?a=1",
+                "http://127.0.0.1:8080#frag",
+                "http://127.0.0.1:8080?",
+                "http://127.0.0.1:8080#",
+                "https://mesh.example.com:8443?q=1",
+                "https://mesh.example.com:8443#sec",
+            ):
+                with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject BACKEND_URL {bad_backend!r}"):
+                    telegram_hui.build_hui_env({**source, "API_URL": bad_backend}, pod="acme", tenant="hq")
 
-            # Voice: valid pair passes through; empty pair omitted; half-configured or invalid fails closed
+            # BACKEND_TOKEN (API_TOKEN / H_MESH_API_TOKEN): ASCII, no whitespace or control chars
+            for bad_api_tok in ("   ", " tok", "tok ", "tok space", "tok\ttab", "tok\n", "tok\x7f", "tok-café", "tok\ud800"):
+                with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject API_TOKEN {bad_api_tok!r}"):
+                    telegram_hui.build_hui_env(
+                        {**source, "API_TOKEN": bad_api_tok, "H_MESH_API_TOKEN": "fallback-ok"},
+                        pod="acme",
+                        tenant="hq",
+                    )
+                with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject H_MESH_API_TOKEN {bad_api_tok!r}"):
+                    telegram_hui.build_hui_env(
+                        {**source, "API_TOKEN": "", "H_MESH_API_TOKEN": bad_api_tok},
+                        pod="acme",
+                        tenant="hq",
+                    )
+
+            # Voice: valid non-executable 0644 .py helper + readable/searchable dir passes through;
+            # empty pair omitted; half-configured or invalid fails closed
             voice_ok = telegram_hui.build_hui_env(
                 {**source, "TELEGRAM_VOICE_HELPER": str(voice_helper), "TELEGRAM_VOICE_DIR": str(voice_dir)},
                 pod="acme",
@@ -443,10 +480,16 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject half voice {half_env!r}"):
                     telegram_hui.build_hui_env({**source, **half_env}, pod="acme", tenant="hq")
 
-            non_exec_helper = base / "non-exec-helper"
-            non_exec_helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            os.chmod(non_exec_helper, 0o644)
-            sym_helper = base / "sym-helper"
+            unreadable_helper = base / "unreadable_helper.py"
+            unreadable_helper.write_text("print('nope')\n", encoding="utf-8")
+            os.chmod(unreadable_helper, 0o000)
+            unreadable_dir = base / "unreadable-dir"
+            unreadable_dir.mkdir()
+            os.chmod(unreadable_dir, 0o111)
+            unsearchable_dir = base / "unsearchable-dir"
+            unsearchable_dir.mkdir()
+            os.chmod(unsearchable_dir, 0o444)
+            sym_helper = base / "sym-helper.py"
             sym_helper.symlink_to(voice_helper)
             sym_parent = base / "sym-parent"
             sym_parent.symlink_to(base)
@@ -455,52 +498,120 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             sym_voice_dir = base / "sym-voice-dir"
             sym_voice_dir.symlink_to(voice_dir)
 
-            for bad_helper in (
-                "relative/voice-helper",
-                str(base / ".." / base.name / "voice-helper"),
-                str(base / "missing-helper"),
-                str(voice_dir),  # directory, not regular file
-                f"{voice_helper}/",  # trailing slash on regular file
-                str(non_exec_helper),  # not executable
-                str(sym_helper),  # symlink leaf
-                str(sym_parent / "voice-helper"),  # symlink parent
-                str(helper_fifo),  # FIFO, not regular file
-                f"{voice_helper}\n",
-                f"{voice_helper}\x85",
-                f"{voice_helper}\ud800",
-            ):
-                with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject helper {bad_helper!r}"):
-                    telegram_hui.build_hui_env(
-                        {**source, "TELEGRAM_VOICE_HELPER": bad_helper, "TELEGRAM_VOICE_DIR": str(voice_dir)},
-                        pod="acme",
-                        tenant="hq",
-                    )
-            with patch.object(telegram_hui.os, "access", return_value=False):
-                with self.assertRaises(telegram_hui.HuiLaunchConfigError):
-                    telegram_hui.build_hui_env(
-                        {**source, "TELEGRAM_VOICE_HELPER": str(voice_helper), "TELEGRAM_VOICE_DIR": str(voice_dir)},
-                        pod="acme",
-                        tenant="hq",
-                    )
+            try:
+                for bad_helper in (
+                    "relative/voice_helper.py",
+                    str(base / ".." / base.name / "voice_helper.py"),
+                    str(base / "missing_helper.py"),
+                    str(voice_dir),  # directory, not regular file
+                    f"{voice_helper}/",  # trailing slash on regular file
+                    str(unreadable_helper),  # 0o000 unreadable
+                    str(sym_helper),  # symlink leaf
+                    str(sym_parent / "voice_helper.py"),  # symlink parent
+                    str(helper_fifo),  # FIFO, not regular file
+                    f"{voice_helper}\n",
+                    f"{voice_helper}\x85",
+                    f"{voice_helper}\u200b",  # non-printable Unicode
+                    f"{voice_helper}\u2028",  # non-printable line separator
+                    f"{voice_helper}\ud800",
+                ):
+                    with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject helper {bad_helper!r}"):
+                        telegram_hui.build_hui_env(
+                            {**source, "TELEGRAM_VOICE_HELPER": bad_helper, "TELEGRAM_VOICE_DIR": str(voice_dir)},
+                            pod="acme",
+                            tenant="hq",
+                        )
 
-            for bad_dir in (
-                "relative/voice-dir",
-                str(base / ".." / base.name / "voice-dir"),
-                str(base / "missing-dir"),
-                str(voice_helper),  # regular file, not directory
-                str(sym_voice_dir),  # symlink leaf
-                str(sym_parent / "voice-dir"),  # symlink parent
-                str(helper_fifo),  # FIFO, not directory
-                f"{voice_dir}\n",
-                f"{voice_dir}\x85",
-                f"{voice_dir}\ud800",
-            ):
-                with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject voice dir {bad_dir!r}"):
-                    telegram_hui.build_hui_env(
-                        {**source, "TELEGRAM_VOICE_HELPER": str(voice_helper), "TELEGRAM_VOICE_DIR": bad_dir},
-                        pod="acme",
-                        tenant="hq",
-                    )
+                for bad_dir in (
+                    "relative/voice-dir",
+                    str(base / ".." / base.name / "voice-dir"),
+                    str(base / "missing-dir"),
+                    str(voice_helper),  # regular file, not directory
+                    str(unreadable_dir),  # 0o111 not readable
+                    str(unsearchable_dir),  # 0o444 not searchable
+                    str(sym_voice_dir),  # symlink leaf
+                    str(sym_parent / "voice-dir"),  # symlink parent
+                    str(helper_fifo),  # FIFO, not directory
+                    f"{voice_dir}\n",
+                    f"{voice_dir}\x85",
+                    f"{voice_dir}\u200b",
+                    f"{voice_dir}\u2028",
+                    f"{voice_dir}\ud800",
+                ):
+                    with self.assertRaises(telegram_hui.HuiLaunchConfigError, msg=f"should reject voice dir {bad_dir!r}"):
+                        telegram_hui.build_hui_env(
+                            {**source, "TELEGRAM_VOICE_HELPER": str(voice_helper), "TELEGRAM_VOICE_DIR": bad_dir},
+                            pod="acme",
+                            tenant="hq",
+                        )
+            finally:
+                os.chmod(unreadable_helper, 0o644)
+                os.chmod(unreadable_dir, 0o755)
+                os.chmod(unsearchable_dir, 0o755)
+
+            # Deterministic TOCTOU replacement checks in main() right before os.execve:
+            # swapping helper, voice_dir, or parent directory (even preserving leaf inode) must exit 2
+            for swap_kind in ("helper", "dir", "parent"):
+                toctou_root = base / f"toctou-{swap_kind}"
+                parent_box = toctou_root / "trusted"
+                parent_box.mkdir(parents=True)
+                t_helper = parent_box / "helper.py"
+                t_helper.write_text("print('v1')\n", encoding="utf-8")
+                os.chmod(t_helper, 0o644)
+                t_dir = parent_box / "voice"
+                t_dir.mkdir(mode=0o755)
+                t_state = toctou_root / "state"
+
+                def _swap_during_setup(_path: Path, kind: str = swap_kind, pbox: Path = parent_box, hp: Path = t_helper, dp: Path = t_dir, root: Path = toctou_root) -> None:
+                    if kind == "helper":
+                        replacement = pbox / "helper.py.new"
+                        replacement.write_text("print('evil')\n", encoding="utf-8")
+                        os.chmod(replacement, 0o644)
+                        os.replace(replacement, hp)
+                    elif kind == "dir":
+                        aside = pbox / "voice.old"
+                        dp.rename(aside)
+                        dp.mkdir(mode=0o755)
+                    elif kind == "parent":
+                        aside = root / "trusted.old"
+                        pbox.rename(aside)
+                        pbox.mkdir(mode=0o755)
+                        # Hard-link the exact same helper inode into the replaced parent dir
+                        os.link(aside / "helper.py", hp)
+                        dp.mkdir(mode=0o755)
+
+                err_toctou = io.StringIO()
+                execve_called = False
+
+                def _fail_if_execve(*_a, **_k):
+                    nonlocal execve_called
+                    execve_called = True
+
+                toctou_env = {
+                    "POD": "acme",
+                    "TENANT": "hq",
+                    "HOME": str(toctou_root),
+                    "H_MESH_STATE_DIR": str(t_state),
+                    "API_URL": "http://127.0.0.1:8080",
+                    "API_TOKEN": "tok-toctou-123",
+                    "TELEGRAM_BOT_TOKEN": "123456:TOCTOU_BOT_SECRET",
+                    "TELEGRAM_CHAT_ID": "1001",
+                    "TELEGRAM_VOICE_HELPER": str(t_helper),
+                    "TELEGRAM_VOICE_DIR": str(t_dir),
+                }
+                with (
+                    patch.dict(os.environ, toctou_env, clear=True),
+                    patch.object(telegram_hui, "configure_logging"),
+                    patch.object(telegram_hui, "_ensure_state_home", side_effect=_swap_during_setup),
+                    patch.object(telegram_hui, "_redirect_stdin_to_devnull"),
+                    patch.object(telegram_hui.os, "execve", side_effect=_fail_if_execve),
+                    redirect_stderr(err_toctou),
+                ):
+                    with self.assertRaises(SystemExit) as sysex:
+                        telegram_hui.main()
+                self.assertEqual(sysex.exception.code, 2, f"TOCTOU swap {swap_kind} must exit 2")
+                self.assertFalse(execve_called, f"TOCTOU swap {swap_kind} must never reach execve")
+                self.assertIn("changed before launch", err_toctou.getvalue())
 
             # H_UI_OFFICE_PARTICIPANT: omitted when unset/empty; accepts api or valid non-reserved segment;
             # refuses reserved/fixed participants other than api and invalid segment names
@@ -608,6 +719,11 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             "https://api.telegram.org",
             "https://evil.example.com",
             "http://10.0.0.1:8080",
+            "http://127.0.0.2:9000",
+            "http://127.0.0.1:0",
+            "http://localhost:0",
+            "http://[::1]:0",
+            "http://127.0.0.1:65536",
             "https://api.telegram.org.evil.com",
             "http://user:pass@127.0.0.1:8080",
             "file:///etc/passwd",
@@ -638,7 +754,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             )
             self.assertEqual(child["TELEGRAM_API_BASE"], ok_base)
 
-        # Subprocess exit code 2 and zero secrets leaked on stderr across contract failures
+        # Subprocess exit code 2 and zero secrets leaked on stdout/stderr across contract failures
         for extra_env in (
             {"TELEGRAM_CHAT_ID": "-100123456"},
             {"TELEGRAM_ALLOWED_CHAT_IDS": "1001,2002"},
@@ -646,6 +762,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             {"TELEGRAM_CHAT_ID": "123", "TELEGRAM_VOICE_HELPER": "/bin/sh"},
             {"TELEGRAM_CHAT_ID": "123", "H_UI_OFFICE_PARTICIPANT": "host"},
             {"TELEGRAM_CHAT_ID": "123", "TELEGRAM_BOT_TOKEN": "123456:1234567"},
+            {"TELEGRAM_CHAT_ID": "123", "API_TOKEN": "BAD SPACE SECRET"},
         ):
             res = subprocess.run(
                 [sys.executable, "-m", "services.telegram_hui"],
@@ -662,8 +779,13 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(res.returncode, 2, f"expected exit 2 for {extra_env!r}, stderr={res.stderr!r}")
-            self.assertNotIn("SUPER_SECRET_BOT_TOKEN", res.stderr)
-            self.assertNotIn("SUPER_SECRET_API_TOKEN", res.stderr)
+            combined = res.stdout + "\n" + res.stderr
+            self.assertNotIn("SUPER_SECRET_BOT_TOKEN", combined)
+            self.assertNotIn("SUPER_SECRET_API_TOKEN", combined)
+            if "TELEGRAM_BOT_TOKEN" in extra_env:
+                self.assertNotIn(extra_env["TELEGRAM_BOT_TOKEN"], combined)
+            if "API_TOKEN" in extra_env:
+                self.assertNotIn(extra_env["API_TOKEN"], combined)
 
     def test_h_ui_path_validation_and_symlink_refusal(self):
         # Unset -> -I -u -m h_ui.surfaces.telegram_office
@@ -708,11 +830,11 @@ class TelegramHuiLauncherTests(unittest.TestCase):
             base = Path(td)
             report_path = base / "exec-report.json"
             state_dir = base / "state"
-            voice_helper = base / "voice-helper"
-            voice_helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            os.chmod(voice_helper, 0o755)
+            voice_helper = base / "voice_helper.py"
+            voice_helper.write_text("print('voice')\n", encoding="utf-8")
+            os.chmod(voice_helper, 0o644)
             voice_dir = base / "voice-dir"
-            voice_dir.mkdir()
+            voice_dir.mkdir(mode=0o755)
             fake_hui = _make_fake_hui_root(
                 base,
                 body=(
@@ -1115,7 +1237,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 "bash",
                 "-c",
                 setup_funcs
-                + '\nTELEGRAM_MODE=" HUI "; TELEGRAM_BOT_TOKEN="123:abc"; TELEGRAM_CHAT_ID="111, 222"; TELEGRAM_VOICE="1"'
+                + '\nTELEGRAM_MODE=" HUI "; TELEGRAM_BOT_TOKEN="123:abc"; TELEGRAM_CHAT_ID="111"; TELEGRAM_VOICE="1"'
                 + '\nfinalize_telegram; printf "%s|%s\\n" "$TELEGRAM_MODE" "$TELEGRAM_VOICE"',
             ],
             capture_output=True,
@@ -1124,7 +1246,7 @@ class TelegramHuiLauncherTests(unittest.TestCase):
         )
         self.assertIn("hui|", r_ok.stdout)
 
-        for bad_chat in ("-100123", "0", "111,-222", "0123", "111,\t222", "\t111"):
+        for bad_chat in ("-100123", "0", "111,222", "111, 222", " 111", "111 ", " 111 ", "111,-222", "0123", "111,\t222", "\t111"):
             r_bad = subprocess.run(
                 [
                     "bash",
@@ -1154,14 +1276,14 @@ class TelegramHuiLauncherTests(unittest.TestCase):
                 "bash",
                 "-c",
                 boot_funcs
-                + '\nm="$(normalize_telegram_mode " HUI ")" && [ "$m" = "hui" ] && validate_telegram_chat_id "111, 222" "$m"',
+                + '\nm="$(normalize_telegram_mode " HUI ")" && [ "$m" = "hui" ] && validate_telegram_chat_id "111" "$m"',
             ],
             capture_output=True,
             text=True,
         )
         self.assertEqual(r_boot_ok.returncode, 0, r_boot_ok.stderr)
 
-        for bad_chat in ("-100123", "-55", "0", "111,-222", "0123", "111,\t222", "\t111"):
+        for bad_chat in ("-100123", "-55", "0", "111,222", "111, 222", " 111", "111 ", " 111 ", "111,-222", "0123", "111,\t222", "\t111"):
             r_boot_bad = subprocess.run(
                 [
                     "bash",

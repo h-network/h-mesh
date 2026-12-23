@@ -12,13 +12,14 @@ PID and Linux ``/proc/<pid>/stat`` ``starttime`` remain intact for
 
 from __future__ import annotations
 
-import ipaddress
+import errno
 import os
 import re
 import stat
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from core.keys import validate_segment
@@ -62,15 +63,11 @@ def _has_unsafe_chars(value: str) -> bool:
     return False
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
 def _is_loopback_host(host: str | None) -> bool:
-    if not host:
-        return False
-    if host.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+    return bool(host) and host.lower() in _LOOPBACK_HOSTS
 
 
 def validate_single_positive_chat_id(raw: str | None, *, env_name: str) -> str:
@@ -108,14 +105,16 @@ def validate_loopback_telegram_api_base(raw: str | None) -> str | None:
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must not contain whitespace or control characters")
     try:
         parsed = urlsplit(trimmed)
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         raise HuiLaunchConfigError("TELEGRAM_API_BASE is not a valid URL") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise HuiLaunchConfigError("TELEGRAM_API_BASE port must be between 1 and 65535")
     if parsed.scheme != "http" or not parsed.hostname:
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must be a loopback http:// URL")
     if parsed.username is not None or parsed.password is not None:
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must not embed credentials")
-    if parsed.query or parsed.fragment:
+    if parsed.query or parsed.fragment or "?" in trimmed or "#" in trimmed:
         raise HuiLaunchConfigError("TELEGRAM_API_BASE must not include query or fragment")
     if not _is_loopback_host(parsed.hostname):
         raise HuiLaunchConfigError(
@@ -137,13 +136,17 @@ def validate_backend_url(url: str) -> tuple[str, bool]:
         raise HuiLaunchConfigError("BACKEND_URL must be a valid single-line URL")
     try:
         parsed = urlsplit(trimmed)
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         raise HuiLaunchConfigError("BACKEND_URL is not a valid URL") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise HuiLaunchConfigError("BACKEND_URL port must be between 1 and 65535")
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise HuiLaunchConfigError("BACKEND_URL must use http:// or https:// with a host")
     if parsed.username is not None or parsed.password is not None:
         raise HuiLaunchConfigError("BACKEND_URL must not embed credentials")
+    if parsed.query or parsed.fragment or "?" in trimmed or "#" in trimmed:
+        raise HuiLaunchConfigError("BACKEND_URL must not include query or fragment")
     if parsed.scheme == "http" and not _is_loopback_host(parsed.hostname):
         raise HuiLaunchConfigError(
             "plaintext http:// BACKEND_URL is only permitted on loopback (127.0.0.1, ::1, localhost)"
@@ -230,12 +233,169 @@ def validate_ca_file(raw: str | None, *, env_name: str = "API_CA_CERT") -> str |
     return str(path)
 
 
-def validate_voice_env(env: Mapping[str, str]) -> tuple[str | None, str | None]:
-    """Validate optional ``TELEGRAM_VOICE_HELPER`` and ``TELEGRAM_VOICE_DIR`` pair.
+def validate_backend_token(raw: str | None, *, env_name: str = "API_TOKEN") -> str:
+    """Validate ``API_TOKEN`` / ``H_MESH_API_TOKEN``: non-empty printable ASCII without whitespace."""
+    if not isinstance(raw, str) or not raw:
+        raise HuiLaunchConfigError("API_TOKEN (or H_MESH_API_TOKEN) is required for telegram_hui")
+    if not raw.isascii() or _has_control_or_newline(raw) or any(ch.isspace() for ch in raw):
+        raise HuiLaunchConfigError(
+            f"{env_name} must be a non-empty ASCII token without whitespace or control characters"
+        )
+    return raw
+
+
+_O_DIR_WALK = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+_O_DIR_OPEN = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+_O_REG_OPEN = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+class _VoicePathIdentities(NamedTuple):
+    helper_path: str
+    helper_ancestors: tuple[tuple[int, int], ...]
+    helper_id: tuple[int, int]
+    dir_path: str
+    dir_ancestors: tuple[tuple[int, int], ...]
+    dir_id: tuple[int, int]
+
+
+def _walk_parent_dir_nofollow(
+    parent_parts: tuple[str, ...], *, env_name: str
+) -> tuple[int, tuple[tuple[int, int], ...]]:
+    """Open ``/`` and walk ``parent_parts`` with ``O_DIRECTORY | O_NOFOLLOW``.
+
+    Returns ``(parent_fd, ancestor_ids)`` where ``ancestor_ids`` holds
+    ``(st_dev, st_ino)`` for ``/`` and every walked parent component. Caller
+    owns closing ``parent_fd``.
+    """
+    cur_fd = -1
+    ancestors: list[tuple[int, int]] = []
+    try:
+        cur_fd = os.open("/", _O_DIR_WALK)
+        root_st = os.fstat(cur_fd)
+        if not stat.S_ISDIR(root_st.st_mode):
+            raise HuiLaunchConfigError(f"{env_name} root directory is invalid")
+        ancestors.append((root_st.st_dev, root_st.st_ino))
+        for part in parent_parts:
+            next_fd = os.open(part, _O_DIR_WALK, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise HuiLaunchConfigError(f"{env_name} parent component is not a directory")
+            ancestors.append((st.st_dev, st.st_ino))
+        result_fd = cur_fd
+        cur_fd = -1
+        return result_fd, tuple(ancestors)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise HuiLaunchConfigError(f"{env_name} must not be or traverse a symlink") from None
+        raise HuiLaunchConfigError(
+            f"{env_name} does not exist or is unreadable ({exc.strerror or type(exc).__name__})"
+        ) from None
+    finally:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
+def _inspect_voice_helper(raw_helper: str) -> tuple[str, tuple[tuple[int, int], ...], tuple[int, int]]:
+    if not os.path.isabs(raw_helper):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be an absolute path")
+    if raw_helper.endswith("/"):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a readable regular file")
+    if ".." in raw_helper.split("/"):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not contain '..' segments")
+    helper_path = Path(raw_helper)
+    if ".." in helper_path.parts or len(helper_path.parts) < 2:
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a readable regular file")
+    parent_fd, ancestors = _walk_parent_dir_nofollow(helper_path.parts[1:-1], env_name="TELEGRAM_VOICE_HELPER")
+    leaf_fd = -1
+    try:
+        leaf_fd = os.open(helper_path.parts[-1], _O_REG_OPEN, dir_fd=parent_fd)
+        leaf_st = os.fstat(leaf_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not be or traverse a symlink") from None
+        if exc.errno == errno.EISDIR:
+            raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a readable regular file") from None
+        raise HuiLaunchConfigError(
+            f"TELEGRAM_VOICE_HELPER must be an existing readable regular file ({exc.strerror or type(exc).__name__})"
+        ) from None
+    finally:
+        if leaf_fd >= 0:
+            try:
+                os.close(leaf_fd)
+            except OSError:
+                pass
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
+    if not stat.S_ISREG(leaf_st.st_mode):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a readable regular file")
+    if not (leaf_st.st_mode & 0o444):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a readable regular file")
+    return str(helper_path), ancestors, (leaf_st.st_dev, leaf_st.st_ino)
+
+
+def _inspect_voice_dir(raw_dir: str) -> tuple[str, tuple[tuple[int, int], ...], tuple[int, int]]:
+    if not os.path.isabs(raw_dir):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be an absolute path")
+    if ".." in raw_dir.split("/"):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not contain '..' segments")
+    dir_path = Path(raw_dir)
+    if ".." in dir_path.parts:
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not contain '..' segments")
+    parts = dir_path.parts
+    parent_fd = -1
+    leaf_fd = -1
+    try:
+        if len(parts) <= 1:
+            ancestors: tuple[tuple[int, int], ...] = ()
+            leaf_fd = os.open("/", _O_DIR_OPEN)
+        else:
+            parent_fd, ancestors = _walk_parent_dir_nofollow(parts[1:-1], env_name="TELEGRAM_VOICE_DIR")
+            leaf_fd = os.open(parts[-1], _O_DIR_OPEN, dir_fd=parent_fd)
+        leaf_st = os.fstat(leaf_fd)
+        if not stat.S_ISDIR(leaf_st.st_mode):
+            raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be a readable, searchable directory")
+        # Proves search (+x) permission on the pinned directory descriptor itself.
+        os.stat(".", dir_fd=leaf_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not be or traverse a symlink") from None
+        if exc.errno == errno.ENOTDIR:
+            raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be a readable, searchable directory") from None
+        raise HuiLaunchConfigError(
+            f"TELEGRAM_VOICE_DIR must be an existing readable, searchable directory ({exc.strerror or type(exc).__name__})"
+        ) from None
+    finally:
+        if leaf_fd >= 0:
+            try:
+                os.close(leaf_fd)
+            except OSError:
+                pass
+        if parent_fd >= 0:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+    if not (leaf_st.st_mode & 0o444) or not (leaf_st.st_mode & 0o111):
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be a readable, searchable directory")
+    return str(dir_path), ancestors, (leaf_st.st_dev, leaf_st.st_ino)
+
+
+def inspect_voice_env(env: Mapping[str, str]) -> _VoicePathIdentities | None:
+    """Validate optional ``TELEGRAM_VOICE_HELPER`` and ``TELEGRAM_VOICE_DIR`` pair
+    using no-follow descriptors and capture their ``(st_dev, st_ino)`` identities.
 
     Both variables must be set together or both omitted/empty. The helper must
-    be an absolute, symlink-free, existing regular executable file; the voice
-    directory must be an absolute, symlink-free, existing directory.
+    be a printable, absolute, symlink-free, readable regular file (no ``+x``
+    required: ``h-ui`` runs it via ``python -I -B -S <helper>``); the voice
+    directory must be a printable, absolute, symlink-free, readable, searchable
+    existing directory.
     """
     raw_helper = env.get("TELEGRAM_VOICE_HELPER")
     raw_dir = env.get("TELEGRAM_VOICE_DIR")
@@ -244,66 +404,54 @@ def validate_voice_env(env: Mapping[str, str]) -> tuple[str | None, str | None]:
         raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a string path")
     if raw_dir is not None and not isinstance(raw_dir, str):
         raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be a string path")
-    if raw_helper is not None and _has_unsafe_chars(raw_helper):
+    if raw_helper is not None and (_has_unsafe_chars(raw_helper) or not raw_helper.isprintable()):
         raise HuiLaunchConfigError(
-            "TELEGRAM_VOICE_HELPER must be a single-line UTF-8 path without control characters"
+            "TELEGRAM_VOICE_HELPER must be a single-line printable UTF-8 path without control characters"
         )
-    if raw_dir is not None and _has_unsafe_chars(raw_dir):
+    if raw_dir is not None and (_has_unsafe_chars(raw_dir) or not raw_dir.isprintable()):
         raise HuiLaunchConfigError(
-            "TELEGRAM_VOICE_DIR must be a single-line UTF-8 path without control characters"
+            "TELEGRAM_VOICE_DIR must be a single-line printable UTF-8 path without control characters"
         )
 
     helper_set = bool(raw_helper)
     dir_set = bool(raw_dir)
     if not helper_set and not dir_set:
-        return None, None
+        return None
     if helper_set != dir_set:
         raise HuiLaunchConfigError(
             "TELEGRAM_VOICE_HELPER and TELEGRAM_VOICE_DIR must both be set or both be unset"
         )
 
     assert raw_helper is not None and raw_dir is not None
-    if not os.path.isabs(raw_helper):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be an absolute path")
-    if raw_helper.endswith("/"):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a regular file")
-    if ".." in raw_helper.split("/"):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not contain '..' segments")
-    helper_path = Path(raw_helper)
-    if ".." in helper_path.parts:
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not contain '..' segments")
-    if has_symlink_component(helper_path):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must not be or traverse a symlink")
-    try:
-        helper_st = os.lstat(helper_path)
-    except OSError as exc:
-        raise HuiLaunchConfigError(
-            f"TELEGRAM_VOICE_HELPER does not exist or is unreadable ({exc.strerror or type(exc).__name__})"
-        ) from None
-    if not stat.S_ISREG(helper_st.st_mode):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be a regular file")
-    if not (helper_st.st_mode & 0o111) or not os.access(helper_path, os.X_OK):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER must be an executable file")
+    helper_path, helper_ancestors, helper_id = _inspect_voice_helper(raw_helper)
+    dir_path, dir_ancestors, dir_id = _inspect_voice_dir(raw_dir)
+    return _VoicePathIdentities(
+        helper_path=helper_path,
+        helper_ancestors=helper_ancestors,
+        helper_id=helper_id,
+        dir_path=dir_path,
+        dir_ancestors=dir_ancestors,
+        dir_id=dir_id,
+    )
 
-    if not os.path.isabs(raw_dir):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be an absolute path")
-    if ".." in raw_dir.split("/"):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not contain '..' segments")
-    dir_path = Path(raw_dir)
-    if ".." in dir_path.parts:
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not contain '..' segments")
-    if has_symlink_component(dir_path):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must not be or traverse a symlink")
-    try:
-        dir_st = os.lstat(dir_path)
-    except OSError as exc:
-        raise HuiLaunchConfigError(
-            f"TELEGRAM_VOICE_DIR does not exist or is unreadable ({exc.strerror or type(exc).__name__})"
-        ) from None
-    if not stat.S_ISDIR(dir_st.st_mode):
-        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR must be an existing directory")
 
-    return str(helper_path), str(dir_path)
+def verify_voice_identities(expected: _VoicePathIdentities) -> None:
+    """Re-verify captured voice parent, helper, and dir ``(st_dev, st_ino)``
+    identities immediately before ``os.execve``."""
+    _hp, helper_ancestors, helper_id = _inspect_voice_helper(expected.helper_path)
+    if helper_ancestors != expected.helper_ancestors or helper_id != expected.helper_id:
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_HELPER or its parent directory changed before launch")
+    _dp, dir_ancestors, dir_id = _inspect_voice_dir(expected.dir_path)
+    if dir_ancestors != expected.dir_ancestors or dir_id != expected.dir_id:
+        raise HuiLaunchConfigError("TELEGRAM_VOICE_DIR or its parent directory changed before launch")
+
+
+def validate_voice_env(env: Mapping[str, str]) -> tuple[str | None, str | None]:
+    """Validate optional ``TELEGRAM_VOICE_HELPER`` and ``TELEGRAM_VOICE_DIR`` pair."""
+    identities = inspect_voice_env(env)
+    if identities is None:
+        return None, None
+    return identities.helper_path, identities.dir_path
 
 
 def validate_office_participant(raw: str | None) -> str | None:
@@ -343,11 +491,10 @@ def _resolve_state_dir(env: Mapping[str, str]) -> Path:
     return Path.home() / ".h-mesh"
 
 
-def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str, str]:
-    """Build the minimal allowlisted environment for ``h_ui.surfaces.telegram_office``.
-
-    Never copies ``REDIS_URL``, provider credentials, or arbitrary host variables.
-    """
+def _build_hui_env_with_identities(
+    env: Mapping[str, str], *, pod: str, tenant: str
+) -> tuple[dict[str, str], _VoicePathIdentities | None]:
+    """Build the minimal allowlisted environment and capture voice path identities."""
     bot_token = validate_bot_token(env.get("TELEGRAM_BOT_TOKEN"))
 
     raw_allowed_env = env.get("TELEGRAM_ALLOWED_CHAT_IDS")
@@ -370,13 +517,10 @@ def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str,
 
     raw_api_token = env.get("API_TOKEN")
     raw_legacy_token = env.get("H_MESH_API_TOKEN")
-    if isinstance(raw_api_token, str) and _has_control_or_newline(raw_api_token):
-        raise HuiLaunchConfigError("API_TOKEN must be a single line without control characters")
-    if isinstance(raw_legacy_token, str) and _has_control_or_newline(raw_legacy_token):
-        raise HuiLaunchConfigError("H_MESH_API_TOKEN must be a single line without control characters")
-    backend_token = (raw_api_token or "").strip(" ") or (raw_legacy_token or "").strip(" ")
-    if not backend_token:
-        raise HuiLaunchConfigError("API_TOKEN (or H_MESH_API_TOKEN) is required for telegram_hui")
+    if raw_api_token is not None and raw_api_token != "":
+        backend_token = validate_backend_token(raw_api_token, env_name="API_TOKEN")
+    else:
+        backend_token = validate_backend_token(raw_legacy_token, env_name="H_MESH_API_TOKEN")
 
     ca_file: str | None = None
     if is_https:
@@ -388,7 +532,7 @@ def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str,
             ca_file = validate_ca_file(raw_legacy_ca, env_name="H_MESH_CA_CERT")
 
     api_base = validate_loopback_telegram_api_base(env.get("TELEGRAM_API_BASE"))
-    voice_helper, voice_dir = validate_voice_env(env)
+    voice_identities = inspect_voice_env(env)
     office_participant = validate_office_participant(env.get("H_UI_OFFICE_PARTICIPANT"))
 
     xdg_state_home = _resolve_state_dir(env) / tenant / "h-ui-state"
@@ -410,12 +554,21 @@ def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str,
     child["H_UI_OFFICE_ALERT_PUSH"] = "0" if no_alert_push else "1"
     if api_base is not None:
         child["TELEGRAM_API_BASE"] = api_base
-    if voice_helper is not None and voice_dir is not None:
-        child["TELEGRAM_VOICE_HELPER"] = voice_helper
-        child["TELEGRAM_VOICE_DIR"] = voice_dir
+    if voice_identities is not None:
+        child["TELEGRAM_VOICE_HELPER"] = voice_identities.helper_path
+        child["TELEGRAM_VOICE_DIR"] = voice_identities.dir_path
     if office_participant is not None:
         child["H_UI_OFFICE_PARTICIPANT"] = office_participant
     child["H_UI_SCOPE"] = f"{pod}/{tenant}"
+    return child, voice_identities
+
+
+def build_hui_env(env: Mapping[str, str], *, pod: str, tenant: str) -> dict[str, str]:
+    """Build the minimal allowlisted environment for ``h_ui.surfaces.telegram_office``.
+
+    Never copies ``REDIS_URL``, provider credentials, or arbitrary host variables.
+    """
+    child, _ = _build_hui_env_with_identities(env, pod=pod, tenant=tenant)
     return child
 
 
@@ -449,9 +602,11 @@ def main() -> None:
     pod, tenant = require_daemon_identity()
     configure_logging()
     try:
-        child_env = build_hui_env(os.environ, pod=pod, tenant=tenant)
+        child_env, voice_identities = _build_hui_env_with_identities(os.environ, pod=pod, tenant=tenant)
         argv = build_hui_argv(os.environ)
         _ensure_state_home(Path(child_env["XDG_STATE_HOME"]))
+        if voice_identities is not None:
+            verify_voice_identities(voice_identities)
     except HuiLaunchConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(2) from None

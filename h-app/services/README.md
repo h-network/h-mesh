@@ -103,23 +103,32 @@ itself at import from the same variable.
   values fail closed with exit 2 in the launcher. `TELEGRAM_BOT_TOKEN` must
   match `^[1-9][0-9]{0,19}:[A-Za-z0-9_-]{8,128}$`.
 - **Loopback `TELEGRAM_API_BASE`:** when set, `TELEGRAM_API_BASE` must be a
-  loopback `http://` URL (`127.0.0.1`, `::1`, or `localhost`); `https://` and
-  non-loopback URLs fail closed with exit 2 to match `telegram_office`.
+  loopback `http://` URL on `127.0.0.1`, `::1`, or `localhost` only (with
+  explicit ports in `1-65535`); `https://`, other `127.0.0.0/8` hosts, port `0`,
+  and non-loopback URLs fail closed with exit 2 to match `telegram_office`.
 - **HTTPS / CA rules:** `BACKEND_URL` allows loopback `http://` (`127.0.0.1`,
-  `[::1]`, `localhost`) without a CA file, or `https://`. Over `https://`,
-  omitting `API_CA_CERT` (and `H_MESH_CA_CERT`) uses the system CA trust store
-  (matching `h-ui`'s `docs/TELEGRAM-OFFICE.md`), while self-signed or container
-  TLS requires `API_CA_CERT` (falling back to `H_MESH_CA_CERT`; validated as an
-  absolute, non-symlink, existing readable regular file and passed as
-  `BACKEND_CA_FILE`).
+  `::1`, `localhost` only; explicit ports `1-65535`, no query/fragment) without
+  a CA file, or `https://` (explicit ports `1-65535`, no query/fragment).
+  `API_TOKEN` (or `H_MESH_API_TOKEN`, passed as `BACKEND_TOKEN`) must be a
+  non-empty ASCII token without whitespace or control characters. Over
+  `https://`, omitting `API_CA_CERT` (and `H_MESH_CA_CERT`) uses the system CA
+  trust store (matching `h-ui`'s `docs/TELEGRAM-OFFICE.md`), while self-signed
+  or container TLS requires `API_CA_CERT` (falling back to `H_MESH_CA_CERT`;
+  validated as an absolute, non-symlink, existing readable regular file and
+  passed as `BACKEND_CA_FILE`).
 - **Alert push controls:** `services.telegram_hui` does **not** pass
   `TELEGRAM_ALERT_CHAT_IDS`. It always passes an explicit
   `H_UI_OFFICE_ALERT_PUSH="0"` when `NO_ALERT_PUSH=1`, else `"1"`.
-- **Optional voice passthrough:** `TELEGRAM_VOICE_HELPER` (absolute,
-  symlink-free, existing regular executable file) and `TELEGRAM_VOICE_DIR`
-  (absolute, symlink-free, existing directory) are validated and passed through
-  only when **both** are set. Setting only one or an invalid path fails closed
-  with exit 2.
+- **Optional voice passthrough:** `TELEGRAM_VOICE_HELPER` (printable, absolute,
+  symlink-free, readable regular file — no `+x` bit required, as `h-ui` runs it
+  via `python -I -B -S <helper>`) and `TELEGRAM_VOICE_DIR` (printable,
+  absolute, symlink-free, existing readable and searchable directory) are
+  validated with no-follow descriptors, re-checked by `(st_dev, st_ino)` across
+  parent and target immediately before `os.execve`, and passed through only when
+  **both** are set. Setting only one or an invalid/replaced path fails closed
+  with exit 2. Because `h-ui` reopens these paths by name on each use, both
+  paths and their parent directories must live in trusted, operator-owned,
+  stable locations.
 - **Optional participant identity (`H_UI_OFFICE_PARTICIPANT`):** passed through
   only when set in the tenant env, validated as a registry segment name
   (`core.keys.validate_segment`) and rejecting reserved/fixed participants other
