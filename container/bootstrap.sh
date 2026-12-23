@@ -43,6 +43,9 @@ ENV_FILE_OVERRIDE="${H_MESH_TENANT_ENV_FILE:-}"
 NON_INTERACTIVE=0
 SKIP_BUILD=0
 ATTACH=0
+WEB_BRIDGE=0
+WEB_REISSUE=0
+WEB_NO_LINK=0
 POD="${POD:-}"
 TENANT="${TENANT:-}"
 AGENTS="${AGENTS:-}"
@@ -119,6 +122,14 @@ Options:
                           session in one step (same --pod/--tenant target it otherwise
                           would). Requires the office to already be up -- see --skip-build
                           if you only meant to skip a rebuild, not the up itself.
+  --web                   Skip build/up entirely; bridge host loopback to the running
+                          office's containerized WEB_MODE=hui gateway (same --pod/--tenant/
+                          --project-name target as --attach) and print the one-time
+                          browser launch link on an interactive TTY.
+  --reissue               With --web: restart web_hui inside the container to mint a fresh
+                          120 s launch link (ends existing browser sessions).
+  --no-link               With --web: run the host loopback bridge without fetching or
+                          printing the one-time launch link (allowed on non-TTY stdout).
   -h, --help              Show this help message
 
 Per-agent CLI/account exceptions (AGENT_CLIS/AGENT_PROFILES) are not
@@ -159,18 +170,32 @@ while [ $# -gt 0 ]; do
         --skip-build) SKIP_BUILD=1; shift ;;
         --non-interactive) NON_INTERACTIVE=1; shift ;;
         --attach) ATTACH=1; shift ;;
+        --web) WEB_BRIDGE=1; shift ;;
+        --reissue) WEB_REISSUE=1; shift ;;
+        --no-link) WEB_NO_LINK=1; shift ;;
         -h|--help) usage ;;
         *) echo "Unknown option: $1" >&2; usage ;;
     esac
 done
 
+if [ "$ATTACH" -eq 1 ] && [ "$WEB_BRIDGE" -eq 1 ]; then
+    echo "error: --attach and --web cannot be combined" >&2
+    exit 2
+fi
+if [ "$WEB_BRIDGE" -eq 0 ] && { [ "$WEB_REISSUE" -eq 1 ] || [ "$WEB_NO_LINK" -eq 1 ]; }; then
+    echo "error: --reissue and --no-link require --web" >&2
+    exit 2
+fi
+
 INTERACTIVE=1
 [ "$NON_INTERACTIVE" -eq 1 ] && INTERACTIVE=0
 [ -t 0 ] || INTERACTIVE=0
 
-echo "=== h-mesh :: container bootstrap ==="
+if [ "$WEB_BRIDGE" -eq 0 ]; then
+    echo "=== h-mesh :: container bootstrap ==="
+fi
 
-if [ "$INTERACTIVE" -eq 1 ]; then
+if [ "$INTERACTIVE" -eq 1 ] && [ "$WEB_BRIDGE" -eq 0 ]; then
     # Same literal ASCII art as setup.sh's own host wizard (figlet -f
     # ansishadow.flf "H-MESH") -- a human at a real terminal picking
     # --container gets the same identity setup.sh's own wizard gives one
@@ -266,6 +291,31 @@ PROJECT_NAME="${PROJECT_NAME_OVERRIDE:-h-mesh-$POD-$TENANT}"
 if [ "$ATTACH" -eq 1 ]; then
     exec docker compose -p "$PROJECT_NAME" -f "$SCRIPT_DIR/compose.yaml" --env-file "$ENV_FILE" \
         exec h-mesh sh -c 'exec env TMUX_TMPDIR="$HOME/.h-mesh/tmux" tmux attach -t "$1"' -- "$TENANT"
+fi
+
+# --web bridges host loopback TCP directly to container loopback via docker compose
+# exec -T (Docker port publishing routes to eth0 from the bridge IP, which the
+# loopback-only h_ui.surfaces.web gateway intentionally refuses). Uses exec so
+# Ctrl-C / SIGTERM tears down all bridge children cleanly.
+if [ "$WEB_BRIDGE" -eq 1 ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "error: python3 is required on the host for --web" >&2
+        exit 1
+    fi
+    if [ ! -f "$ENV_FILE" ]; then
+        echo "error: office env file $ENV_FILE not found; bootstrap the office first" >&2
+        exit 1
+    fi
+    _web_args=(
+        "$REPO_ROOT/h-app/tools/container_web_bridge.py"
+        --project-name "$PROJECT_NAME"
+        --compose-file "$SCRIPT_DIR/compose.yaml"
+        --env-file "$ENV_FILE"
+        --tenant "$TENANT"
+    )
+    [ "$WEB_REISSUE" -eq 1 ] && _web_args+=(--reissue)
+    [ "$WEB_NO_LINK" -eq 1 ] && _web_args+=(--no-link)
+    exec python3 "${_web_args[@]}"
 fi
 
 # ⚠ Read existing values from the env file BEFORE prompting, same "blank

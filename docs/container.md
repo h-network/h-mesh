@@ -119,12 +119,9 @@ The stock container image intentionally does **not** bake `h-ui` into the image.
      h-mesh:
        volumes:
          - /host/path/to/h-ui:/opt/h-ui:ro
-       # Optional: if accessing WEB_MODE=hui from the host browser, forward only loopback:
-       ports:
-         - "127.0.0.1:8787:8787"
    ```
 
-   Keep the mount path symlink-free and read-only (`:ro`). Do **not** bind `0.0.0.0:8787` — `services.web_hui` enforces loopback-only `H_UI_WEB_BIND` (`127.0.0.1`, `localhost`, or `[::1]`) and loopback-only `http://` `BACKEND_URL` inside the container.
+   Keep the mount path symlink-free and read-only (`:ro`). Do **not** add a `ports:` mapping for `8787` and do **not** bind `0.0.0.0:8787` — `services.web_hui` enforces loopback-only `H_UI_WEB_BIND` (`127.0.0.1`, `localhost`, or `[::1]`) and `h_ui.surfaces.web` requires a loopback peer socket inside the container. Docker port publishing routes traffic to the container's `eth0` interface from the bridge gateway IP, so published ports cannot reach a loopback-only gateway; use the host-side loopback bridge in step 4 instead.
 
 2. Add the `WEB_MODE=hui` settings to `offices/<pod>/<tenant>/.env` (operator-added keys survive `bootstrap.sh` and `setup.sh` reruns once validated):
 
@@ -147,12 +144,14 @@ The stock container image intentionally does **not** bake `h-ui` into the image.
      --env-file offices/POD/TENANT/.env up -d
    ```
 
-4. Read or rotate the private `0600` single-use 120 s browser launch link from an interactive terminal (or pass `--json` for scripted consumers). Existing browser sessions keep running indefinitely after the 120 s launch link expires; `--reissue` restarts `web_hui` to mint a fresh 120 s link (ending existing browser sessions):
+4. Open the host-side loopback bridge and print the private `0600` single-use 120 s browser launch link from an interactive terminal (`--web` binds host `127.0.0.1:<port>` on the same port as container `H_UI_WEB_BIND` and forwards each TCP connection full-duplex into the container's loopback via `docker compose exec -T` so `Host`/`Origin` and the loopback peer check match unmodified; pass `--reissue` to restart `web_hui` and mint a fresh 120 s link, ending existing browser sessions, or `--no-link` to run the bridge without printing the link):
 
    ```bash
-   docker exec -it h-mesh-POD-TENANT h-mesh web --link --tenant TENANT
-   docker exec -it h-mesh-POD-TENANT h-mesh web --reissue --tenant TENANT
+   ./container/bootstrap.sh --web --pod POD --tenant TENANT
+   ./container/bootstrap.sh --web --pod POD --tenant TENANT --reissue
    ```
+
+   Existing browser sessions keep running indefinitely after the 120 s launch link expires (as long as the bridge process stays open; press `Ctrl-C` to close it cleanly). You can also inspect or rotate the link directly inside the container with `docker exec -it h-mesh-POD-TENANT h-mesh web --link|--reissue --tenant TENANT`.
 
 5. To disable `WEB_MODE=hui` cleanly on a container restart or `setup.sh` rerun, set `WEB_MODE=off` in `offices/<pod>/<tenant>/.env` (or pass `WEB_MODE=off` into `setup.sh`): this stops `web_hui` and clears persisted `WEB_MODE`, `H_UI_WEB_BIND`, `H_UI_WEB_OFFICE_LEAD`, and `WEB_BACKEND_URL` from the tenant state env (keeping `H_UI_PATH` if `TELEGRAM_MODE=hui` is active, and clearing `H_UI_PATH` otherwise). Both `web_hui` and `telegram_hui` wait up to `H_UI_BACKEND_WAIT_SECONDS` (default `30 s`) for the API door to bind before spawning `h-ui`, and optional UI surfaces are non-fatal on startup so a misconfigured `h-ui` surface degrades cleanly without crash-looping the container.
 

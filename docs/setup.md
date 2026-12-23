@@ -138,7 +138,7 @@ The install makes the top-level `core`, `lib`, `modules`, and `services` package
 - `h-mesh-agent` — the role-gated agent CLI (`$OFFICE_TOOLS` inside agent windows: 17 colleague commands, or 30 for the registered lead)
 - `h-mesh-headless-port AGENT` — direct headless delivery-port invocation
 - `h-mesh-pair` — host-side QR device pairing CLI (also `h-mesh pair`; see [`docs/pairing.md`](pairing.md))
-- `h-mesh-web` — host-side `WEB_MODE=hui` launch-link CLI (`h-mesh web --link` / `--reissue`; see [`h-app/services/README.md`](../h-app/services/README.md))
+- `h-mesh-web` — host-side `WEB_MODE=hui` launch-link CLI (`h-mesh web --link` / `--reissue`; for containerized offices, use `./container/bootstrap.sh --web`; see [`h-app/services/README.md`](../h-app/services/README.md) and [`docs/container.md`](container.md))
 - `h-mesh-clone-to-all` — the standalone clone-to-all compatibility command
 - `h-mesh-upgrade` — pull, reinstall, and cleanly restart the daemons `setup.sh` started
 - `h-mesh-start` — start those same daemons if not already running, without pulling or reinstalling
