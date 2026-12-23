@@ -33,7 +33,7 @@ def test_office_command_delegates_with_original_argv(monkeypatch):
 # the telegram client have their own entry points).
 _NOT_SERVICE_ROUTES = {"h-mesh", "h-mesh-agent", "h-mesh-clone-to-all", "h-mesh-telegram-headless"}
 # Services whose main() takes the remaining argv; every other service takes none.
-_ARGV_SERVICES = {"headless-port", "openshell-port", "pair", "start", "tmux-port", "upgrade"}
+_ARGV_SERVICES = {"headless-port", "openshell-port", "pair", "start", "tmux-port", "upgrade", "web"}
 
 
 def test_every_service_route_matches_the_published_scripts_and_argv_contract(monkeypatch):

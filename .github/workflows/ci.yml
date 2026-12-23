@@ -72,6 +72,8 @@ jobs:
           import services.session
           import services.tmux_reconciler
           import services.watchdog
+          import services.web_cli
+          import services.web_hui
 
           expected = {
               "h-mesh",
@@ -87,6 +89,7 @@ jobs:
               "h-mesh-watchdog",
               "h-mesh-memory-indexer",
               "h-mesh-pair",
+              "h-mesh-web",
               "h-mesh-clone-to-all",
           }
           scripts = {
