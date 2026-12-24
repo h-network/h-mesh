@@ -138,7 +138,8 @@ offices, audit, dead letters and memory writes stay operator-only (`403` for a d
   (so an existing roster consumer keeps working):
   - `lead`: a boolean, `true` for exactly one agent, the office lead. The response also has a top-level
     `"lead"` (the lead's name, or `null`), and `GET /agents/{agent}` returns the same boolean. The lead is read
-    from the office's `lead` key and reported only when it names an enrolled colleague (`tmux`, `headless` or
+    from the office's `lead` key (the first colleague hired of any of those port types claims it, so a headless-only
+    or openshell-first office has a lead too) and reported only when it names an enrolled colleague (`tmux`, `headless` or
     `openshell`; never `api`, `host` or `relay`, even if the registry mislabels them), and always from the same rows the response
     itself lists (so the top-level name is in `agents` and is the one row marked `lead`): a missing, non-UTF-8, malformed or stale value, `api`/`host`, or an unreadable key reads
     `null` / `false` and never fails the roster. A client can use it to refuse retiring the lead without

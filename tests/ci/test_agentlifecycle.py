@@ -990,7 +990,7 @@ def test_start_and_stop_headless_agent_atomically_sets_and_cleans_resources(real
         assert result is None
         replace_window.assert_not_called()
         assert real_redis.hget(prefix(POD, tenant, resource="registry"), agent) == b"headless"
-        assert real_redis.get(prefix(POD, tenant, resource="lead")) is None
+        assert real_redis.get(prefix(POD, tenant, resource="lead")) == agent.encode()  # the first colleague claims the lead
         assert real_redis.get(prefix(POD, tenant, agent=agent, resource="window.cause")) is None
         assert real_redis.get(incarnation_key(POD, tenant, agent)) is not None
         assert real_redis.get(prefix(POD, tenant, agent=agent, resource="launch")) == b"grok"
@@ -1011,6 +1011,7 @@ def test_start_and_stop_headless_agent_atomically_sets_and_cleans_resources(real
         )
         kill_window.assert_not_called()
         assert real_redis.hget(prefix(POD, tenant, resource="registry"), agent) is None
+        assert real_redis.get(prefix(POD, tenant, resource="lead")) is None  # retiring the lead clears it
         assert real_redis.get(incarnation_key(POD, tenant, agent)) is None
         for resource in (
             "launch", "profile", "provider", "model", "effort", "cwd",
@@ -1124,7 +1125,7 @@ def test_start_and_stop_openshell_publishes_and_cleans_resources_atomically(real
         assert result is None
         replace_window.assert_not_called()
         assert real_redis.hget(prefix(POD, tenant, resource="registry"), agent) == b"openshell"
-        assert real_redis.get(prefix(POD, tenant, resource="lead")) is None
+        assert real_redis.get(prefix(POD, tenant, resource="lead")) == agent.encode()  # the first colleague claims the lead
         assert real_redis.get(prefix(POD, tenant, agent=agent, resource="window.cause")) is None
         assert real_redis.get(incarnation_key(POD, tenant, agent)) is not None
         assert real_redis.get(prefix(POD, tenant, agent=agent, resource="launch")) == b"grok"
@@ -1145,6 +1146,7 @@ def test_start_and_stop_openshell_publishes_and_cleans_resources_atomically(real
         )
         kill_window.assert_not_called()
         assert real_redis.hget(prefix(POD, tenant, resource="registry"), agent) is None
+        assert real_redis.get(prefix(POD, tenant, resource="lead")) is None  # retiring the lead clears it
         assert real_redis.get(incarnation_key(POD, tenant, agent)) is None
         for resource in (
             "launch", "profile", "provider", "model", "effort", "cwd",

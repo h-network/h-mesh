@@ -308,6 +308,12 @@ message (`gateway_unavailable`) rather than routing it to another cluster.
 
 ### Agent lifecycle (`StartAgent` / `StopAgent`)
 
+The first enrolled colleague of any colleague port type, `openshell` included, claims the
+office lead when none is set (see `lib/agentlifecycle/README.md`): an `openshell` lead is what
+`GET /agents` reports as `lead` and what the Watchdog escalates to. The claim happens in the same
+atomic step as the registry row and the cluster binding, so an `openshell` start that is rejected
+because its named cluster is not registered claims nothing, and `StopAgent` of the lead clears it.
+
 `lib/agentlifecycle/lifecycle.py` accepts `port_type="openshell"` with `cli`
 in `claude`, `codex`, `agy`, `grok`, plus `profile`, `provider`, `model`,
 `effort`, `skip_permissions`, and `claude_tools`. Tmux-only `resume` and

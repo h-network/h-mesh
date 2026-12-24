@@ -108,10 +108,11 @@ _PUBLISH_HEADLESS_MEMBERSHIP_LUA = """
 -- validates it as a hash before any SET becomes the first mutation.
 -- Sets all headless launch/config resources, mints incarnation on new or
 -- legacy membership, and publishes the registry row in one atomic script.
--- KEYS (arity 10, or 12 with the openshell cluster binding):
+-- KEYS (arity 10, 12 with the openshell cluster binding, or 13 with the office lead):
 --   1: registry, 2: incarnation, 3: launch, 4: profile, 5: provider,
 --   6: model, 7: effort, 8: cwd, 9: skip-permissions, 10: claude-tools,
---   11: openshell.cluster binding, 12: openshell.clusters registry hash
+--   11: openshell.cluster binding, 12: openshell.clusters registry hash,
+--   13: the office `lead` key (omitted by a caller that does not claim it)
 -- ARGV (arity 12, or 13 with the cluster name):
 --   1: agent, 2: port_type, 3: fresh_incarnation, 4: cli, 5: profile,
 --   6: provider, 7: model, 8: effort, 9: cwd, 10: skip_permissions,
@@ -119,10 +120,16 @@ _PUBLISH_HEADLESS_MEMBERSHIP_LUA = """
 --   13: cluster name ('' = unbound: the binding is cleared, never inherited)
 -- A named cluster that is not registered returns 0 before the first write: the cluster is checked in the same
 -- atomic step that publishes the binding, so remove_cluster can never leave an agent bound to a deleted cluster.
+-- Lead is claimed exactly as _PUBLISH_LEAD_MEMBERSHIP_LUA does for tmux: the first colleague to find KEYS[13] empty
+-- becomes the lead, every later hire preserves the incumbent, and a rejected hire (above) claims nothing.
 if KEYS[12] and ARGV[13] and ARGV[13] ~= '' and redis.call('HEXISTS', KEYS[12], ARGV[13]) == 0 then
     return 0
 end
 local already_member = redis.call('HEXISTS', KEYS[1], ARGV[1])
+local current_lead = nil
+if KEYS[13] then
+    current_lead = redis.call('GET', KEYS[13])
+end
 local has_incarnation = redis.call('EXISTS', KEYS[2])
 redis.call('SET', KEYS[3], ARGV[4])
 if ARGV[5] ~= '' then
@@ -157,6 +164,9 @@ if already_member == 0 or has_incarnation == 0 then
     redis.call('SET', KEYS[2], ARGV[3])
 end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+if KEYS[13] and (not current_lead or current_lead == '') then
+    redis.call('SET', KEYS[13], ARGV[1])
+end
 return 1
 """
 
@@ -735,7 +745,7 @@ def start_agent(
             f"{agent_port_type} config and registry row publish",
             lambda: r.eval(
                 _PUBLISH_HEADLESS_MEMBERSHIP_LUA,
-                12,
+                13,
                 registry_key,
                 incarnation_key(pod, tenant, agent),
                 launch_key,
@@ -748,6 +758,7 @@ def start_agent(
                 tools_key,
                 binding_key(pod, tenant, agent),
                 clusters_key(pod, tenant),
+                prefix(pod, tenant, resource="lead"),
                 agent,
                 agent_port_type,
                 uuid4().hex,

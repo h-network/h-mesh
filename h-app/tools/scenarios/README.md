@@ -207,6 +207,6 @@ workaround; rerun after the merge to get a clean-install result.
 ## lead-replacement.sh (removed)
 
 This scenario verified dynamic leadership transfer, which no longer exists.
-The `--lead` flag was removed: the first tmux hire claims the lead when the
+The `--lead` flag was removed: the first colleague hire (tmux, headless or openshell) claims the lead when the
 lead key is absent, and later hires preserve the incumbent. See
 `h-app/lib/agentlifecycle/README.md` for current behaviour.
