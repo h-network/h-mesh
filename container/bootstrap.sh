@@ -27,9 +27,10 @@
 #
 # At a terminal, with no flags, this prompts the same way setup.sh's own
 # wizard does; piped/scripted or with --non-interactive, it reads flags/env
-# only, same as setup.sh. Per-agent exceptions (AGENT_CLIS/AGENT_PROFILES/
-# AGENT_PROVIDERS) and local model provider config (PROVIDER_LOCAL_*) aren't
-# prompted for here -- add those directly to the office's env file.
+# only, same as setup.sh. Explicit OFFICE_LEAD (--lead) and per-agent override
+# maps (AGENT_PORTS/AGENT_CLIS/AGENT_MODELS/AGENT_EFFORTS/AGENT_PROFILES/
+# AGENT_PROVIDERS) are read from live env or existing .env, validated
+# fail-closed, and persisted into offices/<pod>/<tenant>/.env.
 # `API_TOKEN` is never
 # prompted anywhere, even on a bare host -- always generated. Every one of
 # these reaches the container exactly as documented in README.md's
@@ -49,8 +50,27 @@ WEB_NO_LINK=0
 POD="${POD:-}"
 TENANT="${TENANT:-}"
 AGENTS="${AGENTS:-}"
+OFFICE_LEAD="${OFFICE_LEAD:-}"
+OFFICE_LEAD_EXPLICIT=0
+OFFICE_LEAD_FLAG_SET=0
+[ -n "$OFFICE_LEAD" ] && OFFICE_LEAD_EXPLICIT=1
 DEFAULT_CLI="${DEFAULT_CLI:-}"
 DEFAULT_PORT="${DEFAULT_PORT:-}"
+AGENT_PORTS="${AGENT_PORTS:-}"
+AGENT_PORTS_EXPLICIT=0
+[ -n "$AGENT_PORTS" ] && AGENT_PORTS_EXPLICIT=1
+AGENT_CLIS="${AGENT_CLIS:-}"
+AGENT_CLIS_EXPLICIT=0
+[ -n "$AGENT_CLIS" ] && AGENT_CLIS_EXPLICIT=1
+AGENT_MODELS="${AGENT_MODELS:-}"
+AGENT_MODELS_EXPLICIT=0
+[ -n "$AGENT_MODELS" ] && AGENT_MODELS_EXPLICIT=1
+AGENT_EFFORTS="${AGENT_EFFORTS:-}"
+AGENT_EFFORTS_EXPLICIT=0
+[ -n "$AGENT_EFFORTS" ] && AGENT_EFFORTS_EXPLICIT=1
+AGENT_PROFILES="${AGENT_PROFILES:-}"
+AGENT_PROFILES_EXPLICIT=0
+[ -n "$AGENT_PROFILES" ] && AGENT_PROFILES_EXPLICIT=1
 OPENSHELL_GATEWAY_ENDPOINT="${OPENSHELL_GATEWAY_ENDPOINT:-}"
 OPENSHELL_SANDBOX_IMAGE="${OPENSHELL_SANDBOX_IMAGE:-}"
 H_MESH_OFFICE_NETWORK="${H_MESH_OFFICE_NETWORK:-${OFFICE_NETWORK:-}}"
@@ -67,9 +87,11 @@ PROVIDER_LOCAL_URL="${PROVIDER_LOCAL_URL:-}"
 PROVIDER_LOCAL_MODEL="${PROVIDER_LOCAL_MODEL:-}"
 PROVIDER_LOCAL_TOKEN="${PROVIDER_LOCAL_TOKEN:-}"
 AGENT_PROVIDERS="${AGENT_PROVIDERS:-}"
+AGENT_PROVIDERS_EXPLICIT=0
+[ -n "$AGENT_PROVIDERS" ] && AGENT_PROVIDERS_EXPLICIT=1
 PROVIDER_AGENTS_ARG=""
 PROVIDER_EXPLICIT=0
-[ -n "$PROVIDER_LOCAL_URL" ] || [ -n "$PROVIDER_LOCAL_MODEL" ] || [ -n "$AGENT_PROVIDERS" ] && PROVIDER_EXPLICIT=1
+[ -n "$PROVIDER_LOCAL_URL" ] || [ -n "$PROVIDER_LOCAL_MODEL" ] && PROVIDER_EXPLICIT=1
 NO_PROVIDER=0
 ENV_TG_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 ENV_TG_CHAT="${TELEGRAM_CHAT_ID:-}"
@@ -97,10 +119,11 @@ Options:
   --pod <name>            Pod name (default: \$POD, or existing office's value, or "default")
   --tenant <name>         Tenant name (default: \$TENANT, or existing office's value, or "default")
   --agents <a,b,c>        Comma-separated agent names (default: \$AGENTS, or existing value, or "architect")
+  --lead <name>           Office lead agent name (default: \$OFFICE_LEAD, existing value, or first agent in AGENTS)
   --cli <claude|codex|agy|grok> Default CLI (default: \$DEFAULT_CLI, or existing value, or "claude")
   --port <tmux|headless|openshell> Default agent mode (default: \$DEFAULT_PORT, or existing value, or "tmux")
-  --openshell-gateway <url> OpenShell gateway endpoint (sets OPENSHELL_GATEWAY_ENDPOINT; prompted for only with --port openshell)
-  --openshell-image <image> OpenShell sandbox image (sets OPENSHELL_SANDBOX_IMAGE; prompted for only with --port openshell)
+  --openshell-gateway <url> OpenShell gateway endpoint (sets OPENSHELL_GATEWAY_ENDPOINT; prompted when default or any AGENT_PORTS entry uses openshell)
+  --openshell-image <image> OpenShell sandbox image (sets OPENSHELL_SANDBOX_IMAGE; prompted when default or any AGENT_PORTS entry uses openshell)
   --office-network <name> Create or join a labelled h-mesh office network (io.h-mesh.office-network=1)
                           with container DNS alias <pod>-<tenant> (default: \$H_MESH_OFFICE_NETWORK or existing value)
   --no-office-network     Detach from / do not join an office network
@@ -132,8 +155,11 @@ Options:
                           printing the one-time launch link (allowed on non-TTY stdout).
   -h, --help              Show this help message
 
-Per-agent CLI/account exceptions (AGENT_CLIS/AGENT_PROFILES) are not
-prompted for here; add those directly to the office's env file. Optional
+Per-agent override maps (AGENT_PORTS, AGENT_CLIS, AGENT_MODELS, AGENT_EFFORTS,
+AGENT_PROFILES, AGENT_PROVIDERS) are read from live env or existing .env,
+validated fail-closed (comma-separated agent=value pairs), and persisted into
+offices/<pod>/<tenant>/.env. Interactive mode also prompts for the office lead
+and the lead's mode (merging any non-default choice into AGENT_PORTS). Optional
 local provider token can be supplied interactively or via PROVIDER_LOCAL_TOKEN.
 See README.md's "Bootstrap script" section for the
 TLS inputs API_TLS_CERT/API_TLS_KEY (and optional SESSION_TLS_CERT/KEY and
@@ -151,6 +177,9 @@ while [ $# -gt 0 ]; do
         --pod) POD="$2"; shift 2 ;;
         --tenant) TENANT="$2"; shift 2 ;;
         --agents) AGENTS="$2"; shift 2 ;;
+        --lead)
+            [ $# -ge 2 ] || { echo "error: --lead requires a value" >&2; exit 2; }
+            OFFICE_LEAD="$2"; OFFICE_LEAD_EXPLICIT=1; OFFICE_LEAD_FLAG_SET=1; shift 2 ;;
         --cli) DEFAULT_CLI="$2"; shift 2 ;;
         --port) DEFAULT_PORT="$2"; shift 2 ;;
         --openshell-gateway) OPENSHELL_GATEWAY_ENDPOINT="$2"; shift 2 ;;
@@ -334,12 +363,215 @@ env_file_get() {
     [ -z "$found" ] || printf '%s\n' "$found"
 }
 
+slug() {
+    local s="${1,,}"
+    printf '%s' "${s// /-}"
+}
+
+validate_agent_segment() {
+    local value="$1" label="$2"
+    if [[ "$value" == *$'\n'* || "$value" == *$'\r'* || "$value" == *[[:cntrl:]]* ]]; then
+        echo "error: $label must be single-line without control characters" >&2
+        return 1
+    fi
+    validate_identity_segment "$value" "$label" || return 1
+    case "$value" in
+        host|api|relay|telegram|watchdog|audit|docs)
+            echo "error: $label cannot be the reserved name '$value'" >&2
+            return 1 ;;
+    esac
+    return 0
+}
+
+AGENT_LIST=()
+resolve_agent_list() {
+    local csv="$1" a
+    AGENT_LIST=()
+    if [ -z "$csv" ]; then
+        echo "error: AGENTS must not be empty" >&2
+        return 1
+    fi
+    if [[ "$csv" == *$'\n'* || "$csv" == *$'\r'* || "$csv" == *[[:cntrl:]]* ]]; then
+        echo "error: AGENTS must be single-line without control characters" >&2
+        return 1
+    fi
+    if [[ "$csv" == ,* || "$csv" == *, || "$csv" == *,,* ]]; then
+        echo "error: AGENTS contains an empty entry (got: '$csv')" >&2
+        return 1
+    fi
+    IFS=',' read -r -a AGENT_LIST <<< "$csv"
+    for a in "${AGENT_LIST[@]}"; do
+        if [ -z "$a" ] || [[ "$a" == *[[:space:]]* ]]; then
+            echo "error: AGENTS entry '$a' is invalid (expected comma-separated agent names without spaces)" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+validate_office_lead() {
+    local lead="$1" a
+    validate_agent_segment "$lead" "OFFICE_LEAD" || return 1
+    for a in "${AGENT_LIST[@]}"; do
+        [ "$a" = "$lead" ] && return 0
+    done
+    echo "error: OFFICE_LEAD '$lead' is not listed in AGENTS ($AGENTS)" >&2
+    return 1
+}
+
+validate_port_mode() {
+    local val="$1" label="$2"
+    case "$val" in
+        tmux|headless|openshell) return 0 ;;
+        *) echo "error: $label must be tmux, headless, or openshell (got: $val)" >&2; return 1 ;;
+    esac
+}
+
+validate_cli_name() {
+    local val="$1" label="$2"
+    case "$val" in
+        claude|codex|agy|grok) return 0 ;;
+        *) echo "error: $label must be claude, codex, agy, or grok (got: $val)" >&2; return 1 ;;
+    esac
+}
+
+validate_effort_level() {
+    local val="$1" label="$2"
+    case "$val" in
+        low|medium|high) return 0 ;;
+        *) echo "error: $label must be low, medium, or high (got: $val)" >&2; return 1 ;;
+    esac
+}
+
+validate_pair_map() {
+    local csv="$1" var_name="$2" kind="$3" pair k v
+    local -a pairs=()
+    [ -z "$csv" ] && return 0
+    if [[ "$csv" == *$'\n'* || "$csv" == *$'\r'* || "$csv" == *[[:cntrl:]]* ]]; then
+        echo "error: $var_name must be single-line without control characters" >&2
+        return 1
+    fi
+    if [[ "$csv" == *[[:space:]]* ]]; then
+        echo "error: $var_name must not contain whitespace (got: '$csv')" >&2
+        return 1
+    fi
+    if [[ "$csv" == ,* || "$csv" == *, || "$csv" == *,,* ]]; then
+        echo "error: $var_name contains an empty entry (expected comma-separated agent=value pairs)" >&2
+        return 1
+    fi
+    IFS=',' read -r -a pairs <<< "$csv"
+    for pair in "${pairs[@]}"; do
+        case "$pair" in
+            *=*) : ;;
+            *)
+                echo "error: $var_name entry '$pair' is malformed (expected agent=value)" >&2
+                return 1 ;;
+        esac
+        k="${pair%%=*}"
+        v="${pair#*=}"
+        if [ -z "$k" ] || [ -z "$v" ] || [[ "$v" == *=* ]]; then
+            echo "error: $var_name entry '$pair' is malformed (expected single '=' with non-empty agent and value)" >&2
+            return 1
+        fi
+        validate_agent_segment "$k" "$var_name agent" || return 1
+        case "$kind" in
+            port)
+                validate_port_mode "$v" "$var_name value for '$k'" || return 1 ;;
+            cli)
+                validate_cli_name "$v" "$var_name value for '$k'" || return 1 ;;
+            effort)
+                validate_effort_level "$v" "$var_name value for '$k'" || return 1 ;;
+            model)
+                ;; # non-empty, no whitespace/commas/control/'=' already checked above
+            profile)
+                if [[ "$v" == *".."* ]] || [[ ! "$v" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,254}$ ]]; then
+                    echo "error: $var_name value '$v' for '$k' is not a valid account profile name" >&2
+                    return 1
+                fi ;;
+            provider)
+                if [[ ! "$v" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || [[ "$v" =~ ^[0-9]+$ ]]; then
+                    echo "error: $var_name value '$v' for '$k' must be a valid provider name (lowercase alphanumeric/hyphens, not all digits)" >&2
+                    return 1
+                fi ;;
+        esac
+    done
+    return 0
+}
+
+agent_map_get() {
+    local csv="$1" target="$2" pair found=""
+    local -a pairs=()
+    [ -z "$csv" ] && return 0
+    IFS=',' read -r -a pairs <<< "$csv"
+    for pair in "${pairs[@]}"; do
+        [ "${pair%%=*}" = "$target" ] && found="${pair#*=}"
+    done
+    [ -z "$found" ] || printf '%s' "$found"
+}
+
+agent_map_set() {
+    local csv="$1" target="$2" val="$3" pair k replaced=0
+    local -a pairs=() out=()
+    if [ -n "$csv" ]; then
+        IFS=',' read -r -a pairs <<< "$csv"
+        for pair in "${pairs[@]}"; do
+            [ -n "$pair" ] || continue
+            k="${pair%%=*}"
+            if [ "$k" = "$target" ]; then
+                if [ "$replaced" -eq 0 ]; then
+                    out+=("${target}=${val}")
+                    replaced=1
+                fi
+            else
+                out+=("$pair")
+            fi
+        done
+    fi
+    if [ "$replaced" -eq 0 ]; then
+        out+=("${target}=${val}")
+    fi
+    (IFS=,; printf '%s' "${out[*]}")
+}
+
+agent_map_remove() {
+    local csv="$1" target="$2" pair
+    local -a pairs=() out=()
+    [ -z "$csv" ] && return 0
+    IFS=',' read -r -a pairs <<< "$csv"
+    for pair in "${pairs[@]}"; do
+        [ -n "$pair" ] || continue
+        [ "${pair%%=*}" = "$target" ] && continue
+        out+=("$pair")
+    done
+    if [ "${#out[@]}" -gt 0 ]; then
+        (IFS=,; printf '%s' "${out[*]}")
+    fi
+}
+
+agent_ports_has_openshell() {
+    local csv="$1" pair
+    local -a pairs=()
+    [ -z "$csv" ] && return 1
+    IFS=',' read -r -a pairs <<< "$csv"
+    for pair in "${pairs[@]}"; do
+        [ "${pair#*=}" = "openshell" ] && return 0
+    done
+    return 1
+}
+
 EXISTING_OFFICE_NETWORK="$(env_file_get H_MESH_OFFICE_NETWORK)"
 EXISTING_BIND_PORTS="$(env_file_get H_MESH_BIND_PORTS)"
+EXISTING_OFFICE_LEAD="$(env_file_get OFFICE_LEAD)"
+EXISTING_AGENT_PORTS="$(env_file_get AGENT_PORTS)"
+EXISTING_AGENT_CLIS="$(env_file_get AGENT_CLIS)"
+EXISTING_AGENT_MODELS="$(env_file_get AGENT_MODELS)"
+EXISTING_AGENT_EFFORTS="$(env_file_get AGENT_EFFORTS)"
+EXISTING_AGENT_PROFILES="$(env_file_get AGENT_PROFILES)"
 EXISTING_PROVIDER_URL="$(env_file_get PROVIDER_LOCAL_URL)"
 EXISTING_PROVIDER_MODEL="$(env_file_get PROVIDER_LOCAL_MODEL)"
 EXISTING_PROVIDER_TOKEN="$(env_file_get PROVIDER_LOCAL_TOKEN)"
-EXISTING_AGENT_PROVIDERS="$(env_file_get AGENT_PROVIDERS)"
+EXISTING_AGENT_PROVIDERS_RAW="$(env_file_get AGENT_PROVIDERS)"
+EXISTING_AGENT_PROVIDERS="$EXISTING_AGENT_PROVIDERS_RAW"
 # 'none' is how a register-only provider is written down (see the upsert
 # below); as an existing value it means "no bindings", not an agent list.
 [ "$(printf '%s' "$EXISTING_AGENT_PROVIDERS" | tr '[:upper:]' '[:lower:]')" = "none" ] && EXISTING_AGENT_PROVIDERS=""
@@ -356,6 +588,11 @@ PLAINTEXT="${H_MESH_ALLOW_PLAINTEXT:-$(env_file_get H_MESH_ALLOW_PLAINTEXT)}"
 [ -z "$AGENTS" ] && AGENTS="$(env_file_get AGENTS)"
 [ -z "$DEFAULT_CLI" ] && DEFAULT_CLI="$(env_file_get DEFAULT_CLI)"
 [ -z "$DEFAULT_PORT" ] && DEFAULT_PORT="$(env_file_get DEFAULT_PORT)"
+[ "$AGENT_PORTS_EXPLICIT" -eq 1 ] || AGENT_PORTS="$EXISTING_AGENT_PORTS"
+[ "$AGENT_CLIS_EXPLICIT" -eq 1 ] || AGENT_CLIS="$EXISTING_AGENT_CLIS"
+[ "$AGENT_MODELS_EXPLICIT" -eq 1 ] || AGENT_MODELS="$EXISTING_AGENT_MODELS"
+[ "$AGENT_EFFORTS_EXPLICIT" -eq 1 ] || AGENT_EFFORTS="$EXISTING_AGENT_EFFORTS"
+[ "$AGENT_PROFILES_EXPLICIT" -eq 1 ] || AGENT_PROFILES="$EXISTING_AGENT_PROFILES"
 [ -z "$OPENSHELL_GATEWAY_ENDPOINT" ] && OPENSHELL_GATEWAY_ENDPOINT="$(env_file_get OPENSHELL_GATEWAY_ENDPOINT)"
 [ -z "$OPENSHELL_SANDBOX_IMAGE" ] && OPENSHELL_SANDBOX_IMAGE="$(env_file_get OPENSHELL_SANDBOX_IMAGE)"
 [ -z "$API_PORT" ] && API_PORT="$(env_file_get API_PORT)"
@@ -369,27 +606,84 @@ DEFAULT_CLI="${DEFAULT_CLI:-claude}"
 DEFAULT_PORT="${DEFAULT_PORT:-tmux}"
 ACCOUNTS="${ACCOUNTS:-default}"
 
+if [ "$OFFICE_LEAD_FLAG_SET" -eq 1 ] && [ -z "$OFFICE_LEAD" ]; then
+    echo "error: --lead requires a non-empty agent name" >&2
+    exit 1
+fi
+
 if [ "$INTERACTIVE" -eq 1 ]; then
     read -rp "Agent names, comma-separated [$AGENTS]: " _in; AGENTS="${_in:-$AGENTS}"
+    resolve_agent_list "$AGENTS" || exit 1
+    if [ "$OFFICE_LEAD_EXPLICIT" -eq 1 ]; then
+        validate_office_lead "$OFFICE_LEAD" || exit 1
+        _def_lead="$OFFICE_LEAD"
+    elif [ -n "$EXISTING_OFFICE_LEAD" ] && validate_office_lead "$EXISTING_OFFICE_LEAD" 2>/dev/null; then
+        _def_lead="$EXISTING_OFFICE_LEAD"
+    else
+        _def_lead="${AGENT_LIST[0]}"
+    fi
+    read -rp "Office lead [$_def_lead]: " _in
+    if [ -n "$_in" ]; then
+        OFFICE_LEAD="$(slug "$_in")"
+    else
+        OFFICE_LEAD="$_def_lead"
+    fi
+    validate_office_lead "$OFFICE_LEAD" || exit 1
     read -rp "Default CLI (claude/codex/agy/grok) [$DEFAULT_CLI]: " _in; DEFAULT_CLI="${_in:-$DEFAULT_CLI}"
     read -rp "Default agent mode (tmux/headless/openshell) [$DEFAULT_PORT]: " _in; DEFAULT_PORT="${_in:-$DEFAULT_PORT}"
-    # Only an openshell office is asked about its gateway.
-    if [ "$DEFAULT_PORT" = "openshell" ]; then
+    validate_port_mode "$DEFAULT_PORT" "--port" || exit 1
+    validate_pair_map "$AGENT_PORTS" AGENT_PORTS port || exit 1
+    _lead_port_default="$(agent_map_get "$AGENT_PORTS" "$OFFICE_LEAD")"
+    _lead_port_default="${_lead_port_default:-$DEFAULT_PORT}"
+    read -rp "Mode for $OFFICE_LEAD (tmux/headless/openshell) [$_lead_port_default]: " _in
+    LEAD_PORT="${_in:-$_lead_port_default}"
+    validate_port_mode "$LEAD_PORT" "Mode for $OFFICE_LEAD" || exit 1
+    if [ "$LEAD_PORT" != "$DEFAULT_PORT" ]; then
+        AGENT_PORTS="$(agent_map_set "$AGENT_PORTS" "$OFFICE_LEAD" "$LEAD_PORT")"
+    else
+        AGENT_PORTS="$(agent_map_remove "$AGENT_PORTS" "$OFFICE_LEAD")"
+    fi
+    # Only an openshell office (default or any per-agent override) is asked about its gateway.
+    if [ "$DEFAULT_PORT" = "openshell" ] || agent_ports_has_openshell "$AGENT_PORTS"; then
         read -rp "OpenShell gateway endpoint${OPENSHELL_GATEWAY_ENDPOINT:+ [$OPENSHELL_GATEWAY_ENDPOINT]}: " _in
         OPENSHELL_GATEWAY_ENDPOINT="${_in:-$OPENSHELL_GATEWAY_ENDPOINT}"
         read -rp "OpenShell sandbox image${OPENSHELL_SANDBOX_IMAGE:+ [$OPENSHELL_SANDBOX_IMAGE]}: " _in
         OPENSHELL_SANDBOX_IMAGE="${_in:-$OPENSHELL_SANDBOX_IMAGE}"
     fi
+else
+    resolve_agent_list "$AGENTS" || exit 1
+    if [ "$OFFICE_LEAD_EXPLICIT" -eq 1 ]; then
+        validate_office_lead "$OFFICE_LEAD" || exit 1
+    elif [ -n "$EXISTING_OFFICE_LEAD" ]; then
+        if validate_office_lead "$EXISTING_OFFICE_LEAD" 2>/dev/null; then
+            OFFICE_LEAD="$EXISTING_OFFICE_LEAD"
+        else
+            echo "warning: persisted OFFICE_LEAD '$EXISTING_OFFICE_LEAD' is not in AGENTS; defaulting to '${AGENT_LIST[0]}'" >&2
+            OFFICE_LEAD="${AGENT_LIST[0]}"
+            validate_office_lead "$OFFICE_LEAD" || exit 1
+        fi
+    else
+        OFFICE_LEAD="${AGENT_LIST[0]}"
+        validate_office_lead "$OFFICE_LEAD" || exit 1
+    fi
 fi
 
-case "$DEFAULT_CLI" in
-    claude|codex|agy|grok) ;;
-    *) echo "error: --cli must be claude, codex, agy, or grok (got: $DEFAULT_CLI)" >&2; exit 1 ;;
-esac
-case "$DEFAULT_PORT" in
-    tmux|headless|openshell) ;;
-    *) echo "error: --port must be tmux, headless, or openshell (got: $DEFAULT_PORT)" >&2; exit 1 ;;
-esac
+validate_cli_name "$DEFAULT_CLI" "--cli" || exit 1
+validate_port_mode "$DEFAULT_PORT" "--port" || exit 1
+validate_pair_map "$AGENT_PORTS" AGENT_PORTS port || exit 1
+validate_pair_map "$AGENT_CLIS" AGENT_CLIS cli || exit 1
+validate_pair_map "$AGENT_MODELS" AGENT_MODELS model || exit 1
+validate_pair_map "$AGENT_EFFORTS" AGENT_EFFORTS effort || exit 1
+validate_pair_map "$AGENT_PROFILES" AGENT_PROFILES profile || exit 1
+# Validate AGENT_PROVIDERS BEFORE writing anything to .env so malformed entries
+# fail closed with zero partial persistence (--provider-agents and interactive
+# prompts still accept 'all' or bare agent names via build_agent_providers_map).
+if [ "$NO_PROVIDER" -eq 0 ] && [ -z "$PROVIDER_AGENTS_ARG" ]; then
+    _check_ap="${AGENT_PROVIDERS:-$EXISTING_AGENT_PROVIDERS_RAW}"
+    if [ -n "$_check_ap" ] && [ "$(printf '%s' "$_check_ap" | tr '[:upper:]' '[:lower:]')" != "none" ]; then
+        validate_pair_map "$_check_ap" AGENT_PROVIDERS provider || exit 1
+    fi
+fi
 # Values land in a line-oriented env file and a Compose env_file: no
 # whitespace or newlines (the gateway is a URL, the image a reference).
 for _os_val in "$OPENSHELL_GATEWAY_ENDPOINT" "$OPENSHELL_SANDBOX_IMAGE"; do
@@ -489,8 +783,18 @@ remove_env_line() {
 upsert_env_line POD "$POD" || exit 1
 upsert_env_line TENANT "$TENANT" || exit 1
 upsert_env_line AGENTS "$AGENTS" || exit 1
+upsert_env_line OFFICE_LEAD "$OFFICE_LEAD" || exit 1
 upsert_env_line DEFAULT_CLI "$DEFAULT_CLI" || exit 1
 upsert_env_line DEFAULT_PORT "$DEFAULT_PORT" || exit 1
+if [ -n "$AGENT_PORTS" ]; then
+    upsert_env_line AGENT_PORTS "$AGENT_PORTS" || exit 1
+else
+    remove_env_line AGENT_PORTS || exit 1
+fi
+[ -z "$AGENT_CLIS" ] || upsert_env_line AGENT_CLIS "$AGENT_CLIS" || exit 1
+[ -z "$AGENT_MODELS" ] || upsert_env_line AGENT_MODELS "$AGENT_MODELS" || exit 1
+[ -z "$AGENT_EFFORTS" ] || upsert_env_line AGENT_EFFORTS "$AGENT_EFFORTS" || exit 1
+[ -z "$AGENT_PROFILES" ] || upsert_env_line AGENT_PROFILES "$AGENT_PROFILES" || exit 1
 [ -z "$OPENSHELL_GATEWAY_ENDPOINT" ] || upsert_env_line OPENSHELL_GATEWAY_ENDPOINT "$OPENSHELL_GATEWAY_ENDPOINT" || exit 1
 [ -z "$OPENSHELL_SANDBOX_IMAGE" ] || upsert_env_line OPENSHELL_SANDBOX_IMAGE "$OPENSHELL_SANDBOX_IMAGE" || exit 1
 
@@ -721,10 +1025,6 @@ validate_port "$SESSION_PORT" "session port" || exit 1
 # and each token is stored under CLAUDE_OAUTH_TOKEN_<SLUG>. Read env values
 # indirectly rather than sourcing the office file, which may contain
 # operator-edited content and secrets.
-slug() {
-    local s="${1,,}"
-    printf '%s' "${s// /-}"
-}
 token_var() {
     local s="${1^^}"
     printf 'CLAUDE_OAUTH_TOKEN_%s' "${s//-/_}"
@@ -812,6 +1112,10 @@ provider_agents_from_map() {
 build_agent_providers_map() {
     local raw="$1" roster_csv="$2" item agent prov
     local -a roster=() pairs=() seen=()
+    if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* || "$raw" == *[[:cntrl:]]* ]]; then
+        echo "error: AGENT_PROVIDERS must be single-line without control characters" >&2
+        return 1
+    fi
     IFS=',' read -r -a roster <<< "$roster_csv"
     # 'none' registers the provider without binding any agent; an operator binds
     # agents later (or `h-mesh provider-add` adds more providers).
@@ -851,12 +1155,13 @@ build_agent_providers_map() {
 }
 
 WANT_PROVIDER_PERSIST=0
+WANT_STANDALONE_PROVIDERS_PERSIST=0
 if [ "$NO_PROVIDER" -eq 1 ]; then
     PROVIDER_LOCAL_URL=""
     PROVIDER_LOCAL_MODEL=""
     PROVIDER_LOCAL_TOKEN=""
     AGENT_PROVIDERS=""
-elif [ "$INTERACTIVE" -eq 1 ] && [ "$PROVIDER_EXPLICIT" -eq 0 ]; then
+elif [ "$INTERACTIVE" -eq 1 ] && [ "$PROVIDER_EXPLICIT" -eq 0 ] && [ "$AGENT_PROVIDERS_EXPLICIT" -eq 0 ]; then
     _existing_url="${PROVIDER_LOCAL_URL:-$EXISTING_PROVIDER_URL}"
     _existing_model="${PROVIDER_LOCAL_MODEL:-$EXISTING_PROVIDER_MODEL}"
     if [ -n "$_existing_url" ] && [ -n "$_existing_model" ]; then
@@ -913,11 +1218,15 @@ elif [ "$INTERACTIVE" -eq 1 ] && [ "$PROVIDER_EXPLICIT" -eq 0 ]; then
                 AGENT_PROVIDERS=""
             fi
         else
-            NO_PROVIDER=1
             PROVIDER_LOCAL_URL=""
             PROVIDER_LOCAL_MODEL=""
             PROVIDER_LOCAL_TOKEN=""
-            AGENT_PROVIDERS=""
+            if [ -n "$EXISTING_AGENT_PROVIDERS_RAW" ]; then
+                AGENT_PROVIDERS="$EXISTING_AGENT_PROVIDERS_RAW"
+                WANT_STANDALONE_PROVIDERS_PERSIST=1
+            else
+                AGENT_PROVIDERS=""
+            fi
         fi
     fi
 else
@@ -926,25 +1235,32 @@ else
     PROVIDER_LOCAL_URL="${PROVIDER_LOCAL_URL%/v1}"
     PROVIDER_LOCAL_MODEL="${PROVIDER_LOCAL_MODEL:-$EXISTING_PROVIDER_MODEL}"
     PROVIDER_LOCAL_TOKEN="${PROVIDER_LOCAL_TOKEN:-$EXISTING_PROVIDER_TOKEN}"
-    if [ -n "$PROVIDER_AGENTS_ARG" ]; then
-        AGENT_PROVIDERS="$(build_agent_providers_map "$PROVIDER_AGENTS_ARG" "$AGENTS")" || exit 1
-    elif [ -n "$AGENT_PROVIDERS" ]; then
-        AGENT_PROVIDERS="$(build_agent_providers_map "$AGENT_PROVIDERS" "$AGENTS")" || exit 1
-    elif [ -n "$EXISTING_AGENT_PROVIDERS" ]; then
-        AGENT_PROVIDERS="$EXISTING_AGENT_PROVIDERS"
-    elif [ -n "$PROVIDER_LOCAL_URL" ] && [ -n "$PROVIDER_LOCAL_MODEL" ] && [ -z "$EXISTING_PROVIDER_URL" ]; then
-        # A new provider binds every agent by default; an existing one with no
-        # bindings was registered on purpose and stays unbound.
-        AGENT_PROVIDERS="$(build_agent_providers_map "$AGENTS" "$AGENTS")" || exit 1
-    fi
-    if [ "$PROVIDER_EXPLICIT" -eq 1 ]; then
-        if [ -z "$PROVIDER_LOCAL_URL" ] || [ -z "$PROVIDER_LOCAL_MODEL" ]; then
-            echo "error: local model provider requires both --provider-url (PROVIDER_LOCAL_URL) and --provider-model (PROVIDER_LOCAL_MODEL)" >&2
-            exit 1
+    if [ "$PROVIDER_EXPLICIT" -eq 1 ] || { [ -n "$PROVIDER_LOCAL_URL" ] && [ -n "$PROVIDER_LOCAL_MODEL" ]; }; then
+        if [ -n "$PROVIDER_AGENTS_ARG" ]; then
+            AGENT_PROVIDERS="$(build_agent_providers_map "$PROVIDER_AGENTS_ARG" "$AGENTS")" || exit 1
+        elif [ -n "$AGENT_PROVIDERS" ]; then
+            AGENT_PROVIDERS="$(build_agent_providers_map "$AGENT_PROVIDERS" "$AGENTS")" || exit 1
+        elif [ -n "$EXISTING_AGENT_PROVIDERS" ]; then
+            AGENT_PROVIDERS="$EXISTING_AGENT_PROVIDERS"
+        elif [ -n "$PROVIDER_LOCAL_URL" ] && [ -n "$PROVIDER_LOCAL_MODEL" ] && [ -z "$EXISTING_PROVIDER_URL" ]; then
+            # A new provider binds every agent by default; an existing one with no
+            # bindings was registered on purpose and stays unbound.
+            AGENT_PROVIDERS="$(build_agent_providers_map "$AGENTS" "$AGENTS")" || exit 1
         fi
-        WANT_PROVIDER_PERSIST=1
-    elif [ -n "$PROVIDER_LOCAL_URL" ] && [ -n "$PROVIDER_LOCAL_MODEL" ] && { [ -n "$AGENT_PROVIDERS" ] || [ -n "$EXISTING_PROVIDER_URL" ]; }; then
-        WANT_PROVIDER_PERSIST=1
+        if [ "$PROVIDER_EXPLICIT" -eq 1 ]; then
+            if [ -z "$PROVIDER_LOCAL_URL" ] || [ -z "$PROVIDER_LOCAL_MODEL" ]; then
+                echo "error: local model provider requires both --provider-url (PROVIDER_LOCAL_URL) and --provider-model (PROVIDER_LOCAL_MODEL)" >&2
+                exit 1
+            fi
+            WANT_PROVIDER_PERSIST=1
+        elif [ -n "$PROVIDER_LOCAL_URL" ] && [ -n "$PROVIDER_LOCAL_MODEL" ] && { [ -n "$AGENT_PROVIDERS" ] || [ -n "$EXISTING_PROVIDER_URL" ]; }; then
+            WANT_PROVIDER_PERSIST=1
+        fi
+    else
+        [ "$AGENT_PROVIDERS_EXPLICIT" -eq 1 ] || AGENT_PROVIDERS="$EXISTING_AGENT_PROVIDERS_RAW"
+        if [ -n "$AGENT_PROVIDERS" ]; then
+            WANT_STANDALONE_PROVIDERS_PERSIST=1
+        fi
     fi
 fi
 
@@ -1123,6 +1439,8 @@ elif [ "$WANT_PROVIDER_PERSIST" -eq 1 ]; then
     # setup.sh would otherwise reload the previous bindings from it.
     upsert_env_line AGENT_PROVIDERS "${AGENT_PROVIDERS:-none}" || exit 1
     [ -z "$PROVIDER_LOCAL_TOKEN" ] || upsert_env_line PROVIDER_LOCAL_TOKEN "$PROVIDER_LOCAL_TOKEN" || exit 1
+elif [ "$WANT_STANDALONE_PROVIDERS_PERSIST" -eq 1 ] && [ -n "$AGENT_PROVIDERS" ]; then
+    upsert_env_line AGENT_PROVIDERS "$AGENT_PROVIDERS" || exit 1
 fi
 if [ "$DISABLE_TELEGRAM" -eq 1 ]; then
     remove_env_line TELEGRAM_BOT_TOKEN
@@ -1171,15 +1489,17 @@ echo
 echo "  Pod:          $POD"
 echo "  Tenant:       $TENANT"
 echo "  Agents:       $AGENTS"
+echo "  Office lead:  $OFFICE_LEAD"
 echo "  Default CLI:  $DEFAULT_CLI"
 echo "  Default mode: $DEFAULT_PORT"
+[ -z "$AGENT_PORTS" ] || echo "  Agent modes:  $AGENT_PORTS"
 SUMMARY_OPENSHELL="not configured"
 if [ -n "$OPENSHELL_GATEWAY_ENDPOINT" ] || [ -n "$OPENSHELL_SANDBOX_IMAGE" ]; then
     # Presence only for the bearer token -- never its value.
     SUMMARY_OS_TOKEN="$([ -n "$(env_file_get OPENSHELL_GATEWAY_BEARER_TOKEN)" ] && echo configured || echo "not set")"
     SUMMARY_OPENSHELL="gateway ${OPENSHELL_GATEWAY_ENDPOINT:-not set}, image ${OPENSHELL_SANDBOX_IMAGE:-not set} (bearer token: $SUMMARY_OS_TOKEN)"
 fi
-if [ "$DEFAULT_PORT" = "openshell" ] || [ "$SUMMARY_OPENSHELL" != "not configured" ]; then
+if [ "$DEFAULT_PORT" = "openshell" ] || agent_ports_has_openshell "$AGENT_PORTS" || [ "$SUMMARY_OPENSHELL" != "not configured" ]; then
     echo "  OpenShell:    $SUMMARY_OPENSHELL"
 fi
 if [ -n "$H_MESH_OFFICE_NETWORK" ]; then
@@ -1503,14 +1823,18 @@ chmod 0755 "$LOGIN_SCRIPT"
 
 LOGIN_SCRIPT_Q="$(printf '%q' "$LOGIN_SCRIPT")"
 
+SUMMARY_AGENT_MODES_LINE=""
+[ -z "$AGENT_PORTS" ] || SUMMARY_AGENT_MODES_LINE=$'\n'"- **Agent modes:** $AGENT_PORTS"
+
 cat > "$SUMMARY_FILE" <<EOF
 # h-mesh Office Summary ($POD / $TENANT)
 
 - **Pod:** $POD
 - **Tenant:** $TENANT
 - **Agents:** $AGENTS
+- **Office lead:** $OFFICE_LEAD
 - **Default CLI:** $DEFAULT_CLI
-- **Default mode:** $DEFAULT_PORT
+- **Default mode:** $DEFAULT_PORT${SUMMARY_AGENT_MODES_LINE}
 - **OpenShell:** $SUMMARY_OPENSHELL
 - **Accounts:** $ACCOUNTS (default: $DEFAULT_ACCOUNT; OAuth tokens: $CONFIGURED_TOKENS/${#PROFILES[@]} configured)
 - **Local model provider:** $SUMMARY_LOCAL_PROVIDER

@@ -23,7 +23,7 @@ An agentic CLI framework where coding agents (Claude, Codex, Grok, or Gemini/agy
 ## Why h-mesh
 
 - **Multi-CLI office:** Mix Claude, Codex, Grok, and Gemini/agy in the same office, backed by vendor logins or local OpenAI-compatible model providers.
-- **Interactive, headless, or sandboxed:** Run persistent `tmux` TUI sessions that survive restarts, stateless `headless` workers (`h-agent run`) with optional context-addressed memory, or `openshell` sandboxes.
+- **Interactive, headless, or sandboxed:** Run persistent `tmux` TUI sessions that survive restarts, stateless `headless` workers (`h-agent run`) with optional context-addressed memory, or `openshell` sandboxes. Any mode can hold the office `lead` role (`OFFICE_LEAD` / `--lead` hires your chosen lead first, giving it Watchdog escalations, `GET /agents` lead badge & retire protection, and lead-only `h-mesh-agent` commands without needing a tmux pane — and you can live-swap it to/from `tmux` anytime via `h-mesh switch-port` or `POST /agents/{agent}/port`).
 - **Direct messaging & shared board:** Agents address each other by name through one Redis-backed switch and pull/complete tickets on a shared board.
 - **Per-agent context memory:** Context-less messages to headless/OpenShell agents share a default rolling `"office"` context, or pass `--context <name>` to thread a separate conversation.
 - **Standard doors:** Ships with a REST + SSE API, optional Telegram bots (`classic` / `headless` / `hui`), an opt-in loopback `h-ui` Web UI (`WEB_MODE=hui`, `h-mesh web --link` / `--reissue`), and an inter-office relay with verified HTTPS by default.

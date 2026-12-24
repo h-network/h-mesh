@@ -20,7 +20,8 @@
 #
 # Without a terminal (or with --non-interactive), every wizard setting is
 # instead read from a live env var of the same name if set (AGENTS,
-# DEFAULT_CLI, DEFAULT_MODEL, DEFAULT_PORT, DEFAULT_EFFORT, ACCOUNTS,
+# OFFICE_LEAD, DEFAULT_CLI, DEFAULT_MODEL, DEFAULT_PORT, DEFAULT_EFFORT,
+# ACCOUNTS,
 # AGENT_CLIS/AGENT_MODELS/AGENT_PORTS/AGENT_EFFORTS/AGENT_PROFILES/AGENT_PROVIDERS,
 # OPENSHELL_GATEWAY_ENDPOINT, OPENSHELL_SANDBOX_IMAGE,
 # CLAUDE_OAUTH_TOKEN_<PROFILE>, PROVIDER_LOCAL_*, TELEGRAM_*, API_TOKEN),
@@ -120,6 +121,9 @@ SKIP_DEPS=0
 NO_DAEMONS=0
 NON_INTERACTIVE=0
 REQUIRE_FRESH_OFFICE=0
+CLI_OFFICE_LEAD=""
+CLI_OFFICE_LEAD_SET=0
+AMBIENT_OFFICE_LEAD="${OFFICE_LEAD:-}"
 
 usage() {
     cat <<EOF
@@ -128,6 +132,7 @@ Usage: ./setup.sh [options]
 Options:
   --pod <name>            Pod name (default: \$POD or "default")
   --tenant <name>         Tenant name (default: \$TENANT or "default")
+  --lead <name>           Office lead agent name (default: \$OFFICE_LEAD, persisted value, or first agent in AGENTS)
   --redis-url <url>       Redis connection URL (default: \$REDIS_URL or "redis://127.0.0.1:6379/0")
   --session <name>        tmux session name (default: \$TMUX_SESSION or tenant name)
   --tmux-tmpdir <path>    tmux temporary/socket directory (default: \$TMUX_TMPDIR or ~/.h-mesh/tmux)
@@ -158,7 +163,10 @@ per agent. Unconfigured means the CLI's own default. Local provider models
 take precedence. Vendor IDs are free text, not probed or chosen from an enum.
 
 DEFAULT_PORT (tmux, headless or openshell; default tmux) is how agents are
-hired; AGENT_PORTS overrides it per agent. DEFAULT_EFFORT / AGENT_EFFORTS
+hired; AGENT_PORTS overrides it per agent. OFFICE_LEAD (or --lead) selects
+which agent in AGENTS is hired first so it becomes the office lead across
+any mode (tmux, headless, or openshell); default is the first agent in
+AGENTS. DEFAULT_EFFORT / AGENT_EFFORTS
 set an optional reasoning effort the same way. Model and effort apply only
 to headless and openshell agents (a model is not passed for an agent on a
 local provider); tmux hires never get them. OPENSHELL_GATEWAY_ENDPOINT and
@@ -182,6 +190,9 @@ while [ $# -gt 0 ]; do
             POD="$2"; shift 2 ;;
         --tenant)
             TENANT="$2"; shift 2 ;;
+        --lead)
+            [ $# -ge 2 ] || { echo "error: --lead requires a value" >&2; exit 2; }
+            CLI_OFFICE_LEAD="$2"; CLI_OFFICE_LEAD_SET=1; shift 2 ;;
         --redis-url)
             REDIS_URL="$2"; shift 2 ;;
         --session)
@@ -533,6 +544,54 @@ AGENTS_CSV_EXISTING="$(ENV_TENANT_GET AGENTS "")"
 IFS=',' read -r -a AGENTS <<< "$AGENTS_CSV_EXISTING"
 [ "${#AGENTS[@]}" -eq 1 ] && [ -z "${AGENTS[0]}" ] && AGENTS=()
 
+validate_lead_name() {
+    local val="$1"
+    if [[ "$val" == *$'\n'* || "$val" == *$'\r'* || "$val" == *[[:cntrl:]]* ]]; then
+        echo "error: OFFICE_LEAD must be a single-line agent name without control characters" >&2
+        return 1
+    fi
+    if [[ ! "$val" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
+        echo "error: OFFICE_LEAD '$val' must be lowercase alphanumeric/hyphens, 1-63 chars, starting with a letter or digit" >&2
+        return 1
+    fi
+    if [[ "$val" =~ ^[0-9]+$ ]]; then
+        echo "error: OFFICE_LEAD '$val' cannot be all digits" >&2
+        return 1
+    fi
+    case "$val" in
+        pod|tenant|agent|all|host|api|relay|telegram|watchdog|audit|docs)
+            echo "error: OFFICE_LEAD cannot be the reserved name '$val'" >&2
+            return 1 ;;
+    esac
+    return 0
+}
+
+lead_in_agents() {
+    local target="$1" a
+    shift
+    for a in "$@"; do
+        [ "$a" = "$target" ] && return 0
+    done
+    return 1
+}
+
+if [ "$CLI_OFFICE_LEAD_SET" -eq 1 ] && [ -z "$CLI_OFFICE_LEAD" ]; then
+    echo "error: --lead requires a non-empty agent name" >&2
+    exit 1
+fi
+PERSISTED_OFFICE_LEAD="$(TENANT_ENV_GET OFFICE_LEAD "")"
+EXPLICIT_OFFICE_LEAD=0
+RESOLVED_OFFICE_LEAD=""
+if [ "$CLI_OFFICE_LEAD_SET" -eq 1 ]; then
+    RESOLVED_OFFICE_LEAD="$CLI_OFFICE_LEAD"
+    EXPLICIT_OFFICE_LEAD=1
+elif [ -n "$AMBIENT_OFFICE_LEAD" ]; then
+    RESOLVED_OFFICE_LEAD="$AMBIENT_OFFICE_LEAD"
+    EXPLICIT_OFFICE_LEAD=1
+else
+    RESOLVED_OFFICE_LEAD="$PERSISTED_OFFICE_LEAD"
+fi
+
 DEF_CLI="$(ENV_TENANT_GET DEFAULT_CLI claude)"
 DEF_MODEL="$(ENV_TENANT_GET DEFAULT_MODEL "")"
 DEF_PORT="$(ENV_TENANT_GET DEFAULT_PORT tmux)"
@@ -801,6 +860,34 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         mset MODEL architect "$DEF_MODEL"
         mset PORT architect "$DEF_PORT"
         mset EFFORT architect "$DEF_EFFORT"
+    fi
+
+    if [ "${#AGENTS[@]}" -gt 0 ]; then
+        if [ "$EXPLICIT_OFFICE_LEAD" -eq 1 ]; then
+            validate_lead_name "$RESOLVED_OFFICE_LEAD" || exit 1
+            if ! lead_in_agents "$RESOLVED_OFFICE_LEAD" "${AGENTS[@]}"; then
+                echo "error: OFFICE_LEAD '$RESOLVED_OFFICE_LEAD' is not listed in AGENTS ($(IFS=,; echo "${AGENTS[*]}"))" >&2
+                exit 1
+            fi
+            DEF_LEAD="$RESOLVED_OFFICE_LEAD"
+        elif [ -n "$RESOLVED_OFFICE_LEAD" ] \
+            && validate_lead_name "$RESOLVED_OFFICE_LEAD" 2>/dev/null \
+            && lead_in_agents "$RESOLVED_OFFICE_LEAD" "${AGENTS[@]}"; then
+            DEF_LEAD="$RESOLVED_OFFICE_LEAD"
+        else
+            DEF_LEAD="${AGENTS[0]}"
+        fi
+        read -rp "Office lead [$DEF_LEAD]: " IN_LEAD
+        if [ -n "$IN_LEAD" ]; then
+            RESOLVED_OFFICE_LEAD="$(slug "$IN_LEAD")"
+        else
+            RESOLVED_OFFICE_LEAD="$DEF_LEAD"
+        fi
+        validate_lead_name "$RESOLVED_OFFICE_LEAD" || exit 1
+        if ! lead_in_agents "$RESOLVED_OFFICE_LEAD" "${AGENTS[@]}"; then
+            echo "error: OFFICE_LEAD '$RESOLVED_OFFICE_LEAD' is not listed in AGENTS ($(IFS=,; echo "${AGENTS[*]}"))" >&2
+            exit 1
+        fi
     fi
 
     read -rp "Use more than one account? [y/N]: " USE_PROFILES
@@ -1121,6 +1208,28 @@ fi
 # straight env-or-persisted reads with no prompt to override them. Runs
 # once, after the wizard block, so it sees the final state either way.
 
+if [ "${#AGENTS[@]}" -gt 0 ]; then
+    if [ "$EXPLICIT_OFFICE_LEAD" -eq 1 ] || [ "$INTERACTIVE" -eq 1 ]; then
+        validate_lead_name "$RESOLVED_OFFICE_LEAD" || exit 1
+        if ! lead_in_agents "$RESOLVED_OFFICE_LEAD" "${AGENTS[@]}"; then
+            echo "error: OFFICE_LEAD '$RESOLVED_OFFICE_LEAD' is not listed in AGENTS ($(IFS=,; echo "${AGENTS[*]}"))" >&2
+            exit 1
+        fi
+    elif [ -n "$RESOLVED_OFFICE_LEAD" ]; then
+        if ! validate_lead_name "$RESOLVED_OFFICE_LEAD" 2>/dev/null \
+            || ! lead_in_agents "$RESOLVED_OFFICE_LEAD" "${AGENTS[@]}"; then
+            echo "warning: persisted OFFICE_LEAD '$RESOLVED_OFFICE_LEAD' is not in AGENTS; defaulting to '${AGENTS[0]}'" >&2
+            RESOLVED_OFFICE_LEAD="${AGENTS[0]}"
+            validate_lead_name "$RESOLVED_OFFICE_LEAD" || exit 1
+        fi
+    else
+        RESOLVED_OFFICE_LEAD="${AGENTS[0]}"
+        validate_lead_name "$RESOLVED_OFFICE_LEAD" || exit 1
+    fi
+elif [ -n "$RESOLVED_OFFICE_LEAD" ]; then
+    validate_lead_name "$RESOLVED_OFFICE_LEAD" || exit 1
+fi
+
 # ⚠ agy keeps its state in ~/.gemini/antigravity-cli with no equivalent of
 # CLAUDE_CONFIG_DIR/CODEX_HOME -- it cannot be pointed at a second account.
 # Real invariant, not just interactive-prompt UX -- applies whether the
@@ -1202,6 +1311,7 @@ persist_line() {
 }
 
 persist_line AGENTS "$(IFS=,; echo "${AGENTS[*]}")"
+[ -n "$RESOLVED_OFFICE_LEAD" ] && persist_line OFFICE_LEAD "$RESOLVED_OFFICE_LEAD"
 persist_line DEFAULT_CLI "$DEF_CLI"
 [ -n "$DEF_MODEL" ] && persist_line DEFAULT_MODEL "$DEF_MODEL"
 persist_line DEFAULT_PORT "$DEF_PORT"
@@ -1388,6 +1498,7 @@ printf '  %-16s %-8s %-10s %-10s\n' AGENT CLI MODE ACCOUNT
 for a in "${AGENTS[@]}"; do
     printf '  %-16s %-8s %-10s %-10s\n' "$a" "$(mget CLI "$a")" "$(mget PORT "$a")" "$(mget PROF "$a")"
 done
+[ -n "$RESOLVED_OFFICE_LEAD" ] && echo "  Office lead: $RESOLVED_OFFICE_LEAD"
 echo
 if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
     if [ "${TELEGRAM_MODE:-}" = "headless" ]; then
@@ -1570,10 +1681,27 @@ except DaemonError as exc:
     HIRE_HAD_ERROR=0
     HIRE_ERROR_SUMMARY=()
     ROSTER_CSV="$("$PYTHON" -m services.tenant_config get "$TENANT" AGENTS "")"
+    LEAD_FOR_HIRE="$("$PYTHON" -m services.tenant_config get "$TENANT" OFFICE_LEAD "")"
     if [ -n "$ROSTER_CSV" ]; then
         echo "Hiring agents from the roster (skipping any already running)..."
         IFS=',' read -r -a ROSTER <<< "$ROSTER_CSV"
+        HIRE_ORDER=()
+        if [ -n "$LEAD_FOR_HIRE" ]; then
+            for a in "${ROSTER[@]}"; do
+                if [ "$a" = "$LEAD_FOR_HIRE" ]; then
+                    HIRE_ORDER+=("$a")
+                    break
+                fi
+            done
+        fi
         for a in "${ROSTER[@]}"; do
+            [ -n "$a" ] || continue
+            if [ -n "$LEAD_FOR_HIRE" ] && [ "$a" = "$LEAD_FOR_HIRE" ]; then
+                continue
+            fi
+            HIRE_ORDER+=("$a")
+        done
+        for a in "${HIRE_ORDER[@]}"; do
             [ -n "$a" ] || continue
             ALREADY="$(AGENT_NAME=host POD="$POD" TENANT="$TENANT" REDIS_URL="$REDIS_URL" "$PYTHON" -c '
 import sys
