@@ -6,12 +6,16 @@ mechanism (a tmux window, for now) to callbacks the caller supplies. Supports
 `tmux` and `api` port types today; openshell support was removed until that
 module actually exists in h-mesh.
 
-The first tmux hire when the lead key is absent or empty becomes lead; later
-hires silently preserve the incumbent. Registry membership and lead selection
-are published atomically so a reconciler cannot create a new pane with a
+The first colleague hire (`tmux`, `headless` or `openshell`) when the lead key is absent or
+empty becomes lead; later hires of any of those port types silently preserve the incumbent, and
+`api` participants never claim it. Registry membership and lead selection
+are published atomically (`_PUBLISH_LEAD_MEMBERSHIP_LUA` for tmux,
+`_PUBLISH_HEADLESS_MEMBERSHIP_LUA` key 13 for headless and openshell, which claims nothing when it
+rejects an unregistered `openshell` cluster) so a reconciler cannot create a new pane with a
 non-lead guide. There is currently no direct leadership-transfer operation; a
 retire followed by a later hire changes ownership: retiring the current lead
-clears the key, and the next tmux hire claims it.
+clears the key, and the next colleague hire claims it. `switch_port` leaves the key alone, so a
+lead stays the lead across a tmux <-> headless swap.
 
 ## Switching port (`switch_port`)
 

@@ -60,10 +60,11 @@ For `tmux` hires, `hire` starts a fresh CLI session by default, including when
 an agent name has local session history; use `hire --resume` to restore that
 history explicitly. `--resume` and `--fresh` are tmux-only and are rejected on
 `headless` and `openshell` hires.
-The first tmux hire becomes lead when the registry is empty; later hires
-preserve the incumbent. Headless and OpenShell hires do not claim lead and do
-not create a tmux window. Registry membership and the lead selection are
-published atomically before tmuxhost creates panes and their guides.
+The first colleague hire of any port type (`tmux`, `headless` or `openshell`)
+becomes lead when no lead is set; later hires preserve the incumbent. A headless
+or OpenShell lead claims it the same atomic way but, like every headless and
+OpenShell hire, does not create a tmux window. Registry membership and the lead
+selection are published atomically before tmuxhost creates panes and their guides.
 
 Named remote OpenShell clusters are managed strictly by operators via `h-mesh`
 (refused with exit `2` on `h-mesh-agent` for both colleagues and lead):

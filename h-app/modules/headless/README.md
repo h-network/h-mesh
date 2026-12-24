@@ -16,6 +16,19 @@ python -m modules.headless.port AGENT        # or: h-mesh-headless-port AGENT
 shared delivery lock is taken, a `paused` agent is skipped, and ingress is
 drained through `core.channels.receive`. Hire with `office hire --headless`.
 
+## Office lead
+
+The first enrolled colleague of any colleague port type (`tmux`, `headless` or `openshell`)
+claims the office lead when the `lead` key is absent or empty; later hires of any port type keep
+the incumbent, and `api`/`relay`/`host` participants never claim it. The claim is part of the same
+atomic script that publishes the registry row, so a hire that is rejected (for example an
+`openshell` agent whose named cluster is not registered) claims nothing. A headless
+lead has no persistent tmux pane: the Watchdog escalates to it as a headless turn, `GET /agents`
+reports it as `lead` (the badge, and the roster's retire protection), and the lead-only
+`h-mesh-agent` commands accept it. It can be moved to a tmux pane and back with `switch-port`
+without losing the lead. An office whose first hire was headless before this behaviour has an
+empty `lead`: the next `StartAgent` of any colleague (or a re-enrol of an existing one) claims it.
+
 ## Per-agent configuration (Redis, set by `StartAgent`)
 
 `launch` (cli, default `claude`), `profile`, `provider`, `model`, `effort`,
