@@ -35,6 +35,8 @@ def main() -> None:
         image=image,
         policy=policy,
     )
+    # Every configured cluster each pass: the env-backed default gateway (when OPENSHELL_GATEWAY_ENDPOINT is set)
+    # and each cluster registered in Redis (lib/openshell_clusters.py, managed with `POST /clusters`).
     reconciler.run_forever()
 
 

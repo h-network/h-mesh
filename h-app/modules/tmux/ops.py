@@ -222,7 +222,7 @@ def generate_agents_md(
                                                assign a ticket (wakes assignee with [board] notice)
     {cmd} delete ID                            permanently remove a task from your board
     {cmd} hire NAME [--cli claude|codex|agy|grok] [--port tmux|headless|openshell | --headless] [--provider NAME]
-                   [--model M --effort low|medium|high]  (headless/openshell only; --cwd PATH headless only)
+                   [--model M --effort low|medium|high]  (headless/openshell only; --cwd PATH headless only; --cluster NAME openshell only)
     {cmd} let-go NAME                          retire an agent
     {cmd} pause NAME | resume NAME             pause or resume an agent
     {cmd} switch-port NAME --port tmux|headless [--model M --effort low|medium|high]

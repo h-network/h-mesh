@@ -1351,7 +1351,7 @@ class DeviceAuthTests(ApiCase):
         self.assertEqual((body["backend"], body["api_version"], body["session_scope"]), ("mesh", "2.0", "target"))
         self.assertEqual(body["caller"], {"role": "device", "participant": None, "kinds": list(capabilities.DEVICE_KINDS)})
         self.assertEqual(body["grants"]["office_grants"], list(capabilities.DEVICE_OFFICE_GRANTS))
-        for withheld in ("agents_admin", "providers", "broadcast", "offices", "coops", "memory", "agents_switch_port"):
+        for withheld in ("agents_admin", "providers", "broadcast", "offices", "coops", "memory", "agents_switch_port", "clusters"):
             self.assertNotIn(withheld, body["grants"]["office_grants"])
         self.assertNotIn("accounts", body)
         self.assertNotIn("memory", body)
@@ -1422,6 +1422,7 @@ ALLOWED = [
 DENIED = [
     ("POST", "/agents", {"name": "x", "cli": "claude"}), ("DELETE", "/agents/bob", None), ("GET", "/providers", None),
     ("POST", "/agents/bob/port", {"port_type": "tmux"}),
+    ("GET", "/clusters", None), ("POST", "/clusters", {"name": "x", "endpoint": "127.0.0.1:1"}), ("DELETE", "/clusters/x", None),
     ("POST", "/providers", {"name": "x"}), ("DELETE", "/providers/x", None), ("GET", "/coops", None), ("POST", "/coops", {"participant": "api"}),
     ("DELETE", "/coops/abc", None), ("GET", "/offices", None), ("POST", "/offices", {"name": "x"}), ("DELETE", "/offices/x", None),
     ("GET", "/agents/bob/audit", None), ("POST", "/agents/bob/audit", {}), ("POST", "/memory", {"text": "x", "source_id": "y"}),

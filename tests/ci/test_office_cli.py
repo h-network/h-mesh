@@ -2535,7 +2535,7 @@ def test_status_includes_non_tmux_colleagues_with_real_states(real_redis, monkey
         assert "hl-stall     stalled" in out
         assert "hl-pause     paused" in out
         assert "os-box       ready" in out
-        assert "port=openshell  cli=codex" in out
+        assert "port=openshell  cluster=default  cli=codex" in out
         assert "api " not in out
 
         with patch("modules.office.cli._context", return_value=(real_redis, POD, tenant, "architect")):

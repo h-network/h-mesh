@@ -37,7 +37,7 @@ from core.keys import (
 from core.registry import COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, is_member, members, port_type
 from lib.chat_memory import TTL_SECONDS_MAX as CHAT_MEMORY_TTL_SECONDS
 from lib.chat_memory import ChatMemory
-from lib import port_switch, provider_config
+from lib import openshell_clusters, port_switch, provider_config
 from lib.profile_env import list_cli_accounts
 from lib.run_control import CANCEL_TTL_SECONDS, cancel_key
 from lib.vector_memory import (
@@ -144,7 +144,8 @@ HIRE_PORT_TYPES = ("headless", "tmux", "openshell")
 # Ports that publish live run events (`runs.stream`) and poll `lib.run_control` cancel markers.
 LIVE_RUN_PORT_TYPES = ("headless", "openshell")
 HIRE_EFFORTS = ("low", "medium", "high")
-_HIRE_KEYS = frozenset({"name", "cli", "port_type", "provider", "profile", "model", "effort", "cwd"})
+_HIRE_KEYS = frozenset({"name", "cli", "port_type", "provider", "profile", "model", "effort", "cwd", "cluster"})
+_CLUSTER_KEYS = frozenset({"name", "endpoint", "tls_ca", "tls_cert", "tls_key", "bearer_token_env", "image", "policy_json", "description"})
 _SWITCH_PORT_BODY_KEYS = frozenset({"port_type", "model", "effort"})
 # Lifecycle kinds that must not interleave with a live port swap of their target agent.
 _SWAP_EXCLUSIVE_KINDS = frozenset({"PauseAgent", "ResumeAgent", "StopAgent", "SwitchPort"})
@@ -505,8 +506,16 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/capabilities',
         },
         "/agents": {
-            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort, capabilities (the delivery paths and what a target supports, `tuning.accounts` being the host's account names for the agent's CLI; null for non-colleague participants) and `context` (latest interactive tmux `h-agent session info` telemetry `{session_id, context_tokens, estimated, observed_at, step_index?}`, else null) -- never a provider URL or token), plus `lead`, the office lead's name (null when none is registered or the stored value is not an enrolled colleague; each `agent_details[]` entry carries `lead: true` for exactly that agent), plus `switching` per agent (`{from, to, since, stream_id}` while a live port swap runs, else null), plus `events_cursor`, the newest `/events/stream` id read before the snapshot (null if that stream is empty or its newest id cannot be read: then omit `after`, never send a blank one; otherwise open `/events/stream?after=` it). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd}`) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
+            "desc": "GET: all enrolled agents from the tenant registry (`agents` names, plus `agent_details`: port_type, cli and provider name per agent, plus presence, paused, delivery_unverified, model, effort, capabilities (the delivery paths and what a target supports, `tuning.accounts` being the host's account names for the agent's CLI; null for non-colleague participants) and `context` (latest interactive tmux `h-agent session info` telemetry `{session_id, context_tokens, estimated, observed_at, step_index?}`, else null) -- never a provider URL or token), plus `lead`, the office lead's name (null when none is registered or the stored value is not an enrolled colleague; each `agent_details[]` entry carries `lead: true` for exactly that agent), plus `switching` per agent (`{from, to, since, stream_id}` while a live port swap runs, else null), plus `cluster` per agent (an `openshell` agent's bound cluster name, `default` for the env-backed gateway; null for every other port type), plus `events_cursor`, the newest `/events/stream` id read before the snapshot (null if that stream is empty or its newest id cannot be read: then omit `after`, never send a blank one; otherwise open `/events/stream?after=` it). POST: hire an agent (`{name, cli, port_type, provider, profile, model, effort, cwd, cluster}`; `cluster` names a registered OpenShell cluster (`GET /clusters`), only with `port_type: openshell`, `400` otherwise or when unknown, omitted = the env-backed default) by queueing a StartAgent for the host; 202 `{agent, port_type, cli, stream_id}`, 409 if already enrolled, 400 on an invalid field.",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents',
+        },
+        "/clusters": {
+            "desc": "Named remote OpenShell clusters (operator token only; a paired device or cooperation token is `403`; grant `clusters`). GET: `{clusters: [{name, source, endpoint, tls_mode, has_bearer_token, image, has_policy, description, agent_count}]}` -- the env-backed `default` gateway first (`source: \"env\"`, only when `OPENSHELL_GATEWAY_ENDPOINT` is set), then each registered cluster (`source: \"registry\"`); a stored row that fails validation is `{name, source, valid: false, error}` and can be cleared with DELETE. `tls_mode` is `mtls`, `tls` or `plaintext-loopback`; an unusable `default` (env gateway breaking the same fail-closed TLS rules) is `{name, source, endpoint, agent_count, valid: false, error}`. Never a file path, token or token variable name. POST `{name, endpoint, tls_ca?, tls_cert?, tls_key?, bearer_token_env?, image?, policy_json?, description?}` -> `201` with the redacted summary: `endpoint` is bare `host:port` (no `http://`/`https://`); a non-loopback endpoint needs `tls_ca`, and `tls_cert` + `tls_key` come together (mTLS); TLS paths are absolute, symlink-free regular files on the host and `tls_key` must be mode 0600; `bearer_token_env` is the NAME of a host variable matching `OPENSHELL_CLUSTER_TOKEN_[A-Z0-9_]+` (the token itself is never accepted or stored); `400` invalid, `409` name taken or 32 clusters registered. Agents are bound to a cluster with `cluster` on `POST /agents`.",
+            "curl": 'curl -X POST -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" -d \'{"name":"dc-a","endpoint":"172.16.1.29:17670","tls_ca":"/etc/h/dc-a/ca.pem","tls_cert":"/etc/h/dc-a/client.pem","tls_key":"/etc/h/dc-a/client.key"}\' http://localhost:8080/clusters',
+        },
+        "/clusters/{name}": {
+            "desc": "DELETE: unregister a cluster (operator token only) -> `{deleted: name}`; `404` unknown, `409` while an enrolled agent is still bound to it, `400` for `default` (it comes from `OPENSHELL_GATEWAY_*`). The check and the delete are one atomic step.",
+            "curl": 'curl -X DELETE -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/clusters/dc-a',
         },
         "/providers": {
             "desc": "GET: the configured local model providers (name, url, model, small_model, has_token). Never a token value; an inherited URL that is not a valid endpoint reads `(invalid)`. POST: add or update a runtime provider `{name, url, model, small_model?, token?}` (the token is write-only; errors never echo the URL or token) -> `201` created / `200` updated, body is the redacted provider plus `existed`. No endpoint probe is made. Operator token only.",
@@ -561,7 +570,7 @@ def _render_restdoc_html(app: FastAPI) -> str:
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" "http://localhost:8080/messages/stream"',
         },
         "/agents/{agent}": {
-            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, `lead` (boolean: true only when this agent is the office lead, an enrolled colleague), any separate unverified-delivery marker, optional interactive tmux `context` telemetry (`{session_id, context_tokens, estimated, observed_at, step_index?}` or null) for an agent, `switching` (`{from, to, since, stream_id}` while a live port swap runs, else null; DELETE then answers `409 swap_in_progress`), and `events_cursor` (the newest `/events/stream` id read before the snapshot; null if empty or unreadable: omit `after`, never send it blank). DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
+            "desc": "GET: queue depths, activity-derived presence, the `paused` flag, `lead` (boolean: true only when this agent is the office lead, an enrolled colleague), any separate unverified-delivery marker, optional interactive tmux `context` telemetry (`{session_id, context_tokens, estimated, observed_at, step_index?}` or null) for an agent, `switching` (`{from, to, since, stream_id}` while a live port swap runs, else null; DELETE then answers `409 swap_in_progress`), `cluster` (an `openshell` agent's bound cluster name, `default` for the env-backed gateway, null for other port types), and `events_cursor` (the newest `/events/stream` id read before the snapshot; null if empty or unreadable: omit `after`, never send it blank). DELETE: retire an agent by queueing a StopAgent for the host (202 `{agent, stream_id}`; host/api/relay and non-colleague participants are refused).",
             "curl": 'curl -H "Authorization: Bearer $API_TOKEN" http://localhost:8080/agents/sme-2',
         },
         "/agents/{agent}/contexts": {
@@ -1761,6 +1770,17 @@ def create_app(
         unreadable marker reads None, so one bad key never fails a listing."""
         return port_switch.read_marker(client, settings.pod, settings.tenant, agent)
 
+    def _cluster_of(agent: str, kind: str | None) -> str | None:
+        """An openshell agent's cluster name (`default` = the env-backed gateway); None for every other port type,
+        and for a binding that cannot be read (never a guess)."""
+        if kind != "openshell":
+            return None
+        try:
+            bound = openshell_clusters.bound_cluster(client, settings.pod, settings.tenant, agent)
+        except Exception:
+            return None
+        return bound or openshell_clusters.DEFAULT_CLUSTER
+
     def _refuse_if_switching(agent: str) -> None:
         """409 `swap_in_progress` while a live tmux <-> headless swap owns `agent` (an unreadable marker counts)."""
         if port_switch.marker_present(client, settings.pod, settings.tenant, agent):
@@ -1855,6 +1875,7 @@ def create_app(
                     if kind == "tmux" else None
                 ),
                 "switching": _switching(name) if colleague else None,
+                "cluster": _cluster_of(name, kind),
             })
         # From the very rows above: the top-level name exists in `agents` and is the one row marked `lead`.
         lead = next((item["agent"] for item in details if item["lead"]), None)
@@ -1919,11 +1940,19 @@ def create_app(
             raise _hire_error("model and effort only apply to headless or openshell agents")
         if cwd is not None and kind != "headless":
             raise _hire_error("cwd only applies to headless agents")
+        cluster = _optional_segment(body, "cluster")
+        if cluster is not None:
+            if kind != "openshell":
+                raise _hire_error("cluster only applies to openshell agents")
+            try:
+                openshell_clusters.get_cluster(client, settings.pod, settings.tenant, cluster)
+            except openshell_clusters.ClusterError as exc:
+                raise _hire_error(f"cluster {cluster!r}: {exc}") from None
         if is_member(client, pod=settings.pod, tenant=settings.tenant, agent=name):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"agent {name!r} is already enrolled")
         payload: dict[str, Any] = {"agent": name, "port_type": kind, "cli": cli}
         for field, value in (("provider", provider), ("profile", profile), ("model", model),
-                             ("effort", effort), ("cwd", cwd)):
+                             ("effort", effort), ("cwd", cwd), ("cluster", cluster)):
             if value is not None:
                 payload[field] = value
         if kind == "tmux":
@@ -2037,6 +2066,73 @@ def create_app(
         if reservation is not None:
             idempotency.complete(client, *reservation, response)
         return response
+
+    def _cluster_rows() -> list[dict[str, Any]]:
+        """The env-backed default (when configured) and every registered cluster, redacted; a bad row is its own entry."""
+        entries = openshell_clusters.read_all(client, settings.pod, settings.tenant)
+        counts: dict[str | None, int] = {}
+        for bound in openshell_clusters.bindings(client, settings.pod, settings.tenant).values():
+            key = None if isinstance(bound, openshell_clusters.ClusterError) else bound
+            counts[key] = counts.get(key, 0) + 1
+        rows = []
+        default = openshell_clusters.default_summary(os.environ, counts.get(None, 0))
+        if default is not None:
+            rows.append(default)
+        for entry in entries:
+            if entry.config is None:
+                rows.append({"name": entry.name, "source": "registry", "valid": False, "error": entry.error})
+            else:
+                rows.append(openshell_clusters.cluster_summary(entry.config, counts.get(entry.name, 0)))
+        return rows
+
+    @app.get("/clusters", response_model=schemas.ClustersResponse, response_model_exclude_unset=True)
+    def list_clusters() -> dict[str, Any]:
+        """The OpenShell clusters, redacted (operator only): never a key path, token or token value."""
+        try:
+            return {"clusters": _cluster_rows()}
+        except redis.exceptions.RedisError as exc:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="cluster listing failed") from exc
+
+    @app.post(
+        "/clusters", status_code=status.HTTP_201_CREATED, response_model=schemas.ClusterSummary, response_model_exclude_unset=True,
+        openapi_extra=schemas.request_body(schemas.ClusterCreateRequest),
+    )
+    def create_cluster(body: dict[str, Any] = Depends(_json_object_body)) -> dict[str, Any]:
+        """Register a named OpenShell cluster (operator only). Nothing secret is stored: TLS file paths and the NAME
+        of the bearer-token variable only."""
+        unknown = sorted(set(body) - _CLUSTER_KEYS)
+        if unknown:
+            raise _hire_error(f"unknown field {unknown[0]!r}")
+        name = body.get("name")
+        if not isinstance(name, str):
+            raise _hire_error("name must be a lowercase name (letters, digits, hyphens; not all digits)")
+        fields = {key: value for key, value in body.items() if key != "name"}
+        try:
+            config = openshell_clusters.add_cluster(client, settings.pod, settings.tenant, name, fields)
+        except openshell_clusters.ClusterError as exc:
+            code = status.HTTP_409_CONFLICT if exc.code in ("exists", "limit") else status.HTTP_400_BAD_REQUEST
+            raise HTTPException(status_code=code, detail=str(exc)) from None
+        except redis.exceptions.RedisError as exc:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="cluster store unavailable") from exc
+        return openshell_clusters.cluster_summary(config, 0)
+
+    @app.delete("/clusters/{name}", response_model=schemas.ClusterDeleteResponse)
+    def delete_cluster(name: str) -> dict[str, Any]:
+        """Unregister a cluster (operator only); 409 while an enrolled agent is still bound to it."""
+        if name == openshell_clusters.DEFAULT_CLUSTER:
+            raise _hire_error("the default cluster comes from OPENSHELL_GATEWAY_* and cannot be deleted here")
+        try:
+            validate_segment(name)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="unknown cluster") from None
+        try:
+            openshell_clusters.remove_cluster(client, settings.pod, settings.tenant, name)
+        except openshell_clusters.ClusterError as exc:
+            code = status.HTTP_404_NOT_FOUND if exc.code == "unknown" else status.HTTP_409_CONFLICT
+            raise HTTPException(status_code=code, detail=str(exc)) from None
+        except redis.exceptions.RedisError as exc:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="cluster store unavailable") from exc
+        return {"deleted": name}
 
     @app.get("/providers", response_model=schemas.ProvidersResponse)
     def providers() -> dict[str, Any]:
@@ -2614,6 +2710,7 @@ def create_app(
                 if agent_port_type == "tmux" else None
             ),
             "switching": _switching(agent) if agent_port_type in COLLEAGUE_PORT_TYPES else None,
+            "cluster": _cluster_of(agent, agent_port_type),
             "events_cursor": events_cursor,
         }
 

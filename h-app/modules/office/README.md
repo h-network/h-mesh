@@ -15,7 +15,7 @@ settled `lib.agentlifecycle` API. Same domain, both sides, one module.
 
 The installed commands split operator and agent surfaces:
 
-- `h-mesh COMMAND` (`dispatcher.py`) — the **operator** CLI, exposing all 14 service entry points (`start`, `upgrade`, `pair`, `web`, `switch`, `api`, `watchdog`, ...) and all 48 office commands (including the 17 operator-only admin commands: `office-add`, `office-rm`, `coops`, `coop-grant`, `coop-revoke`, `providers`, `provider-add`, `provider-rm`, `purge`, `clone-to-all`, `audit`, `usage`, `memory-stats`, `contexts`, `unresolved`, `undeliverable`, `retired-inbox`).
+- `h-mesh COMMAND` (`dispatcher.py`) — the **operator** CLI, exposing all 14 service entry points (`start`, `upgrade`, `pair`, `web`, `switch`, `api`, `watchdog`, ...) and all 51 office commands (including the 20 operator-only admin commands: `office-add`, `office-rm`, `coops`, `coop-grant`, `coop-revoke`, `providers`, `provider-add`, `provider-rm`, `cluster-add`, `clusters`, `cluster-rm`, `purge`, `clone-to-all`, `audit`, `usage`, `memory-stats`, `contexts`, `unresolved`, `undeliverable`, `retired-inbox`).
 - `h-mesh-agent COMMAND` (`modules.office.cli:agent_main`) — the role-gated **agent** CLI set as `$OFFICE_TOOLS` inside agent windows. Colleagues see and may run 17 everyday commands (`send`, `send-file`, `doc`, `peers`, `delivery`, `list`, `take`/`unhold`, `done`, `return`, `show`, `note`, `retitle`, `hold`, `cancel`, `reopen`, `recall`, `remember`). When `$AGENT_NAME` matches the office's registered Redis lead, `h-mesh-agent` additionally exposes 13 lead commands (`broadcast`, `add`, `delete`, `forget-memory`, `status`, `hire`, `let-go`, `pause`, `resume`, `switch-port`, `run`, `run-rm`, `offices` — 30 total). Any non-lead invoking a lead-only command, or any agent invoking an operator-only command (including the 14 `h-mesh` service routes), fails closed with exit `2` (the legacy combined office console script is retired).
 - `h-mesh-clone-to-all` — standalone `clone-to-all` compatibility entry point.
 
@@ -52,7 +52,10 @@ the lifecycle payload, where the existing StartAgent validation applies.
 `--headless` as shorthand for `--port headless`), `--cli {claude,codex,agy,grok}`
 (default `claude`), `--model` and `--effort` (for `headless` and `openshell`
 hires; rejected on `tmux` hires because `tmux/reconciler.py` does not apply
-them), and headless-only `--cwd` (rejected on `tmux` and `openshell` hires).
+them), headless-only `--cwd` (rejected on `tmux` and `openshell` hires), and
+openshell-only `--cluster NAME` (selects a registered remote OpenShell cluster
+validated against `lib/openshell_clusters.py`; omit for the env-backed `default`
+gateway; rejected on `tmux` and `headless` hires).
 For `tmux` hires, `hire` starts a fresh CLI session by default, including when
 an agent name has local session history; use `hire --resume` to restore that
 history explicitly. `--resume` and `--fresh` are tmux-only and are rejected on
@@ -61,6 +64,22 @@ The first tmux hire becomes lead when the registry is empty; later hires
 preserve the incumbent. Headless and OpenShell hires do not claim lead and do
 not create a tmux window. Registry membership and the lead selection are
 published atomically before tmuxhost creates panes and their guides.
+
+Named remote OpenShell clusters are managed strictly by operators via `h-mesh`
+(refused with exit `2` on `h-mesh-agent` for both colleagues and lead):
+- `h-mesh cluster-add NAME --endpoint HOST:PORT [--tls-ca PATH] [--tls-cert PATH --tls-key PATH] [--bearer-token-env OPENSHELL_CLUSTER_TOKEN_*] [--image IMAGE] [--policy-file PATH | --policy-json JSON] [--description TEXT] [--json]`
+  delegates validation and atomic persistence to `lib/openshell_clusters.py`
+  (`--policy-file` is read via a symlink-free `O_NOFOLLOW | O_NONBLOCK` walk
+  capped at 16 KiB; non-loopback endpoints require `--tls-ca`; secrets and
+  private keys are never stored in Redis or printed).
+- `h-mesh clusters [--json]` lists the env-backed `default` gateway (when
+  `OPENSHELL_GATEWAY_ENDPOINT` is set) and every registered cluster with its
+  redacted summary and bound agent count (showing corrupt rows as `invalid`
+  instead of crashing).
+- `h-mesh cluster-rm NAME` removes a registered cluster atomically (refusing
+  `"default"` or any cluster that still has enrolled `openshell` agents bound).
+- `status` displays `cluster=<name>` (or `cluster=default` / `cluster=(invalid)`)
+  for enrolled `openshell` agents.
 
 `switch-port NAME --port {tmux,headless} [--model MODEL] [--effort {low,medium,high}] [--json]`
 (available to operators via `h-mesh switch-port` and to the office lead via

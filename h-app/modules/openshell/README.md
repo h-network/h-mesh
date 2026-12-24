@@ -2,7 +2,11 @@
 
 This module provides the NVIDIA OpenShell SDK wrapper (`client.py`), sandbox
 reconciler (`reconciler.py`), and one-shot `h-agent run` delivery port
-(`port.py`) for agents whose `port_type` is `openshell`.
+(`port.py`) for agents whose `port_type` is `openshell`. The package
+(`modules/openshell/__init__.py`) loads `port.py` lazily (PEP 562):
+`from modules.openshell import SUPPORTED_CLIS, build_h_agent_run_command` still
+works, but importing the package does not import the port, so
+`python -m modules.openshell.port` starts without a runpy `RuntimeWarning`.
 
 Each delivery runs one headless `h-agent run` turn inside the agent's
 long-lived OpenShell sandbox via `ExecSandbox`:
@@ -41,19 +45,90 @@ sandbox base image configured via `OPENSHELL_SANDBOX_IMAGE` MUST have:
 
 ### Gateway connection
 
-- `OPENSHELL_GATEWAY_ENDPOINT` (required to connect and to enable the
-  `openshell_reconciler` daemon in `services/daemons.py`).
-- Optional mTLS and bearer authentication:
+- `OPENSHELL_GATEWAY_ENDPOINT` (required to connect to the default gateway; it
+  or any registered cluster enables the `openshell_reconciler` daemon in
+  `services/daemons.py`). It is **bare `host:port`** (`172.16.1.29:17670`,
+  `[::1]:17670`), never a URL: the gRPC SDK cannot resolve a `http://` or
+  `https://` scheme (`errors resolving https://...`), so the client refuses one
+  with a clear message before dialling.
+- TLS and bearer authentication:
   - `OPENSHELL_GATEWAY_TLS_CA`
   - `OPENSHELL_GATEWAY_TLS_CERT`
   - `OPENSHELL_GATEWAY_TLS_KEY`
   - `OPENSHELL_GATEWAY_BEARER_TOKEN`
 
+  The default gateway is held to the **same fail-closed policy as a registered
+  cluster** (below): plaintext gRPC only for the literal loopback hosts
+  `127.0.0.1`, `localhost` and `::1`; any other endpoint requires
+  `OPENSHELL_GATEWAY_TLS_CA`; `OPENSHELL_GATEWAY_TLS_CERT` and `_KEY` are set
+  together (mTLS); every TLS path is absolute, normalized and a regular file
+  reached without a symlink, and the key has no group/other permission bits
+  (`chmod 600`). `OpenShellClient` refuses to build a channel otherwise
+  (`OpenShellUnavailable`), so a remote gateway is never reached in
+  plaintext, and `GET /clusters` lists such a default as `valid: false` with
+  the reason. An empty TLS variable counts as unset. (Upgrade note: an office
+  that pointed a non-loopback endpoint at a plaintext gateway, used relative
+  TLS paths or a group-readable key must fix the environment.)
+
+**Exposing an OpenShell v0.1.12 gateway over a LAN or any remote link (mTLS):**
+the gateway certificate must name the address clients dial. Start the gateway
+with `--server-san <lan-ip>` (or the DNS name you use) for every address it is
+reached on, otherwise the TLS handshake fails with a hostname mismatch even
+though the CA is trusted. Point `tls_ca` / `OPENSHELL_GATEWAY_TLS_CA` at the CA
+that signed it and give the client pair as `tls_cert` + `tls_key`.
+
+### Named remote clusters (`lib/openshell_clusters.py`)
+
+Besides the env-backed `default` gateway above, an office can register up to 32
+named clusters (`POST /clusters`, operator only; see
+`docs/telegram-office-api.md` section 11). They live in the Redis hash
+`<pod>:<tenant>:openshell.clusters`, one JSON row per cluster, and an agent is
+bound to one with `cluster` on `StartAgent` / `POST /agents` (only for
+`port_type: openshell`; omitted means `default`). The binding is the key
+`<agent>:openshell.cluster`, published in the same atomic step as the
+registration and deleted by `StopAgent`.
+
+A row holds `endpoint`, `tls_ca`, `tls_cert`, `tls_key`, `bearer_token_env`,
+`image`, `policy_json`, `description`. **No secret is ever stored in Redis**:
+the TLS fields are host file **paths** and `bearer_token_env` is the **name** of
+an environment variable (`OPENSHELL_CLUSTER_TOKEN_[A-Z0-9_]+`) that is read from
+the process environment only when a connection is built. Rules, enforced when a
+cluster is written, when it is read back, and again at connect time:
+
+- `endpoint` is bare `host:port`, port 1-65535; no scheme, userinfo, path,
+  query, fragment or whitespace.
+- TLS fails closed: plaintext is allowed only for the literal `127.0.0.1`,
+  `localhost` and `::1`; every other endpoint needs `tls_ca`; `tls_cert` and
+  `tls_key` are set together (mTLS).
+- TLS files are absolute, normalized paths to regular files with no symlink in
+  the path, opened with `O_NOFOLLOW | O_NONBLOCK` and checked with `fstat` (a
+  FIFO, socket or device is refused without blocking); `tls_key` must have no
+  group or other permission bits (`chmod 600`). `OpenShellClient.from_cluster`
+  repeats the check right before it hands the paths to the SDK. (The SDK
+  reads the files itself, so a swap between that check and its read by a user
+  who can already write the key's directory is not closed.)
+- A configured `bearer_token_env` whose variable is unset or empty is an error,
+  never a silent downgrade to an unauthenticated connection.
+- `image` and `policy_json` (validated with `parse_policy_json`) override
+  `OPENSHELL_SANDBOX_IMAGE` / `OPENSHELL_SANDBOX_POLICY_JSON` for that cluster
+  only; a cluster that sets neither uses the env defaults.
+
+A row that no longer validates is isolated: it is reported (API listing, reconciler
+log and summary) and its agents are left alone, while every other cluster keeps
+working. `remove_cluster` refuses while any enrolled `openshell` agent is bound
+to the cluster; after `StopAgent`, wait one reconcile interval for the retired
+sandbox to be deleted from that cluster before removing the cluster itself,
+otherwise the sandbox is left behind on a gateway the office no longer knows.
+
 ### Sandbox reconciler (`services/openshell_reconciler.py`)
 
-`services/daemons.py` supervises `openshell_reconciler` ONLY when
-`OPENSHELL_GATEWAY_ENDPOINT` is non-empty, so offices that do not use OpenShell
-are completely unaffected.
+`services/daemons.py` supervises `openshell_reconciler` when
+`OPENSHELL_GATEWAY_ENDPOINT` is non-empty or at least one named cluster is
+registered, so offices that do not use OpenShell are completely unaffected. The
+registry is probed when the daemons start (Redis, 2 s timeout, any failure is
+"no"): registering the first cluster of an office that has no default gateway
+takes effect at the next `h-mesh start`; later clusters are picked up by the
+running reconciler on its next pass.
 
 - `OPENSHELL_SANDBOX_IMAGE`: container image reference passed as
   `SandboxTemplate(image=...)` when creating missing sandboxes. If unset, the
@@ -144,19 +219,105 @@ the Redis registry (`core.registry.member_types`):
   Git identity (`<agent>` / `116771890+h-network@users.noreply.github.com` before
   `[include] path = /etc/gitconfig`).
 - Starts stopped/suspended sandboxes for enrolled non-paused agents.
+- **Self-heals failed sandboxes.** A sandbox in `SANDBOX_PHASE_ERROR` (or
+  `SANDBOX_PHASE_FAILED`, when the installed proto has it; the phase as an int or
+  its string form) is deleted and created again from the same ownership labels, the
+  cluster's image and policy, and its git identity is seeded anew; the agent is
+  listed in the pass summary's `recreated`. The typical cause is an unclean kill of
+  a remote gateway: on restart it cannot reattach (`sandbox runtime is already
+  bound to another supervisor process`) and leaves the sandboxes in `ERROR`
+  (`Ready=False, reason=StartFailed`) for good. Everything h-mesh keeps for the
+  agent is in Redis on the office host, so recreating loses nothing there; the
+  old sandbox's own filesystem is gone. Transitional phases (`PROVISIONING`,
+  `STARTING`, `STOPPING`, `DELETING`), `UNKNOWN`/`UNSPECIFIED` and anything not
+  owned by this `(pod, tenant, agent)` are never touched, and a **paused** agent's
+  failed sandbox is left alone (no compute is started for it).
+  Recreation is rate-limited per `(cluster, agent)` so a broken image or policy
+  cannot thrash a gateway every poll: the first attempt is immediate, then the
+  wait doubles, 10 s, 20 s, 40 s, 80 s, 160 s, capped at 300 s. A `READY` sandbox
+  clears the backoff only once it has stayed `READY` past the wait it earned (a sandbox still `PROVISIONING`/`STARTING`, or in any unknown phase, never does) (an
+  image that starts `READY` and dies seconds later keeps its backoff), and the
+  state of an agent that is retired or moved is dropped. A delete that finds the
+  sandbox already gone goes on to create; a delete or create the gateway fails is
+  logged (`sandbox_recreate_failed`), added to the summary's `errors`, and retried
+  after the backoff. If the create fails after the delete, the sandbox is absent and
+  the ordinary missing-sandbox create takes over, but it obeys the same backoff:
+  it waits until the wait is over and each failed create there doubles it.
+- **Watches a failed sandbox for 10 s before deleting it** (`FAILED_GRACE_SECONDS`,
+  per `(cluster, agent)` and sandbox id). Right after a gateway restart the gateway is
+  still starting and its sandboxes read `ERROR` at once; on v0.1.12 a `DeleteSandbox`
+  that lands before the gateway's driver watch is subscribed is lost and wedges the
+  sandbox in `DELETING` until the gateway's own 5-minute reaper (measured: a delete
+  339 ms after the restart took 319 s to heal, one 2 s after startup took 22 s). So the
+  first pass that sees a failed sandbox only records it; a pass at least 10 s later
+  deletes it (and the backoff above applies from then on). A different sandbox id
+  restarts the grace; the record is dropped when the sandbox is no longer failed, is
+  gone, or its delete was sent (the next failure gets a fresh grace), and for retired
+  agents and unregistered clusters. A paused agent's failed sandbox is left alone and
+  starts no timer. Healing therefore takes about 10 s longer than the poll interval.
+- **Waits for an asynchronous delete before it creates.** `DeleteSandbox` on
+  openshell-gateway v0.1.12 can merely accept the request (`reason: accepted`) and
+  move the sandbox to `SANDBOX_PHASE_DELETING`; creating the same name at once is
+  `ALREADY_EXISTS`. After the delete, a recreate polls `get_sandbox` every 0.25 s
+  for up to 5 s (`DELETE_POLL_SECONDS`, `DELETE_WAIT_SECONDS`; no sleep at all when
+  the delete was synchronous, and the sleep is the reconciler's stop event, so
+  SIGTERM ends it at once) and creates only once the sandbox is gone. A sandbox that
+  is still there after 5 s (`sandbox_recreate_delete_pending`, listed in `errors`),
+  a gateway that fails, or a sandbox that is no longer the one that was deleted
+  (another id or owner: never clobbered) aborts the recreate without calling
+  `create_sandbox`; the backoff above governs the retry.
+- **Recovers a sandbox stuck in `SANDBOX_PHASE_DELETING`.** v0.1.12 can leave a
+  sandbox in `DELETING` until the delete is sent again. A sandbox this agent owns that
+  is seen in `DELETING` (per `(cluster, agent)` and sandbox id) is left alone for
+  `STUCK_DELETING_GRACE_SECONDS` (10 s, counted from the delete this reconciler sent,
+  or from when it was first seen); after that, unless the agent is paused, it is
+  replaced like a failed one: delete again, wait for it to be gone, create, all under
+  the same backoff. The bookkeeping is cleared as soon as the sandbox is anything but
+  `DELETING` (or absent) and pruned for retired agents and unregistered clusters.
+- **Seeds the git identity only into a `READY` sandbox.** A sandbox that is
+  `PROVISIONING`, `STARTING`, `DELETING`, `UNKNOWN` or in any other phase is never
+  exec'd into (the gateway answers `FAILED_PRECONDITION: sandbox is not ready`), so
+  there is no failed exec on every poll; the seed happens on the first pass that sees
+  it `READY`.
 - Deletes sandboxes ONLY when they carry this `(pod, tenant)`'s exact ownership
   labels and their agent is no longer enrolled with `port_type == "openshell"`.
   Sandboxes from other pods/tenants or without ownership labels are never
-  deleted.
+  deleted. (`OpenShellClient.list_sandboxes()` flattens the `Page(items=[...],
+  next_page_token)` objects the 0.1.x SDK's pager yields and treats a workspace
+  that does not exist yet as empty, so retired sandboxes are found and the very
+  first reconcile of a new tenant works.)
+
+With named clusters one pass covers the default gateway (when configured) and
+every registered cluster, each with its own client, workspace and error
+isolation: an unreachable or misconfigured cluster is reported in the summary
+(`clusters[name].errors`, top-level `errors`) and retried next pass without
+touching the others. Each agent is only reconciled on its bound cluster (or the
+default when unbound), using that cluster's `image` and `policy`; an agent
+bound to a missing, corrupt or unreadable cluster is reported and never created
+or deleted elsewhere, and a sandbox for an agent that is bound to a *different*
+cluster is retired from the one it should not be on.
+
+### Delivery routing (`port.py`)
+
+`deliver_openshell` resolves the agent's cluster strictly from Redis at the
+moment of delivery. An unbound agent uses the default gateway; a bound agent
+uses `OpenShellClient.from_cluster` for exactly that cluster and the default
+gateway client is never built for it. A binding or cluster that is missing,
+corrupt, or whose TLS files / token variable fail validation dead-letters the
+message (`gateway_unavailable`) rather than routing it to another cluster.
 
 ### Agent lifecycle (`StartAgent` / `StopAgent`)
 
 `lib/agentlifecycle/lifecycle.py` accepts `port_type="openshell"` with `cli`
 in `claude`, `codex`, `agy`, `grok`, plus `profile`, `provider`, `model`,
 `effort`, `skip_permissions`, and `claude_tools`. Tmux-only `resume` and
-host-local `cwd` are rejected pre-mutation. `StopAgent` atomically clears all
-Redis configuration resources without invoking tmux window callbacks, after
-which `openshell_reconciler` deletes the retired sandbox.
+host-local `cwd` are rejected pre-mutation. An optional `cluster` (a registered
+cluster name; `default` and unknown or corrupt names are refused) is accepted
+only for `openshell`, re-checked inside the publish script so a cluster removed
+a moment earlier cannot be bound, and published atomically with the
+registration. `StopAgent` atomically clears all Redis configuration resources
+(including the cluster binding) without invoking tmux window callbacks, after
+which `openshell_reconciler` deletes the retired sandbox from its cluster.
 
 ## Per-exec credential isolation and environment
 
