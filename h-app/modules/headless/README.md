@@ -81,6 +81,34 @@ exactly like any other, is remembered, and gets **no reply** (`watchdog_alert_ha
 is logged instead): `watchdog` is not an enrolled mailbox, so a reply would only
 dead-letter.
 
+### Reply budget and the reply gate
+
+The turn's stdout goes back to `source` as one `Message` -- unless `lib/reply_policy.should_auto_reply` says
+no (logged as `auto_reply_suppressed` with a `reason`; the turn itself still runs, is remembered and recorded
+as delivered). It reads only fields the envelope already has, so nothing new travels on the wire and no text is
+inspected. No answer is sent when:
+
+- `source` is `watchdog` (`watchdog`);
+- the delivered `ttl` is `<= 1` (`ttl_exhausted`): the switch decrements before it delivers, so a
+  one-way `[board]` notice sent with `ttl=2` arrives with `ttl=1` and is read but never answered, and an
+  answer to a spent chain would only be dead-lettered;
+- the delivered envelope carries a valid `in_reply_to` (`reply_to_reply`) -- it *is* an answer, and answering
+  an answer is how two headless agents ack each other forever -- unless `source` is a direct `api` client
+  (`direct_api`): a human or an operator tool always gets its answer, even if it set `in_reply_to`. An
+  inter-office relay participant is not a direct client. A malformed `in_reply_to` is ignored, and a Redis
+  fault while classifying the sender fails open to the answer.
+
+An answer that is sent continues the delivered flow instead of starting one: it keeps the envelope's
+`correlation_id`, sets `in_reply_to` to the delivered `stream_id`, and carries the delivered header's
+remaining `ttl`/`hops` (not a fresh 16/0), so a chain of answers shares one bounded budget and dies at the
+switch (`ttl` 0 dead-letters). `lib/reply_policy.reply_fields` builds those `send(...)` arguments and drops any
+invalid counter rather than losing the answer. A first request therefore yields exactly one answer; an agent
+that wants a *new* exchange sends a fresh message (`h-mesh-agent send`).
+
+The child `h-agent run` also receives `H_MESH_TURN_TTL`, `H_MESH_TURN_HOPS` and `H_MESH_TURN_CORRELATION_ID`
+(each only when the delivered field is valid; stale inherited values are removed) so an explicit send made
+inside the turn can inherit the remaining budget.
+
 ### Long-term memory (vector memory)
 
 For a turn in a context (including the default `office` one) the port also uses the office's shared memory indexer

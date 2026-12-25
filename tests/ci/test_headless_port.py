@@ -379,6 +379,7 @@ class HeadlessPortTests(unittest.TestCase):
 
     def test_a_message_without_a_context_runs_in_the_office_context_with_a_correlated_reply(self):
         stream_id = self.queue(payload={"text": "what is 2+2"})
+        flow = parse(self.redis.lindex(prefix(POD, self.tenant, "bob", "ingress"), 0))["correlation_id"]
         self.deliver()
 
         (call,) = self.calls()
@@ -386,7 +387,8 @@ class HeadlessPortTests(unittest.TestCase):
         self.assertEqual(json.loads(call["stdin"]), {"prompt": "[from alice] what is 2+2", "history": []})
         reply = self.reply()
         self.assertEqual(reply["payload"], {"text": "reply-1"})
-        self.assertEqual((reply["correlation_id"], reply["in_reply_to"]), (stream_id, stream_id))
+        # The reply continues the delivered flow's correlation_id; in_reply_to names the delivery.
+        self.assertEqual((reply["correlation_id"], reply["in_reply_to"]), (flow, stream_id))
         self.assertEqual((reply["l2"]["source"], reply["l2"]["destination"]), ("bob", "alice"))
         self.assertEqual(self.memory().list_chat_ids(), ["office"])
         self.assertEqual([t["content"] for t in self.memory().read_turns("office")], ["what is 2+2", "reply-1"])

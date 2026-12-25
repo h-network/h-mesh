@@ -107,8 +107,14 @@ def build(
     pod: str = "default",
     tenant: str = "default",
     in_reply_to: str | None = None,
+    ttl: int | None = None,
+    hops: int | None = None,
 ) -> dict:
-    """Construct a valid v4 frame after resolving its destination locally."""
+    """Construct a valid v4 frame after resolving its destination locally.
+
+    `ttl` / `hops` default to DEFAULT_TTL / 0 (a fresh conversation). A caller that answers a delivered
+    envelope passes that envelope's remaining counters instead, so a chain of replies shares one budget.
+    """
     if not isinstance(kind, str) or not kind:
         raise EnvelopeError("kind must be a non-empty string")
     l3_source, source = resolve_source(pod=pod, tenant=tenant, source=source)
@@ -118,6 +124,8 @@ def build(
     if not isinstance(payload, dict):
         raise EnvelopeError("payload must be an object")
     correlation_id = uuid4().hex if correlation_id is None else _identifier(correlation_id, "correlation_id")
+    ttl = DEFAULT_TTL if ttl is None else _counter(ttl, "ttl")
+    hops = 0 if hops is None else _counter(hops, "hops")
     frame = {
         "v": 4,
         "kind": kind,
@@ -125,8 +133,8 @@ def build(
         "correlation_id": correlation_id,
         "ts": _timestamp(),
         "l2": {"source": source, "destination": l2_destination},
-        "ttl": DEFAULT_TTL,
-        "hops": 0,
+        "ttl": ttl,
+        "hops": hops,
         "l3": {"source": l3_source, "destination": l3_destination},
         "payload": payload,
     }

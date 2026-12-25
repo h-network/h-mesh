@@ -70,6 +70,7 @@ from lib.profile_env import (
     unrelated_cli_env_vars,
 )
 from lib.reply_correlation import record_delivered
+from lib.reply_policy import reply_fields, should_auto_reply
 from lib.run_control import cancel_key
 from modules.tmux.ops import write_agent_guide
 
@@ -124,10 +125,26 @@ def _agent_provider(r, pod: str, tenant: str, agent: str) -> dict | None:
     return provider
 
 
+def _turn_env(turn: dict | None) -> dict[str, str]:
+    """H_MESH_TURN_* for the delivered envelope; each variable only when its field is valid."""
+    out: dict[str, str] = {}
+    if not isinstance(turn, dict):
+        return out
+    for field, name in (("ttl", "H_MESH_TURN_TTL"), ("hops", "H_MESH_TURN_HOPS")):
+        value = turn.get(field)
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 999:
+            out[name] = str(value)
+    correlation_id = turn.get("correlation_id")
+    if isinstance(correlation_id, str) and len(correlation_id) == 32 and set(correlation_id) <= set("0123456789abcdef"):
+        out["H_MESH_TURN_CORRELATION_ID"] = correlation_id
+    return out
+
+
 def _build_env(
     r, pod: str, tenant: str, agent: str, profile: str | None, provider: dict | None,
     venv_bin: str | None = None,
     cli: str | None = None,
+    turn: dict | None = None,
 ) -> dict[str, str]:
     """Subprocess environment; this process's own ``os.environ`` is never touched.
 
@@ -137,7 +154,9 @@ def _build_env(
     ``h-mesh-agent`` must resolve without any shell startup file. POD/TENANT
     and AGENT_NAME address the child's own office commands at this exact
     agent, and OFFICE_TOOLS names the command it should use to reach the
-    office (an explicit caller value that is not blank wins).
+    office (an explicit caller value that is not blank wins). `turn` is the delivered envelope: its remaining
+    `ttl`/`hops` and `correlation_id` are exported as H_MESH_TURN_TTL / _HOPS / _CORRELATION_ID so an explicit
+    send made inside the turn can continue the same bounded chain instead of starting a fresh one.
     """
     env = dict(os.environ)
     env["PATH"] = build_pane_path(venv_bin=venv_bin)
@@ -146,6 +165,9 @@ def _build_env(
     env["TENANT"] = tenant
     env["AGENT_NAME"] = agent
     env.pop("AGENT_ACCOUNT", None)
+    for name in ("H_MESH_TURN_TTL", "H_MESH_TURN_HOPS", "H_MESH_TURN_CORRELATION_ID"):
+        env.pop(name, None)
+    env.update(_turn_env(turn))
     profile_env = resolve_claude_profile_env(
         profile, cli=cli, has_local_provider=bool(provider), environ=os.environ,
     )
@@ -733,6 +755,7 @@ def _run_headless_turn(
     context: str | None = None,
     raw_text: str | None = None,
     cwd_info: tuple[str, bool] | None = None,
+    envelope: dict | None = None,
 ) -> None:
     """Execute one ``h-agent run --stream`` turn with events, presence, cancel, usage, memory, and reply."""
     memory = None
@@ -748,7 +771,7 @@ def _run_headless_turn(
     else:
         stdin = prompt
 
-    env = _build_env(r, pod, tenant, agent, profile, provider, cli=cli)
+    env = _build_env(r, pod, tenant, agent, profile, provider, cli=cli, turn=envelope)
     cwd, custom_cwd = cwd_info if cwd_info is not None else _agent_cwd(r, pod, tenant, agent)
     _seed_guide(r, pod, tenant, agent, cwd, custom_cwd, profile, cli)
 
@@ -810,10 +833,20 @@ def _run_headless_turn(
             source=source, destination=agent, reason="no reply is sent to the watchdog",
         )
         return
+    envelope = envelope if isinstance(envelope, dict) else {}
+    reply, reason = should_auto_reply(r, pod=pod, tenant=tenant, envelope=envelope, source=source)
+    if not reply:
+        log_record(
+            MODULE, "auto_reply_suppressed", stream_id=stream_id, correlation_id=correlation_id,
+            source=source, destination=agent, reason=reason,
+        )
+        return
+    # The answer continues the delivered flow: same correlation_id, and the remaining ttl/hops of the
+    # switch-stamped header (not a fresh 16/0), so a chain of answers shares one bounded budget.
     send(
         r, pod=pod, tenant=tenant, source=agent, destination=source,
         payload={"text": result.response}, kind="Message",
-        correlation_id=stream_id, module=MODULE, in_reply_to=stream_id,
+        module=MODULE, **reply_fields(envelope, stream_id),
     )
 
 
@@ -847,7 +880,7 @@ def _deliver_message(r, pod: str, tenant: str, agent: str, envelope: dict) -> No
         r, pod, tenant, agent,
         source=source, stream_id=stream_id, correlation_id=correlation_id,
         prompt=prompt, cli=cli, profile=profile, provider=provider, command=command,
-        context=context, raw_text=text,
+        context=context, raw_text=text, envelope=envelope,
     )
 
 

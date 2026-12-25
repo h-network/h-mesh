@@ -127,6 +127,14 @@ and a switch restart restarts the clock. Not covered: an `api` participant's
 port keeps draining ingress into `inbox` (capped at 1,000), so the queue never
 stalls; that needs a client-side heartbeat and is a separate design.
 
+## Reply budget (`ttl` / `hops`)
+
+`envelope.build()` and `channels.send()` take optional `ttl` and `hops` (0-999); omitted they are 16 and 0, so
+every existing caller is unchanged and the wire format is the same. The switch decrements `ttl` and
+increments `hops` on every forward and dead-letters a frame that reaches `ttl` 0. A port that answers a
+delivered envelope passes that envelope's remaining counters (and its `correlation_id`), so a chain of
+answers shares one budget instead of restarting at 16 each time -- see `lib/reply_policy.py`.
+
 ## Office message feed
 
 After forwarding a `Message` frame the switch appends one record per recipient

@@ -81,6 +81,7 @@ from lib.openshell_clusters import ClusterError, bound_cluster, get_cluster
 from lib.presence_events import decode_presence_state, publish_presence_transition
 from lib.provider_config import ProviderConfigError, env_key, resolve_provider
 from lib.reply_correlation import record_delivered
+from lib.reply_policy import reply_fields, should_auto_reply
 from lib.run_control import cancel_key
 
 from .client import OpenShellClient, OpenShellUnavailable
@@ -1039,6 +1040,13 @@ def _reply(
             reason="no reply is sent to the watchdog",
         )
         return
+    reply, reason = should_auto_reply(r, pod=pod, tenant=tenant, envelope=envelope, source=destination)
+    if not reply:
+        log_record(
+            MODULE, "auto_reply_suppressed", stream_id=stream_id,
+            correlation_id=envelope.get("correlation_id"), source=destination, destination=agent, reason=reason,
+        )
+        return
     send(
         r,
         pod=pod,
@@ -1047,9 +1055,8 @@ def _reply(
         destination=destination,
         payload={"text": text},
         kind="Message",
-        correlation_id=stream_id,
         module=MODULE,
-        in_reply_to=stream_id,
+        **reply_fields(envelope, stream_id),
     )
 
 

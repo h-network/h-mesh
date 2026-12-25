@@ -289,6 +289,7 @@ class OpenShellPortTests(unittest.TestCase):
 
     def test_message_executes_and_replies(self):
         stream_id = self.queue()
+        flow = parse(self.redis.lindex(prefix(POD, self.tenant, "bob", "ingress"), 0))["correlation_id"]
         deliver_openshell(
             self.redis, pod=POD, tenant=self.tenant, agent="bob", client=self.client
         )
@@ -316,7 +317,9 @@ class OpenShellPortTests(unittest.TestCase):
         raw = self.redis.lpop(prefix(POD, self.tenant, "bob", "egress"))
         reply = parse(raw)
         self.assertEqual(reply["payload"], {"text": "reply"})
-        self.assertEqual(reply["correlation_id"], stream_id)
+        # The reply continues the delivered flow, so it keeps that flow's correlation_id (here the
+        # delivered envelope's own, which differs from its stream_id) rather than restarting at stream_id.
+        self.assertEqual(reply["correlation_id"], flow)
         # Openshell replies are generated mechanically in the same call that
         # received the envelope, so correlation is automatic and exact --
         # no --reply-to, no agent cooperation, unlike tmux.
