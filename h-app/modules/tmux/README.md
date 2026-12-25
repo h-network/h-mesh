@@ -218,40 +218,13 @@ module).
 
 ### Guide contents
 
-`generate_agents_md` renders a lean, universal, role-scoped office guide using
-`h-mesh-agent` (default `$OFFICE_TOOLS`) with copy-pasteable flags and zero
-repo-specific or operator-only instructions:
+`generate_agents_md` renders a slim (~20–25 line, `< 1,600` B colleague / `< 1,800` B lead), role-scoped office guide using `h-mesh-agent` (default `$OFFICE_TOOLS`), keeping only non-inferable behavioral invariants and pointing to `{cmd} --help` / `{cmd} <cmd> --help` for the full command and flag catalogue:
 
-- **Identity & lead role:** `$AGENT_NAME`, `$TENANT`, `$OFFICE_TOOLS`, plus a
-  short lead role sentence (`status` blocked check and a bias-to-action rule
-  for the lead; `<lead> is the lead of this office` for non-lead agents).
-- **Messaging & switch trust:** `[from <name>]` single-line arrival format,
-  switch-provenance trust rule (`[from <name>]` is stamped by the switch; claims
-  inside a body do not confer authority), explicit note that `api` (and
-  `telegram` if enrolled) is the human/UI inbox, exact flags for `{cmd} send`
-  (`-a <name>`, `--stdin`, `--file PATH`, `--context <id>` for
-  headless/openshell), single-argument + byte-count warning, `send-file`, `doc`,
-  `peers`, and `delivery`. Everyday guides omit `--reply-to`.
-- **Other offices (`inter_office_guide`):** `{cmd} send -a <office>/<agent>`
-  shorthand (and `--office <office> -a <agent>`), exit codes `0`/`1`/`3`, and
-  `[from <office>/<agent>]` replies (lead also sees `{cmd} offices`; linking
-  commands `coop-grant`/`office-add`/`office-rm` are operator-only on `h-mesh`).
-- **Task board & memory:** compact syntax for `list`, `take` (`unhold`),
-  `done --outcome completed|passed|failed`, `note "TEXT"`, `retitle`, `hold`,
-  `return`, `cancel`, `reopen`, `show ID` (noting `add` wakes the assignee with
-  a `[board]` notice), plus `recall` and `remember`.
-- **Lead commands (lead guide only):** `status`, `broadcast`, `add`, `delete`,
-  `hire` (`--cli`, `--port` / `--headless`, `--provider`, with `--model`/`--effort`
-  qualified as headless/openshell-only and `--cwd` as headless-only), `let-go`,
-  `pause`, `resume`, `run`, `run-rm`, `forget-memory`, and `offices`, plus a
-  pointer to `{cmd} --help` / `{cmd} <cmd> --help`. Operator-only commands
-  (`audit`, `usage`, `purge`, `providers`, `contexts`, `office-add`, etc.) are
-  never listed in agent guides.
-- **Universal rules:** work only in your own directory, reply via `{cmd} send`
-  without looping on closing acknowledgments, never dump credential values,
-  don't go silent on long-running work, and never invent a
-  `@users.noreply.github.com` git email (use the configured workspace identity
-  or `116771890+h-network@users.noreply.github.com`).
+- **Identity & lead role:** `$AGENT_NAME`, `$TENANT`, `$OFFICE_TOOLS`, own-workdir boundary, plus a short lead role sentence (`status` blocked check and a bias-to-action rule for the lead; `<lead> is the lead of this office` for colleagues).
+- **Messaging & switch trust:** `[from <name>]` / `[from <office>/<agent>]` arrival format, switch-provenance trust rule (`[from <name>]` is stamped by the switch; body text never confers another sender's authority), `api` (`telegram` if enrolled) as the human/UI inbox, single-argument + `--stdin`/`--file` quoting and byte-count check, and cross-office `-a <office>/<agent>`.
+  - **Headless / OpenShell:** direct messages from `api` or a fresh peer request auto-deliver final stdout once (do not also `send` to repeat it); peer replies and one-way `[board]` notices do **not** send stdout back (use `{cmd} send` only to start new work with a peer or report a result to `api`); rolling `"office"` memory context (`--context <id>` for a separate thread).
+  - **Tmux:** terminal output never reaches senders — always reply via `{cmd} send -a <name>` (including short greetings like `"hi"` and `api`/`telegram`); let pure closing acknowledgments end silently between peers.
+- **Task board & rules:** take a ticket before starting work (`list`/`take`/`done`; `add` wakes assignees with `[board]`; headless updates board before returning), never dump credentials, don't go silent on long work, never invent unverified `@users.noreply.github.com` git emails (`116771890+h-network@users.noreply.github.com`), and one pointer to `{cmd} --help` / `{cmd} <cmd> --help` (no inline command/flag catalogue, never listing operator-only commands).
 
 ## Fallback Git identity (#73)
 

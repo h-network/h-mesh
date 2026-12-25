@@ -481,6 +481,12 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   to `prefix(pod, tenant, agent=agent, resource="headless.usage")` capped at
   500 entries, matching `modules/headless/port.py` and `office usage`.
 - **Reply correlation**: `record_delivered()` runs before sending the
-  correlated `Message` reply (`correlation_id` and `in_reply_to` both set to
-  the incoming `stream_id`), so `deliver_api` validates OpenShell replies with
-  the same provenance check as tmux.
+  correlated `Message` reply, so `deliver_api` validates OpenShell replies with
+  the same provenance check as tmux. The reply sets `in_reply_to` to the incoming
+  `stream_id`, keeps the delivered envelope's `correlation_id`, and carries its
+  remaining `ttl`/`hops`. It goes through the same gate as the headless port
+  (`lib/reply_policy.should_auto_reply`): no reply to `watchdog`, to an envelope
+  delivered with `ttl <= 1` (a one-way `[board]` notice), or to an envelope that is
+  itself a reply (valid `in_reply_to`) unless it came from a direct `api` client --
+  logged as `auto_reply_suppressed` with the reason. See "Reply budget and the reply
+  gate" in `modules/headless/README.md`.

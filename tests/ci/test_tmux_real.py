@@ -524,16 +524,9 @@ class RealTmuxIntegrationTests(unittest.TestCase):
             lead_guide = generate_agents_md("architect", lead="architect")
             self.assertIn("h-mesh-agent status", lead_guide)
             self.assertNotIn("clone-to-all", lead_guide)
-            self.assertIn("h-mesh-agent peers", lead_guide)
             self.assertIn("h-mesh-agent send", lead_guide)
             self.assertIn("h-mesh-agent list", lead_guide)
-            self.assertIn("h-mesh-agent take", lead_guide)
-            self.assertIn("h-mesh-agent done --outcome completed|passed|failed", lead_guide)
-            self.assertIn("h-mesh-agent note", lead_guide)
-            self.assertIn("h-mesh-agent return", lead_guide)
-            self.assertIn("h-mesh-agent show ID", lead_guide)
-            self.assertIn("h-mesh-agent hire NAME", lead_guide)
-            self.assertIn("headless/openshell only", lead_guide)
+            self.assertIn("h-mesh-agent --help", lead_guide)
             self.assertNotIn("h-mesh-agent contexts", lead_guide)
             self.assertNotIn("h-mesh-agent providers", lead_guide)
             self.assertNotIn("`office ", lead_guide)
@@ -543,7 +536,7 @@ class RealTmuxIntegrationTests(unittest.TestCase):
                 enrolled_entrances={"telegram"},
             )
             self.assertIn("architect is the lead of this office", agent_guide)
-            self.assertIn("h-mesh-agent peers", agent_guide)
+            self.assertIn("h-mesh-agent --help", agent_guide)
             self.assertNotIn("h-mesh-agent status", agent_guide)
             self.assertNotIn("an external door", agent_guide)
             self.assertNotIn("untrusted external content", agent_guide)
@@ -551,7 +544,7 @@ class RealTmuxIntegrationTests(unittest.TestCase):
             for gone in REMOVED_GUIDE_TEXT:
                 self.assertNotIn(gone, agent_guide)
                 self.assertNotIn(gone, lead_guide)
-            self.assertIn("A message arrives in your terminal as `[from <name>] …`", agent_guide)
+            self.assertIn("`[from <name>] …`", agent_guide)
             self.assertIn("h-mesh-agent send", agent_guide)
             self.assertNotIn("python -m tools.run_tests", agent_guide)
             self.assertNotIn("Report both the collected count and the passed count", agent_guide)
@@ -587,7 +580,7 @@ class RealTmuxIntegrationTests(unittest.TestCase):
         # Explicit override via OFFICE_TOOLS env var with enrolled entrance
         with unittest.mock.patch.dict(os.environ, {"OFFICE_TOOLS": "custom-office", "OPERATOR_ENTRANCE": "telegram"}):
             guide = generate_agents_md("worker", enrolled_entrances={"telegram"})
-            self.assertIn("custom-office peers", guide)
+            self.assertIn("custom-office --help", guide)
             self.assertIn("custom-office send", guide)
             for gone in REMOVED_GUIDE_TEXT:
                 self.assertNotIn(gone, guide)
@@ -596,7 +589,7 @@ class RealTmuxIntegrationTests(unittest.TestCase):
 
         # Explicit override via argument
         guide_arg = generate_agents_md("worker", office_cmd="arg-office", operator_entrance="web", enrolled_entrances={"web"})
-        self.assertIn("arg-office peers", guide_arg)
+        self.assertIn("arg-office --help", guide_arg)
         self.assertIn("arg-office send", guide_arg)
         for gone in REMOVED_GUIDE_TEXT:
             self.assertNotIn(gone, guide_arg)
