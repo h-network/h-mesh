@@ -19,7 +19,7 @@ The installed commands split operator and agent surfaces:
 - `h-mesh-agent COMMAND` (`modules.office.cli:agent_main`) — the role-gated **agent** CLI set as `$OFFICE_TOOLS` inside agent windows. Colleagues see and may run 17 everyday commands (`send`, `send-file`, `doc`, `peers`, `delivery`, `list`, `take`/`unhold`, `done`, `return`, `show`, `note`, `retitle`, `hold`, `cancel`, `reopen`, `recall`, `remember`). When `$AGENT_NAME` matches the office's registered Redis lead, `h-mesh-agent` additionally exposes 13 lead commands (`broadcast`, `add`, `delete`, `forget-memory`, `status`, `hire`, `let-go`, `pause`, `resume`, `switch-port`, `run`, `run-rm`, `offices` — 30 total). Any non-lead invoking a lead-only command, or any agent invoking an operator-only command (including the 14 `h-mesh` service routes), fails closed with exit `2` (the legacy combined office console script is retired).
 - `h-mesh-clone-to-all` — standalone `clone-to-all` compatibility entry point.
 
-`send` accepts `-a <office>/<agent> "..."` as shorthand for `--office <office> -a <agent>` (validating both segments and rejecting `--office`/`--reply-to`/`--context` combinations). Common flag mistakes (`send --body`, `add --body`, `show` without an id) print actionable `hint:` lines on stderr alongside the exit `2` usage error.
+`send` accepts `-a <office>/<agent> "..."` as shorthand for `--office <office> -a <agent>` (validating both segments and rejecting `--office`/`--reply-to`/`--context`/`--ttl` combinations), and optional `--ttl N` (`1..999`; `ttl=2` delivers once with `ttl=1` so headless/openshell ports treat it as one-way). When `--ttl` is omitted, sends to direct non-interoffice `api` clients keep a fresh `DEFAULT_TTL` (never clipped by `H_MESH_TURN_TTL=1`) while still inheriting a valid 32-hex `H_MESH_TURN_CORRELATION_ID`; sends to colleagues or broadcasts inherit valid `H_MESH_TURN_TTL` (`1..999`), `H_MESH_TURN_HOPS` (`0..999`), and `H_MESH_TURN_CORRELATION_ID` from the headless turn environment so runaway colleague cycles hit `ttl=0` at the switch. Common flag mistakes (`send --body`, `add --body`, `show` without an id) print actionable `hint:` lines on stderr alongside the exit `2` usage error.
 
 Local model providers are managed at runtime, with no restart:
 `provider-add NAME --url URL --model MODEL [--small-model M]
@@ -105,7 +105,12 @@ active task for TUI colleagues. `-i` keeps `api` and `office` interfaces (and
 run windows) listed separately.
 
 `office broadcast` sends to TUI (`tmux`) peers by default; pass
-`--include-headless` to include `headless` colleagues as well.
+`--include-headless` to include `headless` colleagues as well, and optional
+`--ttl N` (`1..999`; defaults to `H_MESH_TURN_TTL` when set). `[board]`
+assignment (`add`) and completion (`done`) notices explicitly send with
+`ttl=2, hops=0` (never inheriting `H_MESH_TURN_TTL`) so the switch delivers
+them with `ttl=1` (suppressing headless/openshell auto-reply while still
+allowing a worker woken by `[board] add` to send `[board] done`).
 
 `office run NAME [--cwd PATH] [-- COMMAND ...]` opens a shell or raw command
 in the existing office tmux session, separately from `hire`. Omitting the

@@ -48,7 +48,8 @@ from core.keys import (
 from core.logging import log_record, record_task_event
 from core.receipts import trace as trace_delivery
 from core.registry import (
-    COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, TUI_PORT_TYPES, is_member, members, port_type,
+    COLLEAGUE_PORT_TYPES, CONTEXT_MEMORY_PORT_TYPES, TUI_PORT_TYPES, is_interoffice, is_member,
+    members, port_type,
 )
 from lib.attachment_schema import ATTACHMENT_MAX_BYTES, MIME_TYPE_REGEX
 from lib.board_interaction import (
@@ -182,9 +183,78 @@ def _validate_context_id(value: str, *, flag: str = "--context") -> str:
     return value
 
 
+def _parse_ttl_arg(raw: str) -> int:
+    """Validate an explicit CLI ``--ttl`` value: strict ASCII integer in 1..999."""
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit():
+        raise argparse.ArgumentTypeError(f"--ttl must be an integer from 1 through 999 (got {raw!r})")
+    value = int(raw)
+    if not 1 <= value <= 999:
+        raise argparse.ArgumentTypeError(f"--ttl must be an integer from 1 through 999 (got {value})")
+    return value
+
+
+def _turn_env_values() -> tuple[int | None, int | None, str | None]:
+    """Read valid ``H_MESH_TURN_TTL`` (1..999), ``H_MESH_TURN_HOPS`` (0..999),
+    and 32-hex ``H_MESH_TURN_CORRELATION_ID`` from env; ignore malformed values."""
+    ttl: int | None = None
+    raw_ttl = os.environ.get("H_MESH_TURN_TTL")
+    if isinstance(raw_ttl, str) and raw_ttl.isascii() and raw_ttl.isdigit():
+        val = int(raw_ttl)
+        if 1 <= val <= 999:
+            ttl = val
+
+    hops: int | None = None
+    raw_hops = os.environ.get("H_MESH_TURN_HOPS")
+    if isinstance(raw_hops, str) and raw_hops.isascii() and raw_hops.isdigit():
+        val = int(raw_hops)
+        if 0 <= val <= 999:
+            hops = val
+
+    corr: str | None = None
+    raw_corr = os.environ.get("H_MESH_TURN_CORRELATION_ID")
+    if isinstance(raw_corr, str) and is_valid_reply_id(raw_corr):
+        corr = raw_corr
+
+    return ttl, hops, corr
+
+
+def _is_direct_api_client(r, *, pod: str, tenant: str, destination: str) -> bool:
+    if destination == "all":
+        return False
+    try:
+        return (
+            port_type(r, pod=pod, tenant=tenant, agent=destination) == "api"
+            and not is_interoffice(r, pod=pod, tenant=tenant, agent=destination)
+        )
+    except Exception:
+        return False
+
+
+def _resolve_send_routing(
+    r, *, pod: str, tenant: str, destination: str, explicit_ttl: int | None = None,
+) -> tuple[int | None, int | None, str | None]:
+    """Resolve ``(ttl, hops, correlation_id)`` for ``send`` / ``broadcast``.
+
+    - Explicit ``--ttl N`` wins directly (with fresh ``hops``).
+    - Otherwise, direct non-interoffice ``api`` destinations keep a fresh
+      ``DEFAULT_TTL`` (never clipping a colleague's report back to the human
+      even when ``H_MESH_TURN_TTL=1``), while still inheriting a valid
+      ``H_MESH_TURN_CORRELATION_ID``.
+    - Colleagues, inter-office destinations, and broadcasts inherit valid
+      ``H_MESH_TURN_TTL`` / ``H_MESH_TURN_HOPS`` / ``H_MESH_TURN_CORRELATION_ID``.
+    """
+    env_ttl, env_hops, env_corr = _turn_env_values()
+    if explicit_ttl is not None:
+        return explicit_ttl, None, env_corr
+    if _is_direct_api_client(r, pod=pod, tenant=tenant, destination=destination):
+        return None, None, env_corr
+    return env_ttl, env_hops, env_corr
+
+
 def _message(
     r, *, pod: str, tenant: str, source: str, destination: str, text: str,
     in_reply_to: str | None = None, context: str | None = None,
+    correlation_id: str | None = None, ttl: int | None = None, hops: int | None = None,
 ) -> str:
     payload = {"text": text}
     if context is not None:
@@ -203,8 +273,11 @@ def _message(
         destination=destination,
         payload=payload,
         kind="Message",
+        correlation_id=correlation_id,
         module="office",
         in_reply_to=in_reply_to,
+        ttl=ttl,
+        hops=hops,
     )
 
 
@@ -325,6 +398,17 @@ def _send_command(argv: list[str]) -> None:
         ),
     )
     parser.add_argument(
+        "--ttl",
+        type=_parse_ttl_arg,
+        metavar="N",
+        default=None,
+        help=(
+            "explicit wire hop budget (1-999); ttl=2 delivers once with ttl=1 so "
+            "headless/openshell recipients treat it as a one-way notice. When omitted, "
+            "colleague sends inherit H_MESH_TURN_TTL while direct api sends use the default TTL."
+        ),
+    )
+    parser.add_argument(
         "text",
         nargs="?",
         help="one quoted message argument; use -- before text that begins with a dash",
@@ -337,8 +421,8 @@ def _send_command(argv: list[str]) -> None:
     if args.office is not None:
         if "/" in args.agent:
             raise OfficeError("cannot combine --office with -a <office>/<agent>; use one form")
-        if args.reply_to is not None or args.context is not None:
-            raise OfficeError("--office cannot be combined with --reply-to or --context")
+        if args.reply_to is not None or args.context is not None or args.ttl is not None:
+            raise OfficeError("--office cannot be combined with --reply-to, --context, or --ttl")
         _send_to_office(args.office, args.agent, text)
         return
     if "/" in args.agent:
@@ -352,8 +436,10 @@ def _send_command(argv: list[str]) -> None:
             raise OfficeError(
                 f"invalid remote target {args.agent!r}: both office and agent must be valid segment names"
             ) from None
-        if args.reply_to is not None or args.context is not None:
-            raise OfficeError("cross-office send (-a <office>/<agent>) cannot be combined with --reply-to or --context")
+        if args.reply_to is not None or args.context is not None or args.ttl is not None:
+            raise OfficeError(
+                "cross-office send (-a <office>/<agent>) cannot be combined with --reply-to, --context, or --ttl"
+            )
         _send_to_office(office_name, remote_agent, text)
         return
 
@@ -367,9 +453,13 @@ def _send_command(argv: list[str]) -> None:
     r, pod, tenant, source = _context()
     if not is_member(r, pod=pod, tenant=tenant, agent=args.agent):
         raise OfficeError(f"unknown destination agent {args.agent!r}")
+    ttl, hops, corr_id = _resolve_send_routing(
+        r, pod=pod, tenant=tenant, destination=args.agent, explicit_ttl=args.ttl,
+    )
     stream_id = _message(
         r, pod=pod, tenant=tenant, source=source, destination=args.agent, text=text,
         in_reply_to=args.reply_to, context=args.context,
+        correlation_id=corr_id, ttl=ttl, hops=hops,
     )
     print(f"sent to {args.agent}: {len(text.encode('utf-8'))} bytes ({stream_id})")
 
@@ -596,6 +686,13 @@ def _broadcast_command(argv: list[str]) -> None:
         help="also send to headless colleague agents (default: TUI/tmux peers only)",
     )
     parser.add_argument(
+        "--ttl",
+        type=_parse_ttl_arg,
+        metavar="N",
+        default=None,
+        help="explicit wire hop budget (1-999); defaults to H_MESH_TURN_TTL when set, else default TTL",
+    )
+    parser.add_argument(
         "text",
         nargs="?",
         help="one quoted message argument; use -- before text that begins with a dash",
@@ -610,8 +707,16 @@ def _broadcast_command(argv: list[str]) -> None:
         for agent in members(r, pod=pod, tenant=tenant)
         if agent != source and port_type(r, pod=pod, tenant=tenant, agent=agent) in allowed_types
     )
+    ttl, hops, corr_id = _resolve_send_routing(
+        r, pod=pod, tenant=tenant, destination="all", explicit_ttl=args.ttl,
+    )
     for destination in recipients:
-        print(_message(r, pod=pod, tenant=tenant, source=source, destination=destination, text=text))
+        print(
+            _message(
+                r, pod=pod, tenant=tenant, source=source, destination=destination, text=text,
+                correlation_id=corr_id, ttl=ttl, hops=hops,
+            )
+        )
 
 
 def _peers_command(argv: list[str]) -> None:
@@ -1582,10 +1687,18 @@ def _one_line(value: str, limit: int = 100) -> str:
 
 
 def _send_board_notice(r, *, pod: str, tenant: str, source: str, destination: str, text: str) -> bool:
-    """Send one notice; the board change it reports is already committed, so a
-    failure here is reported on stderr and never fails the command."""
+    """Send one one-way notice (`ttl=2, hops=0`, never inheriting `H_MESH_TURN_TTL`).
+
+    The switch's `advance_hop` decrements `2 -> 1`, delivering the notice with
+    `ttl=1` so headless/openshell ports suppress auto-reply (`ttl_exhausted`)
+    while a worker woken by `[board] add` (`H_MESH_TURN_TTL=1`) can still emit
+    its `[board] done` notice. The board change it reports is already committed,
+    so a failure here is reported on stderr and never fails the command."""
     try:
-        _message(r, pod=pod, tenant=tenant, source=source, destination=destination, text=text)
+        _message(
+            r, pod=pod, tenant=tenant, source=source, destination=destination, text=text,
+            ttl=2, hops=0,
+        )
         return True
     except Exception as exc:
         print(

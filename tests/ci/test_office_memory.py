@@ -368,13 +368,18 @@ class OfficeMemoryUnitTests(unittest.TestCase):
     def test_guide_and_dispatcher_include_memory_commands(self):
         guide = generate_agents_md("bob", "t", lead="pm", office_cmd="custom-office")
         lead_guide = generate_agents_md("pm", "t", lead="pm", office_cmd="custom-office")
+        colleague_help = office_cli._agent_parser(is_lead=False).format_help()
+        lead_help = office_cli._agent_parser(is_lead=True).format_help()
         for subcmd in ("recall", "remember"):
-            self.assertIn(f"custom-office {subcmd}", guide)
-            self.assertIn(f"custom-office {subcmd}", lead_guide)
-        self.assertIn("custom-office forget-memory", lead_guide)
-        self.assertNotIn("custom-office forget-memory", guide)
+            self.assertIn(subcmd, colleague_help)
+            self.assertIn(subcmd, lead_help)
+        self.assertIn("forget-memory", lead_help)
+        self.assertNotIn("forget-memory", colleague_help)
+        self.assertNotIn("forget-memory", guide)
         self.assertNotIn("memory-stats", guide)
         self.assertNotIn("memory-stats", lead_guide)
+        self.assertIn("custom-office --help", guide)
+        self.assertIn("custom-office --help", lead_guide)
         self.assertNotIn("h-mesh-agent", guide)
         self.assertNotIn("h-mesh-office", guide)
 
