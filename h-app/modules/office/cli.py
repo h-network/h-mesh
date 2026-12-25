@@ -198,14 +198,14 @@ def _turn_env_values() -> tuple[int | None, int | None, str | None]:
     and 32-hex ``H_MESH_TURN_CORRELATION_ID`` from env; ignore malformed values."""
     ttl: int | None = None
     raw_ttl = os.environ.get("H_MESH_TURN_TTL")
-    if isinstance(raw_ttl, str) and raw_ttl.isascii() and raw_ttl.isdigit():
+    if isinstance(raw_ttl, str) and 1 <= len(raw_ttl) <= 3 and raw_ttl.isascii() and raw_ttl.isdigit():
         val = int(raw_ttl)
         if 1 <= val <= 999:
             ttl = val
 
     hops: int | None = None
     raw_hops = os.environ.get("H_MESH_TURN_HOPS")
-    if isinstance(raw_hops, str) and raw_hops.isascii() and raw_hops.isdigit():
+    if isinstance(raw_hops, str) and 1 <= len(raw_hops) <= 3 and raw_hops.isascii() and raw_hops.isdigit():
         val = int(raw_hops)
         if 0 <= val <= 999:
             hops = val

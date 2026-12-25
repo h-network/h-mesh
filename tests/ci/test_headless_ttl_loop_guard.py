@@ -3,8 +3,10 @@
 Only fields the v4 envelope already has are used: the switch-stamped `ttl`/`hops`, `correlation_id` and the
 body's `in_reply_to`. Real Redis in a throwaway tenant (REDIS_URL); the model run itself is stubbed."""
 
+import base64
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +24,7 @@ from core.envelope import EnvelopeError, build, encode, parse
 from core.keys import interoffice_participants_key, prefix
 from core.service import Switch
 from lib.reply_policy import reply_fields, should_auto_reply
+from modules.office import cli as office_cli
 from modules.headless import port as headless_port
 from modules.openshell import port as openshell_port
 
@@ -43,6 +46,20 @@ class EnvelopeCounterTests(unittest.TestCase):
         for kwargs in ({"ttl": 1000}, {"ttl": -1}, {"ttl": True}, {"ttl": "3"}, {"hops": 1000}, {"hops": 1.5}, {"hops": False}):
             with self.assertRaises(EnvelopeError, msg=kwargs):
                 build("Message", "a", "b", {}, **kwargs)
+
+
+class TurnEnvReadTests(unittest.TestCase):
+    def read(self, **env):
+        with patch.dict(os.environ, {f"H_MESH_TURN_{k}": v for k, v in env.items()}):
+            return office_cli._turn_env_values()
+
+    def test_valid_values_are_read_and_malformed_ones_are_ignored(self):
+        self.assertEqual(self.read(TTL="9", HOPS="0", CORRELATION_ID=A_FLOW), (9, 0, A_FLOW))
+        self.assertEqual(self.read(TTL="0", HOPS="1000", CORRELATION_ID="nope"), (None, None, None))
+        self.assertEqual(self.read(TTL="", HOPS="-1"), (None, None, None))
+
+    def test_an_absurdly_long_digit_string_is_ignored_not_an_int_conversion_error(self):
+        self.assertEqual(self.read(TTL="9" * 5000, HOPS="9" * 5000), (None, None, None))
 
 
 class GateUnitTests(unittest.TestCase):
@@ -120,8 +137,8 @@ class OfficeCase(unittest.TestCase):
 
 
 class HeadlessCase(OfficeCase):
-    def turn(self, agent, envelope, response):
-        """Run the real `_deliver_message` for `agent` with the model replaced; return (build_env turn args, log)."""
+    def turn(self, agent, envelope, response, deliver=None, cwd="/tmp"):
+        """Run the real `_deliver_message` (or `deliver`) for `agent` with the model replaced; return what it saw."""
         result = SimpleNamespace(ok=True, status="completed", response=response, returncode=0, run_id="run-1", error=None)
         memory = MagicMock()
         memory.commit_exchange.return_value = False
@@ -136,14 +153,14 @@ class HeadlessCase(OfficeCase):
                 patch.object(headless_port, "_prepare_run_config", return_value=("claude", None, None, ["h-agent"])), \
                 patch.object(headless_port, "_abort_if_pre_cancelled"), \
                 patch.object(headless_port, "_build_env", side_effect=build_env), \
-                patch.object(headless_port, "_agent_cwd", return_value=("/tmp", False)), \
+                patch.object(headless_port, "_agent_cwd", return_value=(cwd, False)), \
                 patch.object(headless_port, "_seed_guide"), \
                 patch.object(headless_port, "_set_presence"), \
                 patch.object(headless_port, "_RunEvents"), \
                 patch.object(headless_port, "_run_h_agent", return_value=result) as run, \
                 patch.object(headless_port, "_record_usage"), \
                 patch.object(headless_port, "log_record") as log:
-            headless_port._deliver_message(self.r, self.pod, self.tenant, agent, envelope)
+            (deliver or headless_port._deliver_message)(self.r, self.pod, self.tenant, agent, envelope)
         seen["ran"] = run.call_count
         seen["suppressed"] = [c.kwargs.get("reason") for c in log.call_args_list if c.args[1] == "auto_reply_suppressed"]
         return seen
@@ -261,6 +278,52 @@ class HeadlessTraceTests(HeadlessCase):
             env = headless_port._build_env(self.r, self.pod, self.tenant, "coder", None, None, turn={"ttl": 0, "hops": 0})
             self.assertEqual((env["H_MESH_TURN_TTL"], env["H_MESH_TURN_HOPS"]), ("0", "0"))
             self.assertNotIn("H_MESH_TURN_CORRELATION_ID", env)
+
+
+class HeadlessAttachmentTests(HeadlessCase):
+    """An Attachment notice runs the same kind of turn, so it must obey the same gate and export the same budget."""
+
+    def attach(self, source, ttl=None, **kwargs):
+        payload = {"filename": "note.txt", "mime_type": "text/plain", "content_base64": base64.b64encode(b"hi").decode("ascii")}
+        send(
+            self.r, pod=self.pod, tenant=self.tenant, source=source, destination="coder", kind="Attachment",
+            payload=payload, **({"ttl": ttl} if ttl else {}), **kwargs,
+        )
+        self.pump()
+        return self.take("coder")
+
+    def deliver(self, envelope, response="Saw the file."):
+        with tempfile.TemporaryDirectory() as cwd:
+            return self.turn("coder", envelope, response, deliver=lambda *a: headless_port._deliver_attachment(*a), cwd=cwd)
+
+    def test_the_turn_gets_the_delivered_envelope_and_its_answer_continues_the_flow(self):
+        envelope = self.attach("telegram")
+        seen = self.deliver(envelope)
+        self.assertIs(seen["turn"], envelope)
+        self.assertEqual(seen["suppressed"], [])
+        self.pump()
+        answer = self.take("telegram")
+        self.assertEqual((answer["in_reply_to"], answer["correlation_id"]), (envelope["stream_id"], envelope["correlation_id"]))
+        self.assertEqual((answer["ttl"], answer["hops"]), (envelope["ttl"] - 1, envelope["hops"] + 1))
+        env = headless_port._turn_env(seen["turn"])
+        self.assertEqual(
+            env, {"H_MESH_TURN_TTL": str(envelope["ttl"]), "H_MESH_TURN_HOPS": "1", "H_MESH_TURN_CORRELATION_ID": envelope["correlation_id"]},
+        )
+
+    def test_an_attachment_with_an_exhausted_ttl_is_read_but_not_answered(self):
+        envelope = self.attach("architect", ttl=2)
+        self.assertEqual(envelope["ttl"], 1)
+        seen = self.deliver(envelope)
+        self.assertEqual((seen["ran"], seen["suppressed"]), (1, ["ttl_exhausted"]))
+        self.assertEqual(self.egress("coder"), [])
+
+    def test_an_attachment_that_is_itself_a_reply_is_not_answered_by_a_colleague_but_is_by_a_client(self):
+        envelope = self.attach("architect", in_reply_to=A_STREAM)
+        self.assertEqual(self.deliver(envelope)["suppressed"], ["reply_to_reply"])
+        self.assertEqual(self.egress("coder"), [])
+        envelope = self.attach("telegram", in_reply_to=A_STREAM)
+        self.assertEqual(self.deliver(envelope)["suppressed"], [])
+        self.assertEqual(len(self.egress("coder")), 1)
 
 
 class SwitchTtlTests(OfficeCase):

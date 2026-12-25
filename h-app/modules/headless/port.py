@@ -1041,7 +1041,7 @@ def _deliver_attachment(r, pod: str, tenant: str, agent: str, envelope: dict) ->
         r, pod, tenant, agent,
         source=source, stream_id=stream_id, correlation_id=correlation_id,
         prompt=notice, cli=cli, profile=profile, provider=provider, command=command,
-        context=context, raw_text=notice, cwd_info=(cwd, custom_cwd),
+        context=context, raw_text=notice, cwd_info=(cwd, custom_cwd), envelope=envelope,
     )
 
 

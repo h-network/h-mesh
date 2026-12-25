@@ -1326,6 +1326,7 @@ class HeadlessPortTests(unittest.TestCase):
             "caption": "binary report",
         }
         stream_id = self.queue(kind="Attachment", payload=payload)
+        flow = parse(self.redis.lindex(prefix(POD, self.tenant, "bob", "ingress"), 0))["correlation_id"]
 
         with patch("modules.headless.port.ensure_workdir_ownership") as own_mock, \
                 patch("modules.headless.port.log_record") as log_mock:
@@ -1352,7 +1353,8 @@ class HeadlessPortTests(unittest.TestCase):
         reply = self.reply()
         self.assertIsNotNone(reply)
         self.assertEqual(reply["payload"], {"text": "reply-1"})
-        self.assertEqual((reply["correlation_id"], reply["in_reply_to"]), (stream_id, stream_id))
+        # The reply continues the delivered flow's correlation_id; in_reply_to names the delivery.
+        self.assertEqual((reply["correlation_id"], reply["in_reply_to"]), (flow, stream_id))
         self.assertEqual((reply["l2"]["source"], reply["l2"]["destination"]), ("bob", "alice"))
         self.assertTrue(
             was_delivered(self.redis, pod=POD, tenant=self.tenant, agent="bob", stream_id=stream_id, source="alice")
