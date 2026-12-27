@@ -32,7 +32,7 @@ from modules.tmux import context_monitor as cm
 from modules.tmux.ops import list_windows
 from services.memory_indexer import default_run_dir
 
-OFFICE_CONTEXT = "office"
+OFFICE_CONTEXT = cm.OFFICE_CONTEXT
 SWAP_SOURCE = "port-swap"
 WINDOW_POLL_SECONDS = 0.25
 
@@ -102,7 +102,7 @@ def flush_tmux_hot_tail(
         else:
             client = memory_client or MemoryClient.from_run_dir(default_run_dir(tenant))
             ok, detail = cm._index_exchanges(
-                client, agent=agent, session_id=session_id, cli=cli, exchanges=exchanges,
+                client, agent=agent, session_id=session_id, cli=cli, exchanges=exchanges, context=OFFICE_CONTEXT,
             )
             result["indexed"] = ok
             if not ok:
@@ -116,6 +116,8 @@ def flush_tmux_hot_tail(
                 committed = memory.commit_exchange(
                     OFFICE_CONTEXT, user, assistant, stream_id=_seed_id(session_id, exchange["source_id"]),
                     ttl_seconds=TTL_SECONDS_MAX, hot_keep_count=HOT_KEEP_COUNT,
+                    # the id the archive indexed this exchange under, so the way back never indexes it twice
+                    source_id=exchange["source_id"],
                 )
             except Exception as exc:
                 _warn(agent, f"port swap: seeding the office context failed: {type(exc).__name__}")
@@ -129,7 +131,9 @@ def flush_tmux_hot_tail(
 def flush_headless_hot_tail(r, pod: str, tenant: str, agent: str) -> dict:
     """headless -> tmux: queue every complete hot exchange of every live context for private-memory indexing.
 
-    Idempotent (the index ``source_id`` is derived from the exchange). Returns ``{"queued"}``; never raises.
+    Idempotent. A hot exchange is indexed under the ``source_id`` stored on its turns (a pane archive's, or the
+    ``s<stream_id>`` a port indexed it under), so one already in the index is a no-op; only a turn written before
+    that was stored falls back to an id derived from its text. Returns ``{"queued"}``; never raises.
     """
     result = {"queued": 0}
     try:
@@ -137,21 +141,26 @@ def flush_headless_hot_tail(r, pod: str, tenant: str, agent: str) -> dict:
         memory = ChatMemory(r, pod, tenant, agent, ttl_seconds_max=TTL_SECONDS_MAX)
         for context in memory.list_chat_ids():
             pending = None
+            pending_id = None
             for turn in memory.read_turns(context):
                 content = turn.get("content")
+                turn_id = turn.get("source_id")
+                turn_id = turn_id if isinstance(turn_id, str) and turn_id else None
                 if not isinstance(content, str):
-                    pending = None
+                    pending = pending_id = None
                 elif turn.get("role") == "user":
-                    pending = content
+                    pending, pending_id = content, turn_id
                 elif turn.get("role") == "assistant" and pending is not None:
+                    # both halves carry the id of their exchange; disagreeing (or absent) ids are a legacy turn
+                    source_id = turn_id if turn_id == pending_id else None
                     if enqueue_exchange_memory(
                         r, pod, tenant, agent, context=context, stream_id=_seed_id(context, pending, content),
-                        user_text=pending, assistant_text=content, cli=cli, source=SWAP_SOURCE,
+                        source_id=source_id, user_text=pending, assistant_text=content, cli=cli, source=SWAP_SOURCE,
                     ):
                         result["queued"] += 1
-                    pending = None
+                    pending = pending_id = None
                 else:
-                    pending = None
+                    pending = pending_id = None
     except Exception as exc:
         _warn(agent, f"port swap: headless hot-tail flush failed: {type(exc).__name__}")
     return result

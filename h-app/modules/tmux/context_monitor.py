@@ -54,6 +54,7 @@ from services.memory_indexer import default_run_dir
 SUPPORTED_CLIS = frozenset(("claude", "codex", "agy", "grok"))
 
 CONTEXT_RESOURCE = "context"
+OFFICE_CONTEXT = "office"  # the rolling conversation a headless/openshell port keeps (and recalls from)
 FRESH_SESSION_RESOURCE = "tmux.fresh-session"
 ROLLED_SESSION_RESOURCE = "tmux.rolled-session"
 
@@ -1320,7 +1321,11 @@ def _index_exchanges(
     pod: str | None = None,
     tenant: str | None = None,
     expected_incarnation: Any = _UNSET,
+    context: str | None = OFFICE_CONTEXT,
 ) -> tuple[bool, str]:
+    """Index `exchanges` into the agent's private memory, tagged with `context` (the ``office`` context by
+    default: that is the context a headless/openshell port recalls from, so an archive made under tmux is
+    visible after a swap)."""
     for exchange in exchanges:
         if stop_event is not None and stop_event.is_set():
             return False, "stopping"
@@ -1345,6 +1350,8 @@ def _index_exchanges(
             "source": "tmux-rollover",
             "cli": cli,
         }
+        if context:
+            job["context"] = context
         if expected_incarnation is not _UNSET:
             job["expected_incarnation"] = expected_incarnation
         # Guard against wire-size overrun if JSON escaping inflates a single exchange.

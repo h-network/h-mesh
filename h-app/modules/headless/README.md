@@ -71,8 +71,11 @@ reads `ChatMemory.read_turns`, sends them as strict
 user/assistant pairs with `--input-format json` (no `ts`, `completed_at` in UTC,
 orphan turns dropped), and after a run that exits 0 with `status: completed`
 and a string `response` commits the raw `(text, response)` with
-`ChatMemory.commit_exchange(..., stream_id=...)`, so a replay of the same
-`stream_id` writes nothing. A failed or cancelled run commits nothing and
+`ChatMemory.commit_exchange(..., stream_id=..., source_id=...)`, so a replay of
+the same `stream_id` writes nothing. `source_id` is the long-term-memory index id of the exchange
+(`s<stream_id>`, as `enqueue_exchange_memory` indexes it); it is stored on both turns so a later swap to tmux
+indexes the exchange under the id it already has (a duplicate, not a second record), and it is never sent to
+`h-agent` (history carries `role`/`content`/`completed_at` only). A failed or cancelled run commits nothing and
 dead-letters the envelope. `--session` is never used. `ListContexts` replies
 with the agent's live contexts.
 

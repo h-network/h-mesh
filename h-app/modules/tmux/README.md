@@ -315,6 +315,12 @@ provider `/compact` or modifying Claude's `statusLine` / CLI config:
     and either no open `doing` ticket (clean post-`done` boundary) or idle for
     `>= TMUX_ROLLOVER_SOFT_IDLE_SECONDS` (default `120`).
   - **Hard watermark (`cap`):** eligible as soon as `idle` and ingress empty.
+- **Archive context:** every exchange the monitor (and a tmux -> headless swap) archives is indexed with
+  `context="office"` (`context_monitor.OFFICE_CONTEXT`), the rolling context a headless/openshell port recalls
+  from, so what a pane archived is recallable after a swap. Recall stays strict (`hit.context == context`), so
+  another context still finds nothing. *Upgrade note:* exchanges a tmux session archived before this change were
+  indexed without a context and stay invisible to context-filtered recall; the index dedups per `source_id`, so a
+  re-flush cannot retag them (`forget` the agent's memory to re-archive). Newly archived sessions are unaffected.
 - **Safe rollover sequence:** deduplicates by `session_id`
   (`tmux.rolled-session`, 24 h TTL), resolves one unambiguous `#{pane_id}` and
   positive `#{pane_pid}` for the agent (aborting if missing or ambiguous),

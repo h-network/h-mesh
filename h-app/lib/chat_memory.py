@@ -255,6 +255,7 @@ class ChatMemory:
         stream_id: str,
         ttl_seconds: int,
         hot_keep_count: int | None = None,
+        source_id: str | None = None,
     ) -> bool:
         """Atomically commit one user+assistant exchange, once per stream_id.
 
@@ -264,13 +265,17 @@ class ChatMemory:
         (user at ts_ns, assistant at ts_ns + 1, so oldest-first is strictly
         user then assistant), their index entries, all TTLs and index
         pruning (as in write_turn) land together or not at all. The dedup
-        marker lives for `ttl_seconds`. Texts are stored verbatim.
+        marker lives for `ttl_seconds`. Texts are stored verbatim. `source_id` (optional) is the long-term
+        memory index id of this exchange; it is stored on both turns so a later swap indexes the exchange
+        under the id it already has (never forwarded to `h-agent`: history carries role/content only).
 
         Raises ValueError for `ttl_seconds < 1`, or an empty or dotted
-        `chat_id` / `stream_id`.
+        `chat_id` / `stream_id` / `source_id` (when given).
         """
         _check_segment_id("chat_id", chat_id)
         _check_segment_id("stream_id", stream_id)
+        if source_id is not None:
+            _check_segment_id("source_id", source_id)
         for name, value in (("ttl_seconds", ttl_seconds), ("hot_keep_count", hot_keep_count)):
             if value is None and name == "hot_keep_count":
                 continue
@@ -282,10 +287,10 @@ class ChatMemory:
         user_score, assistant_score = self._next_scores(ts_ns, 2)
 
         def payload(role: str, content: str) -> str:
-            return json.dumps(
-                {"role": role, "content": content, "ts": ts_seconds},
-                separators=(",", ":"),
-            )
+            turn = {"role": role, "content": content, "ts": ts_seconds}
+            if source_id is not None:
+                turn["source_id"] = source_id
+            return json.dumps(turn, separators=(",", ":"))
 
         result = self._client.eval(
             _COMMIT_EXCHANGE,

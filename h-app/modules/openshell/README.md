@@ -480,6 +480,8 @@ with no terminal event is a failed run), partial drafts are never promoted, and
   payload with ISO-8601 UTC `ts` is prepended (newest first, `LPUSH` + `LTRIM`)
   to `prefix(pod, tenant, agent=agent, resource="headless.usage")` capped at
   500 entries, matching `modules/headless/port.py` and `office usage`.
+- **Memory source id**: the exchange committed to `ChatMemory` carries the same `source_id`
+  (`s<stream_id>`) it is indexed under, so a later swap to tmux never indexes it a second time.
 - **Reply correlation**: `record_delivered()` runs before sending the
   correlated `Message` reply, so `deliver_api` validates OpenShell replies with
   the same provenance check as tmux. The reply sets `in_reply_to` to the incoming

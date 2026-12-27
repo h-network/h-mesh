@@ -124,25 +124,37 @@ def source_id_for(stream_id: object) -> str:
     return validate_segment(f"s{stream_id}")
 
 
+def exchange_source_id(stream_id: object) -> str | None:
+    """:func:`source_id_for` for a turn's `stream_id`, or None when it is not an envelope id (never raises)."""
+    try:
+        return source_id_for(stream_id)
+    except ValueError:
+        return None
+
+
 def enqueue_exchange_memory(
     r, pod: str, tenant: str, agent: str, *, context: str | None, stream_id: str | None,
     user_text: str, assistant_text: str, cli: str | None, source: str, ts: str | None = None,
-    enabled_env: Mapping[str, str] | None = None,
+    enabled_env: Mapping[str, str] | None = None, source_id: str | None = None,
 ) -> bool:
     """Queue one committed exchange of `(agent, context)` for indexing; True only if it was queued.
 
     Skipped (False, silently) when memory is switched off, the turn has no `context`, or the server
     has no Vector Sets. Never raises: a Redis or validation problem is logged and the delivery goes on.
-    The index job's ``source_id`` is ``s<stream_id>`` (:func:`source_id_for`), so a redelivery is a no-op
-    in the index. Any failure after the commit (Redis, validation, anything else) is logged and swallowed:
+    The index job's ``source_id`` is `source_id` when given (an exchange that already has one, e.g. a hot
+    turn carried across a port swap, is indexed under it and so is never indexed twice), else
+    ``s<stream_id>`` (:func:`source_id_for`), so a redelivery is a no-op in the index. Any failure after the commit (Redis, validation, anything else) is logged and swallowed:
     it must never stop the reply.
     """
     if context is None or not memory_enabled(enabled_env):
         return False
     try:
-        if not isinstance(stream_id, str):
+        if source_id is None:
+            if not isinstance(stream_id, str):
+                return False
+            source_id = source_id_for(stream_id)
+        elif not isinstance(source_id, str):
             return False
-        source_id = source_id_for(stream_id)
         agent_scope(agent)
         if not supports_vector_sets(r):
             return False
@@ -171,8 +183,20 @@ def enqueue_exchange_memory(
         return False
 
 
+def _hot_source_ids(hot_turns: list[dict]) -> set[str]:
+    """The index ``source_id`` carried by the hot turns (an exact id, immune to formatting or truncation)."""
+    return {
+        turn["source_id"] for turn in hot_turns
+        if isinstance(turn, dict) and isinstance(turn.get("source_id"), str) and turn["source_id"]
+    }
+
+
 def _hot_exchange_texts(hot_turns: list[dict]) -> set[str]:
-    """The indexed text (``user\\nassistant``, as the index cleans it) of every complete hot exchange."""
+    """The indexed text of every complete hot exchange, in both shapes the index may hold it in.
+
+    ``user\\nassistant`` (what the ports index) and the role-labelled ``User: ...\\nAssistant: ...``
+    (what a tmux archive indexes), each as the index cleans it, so a hot exchange is never recalled
+    whichever side archived it -- including hot turns without a stored ``source_id``."""
     seen: set[str] = set()
     pending: str | None = None
     for turn in hot_turns:
@@ -183,6 +207,7 @@ def _hot_exchange_texts(hot_turns: list[dict]) -> set[str]:
             pending = turn["content"]
         elif turn.get("role") == "assistant" and pending is not None:
             seen.add(_indexed_text(pending, turn["content"]))
+            seen.add(clean_text(f"User: {pending}\nAssistant: {turn['content']}"[:MAX_TEXT_CHARS]))
             pending = None
         else:
             pending = None
@@ -198,7 +223,8 @@ def recall_for_turn(
     Skipped when memory or ``H_MESH_PORT_MEMORY_RECALL`` is ``0``, when `context` is None or `prompt` is
     empty. Asks the indexer (short connect and read timeouts) for `limit` exchanges of exactly this
     `(agent, context)`; whatever it cannot answer, or answers slowly, is simply no recall. A recalled
-    exchange already present in `hot_turns` is dropped (hot history is never duplicated). The hits come
+    exchange already present in `hot_turns` is dropped (hot history is never duplicated): matched by
+    ``source_id`` when the hot turns carry one, else by text (either indexed shape). The hits come
     back oldest first and the block is bounded to `max_bytes` of UTF-8. `tenant` locates the default socket
     (``$H_MESH_RUN_DIR`` or ``~/.h-mesh/run/<tenant>``) when `socket_path` is not given. Never raises.
     """
@@ -218,12 +244,14 @@ def recall_for_turn(
             prompt.strip()[:RECALL_QUERY_MAX_CHARS], scopes=[{"scope": "agent", "agent": scope.agent}],
             context=context, limit=limit,
         )
-        hot = _hot_exchange_texts(hot_turns if isinstance(hot_turns, list) else [])
+        hot_list = hot_turns if isinstance(hot_turns, list) else []
+        hot = _hot_exchange_texts(hot_list)
+        hot_ids = _hot_source_ids(hot_list)
         hits = [
             hit for hit in found
             if isinstance(hit, dict) and hit.get("scope") == "agent" and hit.get("agent") == agent
             and hit.get("context") == context and isinstance(hit.get("text"), str)
-            and clean_text(hit["text"]) not in hot
+            and hit.get("source_id") not in hot_ids and clean_text(hit["text"]) not in hot
         ]
         hits.sort(key=lambda hit: hit.get("seq", 0) if isinstance(hit.get("seq"), int) else 0)
         block = format_untrusted_recall(hits, max_bytes=max_bytes) if hits else ""
