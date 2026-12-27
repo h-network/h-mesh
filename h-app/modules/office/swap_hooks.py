@@ -32,7 +32,7 @@ from modules.tmux import context_monitor as cm
 from modules.tmux.ops import list_windows
 from services.memory_indexer import default_run_dir
 
-OFFICE_CONTEXT = "office"
+OFFICE_CONTEXT = cm.OFFICE_CONTEXT
 SWAP_SOURCE = "port-swap"
 WINDOW_POLL_SECONDS = 0.25
 
@@ -102,7 +102,7 @@ def flush_tmux_hot_tail(
         else:
             client = memory_client or MemoryClient.from_run_dir(default_run_dir(tenant))
             ok, detail = cm._index_exchanges(
-                client, agent=agent, session_id=session_id, cli=cli, exchanges=exchanges,
+                client, agent=agent, session_id=session_id, cli=cli, exchanges=exchanges, context=OFFICE_CONTEXT,
             )
             result["indexed"] = ok
             if not ok:
@@ -116,6 +116,8 @@ def flush_tmux_hot_tail(
                 committed = memory.commit_exchange(
                     OFFICE_CONTEXT, user, assistant, stream_id=_seed_id(session_id, exchange["source_id"]),
                     ttl_seconds=TTL_SECONDS_MAX, hot_keep_count=HOT_KEEP_COUNT,
+                    # the id the archive indexed this exchange under, so the way back never indexes it twice
+                    source_id=exchange["source_id"],
                 )
             except Exception as exc:
                 _warn(agent, f"port swap: seeding the office context failed: {type(exc).__name__}")
@@ -129,7 +131,11 @@ def flush_tmux_hot_tail(
 def flush_headless_hot_tail(r, pod: str, tenant: str, agent: str) -> dict:
     """headless -> tmux: queue every complete hot exchange of every live context for private-memory indexing.
 
-    Idempotent (the index ``source_id`` is derived from the exchange). Returns ``{"queued"}``; never raises.
+    Idempotent. A hot exchange is indexed under the ``source_id`` stored on its turns (a pane archive's, or the
+    ``s<stream_id>`` a port indexed it under), so one already in the index is a no-op; only a turn written before
+    that was stored falls back to an id derived from its text, both timestamps and its rank among identical
+    exchanges (so identical legacy twins stay distinct and a repeated flush is idempotent).
+    Returns ``{"queued"}``; never raises.
     """
     result = {"queued": 0}
     try:
@@ -137,21 +143,34 @@ def flush_headless_hot_tail(r, pod: str, tenant: str, agent: str) -> dict:
         memory = ChatMemory(r, pod, tenant, agent, ttl_seconds_max=TTL_SECONDS_MAX)
         for context in memory.list_chat_ids():
             pending = None
+            pending_id = None
+            pending_ts = None
+            seen: dict[tuple, int] = {}  # identical legacy exchanges of this context, to tell same-second twins apart
             for turn in memory.read_turns(context):
                 content = turn.get("content")
+                turn_id = turn.get("source_id")
+                turn_id = turn_id if isinstance(turn_id, str) and turn_id else None
                 if not isinstance(content, str):
-                    pending = None
+                    pending = pending_id = pending_ts = None
                 elif turn.get("role") == "user":
-                    pending = content
+                    pending, pending_id, pending_ts = content, turn_id, turn.get("ts")
                 elif turn.get("role") == "assistant" and pending is not None:
+                    # both halves carry the id of their exchange; disagreeing (or absent) ids are a legacy turn
+                    source_id = turn_id if turn_id == pending_id else None
+                    legacy = (pending, content, str(pending_ts), str(turn.get("ts")))
+                    occurrence = seen[legacy] = seen.get(legacy, -1) + 1
                     if enqueue_exchange_memory(
-                        r, pod, tenant, agent, context=context, stream_id=_seed_id(context, pending, content),
-                        user_text=pending, assistant_text=content, cli=cli, source=SWAP_SOURCE,
+                        r, pod, tenant, agent, context=context,
+                        # a legacy turn has no stored id: derive a stable one from what distinguishes the exchange
+                        # (text, both timestamps, and its rank among identical ones) so twins stay distinct and a
+                        # repeated flush derives the same ids
+                        stream_id=_seed_id(context, *legacy, str(occurrence)),
+                        source_id=source_id, user_text=pending, assistant_text=content, cli=cli, source=SWAP_SOURCE,
                     ):
                         result["queued"] += 1
-                    pending = None
+                    pending = pending_id = pending_ts = None
                 else:
-                    pending = None
+                    pending = pending_id = pending_ts = None
     except Exception as exc:
         _warn(agent, f"port swap: headless hot-tail flush failed: {type(exc).__name__}")
     return result

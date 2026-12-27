@@ -72,6 +72,7 @@ from lib.h_agent_contract import (
 )
 from lib.port_memory import (
     enqueue_exchange_memory,
+    exchange_source_id,
     maybe_rollover_hot_memory,
     recall_for_turn,
     with_recalled_context,
@@ -1092,6 +1093,7 @@ def _finish_delivery(
             stream_id=envelope.get("stream_id"),
             ttl_seconds=CHAT_MEMORY_TTL_SECONDS,
             hot_keep_count=CHAT_MEMORY_HOT_KEEP_COUNT,
+            source_id=exchange_source_id(envelope.get("stream_id")),
         )
         # Only a NEW exchange is indexed (a replayed stream_id wrote nothing, so its reply is not the one in
         # ChatMemory). Best effort, on the office host: index it, and only once it is queued may the opt-in
