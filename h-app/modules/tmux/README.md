@@ -318,9 +318,10 @@ provider `/compact` or modifying Claude's `statusLine` / CLI config:
 - **Archive context:** every exchange the monitor (and a tmux -> headless swap) archives is indexed with
   `context="office"` (`context_monitor.OFFICE_CONTEXT`), the rolling context a headless/openshell port recalls
   from, so what a pane archived is recallable after a swap. Recall stays strict (`hit.context == context`), so
-  another context still finds nothing. *Upgrade note:* exchanges a tmux session archived before this change were
-  indexed without a context and stay invisible to context-filtered recall; the index dedups per `source_id`, so a
-  re-flush cannot retag them (`forget` the agent's memory to re-archive). Newly archived sessions are unaffected.
+  another context still finds nothing. *Upgrade note:* tmux archives created before this change were indexed without a context. They
+  remain searchable only by an unfiltered recall (no `context`), not by the ports' `office` recall. All new tmux
+  rollovers and swaps tag `context="office"`; the old ones cannot be retagged by re-flushing, because the index
+  dedups per `source_id` (`forget` the agent's memory to re-archive them).
 - **Safe rollover sequence:** deduplicates by `session_id`
   (`tmux.rolled-session`, 24 h TTL), resolves one unambiguous `#{pane_id}` and
   positive `#{pane_pid}` for the agent (aborting if missing or ambiguous),

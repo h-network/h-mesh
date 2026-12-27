@@ -226,6 +226,20 @@ class TmuxToHeadlessTests(SwapCase):
         self.assertEqual(self.recalled("LAST-925 final", hot=legacy), [])  # by the role-labelled text
         self.assertTrue(self.recalled("LAST-925 final", hot=[]))  # and it IS in the index when the hot tail does not hold it
 
+    def test_an_older_exchange_with_the_same_words_as_a_hot_one_is_still_recalled(self):
+        text, reply = "shared question twin", "shared answer twin"
+        for source_id in ("id-a", "id-b"):
+            self.store.index_record(
+                scope="agent", agent=AGENT, source_id=source_id, text=f"{text}\n{reply}", context="office", ts="2026-01-01T00:00:00Z",
+            )
+        self.start_daemon()
+        self.memory.commit_exchange("office", text, reply, stream_id="hot", ttl_seconds=3600, source_id="id-a")
+        hot = self.memory.read_turns("office")
+        self.assertEqual([hit["source_id"] for hit in self.recall(text, hot=hot)], ["id-b"])  # A (hot) dropped, B kept
+        legacy = [{k: v for k, v in turn.items() if k != "source_id"} for turn in hot]
+        self.assertEqual(self.recall(text, hot=legacy), [])  # a legacy hot turn is still matched by its text
+        self.assertEqual({hit["source_id"] for hit in self.recall(text, hot=[])}, {"id-a", "id-b"})
+
     def test_a_hot_exchange_is_excluded_by_source_id_even_when_its_text_differs(self):
         items = rollout()
         self.tmux_to_headless(items)
@@ -273,6 +287,21 @@ class HeadlessToTmuxTests(SwapCase):
         self.assertRegex(job["source_id"], r"^s[0-9a-f]{32}$")
         self.assertEqual(self.headless_to_tmux()["queued"], 1)  # idempotent: the same derived id again
         self.assertEqual(self.queued_jobs()[0]["source_id"], self.queued_jobs()[1]["source_id"])
+
+    def test_identical_legacy_twins_stay_two_records_and_a_repeated_flush_is_idempotent(self):
+        for stream_id in ("t1", "t2"):  # same text, usually the same second: nothing but their rank tells them apart
+            self.memory.commit_exchange("office", "same question", "same answer", stream_id=stream_id, ttl_seconds=3600)
+        self.assertEqual(self.headless_to_tmux()["queued"], 2)
+        self.assertEqual(self.headless_to_tmux()["queued"], 2)
+        jobs = self.queued_jobs()
+        self.assertEqual(len({j["source_id"] for j in jobs[:2]}), 2)
+        self.assertEqual({j["source_id"] for j in jobs[:2]}, {j["source_id"] for j in jobs[2:]})
+        self.start_daemon()
+        self.drain()
+        self.assertEqual(len(self.records()), 2)
+        self.headless_to_tmux()
+        self.drain()
+        self.assertEqual(len(self.records()), 2)
 
     def test_disagreeing_ids_on_the_two_halves_are_treated_as_a_legacy_turn(self):
         self.memory.commit_exchange("office", "q", "a", stream_id="x", ttl_seconds=3600, source_id="tx-one")

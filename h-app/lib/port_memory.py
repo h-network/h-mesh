@@ -185,29 +185,33 @@ def enqueue_exchange_memory(
 
 def _hot_source_ids(hot_turns: list[dict]) -> set[str]:
     """The index ``source_id`` carried by the hot turns (an exact id, immune to formatting or truncation)."""
-    return {
-        turn["source_id"] for turn in hot_turns
-        if isinstance(turn, dict) and isinstance(turn.get("source_id"), str) and turn["source_id"]
-    }
+    return {sid for turn in hot_turns if isinstance(turn, dict) and (sid := _turn_source_id(turn)) is not None}
+
+
+def _turn_source_id(turn: dict) -> str | None:
+    value = turn.get("source_id")
+    return value if isinstance(value, str) and value else None
 
 
 def _hot_exchange_texts(hot_turns: list[dict]) -> set[str]:
-    """The indexed text of every complete hot exchange, in both shapes the index may hold it in.
+    """The indexed text of every complete hot exchange that carries NO ``source_id``, in both shapes.
 
     ``user\\nassistant`` (what the ports index) and the role-labelled ``User: ...\\nAssistant: ...``
-    (what a tmux archive indexes), each as the index cleans it, so a hot exchange is never recalled
-    whichever side archived it -- including hot turns without a stored ``source_id``."""
+    (what a tmux archive indexes), each as the index cleans it. Only a legacy hot exchange (stored before ids
+    were kept) is matched by its text: one that has an id is matched by that exact id alone, so an older,
+    different exchange that merely repeats its words is still recalled."""
     seen: set[str] = set()
-    pending: str | None = None
+    pending: dict | None = None
     for turn in hot_turns:
         if not isinstance(turn, dict) or not isinstance(turn.get("content"), str):
             pending = None
             continue
         if turn.get("role") == "user":
-            pending = turn["content"]
+            pending = turn
         elif turn.get("role") == "assistant" and pending is not None:
-            seen.add(_indexed_text(pending, turn["content"]))
-            seen.add(clean_text(f"User: {pending}\nAssistant: {turn['content']}"[:MAX_TEXT_CHARS]))
+            if _turn_source_id(pending) is None and _turn_source_id(turn) is None:
+                seen.add(_indexed_text(pending["content"], turn["content"]))
+                seen.add(clean_text(f"User: {pending['content']}\nAssistant: {turn['content']}"[:MAX_TEXT_CHARS]))
             pending = None
         else:
             pending = None
