@@ -183,24 +183,23 @@ def enqueue_exchange_memory(
         return False
 
 
-def _hot_source_ids(hot_turns: list[dict]) -> set[str]:
-    """The index ``source_id`` carried by the hot turns (an exact id, immune to formatting or truncation)."""
-    return {sid for turn in hot_turns if isinstance(turn, dict) and (sid := _turn_source_id(turn)) is not None}
-
-
 def _turn_source_id(turn: dict) -> str | None:
     value = turn.get("source_id")
     return value if isinstance(value, str) and value else None
 
 
-def _hot_exchange_texts(hot_turns: list[dict]) -> set[str]:
-    """The indexed text of every complete hot exchange that carries NO ``source_id``, in both shapes.
+def _hot_exchanges(hot_turns: list[dict]) -> tuple[set[str], set[str]]:
+    """``(source_ids, texts)`` identifying the complete hot exchanges, by id where they have one, else by text.
 
-    ``user\\nassistant`` (what the ports index) and the role-labelled ``User: ...\\nAssistant: ...``
-    (what a tmux archive indexes), each as the index cleans it. Only a legacy hot exchange (stored before ids
-    were kept) is matched by its text: one that has an id is matched by that exact id alone, so an older,
-    different exchange that merely repeats its words is still recalled."""
-    seen: set[str] = set()
+    A complete ``user`` + ``assistant`` pair is id-backed only when BOTH turns carry the same non-empty
+    ``source_id`` (the rule ``modules/office/swap_hooks.flush_headless_hot_tail`` indexes by); a pair with one
+    id missing or two that disagree is a legacy pair and is matched by its text instead, in both shapes the
+    index may hold: ``user\\nassistant`` (what the ports index) and the role-labelled
+    ``User: ...\\nAssistant: ...`` (what a tmux archive indexes), each as the index cleans it. An id-backed pair
+    is matched by its id alone, so an older, different exchange that merely repeats its words is still recalled.
+    Orphan turns (no partner) are not history and match nothing."""
+    ids: set[str] = set()
+    texts: set[str] = set()
     pending: dict | None = None
     for turn in hot_turns:
         if not isinstance(turn, dict) or not isinstance(turn.get("content"), str):
@@ -209,13 +208,16 @@ def _hot_exchange_texts(hot_turns: list[dict]) -> set[str]:
         if turn.get("role") == "user":
             pending = turn
         elif turn.get("role") == "assistant" and pending is not None:
-            if _turn_source_id(pending) is None and _turn_source_id(turn) is None:
-                seen.add(_indexed_text(pending["content"], turn["content"]))
-                seen.add(clean_text(f"User: {pending['content']}\nAssistant: {turn['content']}"[:MAX_TEXT_CHARS]))
+            user_id, assistant_id = _turn_source_id(pending), _turn_source_id(turn)
+            if user_id is not None and user_id == assistant_id:
+                ids.add(user_id)
+            else:
+                texts.add(_indexed_text(pending["content"], turn["content"]))
+                texts.add(clean_text(f"User: {pending['content']}\nAssistant: {turn['content']}"[:MAX_TEXT_CHARS]))
             pending = None
         else:
             pending = None
-    return seen
+    return ids, texts
 
 
 def recall_for_turn(
@@ -249,8 +251,7 @@ def recall_for_turn(
             context=context, limit=limit,
         )
         hot_list = hot_turns if isinstance(hot_turns, list) else []
-        hot = _hot_exchange_texts(hot_list)
-        hot_ids = _hot_source_ids(hot_list)
+        hot_ids, hot = _hot_exchanges(hot_list)
         hits = [
             hit for hit in found
             if isinstance(hit, dict) and hit.get("scope") == "agent" and hit.get("agent") == agent

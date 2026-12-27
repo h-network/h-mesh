@@ -240,6 +240,31 @@ class TmuxToHeadlessTests(SwapCase):
         self.assertEqual(self.recall(text, hot=legacy), [])  # a legacy hot turn is still matched by its text
         self.assertEqual({hit["source_id"] for hit in self.recall(text, hot=[])}, {"id-a", "id-b"})
 
+    def test_a_hot_pair_is_id_backed_only_when_both_halves_carry_the_same_id(self):
+        text, reply = "shared question twin", "shared answer twin"
+        for source_id, body in (("id-x", f"{text} extra words"), ("id-y", f"{text} other words"), ("id-t", f"{text}\n{reply}")):
+            self.store.index_record(scope="agent", agent=AGENT, source_id=source_id, text=body, context="office", ts="2026-01-01T00:00:00Z")
+        self.start_daemon()
+
+        def pair(user_id, assistant_id):
+            user, assistant = {"role": "user", "content": text}, {"role": "assistant", "content": reply}
+            if user_id:
+                user["source_id"] = user_id
+            if assistant_id:
+                assistant["source_id"] = assistant_id
+            return [user, assistant]
+
+        def ids(hot):
+            return {hit["source_id"] for hit in self.recall(text, hot=hot)}
+
+        self.assertEqual(ids(pair("id-x", "id-x")), {"id-y", "id-t"})  # same id on both: excluded by id alone
+        # half missing: a legacy pair, so id-x is NOT excluded by the id on one half, but its text still is
+        self.assertEqual(ids(pair("id-x", None)), {"id-x", "id-y"})
+        self.assertEqual(ids(pair(None, "id-x")), {"id-x", "id-y"})
+        # disagreeing ids: also legacy; neither id excludes anything, the text match drops id-t
+        self.assertEqual(ids(pair("id-x", "id-y")), {"id-x", "id-y"})
+        self.assertEqual(ids(pair(None, None)), {"id-x", "id-y"})
+
     def test_a_hot_exchange_is_excluded_by_source_id_even_when_its_text_differs(self):
         items = rollout()
         self.tmux_to_headless(items)
